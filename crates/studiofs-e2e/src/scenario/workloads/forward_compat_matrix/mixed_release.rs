@@ -691,11 +691,13 @@ fn preflight(
         &format!("{phase}-compatibility"),
         vec!["compatibility".into(), config.volume_name.clone()],
     )?;
+    // The published 0.2.5 binary predates the command split.
+    let command = if client == BASE { "upgrade" } else { "mupdate" };
     let upgrade = controller.run_cli(
         client,
         &format!("{phase}-upgrade-dry-run"),
         vec![
-            "upgrade".into(),
+            command.into(),
             config.volume_name.clone(),
             "--dry-run".into(),
         ],
@@ -707,9 +709,9 @@ fn preflight(
         || !upgrade
             .stdout
             .contains("Schema migrations to apply:\n  none\n")
-        || !upgrade
-            .stdout
-            .contains("Volume format: local 7, shared 7; upgrade writes 7.")
+        || !upgrade.stdout.contains(&format!(
+            "Volume format: local 7, shared 7; {command} writes 7."
+        ))
     {
         return Err(io::Error::other(format!("{client} {phase}: expected compatible_rw, no schema migrations and format 7 unchanged. See retained CLI logs")).into());
     }

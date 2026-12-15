@@ -21,12 +21,12 @@ use crate::version::{
     SERVING_CHECKPOINT_SCHEMA, SHARED_VOLUME_FORMAT, VersionIdentity,
 };
 
-/// Shared volume format of the 0.2.5 baseline, written by `studiofs upgrade`
+/// Shared volume format of the 0.2.5 baseline, written by `studiofs mupdate`
 /// (SFS-1132). From this format on the number stays fixed; later changes move
 /// capabilities and identities instead.
 pub const BASELINE_VOLUME_FORMAT: u16 = SHARED_VOLUME_FORMAT.current;
 
-/// Shared formats of 0.2.0–0.2.4 volumes that `studiofs upgrade` adopts.
+/// Shared formats of 0.2.0–0.2.4 volumes that `studiofs mupdate` adopts.
 pub const MIGRATABLE_VOLUME_FORMATS: RangeInclusive<u16> = 5..=6;
 
 /// Event wire envelope `SFS-EVT` version 1 with the baseline tag set.
@@ -366,13 +366,13 @@ impl ReasonCode {
     pub const fn action(self) -> &'static str {
         match self {
             Self::VolumeFormatNeedsMigration => {
-                "run `studiofs upgrade` to adopt the volume into the 0.2.5 baseline"
+                "run `studiofs mupdate` to adopt the volume into the 0.2.5 baseline"
             }
             Self::SchemaComponentMissing | Self::SchemaComponentOutdated => {
-                "run `studiofs upgrade` to migrate the shared metadata schema"
+                "run `studiofs mupdate` to migrate the shared metadata schema"
             }
             Self::LocalFormatOutdated => {
-                "run `studiofs upgrade` to migrate the local store before mounting"
+                "run `studiofs mupdate` to migrate the local store before mounting"
             }
             Self::VolumeFormatUnsupported => {
                 "the volume predates StudioFS 0.2.0 and is not supported; restore it with the release that wrote it"
@@ -696,7 +696,7 @@ mod tests {
             );
             assert!(Operation::ALL.iter().all(|op| !decision.allows(*op)));
             let refusal = decision.reason.unwrap();
-            assert!(refusal.reason.action().contains("studiofs upgrade"));
+            assert!(refusal.reason.action().contains("studiofs mupdate"));
             assert_eq!(refusal.subject, format!("shared volume format {format}"));
         }
     }
@@ -851,7 +851,7 @@ mod tests {
                 .unwrap()
                 .reason
                 .action()
-                .contains("studiofs upgrade")
+                .contains("studiofs mupdate")
         );
     }
 

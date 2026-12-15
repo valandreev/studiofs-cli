@@ -143,7 +143,7 @@
 | `crates/studiofs/src/cli/destroy.rs` | Prod | `destroy.rs:9,38,316,323` | `connect_studiofs_postgres`; `DELETE FROM volumes WHERE vol = $1` (cascades to all volume tables). |
 | `crates/studiofs/src/cli/dump_load.rs` | Prod + tests | `dump_load.rs:9-20,223,278-286,293,308,335,340,353,359,379,488,506-685,712-723` | `RepeatableRead` dump of `volumes`, `metadata_state`, `volume_protocol`, `counters`, `event_log`; transactional restore with `pg_advisory_xact_lock`, `insert_restored_volume_protocol`, `fence_maintenance`, `PublicationSession`, `DELETE`/`INSERT` of state/counters/events, `seed_retained_authority`. |
 | `crates/studiofs/src/cli/compatibility.rs` | Prod | `compatibility.rs:17-27,114-115,145,500,507` | `with_postgres_client`; `tokio_postgres::GenericClient`; `SELECT metadata_format_version, version FROM metadata_state`; `collect_cutover_shared_state`; `read_client_sessions`; `migrations::*`. |
-| `crates/studiofs/src/cli/upgrade.rs` | Prod | `upgrade.rs:11-12,165-172,212,236,357` | `with_postgres_client`; `migrate_registered_schema`; `upgrade_shared_format5`; `upgrade_shared_format6`; `inspect_cutover_dry_run`; `execute_feature_cutover`. |
+| `crates/studiofs/src/cli/mupdate.rs` | Prod | `mupdate.rs:11-12,165-172,212,236,357` | `with_postgres_client`; `migrate_registered_schema`; `upgrade_shared_format5`; `upgrade_shared_format6`; `inspect_cutover_dry_run`; `execute_feature_cutover`. |
 | `crates/studiofs/src/cli/volume_settings.rs` | Prod | `volume_settings.rs:40,48,54,65,99,135,140-141` | `with_postgres_client`; `tokio_postgres::Client`; `set_shared_trash_days`; `set_shared_logical_quota_bytes`; `set_shared_compression`; `SELECT uuid, volume_settings FROM volumes JOIN metadata_state`. |
 | `crates/studiofs/src/cli/umeta.rs` | Prod | `umeta.rs:8-9,156,160,172,191` | `resolve_studiofs_pg_dsns`; `connect_studiofs_postgres`; `SELECT v.vol, v.uuid, ms.format_info FROM volumes JOIN metadata_state`; `update_shared_s3_settings`. |
 | `crates/studiofs/src/cli/snapshot.rs` | Prod | `snapshot.rs:19,213,256,272` | `read_shared_volume_format_info`; `PgMetaEngine::open_snapshot_backend` -> `Arc<PgSnapshotBackend>`. |
@@ -176,7 +176,7 @@ Non-CLI test/harness crates with direct `tokio_postgres` setup: `crates/studiofs
 | `crates/studiofs/src/cli/discovery.rs` | `310` | Hardcodes `MetadataBackend::Postgres` when writing discovered local `FormatInfo`. |
 | `crates/studiofs/src/cli/fsck.rs` | `863` | Triggers `meta.sync_metadata()` only when `backend == MetadataBackend::Postgres`. |
 | `crates/studiofs/src/cli/snapshot.rs` | `245` | Rejects snapshot CLI commands unless `backend == MetadataBackend::Postgres` (test at `710`). |
-| `crates/studiofs/src/cli/{dump_load,janitor,mount/session,upgrade}.rs` | `dump_load.rs:1117,1173,1355,2016,2195`; `janitor.rs:3981,4912`; `mount/session.rs:2797,3567`; `upgrade.rs:535` | Test-only `MetadataBackend::Postgres` fixtures. |
+| `crates/studiofs/src/cli/{dump_load,janitor,mount/session,mupdate}.rs` | `dump_load.rs:1117,1173,1355,2016,2195`; `janitor.rs:3981,4912`; `mount/session.rs:2797,3567`; `mupdate.rs:535` | Test-only `MetadataBackend::Postgres` fixtures. |
 
 ---
 
@@ -229,7 +229,7 @@ adapters
 
 - **Backend-neutral shared-metadata protocol (`domain` + `ports`):** Move `checkpoint_freshness.rs`, `local_state.rs`, `remote_apply.rs`, and the backend-neutral parts of `replication_flush.rs`, `lifecycle.rs`, `retained.rs`, and `event_log_pruning.rs` above the adapter line. Replace `backend == MetadataBackend::Postgres` checks in `lib.rs`, `engine.rs`, `redb_engine.rs`, `redb_engine/snapshots.rs`, `janitor.rs`, and `cli/fsck.rs` with a backend-neutral predicate (e.g. `MetadataBackend::is_shared()` / `SharedMetadataConfig`).
 - **PostgreSQL adapter (`adapters::pg`):** Retains all SQL, `tokio_postgres` transactions, advisory locks, `LISTEN`/`NOTIFY` listeners, `PgConnectionPool`, `studiofs_schema_components` migrations, and server-side fence triggers (`EVENT_PUBLICATION_FENCE_SQL`, `MAINTENANCE_FENCE_SQL`, `FORMAT_FENCES`, watermark/snapshot guards). Preserves the 14-statement budget for comparable file-payload publication.
-- **CLI admin operations via `SharedMetadataAdminPort`:** Route `cli/{init,discovery,destroy,dump_load,compatibility,upgrade,volume_settings,umeta,snapshot,status}.rs` through `studiofs-meta` admin ports so `crates/studiofs` has zero production `tokio_postgres` imports or raw SQL queries.
+- **CLI admin operations via `SharedMetadataAdminPort`:** Route `cli/{init,discovery,destroy,dump_load,compatibility,mupdate,volume_settings,umeta,snapshot,status}.rs` through `studiofs-meta` admin ports so `crates/studiofs` has zero production `tokio_postgres` imports or raw SQL queries.
 
 ### 5.3 Open Questions for SFS-1034
 

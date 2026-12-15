@@ -48,6 +48,36 @@ Windows code signing are not provided by this workflow. Linux builds use
 Ubuntu 24.04's system libraries and are not portable to every older distribution
 or to musl/Alpine Linux. No 32-bit x86 or Intel macOS package is produced.
 
+## Update the installed binary
+
+Starting with 0.3.0, run `studiofs upgrade --check` to compare this executable
+with the newest stable GitHub release. It downloads release metadata only.
+Run `studiofs upgrade` to install a newer version in the same directory.
+Drafts, prereleases and downgrades are skipped. Unmount volumes using this
+executable first. The updater never stops mounts or requests elevation.
+If the directory is protected, use your normal installation procedure.
+
+The updater selects `studiofs-<version>-<suffix>` from the first column above
+for Windows x64 or ARM64, GNU/Linux x64 or ARM64, and Apple Silicon.
+Intel macOS, musl Linux, 32-bit builds and other targets have no package.
+It checks the archive against the same release's `.sha256` file and checks
+the executable name, version, target and binary hash against `BUILD-INFO.json`.
+These checks rely on the official GitHub release. Packages are unsigned.
+
+Only the executable changes. Drivers, configuration, caches, volumes and other
+clients stay untouched. On Unix the staged file replaces the original by
+atomic rename. On Windows the running binary moves to
+`studiofs.exe.studiofs-update-<target-version>.old` first. If installation
+fails the updater attempts to restore it. If interrupted between renames,
+rename that backup to `studiofs.exe` before retrying. The new version cleans
+up its backup on the next normal command.
+
+Use `studiofs mupdate <volume> --dry-run` to preview metadata changes and
+`studiofs mupdate <volume>` to apply them after following the
+[backup and cutover checklist](user-guide/en/32-upgrades-and-version-compatibility.md).
+The old 0.2.x syntax `studiofs upgrade <volume>` exits with guidance on 0.3.0
+and later, before contacting GitHub or opening the volume.
+
 ## Install the platform requirements
 
 Windows users install [WinFsp](https://github.com/winfsp/winfsp/releases)

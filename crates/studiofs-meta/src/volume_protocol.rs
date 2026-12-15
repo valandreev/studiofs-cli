@@ -105,7 +105,7 @@ pub enum ProtocolRejection {
     #[error("maintenance is in progress; retry the policy change after it drains")]
     MaintenanceInProgress,
     /// The volume has no policy record.
-    #[error("the volume has no protocol policy; run `studiofs upgrade NAME` to create it")]
+    #[error("the volume has no protocol policy; run `studiofs mupdate NAME` to create it")]
     Missing,
     /// Another change committed first; reread the policy and retry.
     #[error("protocol policy epoch is {found}, expected {expected}; reread the policy and retry")]

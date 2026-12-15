@@ -47,6 +47,11 @@ bytes.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 hmac = "0.12"
 sha2 = "0.10"
+rustls.workspace = true
+webpki-roots.workspace = true
+semver = "1"
+zip = { version = "8", default-features = false, features = ["deflate-flate2"] }
+tar = { version = "0.4", default-features = false }
 hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

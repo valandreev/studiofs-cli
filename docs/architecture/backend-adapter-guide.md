@@ -19,7 +19,7 @@ adapter. The `lib.rs` composition root is the only shared code that names
 ```mermaid
 flowchart TB
     subgraph CLI["crates/studiofs (CLI binary)"]
-        admin_cmds["init, discover, destroy, dump/load,<br/>compatibility, upgrade, status"]
+        admin_cmds["init, discover, destroy, dump/load,<br/>compatibility, mupdate, status"]
         settings_cmds["trash-days, quota, compression, umeta"]
         snapshot_cmds["snapshot, smount"]
         janitor_cmd["janitor"]
@@ -122,7 +122,7 @@ it where the default would be wrong for a replicated shared backend:
 | Volume settings CAS | `SharedVolumeSettingsPort` | `pg_engine/shared_adapter.rs` |
 | Recoverable trash authority | `SharedRetainedAuthorityPort` | `pg_engine/shared_adapter.rs` |
 | Global Janitor lock | `SharedJanitorLockPort` | connection-bound advisory lock in `pg_engine/janitor.rs` |
-| CLI admin commands (init, discover, destroy, dump/load, compatibility, upgrade, status) | `SharedMetadataAdminBackend` (`shared_metadata/admin.rs`) | `pg_engine/admin.rs` |
+| CLI admin commands (init, discover, destroy, dump/load, compatibility, mupdate, status) | `SharedMetadataAdminBackend` (`shared_metadata/admin.rs`) | `pg_engine/admin.rs` |
 | `trash-days`, `quota`, `compression`, `umeta` | `SharedVolumeAdminBackend` (`shared_metadata/lifecycle/volume_settings.rs`) | `pg_engine/volume_settings.rs` |
 | Snapshot v2 CLI and mounts | `RemoteSnapshotBackend` (`shared_metadata/lifecycle/snapshot_policy.rs`) plus `SnapshotJobStore`, `SnapshotSourceReader`, `SnapshotPolicyStore`, `SnapshotMountStore`, `SnapshotCleanupStore`, `UploadedFragmentLedger` (`snapshot_ports.rs`) | `pg_engine/snapshot_{jobs,control,policy,mount_leases,cleanup,reachability}.rs` |
 | Destructive Janitor GC | `JanitorRemoteBackend` (`janitor.rs`) | `pg_engine/janitor.rs` |

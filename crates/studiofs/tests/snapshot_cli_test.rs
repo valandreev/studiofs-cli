@@ -270,7 +270,7 @@ fn exercise_upgrade_retry(with_rustfs: bool) {
     let journal = local.read_events_range(0, u64::MAX).unwrap();
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_studiofs"))
-            .args(["upgrade", &name])
+            .args(["mupdate", &name])
             .env("STUDIOFS_CLIENT_ROOT", root.path())
             .stdin(Stdio::null())
             .output()

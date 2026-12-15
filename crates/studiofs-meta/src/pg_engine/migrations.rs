@@ -12,7 +12,7 @@
 //! `core` version 1 is the canonical 0.2.5 baseline ([`studiofs_pg_schema_sql`](crate::pg_engine::schema::studiofs_pg_schema_sql)).
 //! `init` and `load` apply only pending additive steps
 //! ([`ensure_registered_schema`](crate::pg_engine::migrations::ensure_registered_schema)) and run no DDL against a verified schema.
-//! `studiofs upgrade` ([`migrate_registered_schema`](crate::pg_engine::migrations::migrate_registered_schema)) also runs backfill and
+//! `studiofs mupdate` ([`migrate_registered_schema`](crate::pg_engine::migrations::migrate_registered_schema)) also runs backfill and
 //! contract steps and, while nothing is recorded above the baseline,
 //! reconciles a baseline whose checksum differs by re-applying it (it is
 //! idempotent). Every migration applies exactly once otherwise. Mounts run no
@@ -27,7 +27,7 @@ use crate::version::POSTGRES_PAYLOAD_GC_SCHEMA;
 use crate::volume_protocol::ProtocolRejection;
 
 /// Transaction-scoped advisory lock key that serializes every schema change
-/// and volume provisioning (`init`, `load`, `upgrade`).
+/// and volume provisioning (`init`, `load`, `mupdate`).
 pub const SCHEMA_ADVISORY_LOCK: i64 = 902_202_603;
 
 /// Database-wide component that the baseline and its successors version.
@@ -334,7 +334,7 @@ fn plan(
             pending.push(BASELINE);
         } else {
             let remedy = if baseline {
-                "stop mounts and janitors and run `studiofs upgrade NAME` to reconcile the baseline"
+                "stop mounts and janitors and run `studiofs mupdate NAME` to reconcile the baseline"
             } else {
                 "use the StudioFS release that applied it, or restore the database from backup"
             };
@@ -482,7 +482,7 @@ pub(crate) async fn ensure_with(
 }
 
 /// Applies every pending migration, each in its own transaction with its
-/// marker, and returns the applied steps. Used by `studiofs upgrade`.
+/// marker, and returns the applied steps. Used by `studiofs mupdate`.
 ///
 /// A failure leaves earlier steps committed and the failed step rolled back;
 /// rerunning resumes from it. A concurrent migrator waits for the lock up to
@@ -632,7 +632,7 @@ where
         else {
             blockers.push((
                 name,
-                "has no volume_protocol policy; run `studiofs upgrade` on it first".to_owned(),
+                "has no volume_protocol policy; run `studiofs mupdate` on it first".to_owned(),
             ));
             continue;
         };
@@ -663,7 +663,7 @@ where
     Ok(blockers)
 }
 
-/// Read-only preflight for `studiofs upgrade --dry-run`: the recorded
+/// Read-only preflight for `studiofs mupdate --dry-run`: the recorded
 /// components and the steps a migration would run. Creates nothing.
 ///
 /// # Errors
@@ -914,7 +914,7 @@ mod tests {
         ];
         assert!(matches!(
             plan(&stale, MIGRATIONS, false),
-            Err(MetaError::RepairRequired(message)) if message.contains("studiofs upgrade")
+            Err(MetaError::RepairRequired(message)) if message.contains("studiofs mupdate")
         ));
         assert_eq!(plan(&stale, MIGRATIONS, true).unwrap()[0], BASELINE);
         // An explicit repair re-lists a verified baseline exactly once.

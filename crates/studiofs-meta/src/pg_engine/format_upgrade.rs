@@ -87,7 +87,7 @@ async fn upgrade_shared_step(
             if !pending.is_empty() {
                 return Err(MetaError::Storage("apply pending schema migrations before adopting the volume".into()));
             }
-            super::insert_initial_volume_protocol(&tx, volume, "studiofs upgrade").await?;
+            super::insert_initial_volume_protocol(&tx, volume, "studiofs mupdate").await?;
         }
         let session = super::client_sessions::PublicationSession::begin(&tx, volume).await?;
         format.format_version = to as u16;

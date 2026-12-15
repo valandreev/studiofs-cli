@@ -22,6 +22,7 @@ pub mod mount_profile;
 #[cfg(not(unix))]
 pub mod mount_profile_stub;
 pub mod mounted_runtime;
+pub mod mupdate;
 #[cfg(not(unix))]
 pub use self::mount_profile_stub as mount_profile;
 #[cfg(unix)]
@@ -151,6 +152,13 @@ impl Cli {
     }
 
     pub(crate) fn dispatch(self) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        if !matches!(&self.command, Commands::Upgrade(_)) {
+            upgrade::cleanup();
+        }
+        let _mount_guard = matches!(&self.command, Commands::Mount(_) | Commands::Smount(_))
+            .then(|| upgrade::mount_guard(&std::env::current_exe()?))
+            .transpose()?;
         self.command.dispatch()
     }
 }
@@ -174,6 +182,9 @@ enum Commands {
     Bench(bench::BenchArgs),
     Devbench(bench::DevbenchArgs),
     Init(init::InitArgs),
+    /// Migrate a stopped volume or manage a metadata feature cutover
+    Mupdate(mupdate::MupdateArgs),
+    /// Check for or install a stable StudioFS binary release
     Upgrade(upgrade::UpgradeArgs),
     /// Read-only compatibility report for a volume: versions, operations, sessions and local pending work
     Compatibility(compatibility::CompatibilityArgs),
@@ -209,6 +220,7 @@ impl Commands {
             Self::Bench(args) => args.dispatch(),
             Self::Devbench(args) => args.dispatch(),
             Self::Init(args) => args.dispatch(),
+            Self::Mupdate(args) => args.dispatch(),
             Self::Upgrade(args) => args.dispatch(),
             Self::Compatibility(args) => args.dispatch(),
             Self::TrashDays(args) => args.dispatch(),

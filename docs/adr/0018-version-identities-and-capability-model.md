@@ -81,7 +81,7 @@ identity it touches.
 | Dump | `dump_version` 4 | SFS-1013 |
 | Snapshot artifact | format 1, schema 1 | SFS-1013 |
 
-Format 7 is the shared format number that `studiofs upgrade` writes when it
+Format 7 is the shared format number that `studiofs mupdate` writes when it
 adopts a 0.2.x volume (SFS-1132). From format 7 on, the format number names
 the baseline layout only; later changes move the identities above, not the
 format number.
@@ -122,7 +122,7 @@ It assesses each operation (bootstrap, replay, publication, checkpoint,
 maintenance) and reports one overall class: `CompatibleRw`, `CompatibleRo`
 (publication refused), `NeedsMigration` (the volume, its shared schema or a
 local store must be migrated, for example a format 5 or 6 volume that
-`studiofs upgrade` adopts), `UpgradeRequired` (this binary is too old), or
+`studiofs mupdate` adopts), `UpgradeRequired` (this binary is too old), or
 `Incompatible` (no supported path). Every refusal carries a stable
 machine-readable reason code (for example `event_kind_unknown`,
 `write_capability_missing`, `maintenance_capability_missing`) and a human
@@ -218,7 +218,7 @@ that a server-side check can reject.
   tags, checkpoint formats, and payload formats, and typed
   `LocalUpgradeRequired` for unknown local redb and payload index formats. Gaps
   found in the audit are listed there with owners.
-- Pre-0.2.5 volumes are adopted only by `studiofs upgrade` to format 7, which
+- Pre-0.2.5 volumes are adopted only by `studiofs mupdate` to format 7, which
   fences 0.2.0–0.2.4 writers. Those releases are not part of any support
   matrix.
 - Database-wide DDL becomes a coordinated operation: an older binary must not

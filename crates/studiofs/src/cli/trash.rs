@@ -13,7 +13,7 @@ pub(super) fn local_format_info(name: &str) -> anyhow::Result<FormatInfo> {
     let format = match super::snapshot::mounted_format_info(name)? {
         Some(format) => format,
         None => RedbMetaEngine::read_format_info_readonly(&path)
-            .context("Local volume metadata is unreadable or needs `studiofs upgrade`")?,
+            .context("Local volume metadata is unreadable or needs `studiofs mupdate`")?,
     };
     if format.name != name {
         bail!("Local volume name does not match its header; nothing was changed.");

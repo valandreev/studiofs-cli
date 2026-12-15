@@ -286,7 +286,7 @@ impl RedbMetaEngine {
     }
 
     /// Like [`Self::format_info_for_upgrade`], read-only and without
-    /// creating tables, for `studiofs upgrade --dry-run`.
+    /// creating tables, for `studiofs mupdate --dry-run`.
     pub fn read_format_info_for_upgrade_readonly(path: impl AsRef<Path>) -> MetaResult<FormatInfo> {
         let txn = Self::open_readonly(path)?
             .begin_read()

@@ -1,0 +1,203 @@
+use super::*;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{Cursor, Write},
+};
+
+const WINDOWS: &str = "x86_64-pc-windows-msvc";
+const LINUX: &str = "aarch64-unknown-linux-gnu";
+const NEW: &[u8] = b"replacement binary";
+
+#[test]
+fn platform_packages_match_published_names() {
+    for (os, arch, suffix) in [
+        ("windows", "x86_64", "x86_64-pc-windows.zip"),
+        ("windows", "aarch64", "aarch64-pc-windows.zip"),
+        ("linux", "x86_64", "x86_64-linux-gnu.tar.gz"),
+        ("linux", "aarch64", "aarch64-linux-gnu.tar.gz"),
+        ("macos", "aarch64", "aarch64-apple-darwin.tar.gz"),
+    ] {
+        assert_eq!(
+            package::name(&Version::new(1, 2, 3), package::target(os, arch).unwrap()),
+            format!("studiofs-1.2.3-{suffix}")
+        );
+    }
+    assert!(package::target("macos", "x86_64").is_err());
+    assert!(package::target("windows", "x86").is_err());
+}
+
+#[test]
+fn legacy_volume_fails_at_parse_time() {
+    for args in [
+        &["upgrade", "vol"][..],
+        &["upgrade", "vol", "--dry-run"],
+        &["upgrade", "--dry-run", "vol"],
+        &["upgrade", "--check", "vol"],
+    ] {
+        let error = super::super::parse_for_test(args)
+            .err()
+            .expect("legacy syntax was accepted");
+        assert!(
+            error.to_string().contains("studiofs mupdate <volume>"),
+            "{error}"
+        );
+        assert_ne!(error.exit_code(), 0);
+    }
+    for args in [&["upgrade"][..], &["upgrade", "--check"]] {
+        assert!(super::super::parse_for_test(args).is_ok());
+    }
+}
+
+fn releases(name: &str) -> Vec<u8> {
+    let release = |tag: &str, draft: bool, prerelease: bool, file: &str| {
+        json!({
+            "tag_name": tag, "draft": draft, "prerelease": prerelease,
+            "assets": [{"name":file,"browser_download_url":"https://example.org/untrusted"}, {"name":format!("{file}.sha256")}]
+        })
+    };
+    serde_json::to_vec(&[
+        release("v3.0.0", true, false, "ignore"),
+        release("v2.0.0", false, true, "ignore"),
+        release("v1.11.0-rc.1", false, false, "ignore"),
+        release("v1.9.0", false, false, "ignore"),
+        release("v1.10.0", false, false, name),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn check_and_non_newer_versions_never_fetch_assets_or_open_binary() {
+    let dir = studiofs_test_support::workspace_target_tempdir("upgrade-check-");
+    let exe = dir.path().join("absent");
+    for (version, check) in [("1.9.0", true), ("1.10.0+local", false), ("2.0.0", false)] {
+        let mut calls = 0;
+        update(
+            &Version::parse(version).unwrap(),
+            WINDOWS,
+            check,
+            &exe,
+            |url, _| {
+                assert!(
+                    url.starts_with(
+                        "https://api.github.com/repos/valandreev/studiofs-cli/releases?"
+                    )
+                );
+                calls += 1;
+                Ok(releases("studiofs-1.10.0-x86_64-pc-windows.zip"))
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert!(!exe.exists());
+    }
+}
+
+fn archive(target: &str, manifest_target: &str) -> Vec<u8> {
+    let info = serde_json::to_vec(&json!({
+        "version":"1.10.0", "target":manifest_target, "binary_sha256":hex::encode(Sha256::digest(NEW))
+    })).unwrap();
+    if target == WINDOWS {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (file, bytes) in [("studiofs.exe", NEW), ("BUILD-INFO.json", &info)] {
+            zip.start_file(
+                format!("studiofs-1.10.0-x86_64-pc-windows/{file}"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    } else {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        for (file, bytes) in [("studiofs", NEW), ("BUILD-INFO.json", &info)] {
+            let mut header = tar::Header::new_ustar();
+            header.set_size(bytes.len() as u64);
+            header.set_cksum();
+            tar.append_data(
+                &mut header,
+                format!("studiofs-1.10.0-aarch64-linux-gnu/{file}"),
+                bytes,
+            )
+            .unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+}
+
+#[test]
+fn verified_release_replaces_only_the_selected_binary() {
+    for target in [WINDOWS, LINUX] {
+        let dir = studiofs_test_support::workspace_target_tempdir("upgrade-install-");
+        let exe = dir.path().join("studiofs.exe");
+        fs::write(&exe, b"old").unwrap();
+        let version = Version::new(1, 10, 0);
+        let name = package::name(&version, target);
+        let base =
+            format!("https://github.com/valandreev/studiofs-cli/releases/download/v1.10.0/{name}");
+        let bytes = archive(target, target);
+        update(&Version::new(1, 9, 0), target, false, &exe, |url, _| {
+            if url.starts_with("https://api.github.com/") {
+                return Ok(releases(&name));
+            }
+            if url == format!("{base}.sha256") {
+                return Ok(format!("{:x}  {name}\n", Sha256::digest(&bytes)).into_bytes());
+            }
+            assert_eq!(url, base);
+            Ok(bytes.clone())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), NEW);
+        #[cfg(windows)]
+        assert_eq!(
+            fs::read(exe.with_added_extension("studiofs-update-1.10.0.old")).unwrap(),
+            b"old"
+        );
+    }
+}
+
+#[test]
+fn checksum_and_identity_failures_leave_original_untouched() {
+    let dir = studiofs_test_support::workspace_target_tempdir("upgrade-reject-");
+    let exe = dir.path().join("studiofs.exe");
+    fs::write(&exe, b"old").unwrap();
+    let name = "studiofs-1.10.0-x86_64-pc-windows.zip";
+    let bytes = archive(WINDOWS, LINUX);
+    for (digest, message) in [
+        (Sha256::digest(b"wrong"), "SHA-256"),
+        (Sha256::digest(&bytes), "Wrong StudioFS"),
+    ] {
+        let error = update(&Version::new(1, 9, 0), WINDOWS, false, &exe, |url, _| {
+            if url.starts_with("https://api.github.com/") {
+                return Ok(releases(name));
+            }
+            if url.ends_with(".sha256") {
+                return Ok(format!("{digest:x}  {name}\n").into_bytes());
+            }
+            Ok(bytes.clone())
+        })
+        .unwrap_err();
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn redirects_are_limited_to_github_asset_storage() {
+    let allowed = |url: &str| asset_redirect(&url.parse().unwrap());
+    assert!(allowed(
+        "https://release-assets.githubusercontent.com/github-production-release-asset/123/a"
+    ));
+    assert!(!allowed(
+        "https://objects.githubusercontent.com.evil.test/github-production-release-asset/123/a"
+    ));
+    assert!(!allowed(
+        "http://objects.githubusercontent.com/github-production-release-asset/123/a"
+    ));
+    assert!(!allowed("https://objects.githubusercontent.com/unrelated"));
+}

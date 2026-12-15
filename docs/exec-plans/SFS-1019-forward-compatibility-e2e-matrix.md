@@ -105,7 +105,7 @@ Key files involved in this change:
      - Cell 4: PostgreSQL outage reconnect with pending local baseline write -> recovery and convergence with successor.
      - Cell 5: Session expiry and SFS-1017 activation workflow (`expand`, `migrate`, active-session activation refusal, expired-session activation refusal without `--accept-offline-clients`, reversible `deactivate` rollback + baseline remount proof, re-`migrate` and `activate --role read --accept-offline-clients`).
      - Cell 6: Fail-closed baseline refusal after read-incompatible activation (`compatibility`, `mount`, fresh `discover`) while successor remains healthy and PG/S3/local redb stay uncorrupted.
-     - Cell 7: Irreversible local redb revision 7 upgrade (`upgrade --local-only` by successor) -> successor mounts cleanly, baseline fails closed on revision-7 local redb without corrupting it, successor remounts cleanly.
+     - Cell 7: Irreversible local redb revision 7 upgrade (`mupdate --local-only` by successor) -> successor mounts cleanly, baseline fails closed on revision-7 local redb without corrupting it, successor remounts cleanly.
      - Cell 8: Fenced published `v0.2.4` client on a dedicated `<volume>-v024` volume in the same Compose PostgreSQL database, before the successor migration: `v0.2.4` `init` + mount + write + second `v0.2.4` client discover -> `0.2.5` `studiofs upgrade` (format 6 -> 7) + mount + read/write -> `v0.2.4` attempts mount/discover and fails closed without corrupting PG, S3, or its local redb.
    - Write `forward-compat-matrix.json` in `context.scenario_dir` and validate all cells in `Scenario::validate`.
    - Add unit tests for matrix schema validation, binary identity verification, and redaction.

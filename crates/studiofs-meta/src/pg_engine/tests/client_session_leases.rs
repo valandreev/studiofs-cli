@@ -495,7 +495,7 @@ fn client_session_leases_register_and_close_janitor() {
         .try_acquire_global_janitor_lock()
         .expect_err("missing client_sessions must fail janitor acquire");
     assert!(
-        err.to_string().contains("studiofs upgrade"),
+        err.to_string().contains("studiofs mupdate"),
         "expected upgrade remediation, got: {err}"
     );
 }
@@ -650,7 +650,7 @@ fn client_session_leases_failed_heartbeat_preserves_local_reads_and_recovers() {
     .expect("startup schema validation must refuse missing client_sessions");
     assert!(
         schema_err.to_string().contains("client_sessions")
-            && schema_err.to_string().contains("studiofs upgrade"),
+            && schema_err.to_string().contains("studiofs mupdate"),
         "unexpected schema error: {schema_err}"
     );
 
@@ -670,7 +670,7 @@ fn client_session_leases_failed_heartbeat_preserves_local_reads_and_recovers() {
         .refresh_client_session()
         .err()
         .expect("missing table fails refresh");
-    assert!(err.to_string().contains("studiofs upgrade"), "{err}");
+    assert!(err.to_string().contains("studiofs mupdate"), "{err}");
     assert_eq!(
         engine.get_attr(ROOT_INO).expect("serve local root").ino,
         ROOT_INO

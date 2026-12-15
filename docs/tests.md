@@ -510,7 +510,7 @@ alias. SFS-1144, SFS-1145 and SFS-1146 cover release profiles and packaged
 artifacts. The 0.2.5 client creates and populates the shared volume before
 the workspace client joins. Each mount uses its own cache and metadata database.
 Both clients must pass
-`compatibility` and `upgrade --dry-run` before the first candidate mount
+`compatibility` and a migration dry run (`upgrade --dry-run` on 0.2.5, `mupdate --dry-run` on the candidate) before the first candidate mount
 and after final convergence.
 
 The four cells cover bidirectional namespace and file mutations, fresh

@@ -425,7 +425,7 @@ def stopped_probes_readonly_first(c: base.Client, ver: str, vol: str, run_old_st
     reports: dict[str, object] = {}
     probe_plan = [
         ("new", "compatibility"),
-        ("new", "upgrade"),
+        ("new", c.migration_command("new")),
         ("new", "status"),
         ("old", "compatibility"),
         ("old", "upgrade"),
@@ -437,7 +437,7 @@ def stopped_probes_readonly_first(c: base.Client, ver: str, vol: str, run_old_st
         args = [cmd, vol]
         if cmd == "status":
             args += ["--cache-dir", str(c.cache), "--verbose"]
-        elif cmd == "upgrade":
+        elif cmd in ("upgrade", "mupdate"):
             args += ["--dry-run", "--cache-dir", str(c.cache)]
         before = {str(p): sha_file(p) for p in c.redb_files(vol)}
         code, out = c.cli(v, args, f"stopped{c.step}-{cmd}", expect_ok=False)

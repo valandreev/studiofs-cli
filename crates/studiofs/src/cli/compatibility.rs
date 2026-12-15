@@ -1,5 +1,5 @@
 //! `studiofs compatibility <volume>`: a read-only report of what this client can
-//! do with a volume. `studiofs upgrade <volume> --dry-run` appends the same
+//! do with a volume. `studiofs mupdate <volume> --dry-run` appends the same
 //! report, and `studiofs status` prints its local-only lines. Local redb is
 //! opened read-only, but a mount on this computer holds its lock, so the report
 //! needs a stopped local cache. No DSN, key or other secret is printed.
@@ -31,7 +31,7 @@ const SESSION_ACTION: &str = "upgrade or unmount that client";
 const UNPUBLISHED_ACTION: &str = "do not reinitialize or clear this cache; mount it with a compatible release so it publishes, or keep it until upgraded";
 const UNKNOWN_ACTION: &str = "check that this cache points at the right PostgreSQL database and volume; run `studiofs discover` to list the volumes there";
 const MISSING_POLICY_ACTION: &str = "mounts refuse this volume; do not reinitialize it or clear any cache; restore the PostgreSQL backup or ask for support";
-const REDIS_SCHEMA_ACTION: &str = "run `studiofs upgrade` to apply the pending schema migrations; nothing else changes on this volume";
+const REDIS_SCHEMA_ACTION: &str = "run `studiofs mupdate` to apply the pending schema migrations; nothing else changes on this volume";
 const MOUNTED_HERE: &str = "This volume is mounted on this computer, and the mount holds its local metadata lock. The mount already enforces compatibility. Unmount it to run this report, or run the report on another computer. Nothing was changed.";
 
 #[derive(Args, Debug)]
@@ -45,7 +45,7 @@ pub(crate) struct LocalFacts {
     pub(crate) format: FormatInfo,
     pub(crate) state: CutoverLocalState,
     /// Local store identities by `VersionIdentity::name`, as `evaluate` expects;
-    /// empty for a cache whose volume format still needs `studiofs upgrade`.
+    /// empty for a cache whose volume format still needs `studiofs mupdate`.
     pub(crate) stores: BTreeMap<String, u16>,
 }
 
@@ -98,7 +98,7 @@ pub(crate) fn read_local_facts(path: &Path) -> anyhow::Result<LocalFacts> {
     })
 }
 
-/// Reads the shared side of the report. `repair_schema` matches `upgrade --repair-schema`.
+/// Reads the shared side of the report. `repair_schema` matches `mupdate --repair-schema`.
 /// Refuses when `volume` now names a volume other than `volume_uuid`.
 pub(crate) async fn read_shared_facts(
     admin: &mut dyn SharedMetadataAdminBackend,
@@ -372,7 +372,7 @@ pub(crate) fn format_report(
         SharedPolicy::Missing => "missing".to_owned(),
         SharedPolicy::Newer(_) => "written by a newer StudioFS".to_owned(),
         SharedPolicy::NotRead if !shared.pending.is_empty() => format!(
-            "not read; {} schema migration(s) pending, run `studiofs upgrade`",
+            "not read; {} schema migration(s) pending, run `studiofs mupdate`",
             shared.pending.len()
         ),
         SharedPolicy::NotRead
@@ -380,7 +380,7 @@ pub(crate) fn format_report(
                 .shared_format
                 .is_some_and(|f| f < CURRENT_FORMAT_VERSION) =>
         {
-            "none yet; `studiofs upgrade` adopts the 0.2.5 baseline".to_owned()
+            "none yet; `studiofs mupdate` adopts the 0.2.5 baseline".to_owned()
         }
         SharedPolicy::NotRead => "not read".to_owned(),
     };
@@ -635,7 +635,7 @@ impl CompatibilityArgs {
             bail!(MOUNTED_HERE);
         }
         let local = read_local_facts(&path)?;
-        let binding = super::upgrade::shared_binding(&local.format, &self.name)?;
+        let binding = super::mupdate::shared_binding(&local.format, &self.name)?;
         let local = &local;
         let runtime = tokio::runtime::Runtime::new()?;
         // Printed first so a refused or unreachable server is explained even

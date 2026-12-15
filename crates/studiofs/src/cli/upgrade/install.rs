@@ -1,0 +1,154 @@
+use anyhow::{Context, Result};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::Path,
+};
+
+// Lock the executable itself so aliases and different client roots share the guard.
+// A mount retains its shared handle until dispatch (including teardown) returns.
+pub(crate) fn mount_guard(exe: &Path) -> Result<File> {
+    let file = File::open(exe)?;
+    file.try_lock_shared()
+        .context("Cannot start a mount while StudioFS is being updated")?;
+    Ok(file)
+}
+
+pub(super) fn exclusive(exe: &Path) -> Result<File> {
+    let file = File::open(exe)?;
+    file.try_lock().context("StudioFS binary is in use. Unmount volumes using this executable and finish other updates before retrying")?;
+    Ok(file)
+}
+
+pub(super) fn replace(exe: &Path, binary: &[u8], version: &semver::Version) -> Result<()> {
+    let dir = exe.parent().context("Missing installation directory")?;
+    // Use an ordinary file: Windows must not retain FILE_ATTRIBUTE_TEMPORARY after rename.
+    let mut stage = tempfile::Builder::new().make_in(dir, |path| File::create_new(path))?;
+    stage.write_all(binary)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(exe)?.permissions().mode() & 0o777;
+        stage
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    stage.as_file().sync_all()?;
+    let stage = stage.into_temp_path();
+    #[cfg(windows)]
+    {
+        swap(exe, stage, version)?;
+    }
+    #[cfg(unix)]
+    {
+        let _ = version;
+        // Same-directory rename is atomic. A failure leaves the original in place.
+        fs::rename(&stage, exe)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn backup(exe: &Path, version: &semver::Version) -> std::path::PathBuf {
+    exe.with_added_extension(format!("studiofs-update-{version}.old"))
+}
+
+#[cfg(any(windows, test))]
+fn swap(exe: &Path, stage: tempfile::TempPath, version: &semver::Version) -> Result<()> {
+    let old = backup(exe, version);
+    anyhow::ensure!(
+        !old.try_exists()?,
+        "Previous backup already exists at {}. Inspect it before retrying",
+        old.display()
+    );
+    fs::rename(exe, &old).context("Cannot move the running executable aside")?;
+    if let Err(error) = fs::rename(&stage, exe) {
+        fs::rename(&old, exe).with_context(|| {
+            format!(
+                "Installation failed ({error}). Restore {} to {} manually",
+                old.display(),
+                exe.display()
+            )
+        })?;
+        return Err(error).context("Installation failed. Restored the previous executable");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn cleanup() {
+    // Only the installed target version may retire its own predecessor.
+    if let (Ok(exe), Ok(version)) = (
+        std::env::current_exe(),
+        semver::Version::parse(env!("CARGO_PKG_VERSION")),
+    ) {
+        let _ = fs::remove_file(backup(&exe, &version));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_windows_swap_restores_previous_binary() {
+        let dir = studiofs_test_support::workspace_target_tempdir("upgrade-rollback-");
+        let exe = dir.path().join("studiofs.exe");
+        fs::write(&exe, b"previous").unwrap();
+        let version = semver::Version::new(1, 2, 3);
+        let stage = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        fs::remove_file(&stage).unwrap();
+        let error = swap(&exe, stage, &version).unwrap_err();
+        assert_eq!(fs::read(&exe).unwrap(), b"previous");
+        assert!(error.to_string().contains("Restored"));
+        assert!(!backup(&exe, &version).exists());
+    }
+
+    #[test]
+    fn running_mount_excludes_update_until_teardown() {
+        let dir = studiofs_test_support::workspace_target_tempdir("upgrade-lock-");
+        let exe = dir.path().join("studiofs.exe");
+        fs::write(&exe, b"mounted").unwrap();
+        let guard = mount_guard(&exe).unwrap();
+        assert!(exclusive(&exe).unwrap_err().to_string().contains("Unmount"));
+        drop(guard);
+        let _update = exclusive(&exe).unwrap();
+        assert!(mount_guard(&exe).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn running_executable_can_swap_and_restart() {
+        let running = std::env::current_exe().unwrap();
+        let version = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        // Re-execute this test only in a disposable copy, with the same runnable
+        // bytes as the replacement. A second invocation exercises cleanup.
+        if running.file_name().unwrap() == "studiofs-update-fixture.exe" {
+            if backup(&running, &version).exists() {
+                cleanup();
+            } else {
+                let bytes = fs::read(&running).unwrap();
+                let _guard = exclusive(&running).unwrap();
+                replace(&running, &bytes, &version).unwrap();
+            }
+            return;
+        }
+        let dir = studiofs_test_support::workspace_target_tempdir("upgrade-restart-");
+        let exe = dir.path().join("studiofs-update-fixture.exe");
+        fs::copy(running, &exe).unwrap();
+        for expected_backup in [true, false] {
+            let child = std::process::Command::new(&exe)
+                .arg("running_executable_can_swap_and_restart")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "{}",
+                String::from_utf8_lossy(&child.stdout)
+            );
+            assert_eq!(backup(&exe, &version).exists(), expected_backup);
+        }
+    }
+}

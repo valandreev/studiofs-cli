@@ -2,6 +2,8 @@
 
 A volume is shared by every computer that mounts it, so one computer's StudioFS version can affect the others. This chapter explains how to check before you upgrade, how to read the report, and what to do when a computer cannot use a volume.
 
+From 0.3.0, check the [local executable](../../releases.md#update-the-installed-binary) with `studiofs upgrade --check` and install a newer stable release with `studiofs upgrade`. Use `studiofs mupdate <volume>` for metadata. On published 0.2.x clients, use `studiofs upgrade <volume>` wherever this chapter shows `mupdate`.
+
 Two rules apply to every upgrade:
 
 - Check first. Run the read-only report on each computer before you change anything.
@@ -12,7 +14,7 @@ The support window starts at StudioFS 0.2.5. When a minor line changes the schem
 ## Operator checklist
 
 1. **Inventory.** Record the binary, metadata file and cache path on each computer, including offline ones. Identify every volume and Janitor that uses the same PostgreSQL database.
-2. **Preflight.** Run `studiofs compatibility <volume>` and `studiofs upgrade <volume> --dry-run`. Check the session list, pending migrations and unpublished local work. Keep caches with unpublished work and let compatible clients publish before cutover.
+2. **Preflight.** Run `studiofs compatibility <volume>` and `studiofs mupdate <volume> --dry-run`. Check the session list, pending migrations and unpublished local work. Keep caches with unpublished work and let compatible clients publish before cutover.
 3. **Back up.** Before a schema change or activation, stop affected mounts and Janitors. Take a consistent PostgreSQL backup and copy each stopped local redb metadata file and its payload cache. Retain access to the corresponding S3 objects and the binary needed to restore that backup.
 4. **Roll out in stages.** Start with one client and verify `compatible_rw` and normal file operations before advancing. For a legacy format 5 or 6 volume, follow the [adoption procedure](#upgrading-a-volume-from-02x-to-025) before any client remounts.
 5. **Plan activation.** Run the feature dry run, resolve active and expired session blockers and check the rollback boundary. Keep breaking features inactive while the support window protects affected clients. See [Planning a feature activation](#planning-a-feature-activation).
@@ -24,10 +26,10 @@ Run these commands on each computer that uses the volume. Neither one changes an
 
 ```bash
 studiofs compatibility myvolume
-studiofs upgrade myvolume --dry-run
+studiofs mupdate myvolume --dry-run
 ```
 
-`studiofs compatibility` reads the local metadata and the shared PostgreSQL metadata. It tells you what this version of StudioFS can do with the volume. `studiofs upgrade --dry-run` shows the same report after the list of schema migrations that an upgrade would apply.
+`studiofs compatibility` reads the local metadata and the shared PostgreSQL metadata. It tells you what this version of StudioFS can do with the volume. `studiofs mupdate --dry-run` shows the same report after the list of schema migrations that an upgrade would apply.
 
 Both commands may take up to 45 seconds. If they time out, nothing was changed. Run them again.
 
@@ -73,7 +75,7 @@ What each part tells you:
 - **Volume** shows the format on this computer's local cache and on the shared volume. *Policy* is the rule set the volume follows. *Epoch* goes up by one each time the rules change.
 - **Operations** lists what this computer may do: `bootstrap` (start serving the volume), `replay` (apply other computers' changes), `publication` (send your changes to the shared volume), `checkpoint`, and `maintenance` (cleanup and deletion). A blocked line gives the reason and the action.
 - **Sessions** lists every computer that has connected to the volume, with its StudioFS build. Use it to see which releases share the volume. A session that lacks a capability the volume needs gets an action. A capable session on an older rule epoch shows `stale epoch (current N); refreshes on its next heartbeat` and needs nothing from you. An `expired` session is not connected now.
-- **Local** shows changes this computer has made that are not yet on the shared volume. `Layout` is `unknown` on a cache that still needs `studiofs upgrade`.
+- **Local** shows changes this computer has made that are not yet on the shared volume. `Layout` is `unknown` on a cache that still needs `studiofs mupdate`.
 - **Overall** is the summary, and **Actions** is what to do next.
 
 ### Overall values
@@ -82,7 +84,7 @@ What each part tells you:
 |---|---|
 | `compatible_rw` | This computer can mount, read, and publish changes. |
 | `compatible_ro` | This computer can mount and read, but its changes cannot be published yet. Its local work waits. |
-| `needs_migration` | The volume or this cache must be upgraded with `studiofs upgrade` first. |
+| `needs_migration` | The volume or this cache must be upgraded with `studiofs mupdate` first. |
 | `upgrade_required` | This StudioFS version is too old for something on the volume. Install a newer release. |
 | `incompatible` | The volume predates every supported release, or its rule record is gone (`volume_policy_missing`). Do not reinitialize anything. Restore the PostgreSQL backup, or restore the volume with the release that wrote it. |
 | `unknown` | The shared volume record could not be found. Check that this cache points at the right PostgreSQL database and volume; `studiofs discover` lists the volumes there. |
@@ -94,7 +96,7 @@ When something needs attention, the *Actions* list names it; for a healthy volum
 | If the report says | Do this |
 |---|---|
 | A missing feature, such as `write_capability_missing` or `read_capability_missing` | Install a StudioFS release that supports the volume. Do not mount with an older release. |
-| `needs_migration`, `volume_format_needs_migration`, `schema_component_missing`, or `local_format_outdated` | Stop every mount of the volume, then run `studiofs upgrade myvolume` on this computer. See the upgrade steps below. |
+| `needs_migration`, `volume_format_needs_migration`, `schema_component_missing`, or `local_format_outdated` | Stop every mount of the volume, then run `studiofs mupdate myvolume` on this computer. See the upgrade steps below. |
 | A session with `missing capabilities` | Upgrade that computer, or unmount it. A session that is only on a stale epoch refreshes by itself on its next heartbeat. |
 | Unsafe local pending data (unpublished events above zero) | Do not reinitialize or clear this cache. Mount it with a compatible release so it publishes. If you cannot do that yet, keep the cache until this computer is upgraded. |
 
@@ -103,18 +105,18 @@ When something needs attention, the *Actions* list names it; for a healthy volum
 Volumes written by StudioFS 0.2.0 to 0.2.4 use format 5 or 6. They must be adopted into the 0.2.5 format before 0.2.5 can mount them. Plan this as a short, planned change:
 
 1. Use `studiofs status myvolume` with the old release to record the `Metadata` file and the `Root` under `Local Cache`. Run `studiofs dump` with the release that last opened the volume if you also want a logical backup.
-2. Stop every mount and Janitor sharing the PostgreSQL database. Take the PostgreSQL and local backups in the checklist before upgrading the shared metadata. `studiofs upgrade` refuses to run while the volume is mounted on that computer.
+2. Stop every mount and Janitor sharing the PostgreSQL database. Take the PostgreSQL and local backups in the checklist before upgrading the shared metadata. `studiofs mupdate` refuses to run while the volume is mounted on that computer.
 3. On each computer, run the check, then the upgrade:
 
 ```bash
-studiofs upgrade myvolume --dry-run
-studiofs upgrade myvolume
+studiofs mupdate myvolume --dry-run
+studiofs mupdate myvolume
 ```
 
 The upgrade applies any pending schema migrations and writes the new format. It prints one line for each migration and then a line such as:
 
 ```text
-Volume 'myvolume' now uses format 7. Repeat upgrade on every other stopped cache before remounting.
+Volume 'myvolume' now uses format 7. Repeat mupdate on every other stopped cache before remounting.
 ```
 
 Do the same on every other computer's stopped cache before you mount again. On a computer that has not run the upgrade yet, `studiofs compatibility` reports `needs_migration` with the reason `local_format_outdated`. An older computer that is not upgraded has its publication refused by the shared volume. Its unpublished changes stay in its local cache until it is upgraded.
@@ -123,7 +125,7 @@ Schema upgrades affect the whole PostgreSQL database, not just this volume. The 
 
 ### If the upgrade is interrupted
 
-Run the same `studiofs upgrade myvolume` command again. A migration that already committed stays applied, and a failed one is rolled back. Your accepted local data is kept. Do not reinitialize the volume or clear its cache. If the command says it cannot own the local metadata, a process still has the file open: stop it and retry.
+Run the same `studiofs mupdate myvolume` command again. A migration that already committed stays applied, and a failed one is rolled back. Your accepted local data is kept. Do not reinitialize the volume or clear its cache. If the command says it cannot own the local metadata, a process still has the file open: stop it and retry.
 
 ## Staged rollout of new clients
 
@@ -140,7 +142,7 @@ A feature whose activation would take away read-write access from a supported cl
 Some newer features need an explicit cutover in phases. Expand and migrate prepare the volume. Activate makes the capability required, and Contract finalizes retirement. A feature's release notes specify whether `deactivate` can reverse its activation before Contract. Run the dry run for each phase first. For Activate, `--role` (`read`, `write`, or `maintain`, repeatable) selects what the feature becomes required for. The feature's release notes name the roles.
 
 ```bash
-studiofs upgrade myvolume --feature <feature-name> --phase activate --role write --dry-run
+studiofs mupdate myvolume --feature <feature-name> --phase activate --role write --dry-run
 ```
 
 The dry run lists the blocking sessions, the unpublished local work, and the rollback boundary. Do not run the real cutover until the dry run shows no blockers: upgrade or unmount each blocking computer first, and let each one publish its unpublished changes. The `--accept-offline-clients` option is an explicit decision for an offline computer that lacks the feature. That computer is fenced when it reconnects, and any changes it still holds unpublished cannot be sent to the volume.
