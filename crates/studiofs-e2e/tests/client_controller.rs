@@ -11,8 +11,6 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-#[cfg(target_os = "macos")]
-use fs2::FileExt as _;
 use studiofs_e2e::client::{
     ClientCommand, ClientCommandOutput, ClientControllerConfig, ClientControllerError,
     ClientLifecycleState, ClientProcess, ClientProcessExecutor, MultiClientController,
@@ -865,7 +863,7 @@ fn mount_rejects_active_lifecycle_lock_before_spawning() {
         .truncate(false)
         .open(lock_path)
         .unwrap();
-    lock.try_lock_exclusive().unwrap();
+    lock.try_lock().unwrap();
 
     let err = controller.mount_all().unwrap_err();
 
@@ -1038,7 +1036,7 @@ fn remount_waits_for_lifecycle_lock_after_stale_cleanup() {
         .truncate(false)
         .open(lock_path)
         .unwrap();
-    lock.try_lock_exclusive().unwrap();
+    lock.try_lock().unwrap();
 
     let error = controller
         .remount("client-a")

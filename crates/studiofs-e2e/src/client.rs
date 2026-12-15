@@ -2666,8 +2666,6 @@ fn macos_mount_table_contains_mount_point(mount_table: &[u8], expected: &Path) -
 
 #[cfg(target_os = "macos")]
 fn macos_mount_lock_is_held(client_root: &Path, mount_point: &Path) -> io::Result<bool> {
-    use fs2::FileExt as _;
-
     let lock_path = mount_record_path(client_root, mount_point, "lock");
     if let Some(mounts_dir) = lock_path.parent() {
         fs::create_dir_all(mounts_dir)?;
@@ -2678,10 +2676,10 @@ fn macos_mount_lock_is_held(client_root: &Path, mount_point: &Path) -> io::Resul
         .create(true)
         .truncate(false)
         .open(lock_path)?;
-    match lock.try_lock_exclusive() {
+    match lock.try_lock() {
         Ok(()) => Ok(false),
-        Err(error) if error.kind() == fs2::lock_contended_error().kind() => Ok(true),
-        Err(error) => Err(error),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
     }
 }
 
@@ -3666,8 +3664,6 @@ macfuse on /Volumes/studiofs/client-a/projectfs (macfuse, local)\n";
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_mount_readiness_ignores_lifecycle_lock_after_fuse_detaches() {
-        use fs2::FileExt as _;
-
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let client_root = temp.path().join("client-root");
         let lock_path = client_root
@@ -3682,7 +3678,7 @@ macfuse on /Volumes/studiofs/client-a/projectfs (macfuse, local)\n";
             .truncate(false)
             .open(lock_path)
             .expect("open lifecycle lock");
-        lock.try_lock_exclusive().expect("hold lifecycle lock");
+        lock.try_lock().expect("hold lifecycle lock");
         let mount_point = Path::new("/tmp/studiofs-e2e-lock-probe");
 
         assert!(!macos_mount_is_active(mount_point).expect("probe active mount"));
