@@ -1,783 +1,240 @@
-//! Explicit, retryable schema migration and format upgrade for a stopped local
-//! volume cache.
+//! Self-update only. Volume migration lives in mupdate.
+mod image;
+mod install;
+mod package;
 
-use super::compatibility;
-use anyhow::{Context, bail};
-use clap::{Args, ValueEnum};
-use std::collections::BTreeSet;
-use std::time::Duration;
-use studiofs_meta::RedbMetaEngine;
-use studiofs_meta::compat::ClientCapabilities;
-use studiofs_meta::schema::{FormatInfo, MetadataBackend};
-use studiofs_meta::volume_protocol::{
-    CapabilityRole, CutoverDryRunReport, CutoverPhase, CutoverRequest, OfflineClientPolicy,
-};
+use anyhow::{Context, Result, bail, ensure};
+use semver::Version;
+use serde::Deserialize;
+use std::{io::Read, path::Path, time::Duration};
 
-const BACKUP_GUIDANCE: &str = "Before upgrading: stop every mount and janitor of every volume in this PostgreSQL database, back up the database (for example with pg_dump), and run `studiofs dump` with the version that last opened each volume. Schema migrations are database-wide and never move back.";
-const REDIS_UPGRADE_GAP: &str = "The shared format upgrade is not available for Redis-backed volumes yet (SFS-1048 gap). Applied schema migrations stay applied; the local metadata and cache were not changed.";
+const REPO: &str = "valandreev/studiofs-cli";
+const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
 
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CliCutoverPhase {
-    Expand,
-    Migrate,
-    Activate,
-    Deactivate,
-    Contract,
-}
-
-impl From<CliCutoverPhase> for CutoverPhase {
-    fn from(value: CliCutoverPhase) -> Self {
-        match value {
-            CliCutoverPhase::Expand => Self::Expand,
-            CliCutoverPhase::Migrate => Self::Migrate,
-            CliCutoverPhase::Activate => Self::Activate,
-            CliCutoverPhase::Deactivate => Self::Deactivate,
-            CliCutoverPhase::Contract => Self::Contract,
-        }
-    }
-}
-
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CliCapabilityRole {
-    Read,
-    Write,
-    Maintain,
-}
-
-impl From<CliCapabilityRole> for CapabilityRole {
-    fn from(value: CliCapabilityRole) -> Self {
-        match value {
-            CliCapabilityRole::Read => Self::Read,
-            CliCapabilityRole::Write => Self::Write,
-            CliCapabilityRole::Maintain => Self::Maintain,
-        }
-    }
-}
-
-#[derive(Args, Debug)]
+#[derive(clap::Args, Debug)]
 pub struct UpgradeArgs {
-    /// Locally discovered volume; stop all its mounts and janitors first (except for `--feature ... --dry-run`).
-    pub name: String,
-    /// Report the schema migrations, format upgrade, or feature cutover readiness without changing anything.
+    /// Report the latest stable version without downloading or installing a package.
     #[arg(long)]
-    pub dry_run: bool,
-    /// Re-apply the 0.2.5 baseline schema to restore dropped objects; allowed only while no later schema migration is recorded.
-    #[arg(long)]
-    pub repair_schema: bool,
-    /// Cache directory used by mount, when set with its --cache-dir option.
-    #[arg(long)]
-    pub cache_dir: Option<std::path::PathBuf>,
-    /// Feature capability name for an explicit Expand-Migrate-Activate-Contract cutover.
-    #[arg(long, requires = "phase", conflicts_with = "repair_schema")]
-    pub feature: Option<String>,
-    /// Cutover phase (`expand`, `migrate`, `activate`, `deactivate`, `contract`).
-    #[arg(
-        long,
-        value_enum,
-        requires = "feature",
-        conflicts_with = "repair_schema"
-    )]
-    pub phase: Option<CliCutoverPhase>,
-    /// Capability role(s) (`read`, `write`, `maintain`) when activating a feature.
-    #[arg(long = "role", value_enum, requires = "feature")]
-    pub roles: Vec<CliCapabilityRole>,
-    /// Explicit write_requirement override for feature activation or deactivation.
-    #[arg(long, requires = "feature")]
-    pub write_requirement: Option<u16>,
-    /// Explicitly accept fencing offline clients that may hold unknown unpublished local work.
-    #[arg(long, requires = "feature")]
-    pub accept_offline_clients: bool,
-    /// Expected policy epoch for optimistic concurrency when applying a feature cutover.
-    #[arg(long, requires = "feature")]
-    pub expected_epoch: Option<u64>,
-    /// Upgrade only the stopped local metadata database.
-    #[cfg(feature = "test-successor")]
-    #[arg(long, conflicts_with_all = ["repair_schema", "dry_run", "feature"])]
-    pub local_only: bool,
+    check: bool,
+    #[arg(hide = true, trailing_var_arg = true, num_args = 1.., allow_hyphen_values = true, value_parser = reject_volume)]
+    volume: Vec<String>,
+}
+
+fn reject_volume(_: &str) -> Result<String, String> {
+    Err(
+        "Use `studiofs mupdate <volume> --dry-run` for volume migration and feature cutover."
+            .into(),
+    )
 }
 
 impl UpgradeArgs {
-    pub fn dispatch(self) -> anyhow::Result<()> {
-        let cutover = self.feature.clone().zip(self.phase);
-        // A cutover dry run only reads, so it may inspect a mounted volume.
-        if !(cutover.is_some() && self.dry_run)
-            && super::utils::active_mount_record_for_volume(&self.name)?.is_some()
-        {
-            bail!("Unmount this volume before running upgrade.");
-        }
-        let path =
-            super::utils::get_default_meta_dir(&self.name)?.join(format!("{}.db", self.name));
-        if !path.try_exists()? {
-            bail!(
-                "Local volume metadata is missing; run upgrade where this volume already has a stopped cache."
+    pub fn dispatch(self) -> Result<()> {
+        let target = package::target(std::env::consts::OS, std::env::consts::ARCH)?;
+        ensure!(
+            !cfg!(all(target_os = "linux", not(target_env = "gnu"))),
+            "Only GNU/Linux packages are available"
+        );
+        let current = build_version(env!("STUDIOFS_BUILD_VERSION"))?;
+        let exe = install::resolve_exe(std::env::current_exe()?)
+            .context("Cannot locate the installed StudioFS binary")?;
+        let client = github_client()?;
+        update(&current, target, self.check, &exe, |url, limit| {
+            let response = client
+                .get(url)
+                .send()
+                .map_err(|e| e.without_url())
+                .context("Cannot reach GitHub Releases. Check network access and retry")?;
+            ensure!(
+                response.status().is_success(),
+                "GitHub release unavailable (HTTP {})",
+                response.status()
             );
-        }
-        if let Some((feature, phase)) = cutover {
-            return self.dispatch_feature_cutover(&path, feature, phase.into());
-        }
-        #[cfg(feature = "test-successor")]
-        if self.local_only {
-            let local = RedbMetaEngine::open_for_format_upgrade(&path).context(
-                "Cannot own local metadata; stop every process using this volume and retry",
-            )?;
-            let format = local.format_info_for_upgrade()?;
-            if format.name != self.name {
-                bail!("Local volume name does not match its header; metadata was not changed.");
-            }
-            local.upgrade_local_revision()?;
-            return Ok(());
-        }
-        let runtime = tokio::runtime::Runtime::new()?;
-        if self.dry_run {
-            // Read-only: the exclusive open below creates missing tables and commits.
-            let local = compatibility::read_local_facts(&path)?;
-            let binding = shared_binding(&local.format, &self.name)?;
-            let report = runtime
-                .block_on(async {
-                    tokio::time::timeout(
-                        Duration::from_secs(45),
-                        dry_run_report(&local, binding, self.repair_schema),
-                    )
-                    .await
-                })
-                .context("Schema preflight timed out; nothing was changed")?
-                .context("Schema preflight failed; nothing was changed")?;
-            println!("{report}{BACKUP_GUIDANCE}");
-            return Ok(());
-        }
-        // redb owns the same exclusive database lock required by mount startup.
-        // Keep it through shared and local completion, including retries.
-        let local = RedbMetaEngine::open_for_format_upgrade(&path)
-            .context("Cannot own local metadata; stop every process using this volume and retry")?;
-        let format = local.format_info_for_upgrade()?;
-        let binding = shared_binding(&format, &self.name)?;
-        if format.metadata.backend == MetadataBackend::RedisCompatible {
-            // Only the schema step has a Redis implementation; refuse the format step.
-            let steps = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(45), async {
-                        let mut admin = binding.open_admin().await?;
-                        let result = admin.migrate_schema(self.repair_schema).await;
-                        admin.abort().await;
-                        Ok::<_, anyhow::Error>(result?)
-                    })
-                    .await
-                })
-                .context("Schema step timed out; nothing else was changed")?
-                .context("Schema step failed; nothing else was changed")?;
-            for step in &steps {
-                println!("Applied schema migration {step}.");
-            }
-            bail!(REDIS_UPGRADE_GAP);
-        }
-        let settings = super::settings::load_studiofs_config()?;
-        let cache_dir =
-            super::mount::resolve_cache_dir_for_mount(&settings, self.cache_dir.as_deref())
-                .unwrap_or_else(|| path.with_file_name("cache"));
-        let layout = studiofs_cache::runtime::LocalPayloadLayout::from_cache_root(
-            cache_dir.join(&format.uuid),
-        );
-        let uuid = &format.uuid;
-        let repair_schema = self.repair_schema;
-        let shared = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(45), async {
-                let mut admin = binding.open_admin().await?;
-                let result = async {
-                    for step in admin.migrate_schema(repair_schema).await? {
-                        println!("Applied schema migration {step}.");
-                    }
-                    if format.format_version == 5 {
-                        admin.upgrade_shared_format5(binding.volume_id, uuid).await?;
-                    }
-                    Ok::<_, anyhow::Error>(admin.upgrade_shared_format6(binding.volume_id, uuid).await?)
-                }
-                .await;
-                admin.abort().await;
-                result
-            }).await.context("Upgrade timed out; retry the same command to complete safely")?
-        }).context("Shared upgrade did not complete locally. Committed schema migrations stay applied and a failed one is rolled back. Stop all volume mounts and janitors, verify database connectivity and schema privileges, then retry this command. Accepted local data is preserved.")?;
-        finish_local_upgrade(&local, &format, &shared, &layout.redb_index_path)
-            .context("Shared format is upgraded; local completion failed. Keep this cache and retry upgrade; do not reinitialize or clear it")?;
-        println!(
-            "Volume '{}' now uses format {}. Repeat upgrade on every other stopped cache before remounting.",
-            self.name, shared.format_version
-        );
-        Ok(())
+            read_limited(response, limit).context("Failed to download the GitHub release")
+        })
     }
+}
 
-    fn dispatch_feature_cutover(
-        self,
-        path: &std::path::Path,
-        feature: String,
-        phase: CutoverPhase,
-    ) -> anyhow::Result<()> {
-        let (format, local_state) = RedbMetaEngine::read_upgrade_and_cutover_state_readonly(path)
-            .context("Cannot read local metadata. Nothing was changed")?;
-        let binding = shared_binding(&format, &self.name)?;
-        let roles: BTreeSet<CapabilityRole> = self.roles.into_iter().map(Into::into).collect();
-        let request = CutoverRequest {
-            feature,
-            phase,
-            roles,
-            write_requirement: self.write_requirement,
-            offline_client_policy: if self.accept_offline_clients {
-                OfflineClientPolicy::AcceptFence
+// Development builds append the commit in parentheses after their SemVer.
+fn build_version(value: &str) -> Result<Version> {
+    Version::parse(
+        value
+            .split_whitespace()
+            .next()
+            .context("Missing StudioFS build version")?,
+    )
+    .context("Invalid StudioFS build version")
+}
+
+fn github_client() -> Result<reqwest::blocking::Client> {
+    // The private roots configured for volume storage do not authorize updates.
+    let tls = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    })
+    .with_no_client_auth();
+    Ok(reqwest::blocking::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .user_agent(concat!("studiofs/", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .referer(false)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() == 1
+                && attempt.previous()[0].host_str() == Some("github.com")
+                && asset_redirect(attempt.url())
+            {
+                attempt.follow()
             } else {
-                OfflineClientPolicy::BlockUnknownWork
-            },
-        };
-        let actor = ClientCapabilities::for_backend(format.metadata.backend);
-        let runtime = tokio::runtime::Runtime::new()?;
-        if self.dry_run {
-            let report = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(45), async {
-                        let mut admin = binding.open_admin().await?;
-                        let result = admin
-                            .inspect_feature_cutover(
-                                binding.volume_id,
-                                &format.uuid,
-                                &request,
-                                &actor,
-                                &local_state,
-                            )
-                            .await;
-                        admin.abort().await;
-                        Ok::<_, anyhow::Error>(result?)
-                    })
-                    .await
-                })
-                .context("Feature cutover dry-run timed out; nothing was changed")?
-                .context("Feature cutover dry-run failed; nothing was changed")?;
-            print!("{}", format_cutover_report(&report, true));
-            return Ok(());
-        }
-        let expected_epoch = self.expected_epoch;
-        let actor_id = cutover_actor_id(&request);
-        let report = runtime
-            .block_on(async {
-                tokio::time::timeout(Duration::from_secs(45), async {
-                    let mut admin = binding.open_admin().await?;
-                    let result = admin
-                        .execute_feature_cutover(
-                            binding.volume_id,
-                            &format.uuid,
-                            expected_epoch,
-                            &request,
-                            &actor,
-                            &actor_id,
-                            &local_state,
-                        )
-                        .await;
-                    admin.abort().await;
-                    Ok::<_, anyhow::Error>(result?)
-                })
-                .await
-            })
-            .context("Feature cutover timed out")?
-            .context(
-                "Feature cutover outcome is unknown; run it with --dry-run to read the current epoch and state before retrying",
-            )?;
-        print!("{}", format_cutover_report(&report, false));
-        Ok(())
-    }
+                attempt.stop()
+            }
+        }))
+        .build()?)
 }
 
-/// Audit actor stored in `volume_protocol_history`: the cutover command without secrets.
-fn cutover_actor_id(request: &CutoverRequest) -> String {
-    let mut actor = format!(
-        "studiofs upgrade --feature {} --phase {}",
-        request.feature,
-        request.phase.as_str()
+fn asset_redirect(url: &url::Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.host_str(),
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+        )
+        && url.path().starts_with("/github-production-release-asset/")
+}
+
+fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "Release data exceeds the size limit"
     );
-    for role in &request.roles {
-        actor.push_str(match role {
-            CapabilityRole::Read => " --role read",
-            CapabilityRole::Write => " --role write",
-            CapabilityRole::Maintain => " --role maintain",
-        });
-    }
-    if let Some(write_requirement) = request.write_requirement {
-        actor.push_str(&format!(" --write-requirement {write_requirement}"));
-    }
-    if request.offline_client_policy == OfflineClientPolicy::AcceptFence {
-        actor.push_str(" --accept-offline-clients");
-    }
-    actor
+    Ok(bytes)
 }
 
-fn format_cutover_report(report: &CutoverDryRunReport, dry_run: bool) -> String {
-    let mut out = String::new();
-    if dry_run {
-        out.push_str("Dry run: nothing was changed.\n");
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+}
+
+fn fingerprint(mut file: &std::fs::File) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest)?;
+    Ok(digest.finalize().into())
+}
+
+fn update(
+    current: &Version,
+    target: &str,
+    check: bool,
+    exe: &Path,
+    fetch: impl FnMut(&str, u64) -> Result<Vec<u8>>,
+) -> Result<()> {
+    update_with_image(current, target, check, exe, image::matches, fetch)
+}
+
+fn update_with_image(
+    current: &Version,
+    target: &str,
+    check: bool,
+    exe: &Path,
+    matches_image: impl FnOnce(&same_file::Handle) -> bool,
+    mut fetch: impl FnMut(&str, u64) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let original = if check {
+        None
     } else {
-        out.push_str("Feature cutover applied.\n");
-    }
-    out.push_str(&format!(
-        "Feature: {} (phase: {})\nEpoch: {} -> {}\nRollback boundary: {}\n",
-        report.feature,
-        report.phase.as_str(),
-        report.current_epoch,
-        report.next_epoch,
-        report.rollback_boundary
-    ));
-    out.push_str(&format!(
-        "Sessions: {} eligible active, {} blocking active, {} expired unsupported, {} stale-epoch active\n",
-        report.sessions.eligible_active.len(),
-        report.sessions.blocking_active.len(),
-        report.sessions.expired_unsupported.len(),
-        report.sessions.stale_epoch_active.len()
-    ));
-    if report.blockers.is_empty() {
-        out.push_str("Blockers: none\n");
-    } else {
-        out.push_str("Blockers:\n");
-        for blocker in &report.blockers {
-            out.push_str(&format!("  - {blocker}\n"));
+        Some(fingerprint(&std::fs::File::open(exe)?)?)
+    };
+    println!("Current StudioFS version: {current}");
+    let mut latest: Option<(Version, Release)> = None;
+    for page in 1..=10 {
+        let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100&page={page}");
+        let releases: Vec<Release> = serde_json::from_slice(&fetch(&url, 16 * 1024 * 1024)?)
+            .context("Invalid GitHub Releases response")?;
+        let last = releases.len() < 100;
+        for release in releases {
+            if release.draft || release.prerelease {
+                continue;
+            }
+            let Some(version) = release
+                .tag_name
+                .strip_prefix('v')
+                .and_then(|tag| Version::parse(tag).ok())
+            else {
+                continue;
+            };
+            if version.pre.is_empty()
+                && version.build.is_empty()
+                && latest
+                    .as_ref()
+                    .is_none_or(|(v, _)| version.cmp_precedence(v).is_gt())
+            {
+                latest = Some((version, release));
+            }
+        }
+        if last {
+            break;
         }
     }
-    out
-}
-
-fn finish_local_upgrade(
-    local: &RedbMetaEngine,
-    previous: &FormatInfo,
-    shared: &FormatInfo,
-    index_path: &std::path::Path,
-) -> anyhow::Result<()> {
-    if index_path.try_exists()? {
-        studiofs_cache::runtime::CacheIndex::upgrade_existing(index_path)?;
-    } else {
-        // Opening the cache later migrates the index; say so instead of implying it ran.
-        println!(
-            "No payload index at {}; if mount uses another --cache-dir, it upgrades there on first open.",
-            index_path.display()
+    let Some((version, release)) = latest else {
+        bail!("No stable StudioFS release available on GitHub");
+    };
+    if !version.cmp_precedence(current).is_gt() {
+        println!("StudioFS is up to date (latest stable: {version}).");
+        return Ok(());
+    }
+    println!("Target StudioFS version: {version}");
+    let name = package::name(&version, target);
+    let checksum = format!("{name}.sha256");
+    for required in [&name, &checksum] {
+        ensure!(
+            release.assets.iter().any(|asset| &asset.name == required),
+            "Release v{version} is missing {required}"
         );
     }
-    if previous.format_version == 5 {
-        let mut intermediate = shared.clone();
-        intermediate.format_version = 6;
-        local.upgrade_local_format5(&intermediate)?;
+    if check {
+        return Ok(());
     }
-    local.upgrade_local_format6(shared)?;
+    let guard = same_file::Handle::from_file(install::exclusive(exe)?)?;
+    // A competing updater can replace the path between open and try_lock.
+    // Read through the locked handle: Windows locks exclude other readers.
+    ensure!(
+        guard == same_file::Handle::from_path(exe)?
+            && Some(fingerprint(guard.as_file())?) == original
+            && matches_image(&guard),
+        "installation changed during upgrade; rerun studiofs upgrade"
+    );
+    // Construct both URLs from the same validated version, never from API-provided links.
+    let base = format!("https://github.com/{REPO}/releases/download/v{version}");
+    let digest = fetch(&format!("{base}/{checksum}"), 1024)?;
+    let archive = fetch(&format!("{base}/{name}"), MAX_PACKAGE)?;
+    let binary = package::verify(&archive, &digest, &version, target)
+        .context("StudioFS package verification failed. The installation is unchanged")?;
+    install::replace(exe, &binary, &version).context("Cannot install StudioFS. Check write permissions in the executable directory and close other StudioFS processes")?;
+    println!("Installed StudioFS {version}.");
     Ok(())
 }
 
-/// Shared-metadata connection of a local volume, backend-neutral. `url` may carry
-/// credentials and must not be printed.
-#[derive(Clone, Copy)]
-pub(super) struct SharedBinding<'a> {
-    pub(super) url: &'a str,
-    pub(super) volume_id: i64,
-    /// The Redis binding, whose key prefix scopes the admin session.
-    redis: Option<&'a studiofs_meta::schema::RedisConfig>,
-}
-
-impl SharedBinding<'_> {
-    /// Opens an admin session in the volume's own namespace (its Redis key prefix).
-    pub(super) async fn open_admin(
-        self,
-    ) -> studiofs_meta::MetaResult<
-        Box<dyn studiofs_meta::shared_metadata::admin::SharedMetadataAdminBackend>,
-    > {
-        match self.redis {
-            Some(redis) => studiofs_meta::open_redis_volume_admin(redis).await,
-            None => studiofs_meta::open_shared_metadata_admin(self.url).await,
-        }
-    }
-}
-
-pub(super) fn shared_binding<'a>(
-    format: &'a FormatInfo,
-    name: &str,
-) -> anyhow::Result<SharedBinding<'a>> {
-    if format.name != name {
-        bail!("Local volume name does not match its header; metadata was not changed.");
-    }
-    let no_binding = "This volume has no PostgreSQL authority binding";
-    let url = format.metadata.shared_metadata_url().context(no_binding)?;
-    let volume_id = format.metadata.shared_volume_id().context(no_binding)?;
-    Ok(SharedBinding {
-        url,
-        volume_id,
-        redis: format.metadata.redis.as_ref(),
-    })
-}
-
-async fn dry_run_report(
-    local: &compatibility::LocalFacts,
-    binding: SharedBinding<'_>,
-    repair_schema: bool,
-) -> anyhow::Result<String> {
-    let mut admin = binding.open_admin().await?;
-    let shared = compatibility::read_shared_facts(
-        admin.as_mut(),
-        binding.volume_id,
-        &local.format.uuid,
-        repair_schema,
-    )
-    .await;
-    admin.abort().await;
-    Ok(render_dry_run(local, &shared?))
-}
-
-fn render_dry_run(
-    local: &compatibility::LocalFacts,
-    shared: &compatibility::SharedFacts,
-) -> String {
-    let mut report = String::from("Dry run: nothing was changed.\nSchema components:\n");
-    for row in &shared.recorded {
-        report.push_str(&format!("  {} = {}\n", row.component, row.version));
-    }
-    if shared.recorded.is_empty() {
-        report.push_str("  none recorded\n");
-    }
-    report.push_str("Schema migrations to apply:\n");
-    for step in &shared.pending {
-        report.push_str(&format!("  {step}\n"));
-    }
-    if shared.pending.is_empty() {
-        report.push_str("  none\n");
-    }
-    let shared_format = shared
-        .shared_format
-        .map_or_else(|| "missing".to_owned(), |v| v.to_string());
-    if local.format.metadata.backend == MetadataBackend::RedisCompatible {
-        // Mirrors the apply path: schema migrations only, then the format refusal.
-        report.push_str(&format!(
-            "Volume format: local {}, shared {}; the format step is not available for Redis-backed volumes yet (SFS-1048 gap), so upgrade applies only the schema migrations above.\n",
-            local.format.format_version, shared_format
-        ));
-    } else {
-        report.push_str(&format!(
-            "Volume format: local {}, shared {}; upgrade writes {}.\n",
-            local.format.format_version,
-            shared_format,
-            studiofs_meta::schema::CURRENT_FORMAT_VERSION
-        ));
-    }
-    report.push_str(&compatibility::format_report(
-        &ClientCapabilities::for_backend(local.format.metadata.backend),
-        env!("STUDIOFS_BUILD_VERSION"),
-        local,
-        shared,
-    ));
-    report
-}
+#[cfg(windows)]
+pub(super) use install::cleanup;
+pub(super) use install::mount_guard;
 
 #[cfg(test)]
-mod tests {
-    use super::UpgradeArgs;
-
-    fn parse(args: &[&str]) -> Option<UpgradeArgs> {
-        match super::super::parse_for_test(args).ok()?.command {
-            super::super::Commands::Upgrade(args) => Some(args),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn upgrade_requires_exactly_one_volume() {
-        assert!(super::super::parse_for_test(&["upgrade", "volume"]).is_ok());
-        assert!(super::super::parse_for_test(&["upgrade"]).is_err());
-        assert!(super::super::parse_for_test(&["upgrade", "one", "two"]).is_err());
-    }
-
-    #[test]
-    fn dry_run_is_an_opt_in_flag() {
-        assert!(!parse(&["upgrade", "volume"]).unwrap().dry_run);
-        assert!(parse(&["upgrade", "volume", "--dry-run"]).unwrap().dry_run);
-        assert!(!parse(&["upgrade", "volume"]).unwrap().repair_schema);
-        assert!(
-            parse(&["upgrade", "volume", "--repair-schema"])
-                .unwrap()
-                .repair_schema
-        );
-    }
-
-    #[cfg(feature = "test-successor")]
-    #[test]
-    fn local_only_flag_conflicts_with_remote_flags() {
-        assert!(!parse(&["upgrade", "volume"]).unwrap().local_only);
-        assert!(
-            parse(&["upgrade", "volume", "--local-only"])
-                .unwrap()
-                .local_only
-        );
-        assert!(
-            super::super::parse_for_test(&["upgrade", "volume", "--local-only", "--dry-run"])
-                .is_err()
-        );
-        assert!(
-            super::super::parse_for_test(&["upgrade", "volume", "--local-only", "--repair-schema"])
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn feature_cutover_flags_parse_and_require_each_other() {
-        assert!(
-            super::super::parse_for_test(&["upgrade", "volume", "--feature", "metadata.v1"])
-                .is_err()
-        );
-        assert!(
-            super::super::parse_for_test(&["upgrade", "volume", "--phase", "activate"]).is_err()
-        );
-        let parsed = parse(&[
-            "upgrade",
-            "volume",
-            "--feature",
-            "metadata.v1",
-            "--phase",
-            "activate",
-            "--role",
-            "read",
-            "--role",
-            "write",
-            "--write-requirement",
-            "2",
-            "--accept-offline-clients",
-            "--expected-epoch",
-            "3",
-            "--dry-run",
-        ])
-        .unwrap();
-        assert_eq!(parsed.feature.as_deref(), Some("metadata.v1"));
-        assert_eq!(parsed.phase, Some(super::CliCutoverPhase::Activate));
-        assert_eq!(
-            parsed.roles,
-            vec![
-                super::CliCapabilityRole::Read,
-                super::CliCapabilityRole::Write
-            ]
-        );
-        assert_eq!(parsed.write_requirement, Some(2));
-        assert!(parsed.accept_offline_clients);
-        assert_eq!(parsed.expected_epoch, Some(3));
-        assert!(parsed.dry_run);
-    }
-
-    #[test]
-    fn cutover_actor_id_records_phase_roles_and_offline_acceptance() {
-        use studiofs_meta::volume_protocol::{
-            CapabilityRole, CutoverPhase, CutoverRequest, OfflineClientPolicy,
-        };
-        let request = CutoverRequest {
-            feature: "metadata.v1".to_owned(),
-            phase: CutoverPhase::Activate,
-            roles: [CapabilityRole::Read, CapabilityRole::Write].into(),
-            write_requirement: Some(2),
-            offline_client_policy: OfflineClientPolicy::AcceptFence,
-        };
-        assert_eq!(
-            super::cutover_actor_id(&request),
-            "studiofs upgrade --feature metadata.v1 --phase activate --role read --role write --write-requirement 2 --accept-offline-clients"
-        );
-    }
-
-    #[test]
-    fn cutover_reads_local_redb_unpublished_work_and_lag() {
-        use std::collections::BTreeSet;
-        use studiofs_meta::compat::ClientCapabilities;
-        use studiofs_meta::engine::{MetaFormat, MetaFsOps, MetaInodes};
-        use studiofs_meta::schema::{
-            FormatInfo, FormatInfoDataStore, MetadataBackend, PostgresConfig,
-        };
-        use studiofs_meta::volume_protocol::{
-            CapabilityRole, CutoverBlocker, CutoverPhase, CutoverRequest, CutoverSharedState,
-            FeatureState, OfflineClientPolicy, VolumeProtocol, evaluate_cutover_readiness,
-        };
-        use studiofs_meta::{ROOT_INO, RedbMetaEngine};
-
-        let dir = studiofs_test_support::workspace_target_tempdir("upgrade-cutover-local-");
-        let db_path = dir.path().join("cutover.db");
-        let mut info = FormatInfo::new(
-            "cutover-test".to_owned(),
-            uuid::Uuid::new_v4().to_string(),
-            FormatInfoDataStore {
-                endpoint: "http://127.0.0.1:9000".to_owned(),
-                bucket: "bucket".to_owned(),
-                access_key: "ak".to_owned(),
-                secret_key: "sk".to_owned(),
-                region: "us-east-1".to_owned(),
-            },
-            1,
-        )
-        .expect("format info");
-        info.metadata.postgres = Some(PostgresConfig {
-            url: "postgres://user:pass@127.0.0.1:5432/db".to_owned(),
-            volume_id: 1,
-        });
-        info.metadata.backend = MetadataBackend::Postgres;
-
-        let engine = RedbMetaEngine::open(&db_path).expect("open redb");
-        engine.set_format_info(&info).expect("set format info");
-        engine.init_root(0, 0).expect("init root");
-        // Append one local unpublished event and leave local version behind remote head.
-        engine
-            .create_dir(ROOT_INO, b"pending-dir", 0, 0, 0o755)
-            .expect("create local dir");
-        let next_event_seq = engine
-            .get_counter(studiofs_meta::schema::counters::NEXT_EVENT_SEQ)
-            .expect("next event seq");
-        drop(engine);
-
-        let (_read_info, dirty_local) =
-            RedbMetaEngine::read_upgrade_and_cutover_state_readonly(&db_path)
-                .expect("read cutover local state");
-        assert!(dirty_local.unpublished_events > 0);
-        assert_eq!(dirty_local.local_version, Some(0));
-
-        let feature = "metadata.cli_cutover.v1";
-        let mut actor = ClientCapabilities::current();
-        actor.read.insert(feature);
-        let mut current = VolumeProtocol::baseline();
-        current
-            .requirements
-            .features
-            .insert(feature.to_owned(), FeatureState::Compatible);
-        let req = CutoverRequest {
-            feature: feature.to_owned(),
-            phase: CutoverPhase::Activate,
-            roles: BTreeSet::from([CapabilityRole::Read]),
-            write_requirement: None,
-            offline_client_policy: OfflineClientPolicy::BlockUnknownWork,
-        };
-        let shared = CutoverSharedState {
-            remote_head_version: 3,
-            checkpoint_version: 3,
-            checkpoint_ready: true,
-            available_checkpoints: vec![current.requirements.checkpoint],
-            snapshot_or_gc_active: false,
-            active_maintenance_detail: None,
-        };
-
-        let dirty_report =
-            evaluate_cutover_readiness(&current, &req, &actor, &[], &dirty_local, &shared);
-        assert!(!dirty_report.is_ready());
-        assert!(dirty_report.blockers.iter().any(|b| matches!(
-            b,
-            CutoverBlocker::DirtyUnpublishedLocalWork {
-                unpublished_events
-            } if *unpublished_events > 0
-        )));
-        assert!(dirty_report.blockers.iter().any(|b| matches!(
-            b,
-            CutoverBlocker::ReplicationLag {
-                local_version: 0,
-                remote_head_version: 3
-            }
-        )));
-
-        // Mark all local events flushed and local version caught up to remote head.
-        let engine = RedbMetaEngine::open(&db_path).expect("reopen redb");
-        engine
-            .set_counter(
-                studiofs_meta::schema::counters::LOCAL_PG_FLUSHED_EVENT_SEQ,
-                next_event_seq,
-            )
-            .expect("ack local event");
-        engine
-            .set_counter(studiofs_meta::pg_engine::LOCAL_PG_VERSION_COUNTER, 3)
-            .expect("catch up local version");
-        drop(engine);
-
-        let (_read_info, clean_local) =
-            RedbMetaEngine::read_upgrade_and_cutover_state_readonly(&db_path)
-                .expect("read clean cutover local state");
-        assert_eq!(clean_local.unpublished_events, 0);
-        assert_eq!(clean_local.local_version, Some(3));
-
-        let clean_report =
-            evaluate_cutover_readiness(&current, &req, &actor, &[], &clean_local, &shared);
-        assert!(clean_report.is_ready(), "{:?}", clean_report.blockers);
-    }
-
-    #[test]
-    fn redis_volume_binds_the_neutral_url() {
-        use super::shared_binding;
-        use studiofs_meta::schema::{FormatInfo, FormatInfoDataStore, shared_metadata_config};
-
-        let mut format = FormatInfo::new(
-            "redis-test".to_owned(),
-            uuid::Uuid::new_v4().to_string(),
-            FormatInfoDataStore {
-                endpoint: "http://127.0.0.1:9000".to_owned(),
-                bucket: "bucket".to_owned(),
-                access_key: "ak".to_owned(),
-                secret_key: "sk".to_owned(),
-                region: "us-east-1".to_owned(),
-            },
-            1,
-        )
-        .expect("format info");
-        format.metadata = shared_metadata_config("redis://:SECRETPW@cache:6379/0", 9);
-
-        let binding = shared_binding(&format, "redis-test").expect("redis binding");
-        assert_eq!(binding.url, "redis://:SECRETPW@cache:6379/0");
-        assert_eq!(binding.volume_id, 9);
-        assert!(shared_binding(&format, "other-name").is_err());
-
-        // A volume outside the default keyspace keeps its own prefix.
-        if let Some(redis) = format.metadata.redis.as_mut() {
-            redis.key_prefix = "sfs:tenant-a".to_owned();
-        }
-        let binding = shared_binding(&format, "redis-test").expect("custom-prefix binding");
-        assert_eq!(
-            binding.redis.map(|redis| redis.key_prefix.as_str()),
-            Some("sfs:tenant-a")
-        );
-    }
-
-    #[test]
-    fn dry_run_reports_schema_only_plan_and_refusal_for_redis_volume() {
-        use super::render_dry_run;
-        use crate::cli::compatibility::{LocalFacts, SharedFacts, SharedPolicy};
-        use studiofs_meta::schema::{FormatInfo, FormatInfoDataStore, shared_metadata_config};
-        use studiofs_meta::volume_protocol::CutoverLocalState;
-
-        let mut format = FormatInfo::new(
-            "redis-dry".to_owned(),
-            uuid::Uuid::new_v4().to_string(),
-            FormatInfoDataStore {
-                endpoint: "http://127.0.0.1:9000".to_owned(),
-                bucket: "bucket".to_owned(),
-                access_key: "ak".to_owned(),
-                secret_key: "sk".to_owned(),
-                region: "us-east-1".to_owned(),
-            },
-            1,
-        )
-        .expect("format info");
-        format.format_version = studiofs_meta::schema::CURRENT_FORMAT_VERSION;
-        format.metadata = shared_metadata_config("redis://:SECRETPW@cache:6379/0", 9);
-        let local = LocalFacts {
-            format,
-            state: CutoverLocalState::default(),
-            stores: std::collections::BTreeMap::new(),
-        };
-        let shared = SharedFacts {
-            recorded: Vec::new(),
-            pending: vec!["studiofs_meta_v1 layout".to_owned()],
-            schema_newer: None,
-            shared_format: Some(studiofs_meta::schema::CURRENT_FORMAT_VERSION),
-            remote_head: None,
-            policy: SharedPolicy::NotRead,
-            sessions: None,
-        };
-
-        let report = render_dry_run(&local, &shared);
-        assert!(
-            report.contains("Schema migrations to apply:\n  studiofs_meta_v1 layout\n"),
-            "{report}"
-        );
-        assert!(
-            report.contains("the format step is not available for Redis-backed volumes"),
-            "{report}"
-        );
-        assert!(!report.contains("stay applied"), "{report}");
-        assert!(!report.contains("upgrade writes"), "{report}");
-        assert!(!report.contains("compatible_rw"), "{report}");
-        assert!(!report.contains("SECRETPW"), "{report}");
-    }
-}
+mod tests;

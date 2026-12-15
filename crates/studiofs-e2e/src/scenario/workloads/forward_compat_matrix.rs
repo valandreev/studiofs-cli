@@ -279,7 +279,7 @@ fn exercise_migration_restart(
     let epochs_before = observe_protocol_epochs(config)?;
     controller.set_client_bin_override(CLIENT_SUCCESSOR, binaries.successor_bin.clone())?;
 
-    let args = vec!["upgrade".into(), config.volume_name.clone()];
+    let args = vec!["mupdate".into(), config.volume_name.clone()];
     let interrupted = with_sql_fault(config, &CORE_MIGRATION_FAULT, || {
         controller
             .run_cli_allow_failure(CLIENT_SUCCESSOR, "cancel-core-migration", args.clone())
@@ -382,7 +382,7 @@ fn exercise_legacy_adoption_cancellation(
             .run_cli_allow_failure(
                 client_name,
                 "cancel-format7-adoption",
-                vec!["upgrade".into(), config.volume_name.clone()],
+                vec!["mupdate".into(), config.volume_name.clone()],
             )
             .map_err(ScenarioError::from)
     })?;
@@ -2036,7 +2036,7 @@ fn run_baseline_successor_pair(
                     CLIENT_SUCCESSOR,
                     "cutover-expand",
                     vec![
-                        "upgrade".into(),
+                        "mupdate".into(),
                         config.volume_name.clone(),
                         "--feature".into(),
                         SUCCESSOR_XATTR_CAPABILITY.into(),
@@ -2056,7 +2056,7 @@ fn run_baseline_successor_pair(
                     CLIENT_SUCCESSOR,
                     "cutover-migrate",
                     vec![
-                        "upgrade".into(),
+                        "mupdate".into(),
                         config.volume_name.clone(),
                         "--feature".into(),
                         SUCCESSOR_XATTR_CAPABILITY.into(),
@@ -2078,7 +2078,7 @@ fn run_baseline_successor_pair(
                     CLIENT_SUCCESSOR,
                     "cutover-activate-refused-active-baseline",
                     vec![
-                        "upgrade".into(),
+                        "mupdate".into(),
                         config.volume_name.clone(),
                         "--feature".into(),
                         SUCCESSOR_XATTR_CAPABILITY.into(),
@@ -2128,7 +2128,7 @@ fn run_baseline_successor_pair(
                     CLIENT_SUCCESSOR,
                     "cutover-activate-refused-expired-session",
                     vec![
-                        "upgrade".into(),
+                        "mupdate".into(),
                         config.volume_name.clone(),
                         "--feature".into(),
                         SUCCESSOR_XATTR_CAPABILITY.into(),
@@ -2165,7 +2165,7 @@ fn run_baseline_successor_pair(
                     CLIENT_SUCCESSOR,
                     "cutover-deactivate-rollback",
                     vec![
-                        "upgrade".into(),
+                        "mupdate".into(),
                         config.volume_name.clone(),
                         "--feature".into(),
                         SUCCESSOR_XATTR_CAPABILITY.into(),
@@ -2220,7 +2220,7 @@ fn run_baseline_successor_pair(
                     CLIENT_SUCCESSOR,
                     "cutover-remigrate",
                     vec![
-                        "upgrade".into(),
+                        "mupdate".into(),
                         config.volume_name.clone(),
                         "--feature".into(),
                         SUCCESSOR_XATTR_CAPABILITY.into(),
@@ -2231,7 +2231,7 @@ fn run_baseline_successor_pair(
                 expire_all_client_sessions(config)?;
                 let before_activation = observe_shared_state(config)?;
                 let activate = vec![
-                    "upgrade".into(),
+                    "mupdate".into(),
                     config.volume_name.clone(),
                     "--feature".into(),
                     SUCCESSOR_XATTR_CAPABILITY.into(),
@@ -2466,7 +2466,7 @@ fn run_baseline_successor_pair(
             },
         )?;
 
-        // Cell 7: Irreversible local redb revision 7 upgrade (`upgrade --local-only`) -> baseline fails closed.
+        // Cell 7: Irreversible local redb revision 7 upgrade (`mupdate --local-only`) -> baseline fails closed.
         run_cell(
             config,
             &mut pair.cells,
@@ -2477,7 +2477,7 @@ fn run_baseline_successor_pair(
                     CLIENT_SUCCESSOR,
                     "successor-local-only-upgrade",
                     vec![
-                        "upgrade".into(),
+                        "mupdate".into(),
                         config.volume_name.clone(),
                         "--local-only".into(),
                     ],
@@ -2486,7 +2486,7 @@ fn run_baseline_successor_pair(
                     ops,
                     "successor_local_redb_upgrade_rev7",
                     CellStatus::Passed,
-                    "successor upgraded local redb layout to revision 7 via `upgrade --local-only`",
+                    "successor upgraded local redb layout to revision 7 via `mupdate --local-only`",
                 );
 
                 // Successor mounts and writes using its upgraded rev-7 local redb.
@@ -2647,7 +2647,7 @@ fn run_format5_adoption_pair(
                 controller.run_cli(
                     writer,
                     "retry-format5-adoption",
-                    vec!["upgrade".into(), config.volume_name.clone()],
+                    vec!["mupdate".into(), config.volume_name.clone()],
                 )?;
                 assert_epochs_monotonic(&config, epochs_before, "format5_adoption_retry", ops)?;
                 let adopted = observe_protocol_state(&config)?;
@@ -2832,7 +2832,7 @@ fn run_fenced_v024_pair(
                 let v024_b_before = offline_sentinel(&v024_b_db, sentinel, sentinel_bytes.len())?;
                 let v024_b_sha_before = sha256_file(&v024_b_db)?;
 
-                // 2. Switch client-v024-a to 0.2.5 baseline binary and run `studiofs upgrade` (format 6 -> 7).
+                // 2. Switch client-v024-a to 0.2.5 baseline binary and run `studiofs mupdate` (format 6 -> 7).
                 controller
                     .set_client_bin_override("client-v024-a", binaries.baseline_bin.clone())?;
                 let adoption_epochs = if crash_rollback_enabled() {
@@ -2848,7 +2848,7 @@ fn run_fenced_v024_pair(
                 controller.run_cli(
                     "client-v024-a",
                     "v025-upgrade-format6-to-7",
-                    vec!["upgrade".into(), v024_config.volume_name.clone()],
+                    vec!["mupdate".into(), v024_config.volume_name.clone()],
                 )?;
                 if let Some(before) = adoption_epochs {
                     assert_epochs_monotonic(&v024_config, before, "format6_adoption_retry", ops)?;
@@ -2866,7 +2866,7 @@ fn run_fenced_v024_pair(
                     ops,
                     "baseline_025_upgrade_format6_to_7",
                     CellStatus::Passed,
-                    "0.2.5 `studiofs upgrade` adopted format 6 -> 7 with volume_protocol and format fences",
+                    "0.2.5 `studiofs mupdate` adopted format 6 -> 7 with volume_protocol and format fences",
                 );
 
                 // 3. 0.2.5 mounts the upgraded volume, reads v0.2.4's file, and writes a new file.

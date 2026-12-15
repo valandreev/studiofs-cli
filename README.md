@@ -224,7 +224,8 @@ studiofs mount myvolume Y:
 | Command | Description |
 |---|---|
 | `init` | Create a new volume and register it in PostgreSQL or Redis/Valkey |
-| `upgrade` | Upgrade the local metadata format of a stopped, discovered volume |
+| `upgrade [--check]` | Check for or install a stable [binary release](docs/releases.md) |
+| `mupdate <volume>` | Migrate metadata or manage a feature cutover |
 | `discover` | Bootstrap a new client from an existing PostgreSQL- or Redis/Valkey-backed volume |
 | `mount` | Mount a volume as a local filesystem |
 | `smount` | Mount a Ready snapshot as a read-only filesystem |

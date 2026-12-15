@@ -209,6 +209,6 @@ FUSE. Native WinFSP validation is a separate gate.
 STFS v3, 64 KiB SFEC frames, and the `compression` setting shipped in 0.2.4.
 The forward-compatibility baseline is 0.2.5, not 0.2.4
 ([ADR 0018](0018-version-identities-and-capability-model.md)). A 0.2.4 volume
-(shared format 6) joins the baseline only through `studiofs upgrade` to format 7
+(shared format 6) joins the baseline only through `studiofs mupdate` to format 7
 (SFS-1132). StudioFS gives no interop guarantee with pre-0.2.5 clients,
 including 0.2.4.

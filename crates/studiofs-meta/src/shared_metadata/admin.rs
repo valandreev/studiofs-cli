@@ -1,7 +1,7 @@
 //! Backend-neutral administration port for the CLI admin commands (SFS-1039).
 //!
 //! `studiofs init`, `discover`, `destroy`, `dump`, `load`, `compatibility`,
-//! `upgrade`, and `status` reach shared metadata only through
+//! `mupdate`, and `status` reach shared metadata only through
 //! `SharedMetadataAdminBackend`. The CLI keeps the command orchestration
 //! (ordering, prompts, deadlines, operator messages); an adapter supplies the
 //! storage primitives. PostgreSQL implements the trait in `pg_engine/admin.rs`,

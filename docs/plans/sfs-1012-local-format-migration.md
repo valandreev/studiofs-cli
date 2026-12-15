@@ -29,7 +29,7 @@ The CLI owns a stopped cache through RedbMetaEngine::open_for_format_upgrade in 
 
 ## Plan of Work
 
-From the workspace root, build with test-successor and use studiofs upgrade NAME --local-only to advance a stopped local metadata cache. The first transaction records staging. The second completes the reversible step. The third publishes the new local revision and irreversible marker together. The last transaction clears the staging record. At every restart the existing owner can re-enter the same transition. Normal successor opens reject pending stages.
+From the workspace root, build with test-successor and use studiofs mupdate NAME --local-only to advance a stopped local metadata cache. The first transaction records staging. The second completes the reversible step. The third publishes the new local revision and irreversible marker together. The last transaction clears the staging record. At every restart the existing owner can re-enter the same transition. Normal successor opens reject pending stages.
 
 ## Concrete Steps
 

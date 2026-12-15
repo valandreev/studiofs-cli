@@ -441,15 +441,20 @@ class Client:
                 else (st.st_ino, getattr(st, "st_birthtime_ns", st.st_ctime_ns))
                 for p in self.redb_files(vol) for st in (os.stat(p),)}
 
+    def migration_command(self, ver):
+        # Published 0.2.x binaries still use upgrade. Probe help without opening a volume.
+        help_text = run_bounded([str(self.run.bins[ver]), "--help"], "CLI help", 60).stdout
+        return "mupdate" if any(line.strip().startswith("mupdate ") for line in help_text.splitlines()) else "upgrade"
+
     def stopped_reports(self, ver, vol):
-        """compatibility/upgrade --dry-run/status from both binaries on the stopped cache."""
+        """compatibility/migration dry run/status from both binaries on the stopped cache."""
         reports = {}
         for v in ("old", "new"):
-            for cmd in ("compatibility", "upgrade", "status"):
+            for cmd in ("compatibility", self.migration_command(v), "status"):
                 args = [cmd, vol]
                 if cmd == "status":
                     args += ["--cache-dir", str(self.cache), "--verbose"]
-                if cmd == "upgrade":
+                if cmd in ("upgrade", "mupdate"):
                     args += ["--dry-run", "--cache-dir", str(self.cache)]
                 before = {str(p): sha(p.read_bytes()) for p in self.redb_files(vol)}
                 code, out = self.cli(v, args, f"stopped{self.step}-{cmd}", expect_ok=False)

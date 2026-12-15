@@ -21,7 +21,7 @@ ports are invoked from:
   replacements);
 - volume bootstrap (`discover`) and explicit `sync_metadata` / `flush_metadata`;
 - CLI admin and maintenance commands (`init`, `destroy`, `dump`/`load`,
-  `upgrade`, `compatibility`, `umeta`, `volume-settings`, `snapshot`,
+  `mupdate`, `compatibility`, `umeta`, `volume-settings`, `snapshot`,
   `janitor`, `status`).
 
 Cross-client hard file locks are the existing foreground exception. When

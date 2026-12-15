@@ -122,7 +122,7 @@ pub(super) const PRUNE_EXPIRED: &str = "
 pub(super) fn classify_session_pg_error(context: &str, error: tokio_postgres::Error) -> MetaError {
     if error.code().is_some_and(|code| code.code() == "42P01") {
         return MetaError::Storage(format!(
-            "{context} failed: client_sessions schema is missing (SQLSTATE 42P01); stop mounts and janitors, then run `studiofs upgrade NAME` (add `--repair-schema` to restore dropped tables)"
+            "{context} failed: client_sessions schema is missing (SQLSTATE 42P01); stop mounts and janitors, then run `studiofs mupdate <volume> --dry-run` (add `--repair-schema` to restore dropped tables)"
         ));
     }
     PgMetaEngine::classify_pg_error(context, error)

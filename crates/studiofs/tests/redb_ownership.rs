@@ -60,7 +60,7 @@ fn sfs1140_cli_probes_leave_cache_unchanged_and_surface_busy() {
     let probes = [
         &["status", "locking", "--verbose"][..],
         &["compatibility", "locking"],
-        &["upgrade", "locking", "--dry-run"],
+        &["mupdate", "locking", "--dry-run"],
     ];
     #[cfg(not(windows))]
     let before = std::fs::read(&path).unwrap();

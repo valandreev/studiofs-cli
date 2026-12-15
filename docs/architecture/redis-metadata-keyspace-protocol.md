@@ -53,7 +53,7 @@ standard collection/reclamation commands not individually probed in
   (`ZADD`, `ZREM`, `ZSCORE`, `ZRANGE`, `ZRANGEBYSCORE`, `ZREMRANGEBYSCORE`),
   `STREAM` (`XADD`, `XRANGE`, `XREVRANGE`, `XTRIM MINID`), and `TYPE`.
 - **Server-side scripting:** `FUNCTION LIST`, `FUNCTION LOAD` (never with
-  `REPLACE`; only explicit `init`/`load`/`upgrade` load it), and `FCALL`
+  `REPLACE`; only explicit `init`/`load`/`mupdate` load it), and `FCALL`
   (library `studiofs_meta_v1`, persisted across restarts; `R1.7d`).
 - **Clocks, diagnostics & durability:** `TIME` (inside scripts for all
   leases), `CONFIG GET`, `INFO`, and `WAITAOF 1 0 <timeout_ms>` (pipelined on
@@ -133,7 +133,7 @@ Each field maps a component name to `<version>:<sha256_hex_16>:<applied_at_unix_
   - Missing required component or missing `studiofs_meta_v1` library ->
     `SchemaComponentMissing` (refuse mount; provisioning required).
   - `found < min_supported` -> `SchemaComponentOutdated` (refuse mount;
-    explicit `studiofs upgrade` required).
+    explicit `studiofs mupdate` required).
   - `found > current` -> `SchemaComponentNewer` (refuse mount; binary
     upgrade required).
   - Unrecognized component in `P:{global}:layout` -> `SchemaComponentUnknown`
@@ -141,7 +141,7 @@ Each field maps a component name to `<version>:<sha256_hex_16>:<applied_at_unix_
 - **No silent upgrades on mount:** Mounting, reading, or writing NEVER mutates
   `P:{global}:layout`, NEVER runs `FUNCTION LOAD REPLACE`, and NEVER upgrades
   `metadata_format_version`. Only explicit `studiofs init`, `studiofs load`,
-  or `studiofs upgrade` may install or advance layout components and the
+  or `studiofs mupdate` may install or advance layout components and the
   `studiofs_meta_v1` function library.
 - **0.2.5+ client support window:** Per
   [persisted-format-compatibility.md](../persisted-format-compatibility.md),
@@ -386,7 +386,7 @@ Payload-data encryption-at-rest remains at the S3 boundary per
    live in Redis Function library `studiofs_meta_v1` (persisted in AOF/RDB;
    `R1.7d`). Mount/connect validates `redis_lua_library` in `P:{global}:layout`
    against `FUNCTION LIST LIBRARYNAME studiofs_meta_v1` and fails closed on
-   mismatch. Only `init`/`load`/`upgrade` load the library, and only with a
+   mismatch. Only `init`/`load`/`mupdate` load the library, and only with a
    non-replacing `FUNCTION LOAD`: Functions are instance-global while the
    install lock is per prefix, so an identical loaded revision (checked via
    `WITHCODE` checksum) is reused and a different revision fails closed with
@@ -798,7 +798,7 @@ The one ephemeral lease is the prefix install lock (row 11).
 
 *Note on row 11.* The install lock is a key-expiry lease with no fencing token.
 §1.2 forbids key expiry as a correctness or fencing mechanism. The lock is held
-only during one-shot `init`/`load`/`upgrade`, and `commit_layout` checks the lock
+only during one-shot `init`/`load`/`mupdate`, and `commit_layout` checks the lock
 token, so a late installer cannot write. The conflict remains open and is not
 changed by this section.
 

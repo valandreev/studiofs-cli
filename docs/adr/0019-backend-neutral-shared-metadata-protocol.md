@@ -144,7 +144,7 @@ view for those operations. Shared metadata ports are called from:
    notification workers;
 2. `discover` / bootstrap and explicit `sync_metadata` / `flush_metadata`;
 3. CLI admin and maintenance commands (`init`, `destroy`, `dump`/`load`,
-   `upgrade`, `compatibility`, `umeta`, `volume-settings`, `snapshot`,
+   `mupdate`, `compatibility`, `umeta`, `volume-settings`, `snapshot`,
    `janitor`, `status`).
 
 Cross-client hard file locks are the existing foreground exception. When
@@ -200,7 +200,7 @@ version policy. A backend supplies three atomic primitives through the ports:
 
 Bootstrap import into the local store stays engine-local. Mount does not
 become a mandatory full replay: a local view within the replayable window keeps
-replaying events. The `studiofs upgrade` CLI reaches the cutover functions
+replaying events. The `studiofs mupdate` CLI reaches the cutover functions
 through `SharedMetadataAdminBackend` (section 11).
 
 ### 9. Distributed lock leases, fencing, and notification lifecycle (SFS-1037)
@@ -342,7 +342,7 @@ SFS-1039 completed the adapter separation (section 11).
 `crates/studiofs-meta/src/shared_metadata/admin.rs` defines
 `SharedMetadataAdminBackend`, an object-safe trait with boxed futures and no
 default bodies. `studiofs init`, `discover`, `destroy`, `dump`, `load`,
-`compatibility`, `upgrade`, and `status` use it for every shared metadata
+`compatibility`, `mupdate`, and `status` use it for every shared metadata
 operation. The CLI keeps command orchestration, deadlines, prompts, and
 operator messages. `dump` export and `load` restore are single coarse calls
 because the restore must stay one atomic step. Typed `SharedAdminError` values

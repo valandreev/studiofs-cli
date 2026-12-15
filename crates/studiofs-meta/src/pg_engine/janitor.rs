@@ -83,7 +83,7 @@ async fn probe_payload_gc_schema(client: &Client) -> Result<(), JanitorMetadataE
         Some(_) => return Ok(()),
     };
     Err(JanitorMetadataError::SchemaUnavailable(format!(
-        "{problem} (expected version {expected}); stop mounts and janitors, then run `studiofs upgrade NAME` with this binary to deploy the schema, adding `--repair-schema` to restore a dropped guard"
+        "{problem} (expected version {expected}); stop mounts and janitors, then run `studiofs mupdate <volume> --dry-run` with this binary to preview deployment of the schema, adding `--repair-schema` to restore a dropped guard"
     )))
 }
 

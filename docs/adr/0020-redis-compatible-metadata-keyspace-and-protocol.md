@@ -105,7 +105,7 @@ PostgreSQL's `studiofs_schema_components` under ADR 0018.
 - Layout components and the `studiofs_meta_v1` Lua library are never
   upgraded or replaced silently on mount or write; they are installed and
   advanced only via explicit `studiofs init`, `studiofs load`, or
-  `studiofs upgrade`.
+  `studiofs mupdate`.
 - Shared volume format (`SHARED_VOLUME_FORMAT = 7`), per-volume
   `write_requirement` (`SHARED_WRITE_REQUIREMENT = 1`), `volume_protocol`,
   and the 0.2.5+ minor-line client support window apply identically across

@@ -472,8 +472,8 @@ async fn dump_load_restores_volume_and_discovery_reads_data() {
     // SFS-1005: the upgrade preflight reports the registry and changes nothing.
     let local_db = default_meta_dir(home_a.path(), &disk_name).join(format!("{disk_name}.db"));
     let local_before = std::fs::read(&local_db).expect("read local metadata");
-    let dry_run = run_studiofs(home_a.path(), &["upgrade", &disk_name, "--dry-run"]);
-    assert_ok(&dry_run, "upgrade --dry-run");
+    let dry_run = run_studiofs(home_a.path(), &["mupdate", &disk_name, "--dry-run"]);
+    assert_ok(&dry_run, "mupdate --dry-run");
     assert!(
         std::fs::read(&local_db).expect("reread local metadata") == local_before,
         "dry run must not write local metadata"

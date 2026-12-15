@@ -10,8 +10,8 @@ Keep each computer's metadata and payload cache, including unpublished offline
 changes. Run the updated binary on each stopped local cache:
 
 ```bash
-studiofs upgrade myvolume --dry-run
-studiofs upgrade myvolume
+studiofs mupdate myvolume --dry-run
+studiofs mupdate myvolume
 ```
 
 Back up the PostgreSQL database first. `--dry-run` shows the schema migrations
@@ -85,7 +85,7 @@ studiofs trash-days myvolume 0     # stop keeping new items
 ```
 
 A new volume can be created with `studiofs init ... --trash-days 7`. The setting
-needs format 6 on every computer; `studiofs upgrade` does not change it.
+needs format 6 on every computer; `studiofs mupdate` does not change it.
 Setting 0 does not clear existing items: they expire under the last positive
 period. Purged and expired items free S3 space only after a `janitor` run.
 What is kept, who can restore or clear an item, and how each operating system

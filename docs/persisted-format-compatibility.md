@@ -260,7 +260,7 @@ residual handles reported by `lsof`.
 #### Mixed release rollout
 
 For a format-7 volume created by 0.2.5, run
-`studiofs compatibility <volume>` and `studiofs upgrade <volume> --dry-run`
+`studiofs compatibility <volume>` and `studiofs mupdate <volume> --dry-run`
 before mounting with 0.2.6. Both commands should report `compatible_rw` and
 the dry run should list no schema migrations and show format 7 unchanged.
 Use separate local caches for concurrent mounts. For rollback on the same
@@ -282,7 +282,7 @@ index.
 
 - The baseline is 0.2.5. This policy guarantees behavior between releases in
   the window below. Pre-0.2.5 clients have no interoperability with 0.2.5.
-  Volumes from 0.2.0–0.2.4 are adopted only through `studiofs upgrade`.
+  Volumes from 0.2.0–0.2.4 are adopted only through `studiofs mupdate`.
 - Client support window: a metadata schema change must not break older clients
   immediately; operators get one minor line to upgrade. When minor line 0.N
   changes the schema or volume state, clients of the previous minor line
@@ -301,7 +301,7 @@ index.
 - Test only what this window needs. Do not build or test compatibility paths
   for releases outside it, or for hypothetical multi-format states that no
   supported release produces.
-- 0.2.x volumes join the baseline only through `studiofs upgrade`. Format 5
+- 0.2.x volumes join the baseline only through `studiofs mupdate`. Format 5
   (0.2.0–0.2.2) and format 6 (0.2.3–0.2.4) chain to format 7
   ([SFS-1132](https://linear.app/valandreev/issue/SFS-1132)). That bump fences
   every older 0.2.x writer, because their publication predicate compares
@@ -373,7 +373,7 @@ that declares support for 0.2.5 (the compiled test successor of
   `InvalidCheckpoint` rather than an upgrade message
   (`crates/studiofs-meta/src/engine.rs:964`).
 - Writers: `studiofs init` (`crates/studiofs/src/cli/init.rs:585`),
-  `studiofs umeta` (S3 connection fields), `studiofs upgrade`
+  `studiofs umeta` (S3 connection fields), `studiofs mupdate`
   (`crates/studiofs-meta/src/pg_engine/format_upgrade.rs:58`), dump/load.
 - Successor may change additively: nothing in the JSON shape without a new
   required capability, because `deny_unknown_fields` is deliberate. New
@@ -398,7 +398,7 @@ that declares support for 0.2.5 (the compiled test successor of
   A cache whose header is still at format 5 keeps serving local writes but
   blocks settings events and checkpoint export (test evidence:
   `crates/studiofs-meta/src/redb_engine/volume_settings.rs:139`).
-- Writers: the mounted engine, `discover`, `upgrade`, snapshot materialization.
+- Writers: the mounted engine, `discover`, `mupdate`, snapshot materialization.
 - Successor may change additively: new tables that an older binary never
   opens, if the local format identity records them as optional.
   `PENDING_BASE_REPLACEMENT_TABLE` (`pending_base_replacement`, `u64 -> u64`,
@@ -446,7 +446,7 @@ that declares support for 0.2.5 (the compiled test successor of
   `schema_component_outdated` naming the object, even under a newer version.
   If an object is missing and its recorded component is newer than the
   running binary, use a binary that supports that version or newer when
-  running `studiofs upgrade --repair-schema`.
+  running `studiofs mupdate --repair-schema`.
   A missing registry or row refuses the mount as `schema_component_missing`. These
   refusals reuse the `compat::ReasonCode` codes and actions and are permanent
   `Storage` errors. Only an unreachable PostgreSQL or a bounded timeout falls
@@ -461,8 +461,8 @@ that declares support for 0.2.5 (the compiled test successor of
 - Writers: In the current implementation, DDL runs only from `init`
   (`crates/studiofs/src/cli/init.rs:322`, `crates/studiofs/src/cli/init.rs:420`),
   `load`
-  (`crates/studiofs/src/cli/dump_load.rs:413`) and `upgrade`
-  (`crates/studiofs/src/cli/upgrade.rs:43`). Mounts run no DDL in 0.3.0.
+  (`crates/studiofs/src/cli/dump_load.rs:413`) and `mupdate`
+  (`crates/studiofs/src/cli/mupdate.rs:43`). Mounts run no DDL in 0.3.0.
   SFS-984 covers first-client additive expansion for later releases.
 - Database-wide versus per-volume: DDL, functions and triggers are database
   wide; every volume in the database shares them. Format, policy and
@@ -485,7 +485,7 @@ that declares support for 0.2.5 (the compiled test successor of
   (`studiofs_pg_schema_sql`, checksum pinned by a unit test). It freezes at the
   0.2.5 release; until then 0.2.5 issues extend it (SFS-1007 added the volume
   protocol policy), and a development database recorded with an older baseline
-  checksum is reconciled by `studiofs upgrade`. Every schema change after the
+  checksum is reconciled by `studiofs mupdate`. Every schema change after the
   release is a new step, and `POSTGRES_CORE_SCHEMA` tracks the latest
   `core` version. Each `studiofs_schema_components` row also stores a SHA-256
   chained over the component's steps, and a recorded history that differs
@@ -496,7 +496,7 @@ that declares support for 0.2.5 (the compiled test successor of
   `init` and `load` apply only pending additive steps and run no DDL against
   a verified schema; a pending backfill or contract step makes them refuse
   with `SchemaMigrationPending`, and a baseline whose checksum differs makes
-  them refuse with `RepairRequired`. `studiofs upgrade` (`--dry-run` reports
+  them refuse with `RepairRequired`. `studiofs mupdate` (`--dry-run` reports
   only) applies every step in its own transaction and resumes after a
   failure. While nothing is recorded above the baseline, it reconciles a
   differing baseline, and `--repair-schema` re-applies a verified one to
@@ -832,7 +832,7 @@ stopped while the old backend's snapshots still pin S3 objects.
 before it writes anything:
 
 - A dump older than version 5 comes from StudioFS 0.2.4 or earlier and is
-  refused. Load it with the 0.2.4 binary, run `studiofs upgrade`, then dump
+  refused. Load it with the 0.2.4 binary, then use a current binary to run `studiofs mupdate`, then dump
   again with StudioFS 0.2.5 or later.
 - A version 5 dump is read as a PostgreSQL dump with integer-array byte fields.
   StudioFS 0.2.5 and 0.2.6 refuse a version 6 dump as newer.
@@ -901,7 +901,7 @@ Later issues must build on these instead of adding parallel mechanisms:
 | Mechanism | Source | Extend in |
 |---|---|---|
 | `studiofs_schema_components` with monotonic marker (SFS-980) | `crates/studiofs-meta/src/pg_engine/schema.rs:903` | SFS-1005, SFS-1006 |
-| `studiofs upgrade` (format 5→6→7 or 6→7) | `crates/studiofs/src/cli/upgrade.rs`, `crates/studiofs-meta/src/pg_engine/format_upgrade.rs` | SFS-1132 |
+| `studiofs mupdate` (format 5→6→7 or 6→7) | `crates/studiofs/src/cli/mupdate.rs`, `crates/studiofs-meta/src/pg_engine/format_upgrade.rs` | SFS-1132 |
 | `BUMP_METADATA_VERSION` format and write-requirement predicates on publication | `crates/studiofs-meta/src/pg_engine/sql.rs:51` | SFS-1014 |
 | Per-volume policy record `volume_protocol` with epoch, audit history and `check_update` transition rules | `crates/studiofs-meta/src/volume_protocol.rs`, `crates/studiofs-meta/src/pg_engine/volume_protocol.rs` | SFS-1008, SFS-1015, SFS-1017, SFS-1132 |
 | `studiofs_fence_legacy_deletion_claim` trigger with `studiofs.deletion_format` GUC | `crates/studiofs-meta/src/pg_engine/schema.rs:569`, `crates/studiofs-meta/src/pg_engine/janitor.rs:1089` | SFS-1014, SFS-1016 |
@@ -951,10 +951,10 @@ successor can fence it safely. "Current state" is what `main` does today.
 | Unknown checkpoint formats fail closed with a typed reason. | Tagged serving checkpoints and retained sources report unsupported format or schema separately from invalid bytes or a missing compatible cut. | [SFS-1011](https://linear.app/valandreev/issue/SFS-1011) |
 | Unknown payload object formats fail closed with a typed reason. | Present: `UnsupportedVersion` and `UnsupportedCodec` (`crates/studiofs-data/src/object.rs:325`, `crates/studiofs-data/src/object.rs:160`); SFEC version and flags are strict. | [SFS-1009](https://linear.app/valandreev/issue/SFS-1009) (write gating) |
 | Unknown local formats fail closed with a typed reason. | Partial: payload index format is typed (`crates/studiofs-cache/src/payload_index.rs:1299`), entry encoding is `Corruption` (`crates/studiofs-cache/src/payload_index.rs:1790`); redb has no own identity. | [SFS-1012](https://linear.app/valandreev/issue/SFS-1012), [SFS-1003](https://linear.app/valandreev/issue/SFS-1003) |
-| Additive PG objects are tolerated when declared capabilities allow it. | Present for mount startup: `validate_postgres_schema` checks only the components and objects used by the mount (`crates/studiofs-meta/src/pg_engine/startup_schema.rs`). DDL from `init`/`load`/`upgrade` goes through the SFS-1005 migration registry, which refuses newer or unknown components before any DDL. | [SFS-1006](https://linear.app/valandreev/issue/SFS-1006) |
+| Additive PG objects are tolerated when declared capabilities allow it. | Present for mount startup: `validate_postgres_schema` checks only the components and objects used by the mount (`crates/studiofs-meta/src/pg_engine/startup_schema.rs`). DDL from `init`/`load`/`mupdate` goes through the SFS-1005 migration registry, which refuses newer or unknown components before any DDL. | [SFS-1006](https://linear.app/valandreev/issue/SFS-1006) |
 | Policy epoch is revalidated after reconnect. | Partial: the format and write-requirement predicates are re-evaluated in every publication transaction; the policy epoch exists (`volume_protocol.policy_epoch`, SFS-1007) but no client caches or compares it yet. | [SFS-1015](https://linear.app/valandreev/issue/SFS-1015), [SFS-1007](https://linear.app/valandreev/issue/SFS-1007) |
 | Unknown `MetadataBackend` variant or unknown `FormatInfo` field fails closed with typed `UpgradeRequired`. | Present (SFS-1003): `decode_format_info` returns `MetaError::UpgradeRequired` naming the field or variant, including nested configs, and the bootstrap descriptor keeps it instead of reporting an invalid checkpoint. | [SFS-1003](https://linear.app/valandreev/issue/SFS-1003) |
-| 0.2.x volumes adopt the baseline by `studiofs upgrade` to format 7. | Pending migrations run before policy initialization and the format bump. The stopped client then upgrades its local stores in place. | [SFS-1132](https://linear.app/valandreev/issue/SFS-1132) |
+| 0.2.x volumes adopt the baseline by `studiofs mupdate` to format 7. | Pending migrations run before policy initialization and the format bump. The stopped client then upgrades its local stores in place. | [SFS-1132](https://linear.app/valandreev/issue/SFS-1132) |
 
 ## Version and operation support matrix
 
@@ -1137,7 +1137,7 @@ maintenance operation (reason `maintenance_capability_missing`,
 | Successor state, 0.2.5 binary, capability activated as read-incompatible | `UpgradeRequired` at mount and discover; an open mount stops replay at the last applied version | `UpgradeRequired` | `MaintenanceForbidden` | Refused | `UpgradeRequired` (unsupported dump) | Local journal kept; never discarded or reset | None after Activate |
 | 0.2.5 state, successor binary | Supported | Supported until it activates | Supported | Supported | Loads 0.2.5 dumps | Publishes on reconnect | Not applicable |
 | Unknown future ↔ 0.2.5 binary | `UpgradeRequired` for any unknown required capability, tag, checkpoint or payload format; `LocalUpgradeRequired` for an unknown local format | `UpgradeRequired` | `MaintenanceForbidden` | Refused with typed reason | `UpgradeRequired` (unsupported dump) | Local journal kept; refused at publication | No guarantee |
-| Pre-0.2.5 ↔ 0.2.5 binary | Unsupported; adopt via `studiofs upgrade` | Unsupported; format 7 fences old writers | Unsupported | Legacy stores require adoption | v4 `load` is refused | Upgrade the stopped cache in place | No downgrade after adoption |
+| Pre-0.2.5 ↔ 0.2.5 binary | Unsupported; adopt via 0.2.5 `studiofs upgrade` | Unsupported; format 7 fences old writers | Unsupported | Legacy stores require adoption | v4 `load` is refused | Upgrade the stopped cache in place | No downgrade after adoption |
 
 ## Rules
 
@@ -1223,8 +1223,8 @@ Local writer state can be newer than shared state. A compatibility refusal
 never deletes, resets or rewrites the local journal, the redb metadata, or
 dirty payload index entries. Refused publication leaves the work unpublished
 and reports `UpgradeRequired`; the operator upgrades the binary and the
-journal publishes. `studiofs upgrade` refuses to run while a mount holds the
-cache (`crates/studiofs/src/cli/upgrade.rs:16`) and owns the redb lock across
+journal publishes. `studiofs mupdate` refuses to run while a mount holds the
+cache (`crates/studiofs/src/cli/mupdate.rs:16`) and owns the redb lock across
 both commits. A successor's Activate must not invalidate pending 0.2.5 work
 that it can still apply; if it cannot, the operator documentation must say so
 before Activate (SFS-1018).
@@ -1245,14 +1245,14 @@ batch. A client offline across Activate keeps its local work and fails closed
 at publication or replay with a typed reason.
 
 Because an expired session lease in `client_sessions` does not prove that an
-offline client has no unpublished local work, `studiofs upgrade NAME --feature CAP --phase activate`
+offline client has no unpublished local work, `studiofs mupdate NAME --feature CAP --phase activate`
 treats expired unsupported sessions as blockers by default unless the operator
 explicitly passes `--accept-offline-clients`.
 
-### Explicit feature cutover (`studiofs upgrade --feature`)
+### Explicit feature cutover (`studiofs mupdate --feature`)
 
 Operators drive per-volume Expand–Migrate–Activate–Contract transitions through
-`studiofs upgrade <name> --feature <cap> --phase <expand|migrate|activate|deactivate|contract>`:
+`studiofs mupdate <name> --feature <cap> --phase <expand|migrate|activate|deactivate|contract>`:
 
 - `--dry-run` inspects the volume policy, transition epochs, rollback boundary,
   eligible and blocking active sessions, expired unsupported sessions, whether
@@ -1294,7 +1294,7 @@ Operators drive per-volume Expand–Migrate–Activate–Contract transitions th
   `local_redb_upgrade_stage = 3` in the same redb transaction. Retry can
   clear the stage marker. The revision stays at 7 and the baseline refuses
   the cache without rewriting it.
-- **0.2.5 adoption.** `studiofs upgrade` first applies pending database-wide
+- **0.2.5 adoption.** `studiofs mupdate` first applies pending database-wide
   migrations, then takes shared format 5 through 6 if needed and commits
   format 7 and the baseline policy. The format-7 commit fences 0.2.0–0.2.4
   publication. Each stopped cache then finishes local adoption and any
@@ -1308,20 +1308,20 @@ Operators drive per-volume Expand–Migrate–Activate–Contract transitions th
 ## Operator-facing migration rules
 
 Operators check a volume with `studiofs compatibility <volume>` and
-`studiofs upgrade <volume> --dry-run` before they upgrade
+`studiofs mupdate <volume> --dry-run` before they upgrade
 ([user guide chapter 32](user-guide/en/32-upgrades-and-version-compatibility.md)).
 Every change to a persisted boundary keeps those two reports accurate:
 
 - Every new `ReasonCode` needs an `action()` text an operator can follow. The
   report prints that text as is.
 - Every migration (a `pg_engine::migrations` step, a local layout or format
-  bump) must be visible in `studiofs upgrade --dry-run`: as a pending step, or
+  bump) must be visible in `studiofs mupdate --dry-run`: as a pending step, or
   as a `Volume format` or `Layout` line. It must also change the evaluator
   result that `studiofs compatibility` prints. A migration visible in neither
   is a bug.
 - The compatibility lines in `studiofs status` stay local only: they add no
   PostgreSQL or object-store call and no full scan. Shared checks belong to
-  `compatibility` and `upgrade --dry-run`.
+  `compatibility` and `mupdate --dry-run`.
 - Reports never print connection data or secrets: no DSN, password, token, key,
   or S3 credential. `FormatInfo` must not reach a `Debug` line, an error, or a
   report. Map backend errors to a fixed operation message, as

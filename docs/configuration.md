@@ -130,15 +130,19 @@ studiofs init projectfs --endpoint http://127.0.0.1:9000 --bucket studiofs-test 
 
 ### `upgrade`
 
+Run `studiofs upgrade --check` to check the stable release or `studiofs upgrade` to install it. See [binary updates](releases.md#update-the-installed-binary).
+
+### `mupdate`
+
 Applies pending PostgreSQL schema migrations and adopts a stopped, locally
 discovered 0.2.x volume into format 7. Format 5 passes through format 6 in
 the same command. Repeat the upgrade for each stopped local cache. If a mount
-uses a custom `--cache-dir`, pass that same directory to `upgrade`.
+uses a custom `--cache-dir`, pass that same directory to `mupdate`.
 Keep the cache in place if the command is interrupted and rerun it.
 
 ```bash
-studiofs upgrade <name> --dry-run   # report only; changes nothing
-studiofs upgrade <name>
+studiofs mupdate <name> --dry-run   # report only; changes nothing
+studiofs mupdate <name>
 ```
 
 Notes:
@@ -152,20 +156,20 @@ Notes:
   component, or with a migration history that differs from this binary.
 - Each migration commits with its version marker. After a failure, the
   committed migrations stay applied; rerun the same command to resume. A
-  second concurrent `upgrade` waits for the schema lock up to two seconds and
+  second concurrent `mupdate` waits for the schema lock up to two seconds and
   then fails without changes. `init` and `load` apply only additive migrations
-  and refuse with "run `studiofs upgrade NAME`" when another kind is pending.
+  and refuse with "run `studiofs mupdate NAME`" when another kind is pending.
 - `--repair-schema` re-applies the idempotent 0.2.5 baseline to restore a
   dropped table or guard trigger. It runs only while no later schema
   migration is recorded; otherwise no command runs DDL against a verified
   schema.
-- Unmount the volume and stop its janitors first; `upgrade` refuses an active
+- Unmount the volume and stop its janitors first; `mupdate` refuses an active
   local mount and holds the exclusive local `redb` lock for the whole command.
 - It upgrades the shared PostgreSQL schema and volume format, then completes
   the local metadata upgrade. Both steps are retryable: after a timeout or a
   local failure, keep the cache and rerun the same command; do not
   reinitialize or clear it.
-- Repeat `upgrade` on every other client cache before remounting it, and use an
+- Repeat `mupdate` on every other client cache before remounting it, and use an
   updated janitor: the upgraded `payload_gc` schema fences older janitors.
 
 ### `discover`
@@ -384,7 +388,7 @@ Notes:
   already in trash still expire on their previous schedule.
 - Omit `<days>` to print the current shared setting.
 - The setting is stored in PostgreSQL; mounted clients apply it after
-  replication. Every cache must use the current volume format (see `upgrade`).
+  replication. Every cache must use the current volume format (see `mupdate`).
 
 ### `quota`
 
