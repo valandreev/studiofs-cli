@@ -2792,7 +2792,9 @@ fn ready_xattr_ctime_batches_until_chmod() {
 
     let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
     let events = pg.local.read_events_range(setup_end, end).unwrap();
-    for pair in events.chunks_exact(2) {
+    let (pairs, remainder) = events.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    for pair in pairs {
         let MetaEvent::SetAttr { attr } = &pair[1] else {
             panic!("missing xattr ctime touch");
         };
@@ -2808,6 +2810,21 @@ fn ready_xattr_ctime_batches_until_chmod() {
     pg.set_attr(&attr).unwrap();
     assert!(pg.pending_state.lock().unwrap().force_flush);
     assert!(*wakeup.lock().unwrap());
+
+    pg.set_xattr(file.ino, b"user.color", b"green", 0).unwrap();
+    assert!(pg.pending_state.lock().unwrap().force_flush);
+
+    let batch_end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let batch = pg.local.read_events_range(end, batch_end).unwrap();
+    assert!(matches!(
+        batch.as_slice(),
+        [
+            MetaEvent::SetAttr { .. },
+            MetaEvent::SetXattr { .. },
+            MetaEvent::SetAttr { .. }
+        ]
+    ));
+    assert!(RemoteApplyCoordinator::project_pending_batch(&batch, true).needs_eager_flush);
 }
 
 #[test]
