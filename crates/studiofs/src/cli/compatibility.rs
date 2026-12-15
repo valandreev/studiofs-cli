@@ -332,12 +332,37 @@ fn rolling_upgrade(
     shared: &SharedFacts,
     overall: &str,
     reason: Option<&str>,
+    redis: Option<&RedisServerProbe>,
 ) -> (&'static str, String, &'static str) {
     let blocked = |reason: &str, action| ("blocked", reason.to_owned(), action);
     let unknown = |reason: &str, action| ("unknown", reason.to_owned(), action);
     // A pre-baseline volume is adopted by 0.2.5 first; mupdate cannot do it.
     if !shared.pending.is_empty() && overall != Compatibility::NeedsMigration.as_str() {
         return blocked("schema_migrations_pending", SCHEMA_ACTION);
+    }
+    let backend = local.format.metadata.backend;
+    let mut redis_unchecked = false;
+    if backend == MetadataBackend::RedisCompatible {
+        let action = "restore Redis server write admission and retry";
+        match redis {
+            Some(Ok((_, Ok(RedisAdmission::ReadWrite)))) => {}
+            Some(Ok((_, Ok(RedisAdmission::ReadOnly { .. })))) => {
+                return blocked("redis_server_read_only", action);
+            }
+            // Missing identity, mode or version also produces Unsupported.
+            Some(Ok((facts, Err(RedisTransportError::Unsupported { .. }))))
+                if facts.kind != RedisServerKind::Unknown
+                    && facts.mode.as_deref().is_some_and(|mode| {
+                        !mode.eq_ignore_ascii_case("standalone") || facts.version.is_some()
+                    }) =>
+            {
+                return blocked("redis_server_unsupported", action);
+            }
+            Some(Err(RedisTransportError::Unsupported { .. })) => {
+                return blocked("redis_server_unsupported", action);
+            }
+            _ => redis_unchecked = true,
+        }
     }
     if overall == "unknown" {
         return unknown(reason.unwrap_or("volume_policy_unchecked"), UNKNOWN_ACTION);
@@ -358,7 +383,6 @@ fn rolling_upgrade(
     else {
         return unknown("volume_policy_unchecked", UNKNOWN_ACTION);
     };
-    let backend = local.format.metadata.backend;
     let oldest = ClientCapabilities::oldest_supported(backend);
     let profile = if backend == MetadataBackend::RedisCompatible {
         "0.2.7"
@@ -392,6 +416,12 @@ fn rolling_upgrade(
         session.active && !missing_capabilities_for_session(session, policy).is_empty()
     }) {
         return blocked("active_session_incompatible", SESSION_ACTION);
+    }
+    if redis_unchecked {
+        return unknown(
+            "redis_admission_unchecked",
+            "verify Redis server access and retry",
+        );
     }
     if checkpoints.is_empty() {
         return unknown(
@@ -431,6 +461,7 @@ pub(crate) fn format_report(
     build: &str,
     local: &LocalFacts,
     shared: &SharedFacts,
+    redis: Option<&RedisServerProbe>,
 ) -> String {
     let mut lines = Vec::new();
     let mut actions = Vec::new();
@@ -632,7 +663,7 @@ pub(crate) fn format_report(
         lines.push(format!("  reason: {reason}"));
     }
     let (state, reason, action) =
-        rolling_upgrade(local, shared, overall, overall_reason.as_deref());
+        rolling_upgrade(local, shared, overall, overall_reason.as_deref(), redis);
     lines.push(format!("Rolling upgrade: {state}"));
     lines.push(format!("  reason: {reason}"));
     lines.push(format!("  action: {action}"));
@@ -678,7 +709,7 @@ pub(crate) type RedisServerProbe =
 
 /// One bounded, non-admitting probe of the volume's Redis server. Never
 /// called from `studiofs status` or the mounted I/O path.
-async fn probe_redis_server(url: &str) -> RedisServerProbe {
+pub(super) async fn probe_redis_server(url: &str) -> RedisServerProbe {
     let endpoint = RedisEndpoint::parse(url)?;
     let pool = RedisPool::lazy(endpoint.clone(), RedisPoolConfig::default())?;
     let facts = pool.probe_facts(&CancellationToken::new()).await?;
@@ -814,10 +845,11 @@ impl CompatibilityArgs {
         let runtime = tokio::runtime::Runtime::new()?;
         // Printed first so a refused or unreachable server is explained even
         // when the shared report below cannot connect.
-        if let Some(redis) = &local.format.metadata.redis {
+        let probe = local.format.metadata.redis.as_ref().map(|redis| {
             let probe = runtime.block_on(probe_redis_server(&redis.url));
             println!("{}\n", format_redis_server(&probe).join("\n"));
-        }
+            probe
+        });
         let report = runtime
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(45), async {
@@ -835,6 +867,7 @@ impl CompatibilityArgs {
                         env!("STUDIOFS_BUILD_VERSION"),
                         local,
                         &shared?,
+                        probe.as_ref(),
                     ))
                 })
                 .await
@@ -903,7 +936,9 @@ mod tests {
 
     fn report(local: &LocalFacts, shared: &SharedFacts) -> String {
         let client = ClientCapabilities::for_backend(local.format.metadata.backend);
-        let report = format_report(&client, "0.2.5", local, shared);
+        let probe = (local.format.metadata.backend == MetadataBackend::RedisCompatible)
+            .then(|| evaluated(redis_facts()));
+        let report = format_report(&client, "0.2.5", local, shared, probe.as_ref());
         for secret in [
             "DSNPASSWORD",
             "S3SECRETKEYVALUE",
@@ -1533,6 +1568,61 @@ Actions
         Ok((facts, admission))
     }
 
+    fn redis_rolling_report(probe: Option<&RedisServerProbe>, unpublished_events: u64) -> String {
+        let mut local = local_facts(
+            CURRENT_FORMAT_VERSION,
+            CutoverLocalState {
+                local_version: Some(10),
+                unpublished_events,
+            },
+        );
+        local.format.metadata.backend = MetadataBackend::RedisCompatible;
+        let client = ClientCapabilities::for_backend(local.format.metadata.backend);
+        let report = format_report(&client, "0.3.0", &local, &healthy_shared(), probe);
+        assert!(!report.contains("redis://") && !report.contains("REDISPASSWORD"));
+        report
+    }
+
+    #[test]
+    fn compatibility_report_requires_redis_write_admission() {
+        let ready = evaluated(redis_facts());
+        let read_only = evaluated(RedisServerFacts {
+            maxmemory_policy: None,
+            ..redis_facts()
+        });
+        let refused = evaluated(RedisServerFacts {
+            aof_enabled: Some(false),
+            ..redis_facts()
+        });
+        let unidentified = evaluated(RedisServerFacts {
+            kind: RedisServerKind::Unknown,
+            ..redis_facts()
+        });
+        for (probe, expected) in [
+            (Some(&ready), "ready"),
+            (
+                Some(&read_only),
+                "blocked\n  reason: redis_server_read_only",
+            ),
+            (
+                Some(&refused),
+                "blocked\n  reason: redis_server_unsupported",
+            ),
+            (
+                Some(&unidentified),
+                "unknown\n  reason: redis_admission_unchecked",
+            ),
+            (None, "unknown\n  reason: redis_admission_unchecked"),
+        ] {
+            let text = redis_rolling_report(probe, 0);
+            assert!(
+                text.contains(&format!("Rolling upgrade: {expected}")),
+                "{text}"
+            );
+        }
+        assert!(redis_rolling_report(None, 1).contains("blocked\n  reason: unpublished_events"));
+    }
+
     #[test]
     fn redis_server_report_shows_a_healthy_server() {
         let text = redis_lines(&evaluated(redis_facts()));
@@ -1598,6 +1688,7 @@ Actions
                 ),
             },
         )));
+        assert!(redis_rolling_report(Some(&unreachable), 0).contains("Rolling upgrade: unknown"));
         let text = redis_lines(&unreachable);
         assert_eq!(
             text,
@@ -1619,6 +1710,7 @@ Actions
             endpoint: "redis://studiofs@10.0.0.7:6379/0".to_owned(),
             user: "studiofs".to_owned(),
         });
+        assert!(redis_rolling_report(Some(&auth), 0).contains("Rolling upgrade: unknown"));
         assert!(redis_lines(&auth).contains("authentication refused for ACL user studiofs"));
     }
 
@@ -1628,6 +1720,7 @@ Actions
             endpoint: "redis://studiofs@10.0.0.7:6379/0".to_owned(),
             reason: "cannot identify server: grant INFO to the ACL user".to_owned(),
         });
+        assert!(redis_rolling_report(Some(&blocked), 0).contains("Rolling upgrade: blocked"));
         assert_eq!(
             redis_lines(&blocked),
             "Redis server\n  \
