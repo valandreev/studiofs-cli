@@ -1,4 +1,5 @@
 //! Self-update only. Volume migration lives in mupdate.
+mod image;
 mod install;
 mod package;
 
@@ -143,6 +144,17 @@ fn update(
     target: &str,
     check: bool,
     exe: &Path,
+    fetch: impl FnMut(&str, u64) -> Result<Vec<u8>>,
+) -> Result<()> {
+    update_with_image(current, target, check, exe, image::matches, fetch)
+}
+
+fn update_with_image(
+    current: &Version,
+    target: &str,
+    check: bool,
+    exe: &Path,
+    matches_image: impl FnOnce(&same_file::Handle) -> bool,
     mut fetch: impl FnMut(&str, u64) -> Result<Vec<u8>>,
 ) -> Result<()> {
     let original = if check {
@@ -205,7 +217,8 @@ fn update(
     // Read through the locked handle: Windows locks exclude other readers.
     ensure!(
         guard == same_file::Handle::from_path(exe)?
-            && Some(fingerprint(guard.as_file())?) == original,
+            && Some(fingerprint(guard.as_file())?) == original
+            && matches_image(&guard),
         "installation changed during upgrade; rerun studiofs upgrade"
     );
     // Construct both URLs from the same validated version, never from API-provided links.

@@ -137,6 +137,21 @@ fn stale_release_decision_cannot_replace_a_newer_installation() {
             .contains("installation changed during upgrade"),
         "{error:#}"
     );
+
+    // The stale process can also reach its first open after the winner has exited.
+    let error = update(&Version::new(1, 9, 0), WINDOWS, false, &exe, |url, _| {
+        assert!(
+            url.starts_with("https://api.github.com/"),
+            "stale updater downloaded an asset"
+        );
+        Ok(releases("studiofs-1.10.0-x86_64-pc-windows.zip"))
+    })
+    .unwrap_err();
+    assert_eq!(fs::read(&exe).unwrap(), b"2.0.0");
+    assert_eq!(
+        error.to_string(),
+        "installation changed during upgrade; rerun studiofs upgrade"
+    );
 }
 
 fn archive(target: &str, manifest_target: &str) -> Vec<u8> {
@@ -216,16 +231,23 @@ fn verified_release_replaces_only_the_selected_binary() {
         let base =
             format!("https://github.com/valandreev/studiofs-cli/releases/download/v1.10.0/{name}");
         let bytes = archive(target, target);
-        update(&Version::new(1, 9, 0), target, false, &exe, |url, _| {
-            if url.starts_with("https://api.github.com/") {
-                return Ok(releases(&name));
-            }
-            if url == format!("{base}.sha256") {
-                return Ok(format!("{:x}  {name}\n", Sha256::digest(&bytes)).into_bytes());
-            }
-            assert_eq!(url, base);
-            Ok(bytes.clone())
-        })
+        update_with_image(
+            &Version::new(1, 9, 0),
+            target,
+            false,
+            &exe,
+            |_| true,
+            |url, _| {
+                if url.starts_with("https://api.github.com/") {
+                    return Ok(releases(&name));
+                }
+                if url == format!("{base}.sha256") {
+                    return Ok(format!("{:x}  {name}\n", Sha256::digest(&bytes)).into_bytes());
+                }
+                assert_eq!(url, base);
+                Ok(bytes.clone())
+            },
+        )
         .unwrap();
         assert_eq!(fs::read(&exe).unwrap(), NEW);
         #[cfg(windows)]
@@ -247,15 +269,22 @@ fn checksum_and_identity_failures_leave_original_untouched() {
         (Sha256::digest(b"wrong"), "SHA-256"),
         (Sha256::digest(&bytes), "Wrong StudioFS"),
     ] {
-        let error = update(&Version::new(1, 9, 0), WINDOWS, false, &exe, |url, _| {
-            if url.starts_with("https://api.github.com/") {
-                return Ok(releases(name));
-            }
-            if url.ends_with(".sha256") {
-                return Ok(format!("{digest:x}  {name}\n").into_bytes());
-            }
-            Ok(bytes.clone())
-        })
+        let error = update_with_image(
+            &Version::new(1, 9, 0),
+            WINDOWS,
+            false,
+            &exe,
+            |_| true,
+            |url, _| {
+                if url.starts_with("https://api.github.com/") {
+                    return Ok(releases(name));
+                }
+                if url.ends_with(".sha256") {
+                    return Ok(format!("{digest:x}  {name}\n").into_bytes());
+                }
+                Ok(bytes.clone())
+            },
+        )
         .unwrap_err();
         assert_eq!(fs::read(&exe).unwrap(), b"old");
         assert!(format!("{error:#}").contains(message), "{error:#}");
