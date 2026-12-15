@@ -399,7 +399,7 @@ async fn reconcile_renew(
         {
             // Still ours but not extended past the caller's lease: the old
             // lease is no proof that this renewal applied.
-            if stored.expires_at_ms <= lease.expires_at.timestamp_millis() {
+            if i128::from(stored.expires_at_ms) <= super::unix_millis(lease.expires_at) {
                 return Err(original);
             }
             confirm_grant(

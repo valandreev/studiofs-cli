@@ -452,7 +452,7 @@ fn pg_event_log_prune_preserves_retained_snapshot_source_events() {
         let checkpoint = postcard::to_stdvec(&ServingCheckpoint::default())
             .map_err(|error| crate::engine::MetaError::Serialization(error.to_string()))?;
         let checkpoint_sha256 = Sha256::digest(&checkpoint).to_vec();
-        let captured_at = chrono::Utc::now();
+        let captured_at = jiff::Timestamp::now();
         client
             .execute(
                 "INSERT INTO snapshot_catalog (vol, id, origin, cut_version, captured_at, lifecycle) VALUES ($1, 'retained-source', 'manual', 5, $2, 'ready')",

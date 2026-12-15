@@ -5,8 +5,8 @@ use crate::diagnostics::{
 };
 use crate::investigation::{ProfileArtifactRecord, ProfilingCaptureMode, ProfilingWindowStatus};
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, Utc};
 use flate2::{Compression, write::GzEncoder};
+use jiff::Timestamp;
 use prost::Message as _;
 use pyroscope::backend::pprof::PprofConfig;
 use pyroscope::backend::{
@@ -60,7 +60,7 @@ fn sfs1206_profile_debug_hides_credentials_and_url() {
 
 pub struct MountProfileSession {
     backend: BackendImpl<BackendReady>,
-    started_at: DateTime<Utc>,
+    started_at: Timestamp,
     sample_rate: u32,
     endpoint: Option<ProfileEndpoint>,
     app_name: String,
@@ -93,7 +93,7 @@ impl MountProfileSession {
             return None;
         }
 
-        let started_at = Utc::now();
+        let started_at = Timestamp::now();
         let sample_rate = read_sample_rate();
         let app_name = read_app_name();
         let endpoint = read_endpoint();
@@ -146,7 +146,7 @@ impl MountProfileSession {
             tags,
             output_dir,
         } = self;
-        let finished_at = Utc::now();
+        let finished_at = Timestamp::now();
 
         let mut report = match backend.report() {
             Ok(report) => Some(report),
@@ -215,7 +215,7 @@ struct MountRuntimeProfilingBackend {
 
 struct MountRuntimeProfileStopper {
     backend: BackendImpl<BackendReady>,
-    started_at: DateTime<Utc>,
+    started_at: Timestamp,
     sample_rate: u32,
     endpoint: Option<ProfileEndpoint>,
     app_name: String,
@@ -280,7 +280,7 @@ impl RuntimeProfilingBackend for MountRuntimeProfilingBackend {
             sample_rate_hz: Some(sample_rate),
             stopper: Box::new(MountRuntimeProfileStopper {
                 backend,
-                started_at: Utc::now(),
+                started_at: Timestamp::now(),
                 sample_rate,
                 endpoint: self.endpoint.clone(),
                 app_name: self.app_name.clone(),
@@ -294,7 +294,7 @@ impl RuntimeProfilingBackend for MountRuntimeProfilingBackend {
 
 impl RuntimeProfilingStopper for MountRuntimeProfileStopper {
     fn stop(mut self: Box<Self>) -> Result<ProfilingBackendStopResult> {
-        let finished_at = Utc::now();
+        let finished_at = Timestamp::now();
         let mut artifact = None;
         let mut warnings = Vec::new();
 
@@ -368,8 +368,8 @@ pub(crate) fn runtime_profiling_backend(
     })
 }
 
-fn duration_millis(started_at: DateTime<Utc>, finished_at: DateTime<Utc>) -> Option<u64> {
-    let millis = (finished_at - started_at).num_milliseconds();
+fn duration_millis(started_at: Timestamp, finished_at: Timestamp) -> Option<u64> {
+    let millis = finished_at.duration_since(started_at).as_millis();
     if millis < 0 {
         warn!(
             started_at = %started_at,
@@ -511,7 +511,7 @@ fn write_artifact(
     app_name: &str,
     source: &str,
     tags: &[(String, String)],
-    finished_at: DateTime<Utc>,
+    finished_at: Timestamp,
     bytes: &[u8],
 ) -> Result<PathBuf> {
     fs::create_dir_all(output_dir)
@@ -536,7 +536,7 @@ fn write_artifact(
         .find(|(key, _)| key == "bridge")
         .map(|(_, value)| sanitize_component(value))
         .unwrap_or_else(|| "bridge".to_string());
-    let timestamp = finished_at.format("%Y-%m-%dT%H-%M-%SZ");
+    let timestamp = finished_at.strftime("%Y-%m-%dT%H-%M-%SZ");
     let filename = format!(
         "{}-{}-{}-{}-{}-{}.{}.pprof.gz",
         sanitize_component(app_name),
@@ -556,21 +556,14 @@ fn write_artifact(
 fn render_cpu_pprof(
     batch: &mut ReportBatch,
     sample_rate: u32,
-    started_at: DateTime<Utc>,
-    finished_at: DateTime<Utc>,
+    started_at: Timestamp,
+    finished_at: Timestamp,
 ) -> Result<Vec<u8>> {
     let reports = match &batch.data {
         ReportData::Reports(reports) => reports,
         ReportData::RawPprof(bytes) => return Ok(bytes.clone()),
     };
-    let start_nanos = started_at
-        .timestamp_nanos_opt()
-        .and_then(|nanos| u64::try_from(nanos).ok())
-        .unwrap_or_default();
-    let elapsed_nanos = (finished_at - started_at)
-        .num_nanoseconds()
-        .and_then(|nanos| u64::try_from(nanos).ok())
-        .unwrap_or_default();
+    let (start_nanos, elapsed_nanos) = profile_nanos(started_at, finished_at);
     let profile = pprof::encode(reports, sample_rate, start_nanos, elapsed_nanos);
     let mut encoded = Vec::new();
     profile.encode(&mut encoded)?;
@@ -656,4 +649,24 @@ fn send_profile(
         ));
     }
     Ok(())
+}
+
+fn profile_nanos(started_at: Timestamp, finished_at: Timestamp) -> (u64, u64) {
+    let start_nanos = i64::try_from(started_at.as_nanosecond())
+        .ok()
+        .and_then(|nanos| u64::try_from(nanos).ok())
+        .unwrap_or_default();
+    let elapsed_nanos = i64::try_from(finished_at.duration_since(started_at).as_nanos())
+        .ok()
+        .and_then(|nanos| u64::try_from(nanos).ok())
+        .unwrap_or_default();
+    (start_nanos, elapsed_nanos)
+}
+
+#[test]
+fn timestamp_contract_pprof_nanos() {
+    let start = "1970-01-01T00:00:01.000000002Z".parse().unwrap();
+    let end = "1970-01-01T00:00:01.000000009Z".parse().unwrap();
+    assert_eq!(profile_nanos(start, end), (1_000_000_002, 7));
+    assert_eq!(profile_nanos(end, start), (1_000_000_009, 0));
 }

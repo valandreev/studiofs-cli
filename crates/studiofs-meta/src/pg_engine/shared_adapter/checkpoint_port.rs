@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::engine::{MetaError, MetaResult};
 use crate::shared_metadata::checkpoints::pruning::{
@@ -93,13 +93,12 @@ impl SharedCheckpointPort for PgSharedMetadataAdapter {
                                         .to_string(),
                                 ));
                             }
-                            let expires_at =
-                                row.try_get::<_, DateTime<Utc>>(1).map_err(|error| {
-                                    PgMetaEngine::classify_pg_error(
-                                        "postgres bootstrap checkpoint lease expiry parse failed",
-                                        error,
-                                    )
-                                })?;
+                            let expires_at = row.try_get::<_, Timestamp>(1).map_err(|error| {
+                                PgMetaEngine::classify_pg_error(
+                                    "postgres bootstrap checkpoint lease expiry parse failed",
+                                    error,
+                                )
+                            })?;
                             let fencing_token = get_i64(
                                 &row,
                                 2,

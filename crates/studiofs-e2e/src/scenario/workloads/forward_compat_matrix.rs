@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use chrono::{SecondsFormat, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use studiofs_meta::schema::{DEFAULT_BLOCK_SIZE, DEFAULT_CHUNK_SIZE, ROOT_INO, ResolvedSliceSpan};
@@ -85,6 +85,18 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
 const EXPECTED_FAIL_TIMEOUT: Duration = Duration::from_secs(30);
 const MULTI_CHUNK_BYTES: usize = DEFAULT_CHUNK_SIZE as usize + DEFAULT_BLOCK_SIZE as usize;
 const PRE_MIGRATION_PAYLOAD: &[u8] = b"published before the interrupted core migration\n";
+
+fn generated_at(now: Timestamp) -> String {
+    format!("{now:.0}")
+}
+
+#[test]
+fn timestamp_contract_matrix_seconds() {
+    assert_eq!(
+        generated_at("2026-12-01T02:03:04.999Z".parse().unwrap()),
+        "2026-12-01T02:03:04Z"
+    );
+}
 
 fn crash_rollback_enabled() -> bool {
     env::var(CRASH_ROLLBACK_ENV).as_deref() == Ok("1")
@@ -761,7 +773,7 @@ impl Scenario for MountedForwardCompatMatrix {
             schema_version: 1,
             scenario: MOUNTED_FORWARD_COMPAT_MATRIX.to_string(),
             platform: current_platform_label().to_string(),
-            generated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            generated_at: generated_at(Timestamp::now()),
             source_commit: binaries.source_commit,
             source_dirty: binaries.source_dirty,
             pairs,

@@ -934,14 +934,10 @@ mod tests {
     use super::*;
     use crate::redb_engine::RedbSnapshot;
     use crate::snapshot::{ServingCheckpoint, SnapshotCut};
-    use chrono::TimeZone;
 
     #[test]
     fn snapshot_v2_public_contract() {
-        let captured_at = chrono::Utc
-            .with_ymd_and_hms(2026, 8, 13, 10, 11, 12)
-            .single()
-            .expect("valid captured timestamp");
+        let captured_at = "2026-08-13T10:11:12Z".parse::<jiff::Timestamp>().unwrap();
         let cut = SnapshotCut::new(7, 42, captured_at).expect("valid snapshot cut");
         let cut_json = serde_json::to_value(cut).expect("serialize public snapshot cut");
         let cut_fields = cut_json

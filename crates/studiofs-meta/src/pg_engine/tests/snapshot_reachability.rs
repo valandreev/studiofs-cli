@@ -7,7 +7,7 @@ use crate::schema::{
 use crate::snapshot_ports::{
     UploadedFragmentLedger, UploadedFragmentLedgerEntry, UploadedFragmentReconciliationOutcome,
 };
-use chrono::Utc;
+use jiff::Timestamp;
 use std::collections::HashSet;
 
 fn published_slice(object_id: u64) -> SliceRecord {
@@ -725,7 +725,7 @@ fn bootstrap_defers_while_a_snapshot_is_creating() {
         client
             .execute(
                 "INSERT INTO snapshot_catalog (vol, id, origin, cut_version, captured_at, lifecycle) VALUES ($1, 'snapshot-creating', 'manual', 1, $2, 'creating')",
-                &[&volume.volume_id, &Utc::now()],
+                &[&volume.volume_id, &Timestamp::now()],
             )
             .await
             .expect("insert creating snapshot");
@@ -920,7 +920,7 @@ fn snapshot_cut_and_mount_lease_control_object_protection() {
         client
             .execute(
                 "INSERT INTO snapshot_catalog (vol, id, origin, cut_version, captured_at, lifecycle) VALUES ($1, 'snapshot-protection', 'manual', 1, $2, 'creating')",
-                &[&volume.volume_id, &Utc::now()],
+                &[&volume.volume_id, &Timestamp::now()],
             )
             .await
             .expect("insert creating snapshot");

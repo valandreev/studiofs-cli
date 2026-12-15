@@ -1,10 +1,10 @@
 //! `studiofs snapshot` — Snapshot v2 operations through the shared remote snapshot backend.
 
 use anyhow::{Context, Result, anyhow};
-use chrono::NaiveTime;
 use clap::error::{ContextKind, ContextValue};
 use clap::{ArgMatches, Command};
 use clap::{Args, FromArgMatches, Subcommand};
+use jiff::civil::Time;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -177,7 +177,7 @@ enum PolicyCommand {
 struct PolicySetArgs {
     /// Local wall-clock schedule in the form HH:MM.
     #[arg(long, value_parser = parse_daily_at)]
-    daily_at: NaiveTime,
+    daily_at: Time,
     /// IANA timezone name. Defaults to UTC and is persisted explicitly.
     #[arg(long, value_parser = parse_timezone)]
     timezone: Option<String>,
@@ -540,16 +540,18 @@ fn print_catalog(entry: &SnapshotCatalogEntry) {
         "{} origin={} captured_at={} cut_version={} state={} creation={} ready_at={} expires_at={} checksum={} last_error={}",
         entry.snapshot_id,
         origin_name(entry.origin),
-        entry.cut.captured_at().to_rfc3339(),
+        studiofs_meta::snapshot::format_timestamp(entry.cut.captured_at()),
         entry.cut.cut_version(),
         lifecycle_name(entry.lifecycle),
         entry.creation_state.as_str(),
-        entry
-            .ready_at
-            .map_or_else(|| "-".to_string(), |value| value.to_rfc3339()),
-        entry
-            .expires_at
-            .map_or_else(|| "-".to_string(), |value| value.to_rfc3339()),
+        entry.ready_at.map_or_else(
+            || "-".to_string(),
+            studiofs_meta::snapshot::format_timestamp
+        ),
+        entry.expires_at.map_or_else(
+            || "-".to_string(),
+            studiofs_meta::snapshot::format_timestamp
+        ),
         checksum,
         format_catalog_error(entry.failure.as_deref())
     );
@@ -613,7 +615,7 @@ fn format_retention(retention: SnapshotRetention) -> String {
         .unwrap_or_else(|| "infinite".to_string())
 }
 
-fn parse_daily_at(value: &str) -> Result<NaiveTime, String> {
+fn parse_daily_at(value: &str) -> Result<Time, String> {
     if value.len() != 5
         || value.as_bytes()[2] != b':'
         || !value
@@ -623,12 +625,11 @@ fn parse_daily_at(value: &str) -> Result<NaiveTime, String> {
     {
         return Err("expected a local time in HH:MM format".to_string());
     }
-    NaiveTime::parse_from_str(value, "%H:%M")
-        .map_err(|_| "expected a local time in HH:MM format".to_string())
+    Time::strptime("%H:%M", value).map_err(|_| "expected a local time in HH:MM format".to_string())
 }
 
 fn parse_timezone(value: &str) -> Result<String, String> {
-    SnapshotDailyPolicy::new(NaiveTime::MIN, value, Duration::from_secs(1))
+    SnapshotDailyPolicy::new(Time::MIN, value, Duration::from_secs(1))
         .map(|_| value.to_string())
         .map_err(|_| "expected a valid IANA timezone name".to_string())
 }

@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use jiff::Timestamp;
 
 use crate::shared_metadata::replication::sessions::{
     HEARTBEAT_INTERVAL as CLIENT_SESSION_HEARTBEAT,
@@ -139,14 +139,13 @@ pub const fn lease_policy_for(kind: LeaseKind) -> LeasePolicy {
 }
 
 /// Computes a server-clock expiration timestamp from `now` and `ttl`, returning
-/// `None` when `ttl` is zero or exceeds chrono's representable range.
+/// `None` when `ttl` is zero or would exceed the timestamp range.
 #[must_use]
-pub fn compute_lease_expiry(now: DateTime<Utc>, ttl: Duration) -> Option<DateTime<Utc>> {
+pub fn compute_lease_expiry(now: Timestamp, ttl: Duration) -> Option<Timestamp> {
     if ttl.is_zero() {
         return None;
     }
-    let delta = ChronoDuration::from_std(ttl).ok()?;
-    now.checked_add_signed(delta)
+    now.checked_add(ttl).ok()
 }
 
 /// Returns `true` when `lease` is live at `now` and matches both `owner` and
@@ -156,7 +155,7 @@ pub fn validate_lease_fence(
     current: Option<&LeaseToken>,
     owner: &str,
     fencing_token: i64,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> bool {
     matches!(
         current,
@@ -198,8 +197,8 @@ pub enum ExclusiveLeaseAcquireDecision {
 pub fn evaluate_exclusive_lease_acquire(
     current: Option<&LeaseToken>,
     owner: &str,
-    now: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    now: Timestamp,
+    expires_at: Timestamp,
 ) -> ExclusiveLeaseAcquireDecision {
     match current {
         None => ExclusiveLeaseAcquireDecision::Acquired(LeaseToken {
@@ -239,8 +238,8 @@ pub fn evaluate_exclusive_lease_acquire(
 pub fn evaluate_exclusive_lease_renew(
     current: Option<&LeaseToken>,
     expected: &LeaseToken,
-    now: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    now: Timestamp,
+    expires_at: Timestamp,
 ) -> Option<LeaseToken> {
     if !validate_lease_fence(current, &expected.owner, expected.fencing_token, now) {
         return None;
@@ -263,7 +262,7 @@ pub fn evaluate_exclusive_lease_renew(
 pub fn evaluate_exclusive_lease_release(
     current: Option<&LeaseToken>,
     expected: &LeaseToken,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<LeaseToken> {
     validate_lease_fence(current, &expected.owner, expected.fencing_token, now).then(|| {
         LeaseToken {
@@ -303,10 +302,10 @@ mod tests {
 
     #[test]
     fn exclusive_lease_takeover_advances_fencing_token_and_fences_stale_owner() {
-        let t0 = Utc::now();
-        let t1 = t0 + ChronoDuration::seconds(30);
-        let t_expired = t1 + ChronoDuration::seconds(1);
-        let t2 = t_expired + ChronoDuration::seconds(30);
+        let t0 = Timestamp::now();
+        let t1 = t0 + Duration::from_secs(30);
+        let t_expired = t1 + Duration::from_secs(1);
+        let t2 = t_expired + Duration::from_secs(30);
 
         let first = match evaluate_exclusive_lease_acquire(None, "janitor-a", t0, t1) {
             ExclusiveLeaseAcquireDecision::Acquired(tok) => tok,

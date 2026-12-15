@@ -6,7 +6,7 @@ mod allocator_telemetry;
 static GLOBAL_ALLOCATOR: allocator_telemetry::TrackingMiMalloc =
     allocator_telemetry::TrackingMiMalloc;
 
-use chrono::{Duration, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date};
 #[cfg(test)]
 use parking_lot::Mutex;
 use std::fs;
@@ -29,8 +29,8 @@ static DIAGNOSTICS_LOG_FILTER_HANDLE: OnceLock<DiagnosticsLogFilterHandle> = Onc
 #[cfg(test)]
 static TEST_DIAGNOSTICS_LOG_LEVEL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
-fn prune_old_daemon_logs(logs_dir: &Path, stem: &str, today: NaiveDate) -> std::io::Result<()> {
-    let cutoff = today - Duration::days(DAEMON_LOG_RETENTION_DAYS);
+fn prune_old_daemon_logs(logs_dir: &Path, stem: &str, today: Date) -> std::io::Result<()> {
+    let cutoff = today.saturating_sub(jiff::Span::new().days(DAEMON_LOG_RETENTION_DAYS));
     for entry in fs::read_dir(logs_dir)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
@@ -50,10 +50,10 @@ fn prune_old_daemon_logs(logs_dir: &Path, stem: &str, today: NaiveDate) -> std::
     Ok(())
 }
 
-fn parse_daemon_log_date(file_name: &str, stem: &str) -> Option<NaiveDate> {
+fn parse_daemon_log_date(file_name: &str, stem: &str) -> Option<Date> {
     let prefix = format!("{stem}.log.");
     let date_part = file_name.strip_prefix(&prefix)?;
-    NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()
+    Date::strptime("%Y-%m-%d", date_part).ok()
 }
 
 fn init_tracing(log_level: &str) -> anyhow::Result<Option<WorkerGuard>> {
@@ -68,7 +68,7 @@ fn init_tracing(log_level: &str) -> anyhow::Result<Option<WorkerGuard>> {
     ) {
         let logs_dir = PathBuf::from(logs_dir);
         fs::create_dir_all(&logs_dir)?;
-        let today = Utc::now().date_naive();
+        let today = jiff::tz::TimeZone::UTC.to_datetime(Timestamp::now()).date();
         let prune_error = prune_old_daemon_logs(&logs_dir, &stem, today).err();
 
         let file_appender = tracing_appender::rolling::daily(&logs_dir, format!("{stem}.log"));
@@ -161,7 +161,7 @@ mod tests {
         let stem = "volume-1234";
         assert_eq!(
             parse_daemon_log_date("volume-1234.log.2026-03-13", stem),
-            Some(NaiveDate::from_ymd_opt(2026, 3, 13).unwrap())
+            Some(Date::new(2026, 3, 13).unwrap())
         );
         assert_eq!(
             parse_daemon_log_date("volume-1234-2026-03-13.log", stem),

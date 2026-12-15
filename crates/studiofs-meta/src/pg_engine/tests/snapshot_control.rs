@@ -12,7 +12,7 @@ use crate::snapshot::{
 use crate::snapshot_ports::{
     SnapshotCleanupStore, SnapshotMountStore, SnapshotPortError, SnapshotWorkerId,
 };
-use chrono::{TimeZone, Utc};
+use jiff::Timestamp;
 
 #[test]
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
@@ -35,7 +35,7 @@ fn pg_maintenance_policy_preserves_snapshot_and_replay_history() {
         snapshot.snapshot_id.as_str(),
         "ready",
         "completed",
-        Some(Utc::now()),
+        Some(Timestamp::now()),
         None,
     );
     let compatible_snapshot = capture_entry_once(
@@ -48,7 +48,7 @@ fn pg_maintenance_policy_preserves_snapshot_and_replay_history() {
         compatible_snapshot.snapshot_id.as_str(),
         "ready",
         "completed",
-        Some(Utc::now()),
+        Some(Timestamp::now()),
         None,
     );
     let dir = studiofs_test_support::workspace_target_tempdir("maintenance-history-");
@@ -270,7 +270,8 @@ fn missing_snapshot_does_not_discard_healthy_pool_connection() {
     )
     .expect("open PostgreSQL metadata engine");
 
-    let snapshot_id = SnapshotId::from_cut(&volume.name, Utc::now()).expect("valid snapshot ID");
+    let snapshot_id =
+        SnapshotId::from_cut(&volume.name, Timestamp::now()).expect("valid snapshot ID");
     let before = engine.command_pool_stats();
     let error = run_async(async {
         Ok::<_, MetaError>(
@@ -452,8 +453,8 @@ fn set_snapshot_state(
     snapshot_id: &str,
     lifecycle: &str,
     job_state: &str,
-    ready_at: Option<chrono::DateTime<Utc>>,
-    expires_at: Option<chrono::DateTime<Utc>>,
+    ready_at: Option<Timestamp>,
+    expires_at: Option<Timestamp>,
 ) {
     run_async(async {
         let (client, connection) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
@@ -485,7 +486,7 @@ fn set_creation_lease(
     volume_id: i64,
     snapshot_id: &SnapshotId,
     owner: &str,
-    expires_at: chrono::DateTime<Utc>,
+    expires_at: Timestamp,
     fencing_token: i64,
 ) {
     run_async(async {
@@ -557,7 +558,7 @@ fn delete_cas_and_ready_relative_expiry_are_idempotent() {
         volume.volume_id,
         &creating.snapshot_id,
         "active-worker",
-        Utc::now() + chrono::Duration::minutes(5),
+        Timestamp::now() + jiff::SignedDuration::from_mins(5),
         7,
     );
     let deleting = request_delete_once(&dsn, volume.volume_id, creating.snapshot_id.clone());
@@ -612,7 +613,7 @@ fn delete_cas_and_ready_relative_expiry_are_idempotent() {
         ready.snapshot_id.as_str(),
         "ready",
         "completed",
-        Some(Utc::now()),
+        Some(Timestamp::now()),
         None,
     );
     assert_eq!(
@@ -642,8 +643,8 @@ fn delete_cas_and_ready_relative_expiry_are_idempotent() {
         &dsn,
         snapshot_request(volume.volume_id, SnapshotOrigin::Automatic),
     );
-    let ready_at = Utc::now() - chrono::Duration::hours(2);
-    let expires_at = Utc::now() - chrono::Duration::seconds(1);
+    let ready_at = Timestamp::now() - jiff::SignedDuration::from_hours(2);
+    let expires_at = Timestamp::now() - jiff::SignedDuration::from_secs(1);
     set_snapshot_state(
         &dsn,
         volume.volume_id,
@@ -700,7 +701,7 @@ fn mount_renewal_is_fenced_by_active_cleanup_claim() {
         snapshot.snapshot_id.as_str(),
         "ready",
         "completed",
-        Some(Utc::now()),
+        Some(Timestamp::now()),
         None,
     );
 
@@ -770,7 +771,7 @@ fn mount_renewal_is_fenced_by_active_cleanup_claim() {
             catalog: snapshot,
             lease: crate::snapshot::SnapshotCleanupLease {
                 owner: "cleanup-owner".to_owned(),
-                expires_at: Utc::now(),
+                expires_at: Timestamp::now(),
                 fencing_token: 1,
             },
         };
@@ -864,7 +865,7 @@ fn capture_is_one_transaction_and_one_durable_job() {
             format!(
                 "{}.{}",
                 volume.name,
-                entry.cut.captured_at().format("%Y-%m-%dT%H-%M-%S%.3fZ")
+                entry.cut.captured_at().strftime("%Y-%m-%dT%H-%M-%S%.3fZ")
             )
         );
 
@@ -952,10 +953,7 @@ fn snapshot_catalog_rejects_retention_above_domain_limit() {
             .await
             .expect("connect to test postgres");
         let connection_task = tokio::spawn(connection);
-        let captured_at = Utc
-            .with_ymd_and_hms(2026, 8, 12, 14, 7, 9)
-            .single()
-            .expect("valid capture timestamp");
+        let captured_at = "2026-08-12T14:07:09Z".parse::<Timestamp>().unwrap();
         let error = client
             .execute(
                 "INSERT INTO snapshot_catalog (vol, id, origin, cut_version, captured_at, lifecycle, retention_seconds) VALUES ($1, 'retention-bound', 'automatic', 0, $2, 'creating', $3)",
@@ -993,10 +991,7 @@ fn snapshot_id_collision_suffixes_are_deterministic() {
             .await
             .expect("connect to test postgres");
         let connection_task = tokio::spawn(connection);
-        let captured_at = Utc
-            .with_ymd_and_hms(2026, 8, 12, 14, 7, 9)
-            .single()
-            .expect("valid capture timestamp");
+        let captured_at = "2026-08-12T14:07:09Z".parse::<Timestamp>().unwrap();
         let base = SnapshotId::from_cut(&volume.name, captured_at).expect("base snapshot ID");
         let second = SnapshotId::with_collision_suffix(&volume.name, captured_at, 2)
             .expect("second snapshot ID");

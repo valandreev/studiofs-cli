@@ -45,7 +45,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "macros", "fs", "io-util", "net", "signal"] }
 tokio-util = "0.7"
 futures = "0.3"
-tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4"] }
+tokio-postgres = { version = "0.7.18", features = ["with-jiff-0_2"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 webpki-roots = "1.0.11"
@@ -68,8 +68,8 @@ serde = { version = "1", features = ["derive"] }
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 serde_json = "1"
 serde-saphyr = { version = "~2.2.0", default-features = false, features = ["deserialize"] }
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
-chrono-tz = "0.10.4"
+jiff = { version = "0.2.46", features = ["serde"] }
+jiff-tzdb = "=0.1.4"
 sha2 = "0.10"
 
 # CLI

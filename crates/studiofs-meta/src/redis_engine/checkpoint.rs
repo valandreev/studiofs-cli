@@ -23,8 +23,8 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt};
+use jiff::Timestamp;
 use redis::{Cmd, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -124,12 +124,9 @@ pub(super) fn ttl_millis(
         .ok_or_else(|| storage(operation, "lease ttl is out of range"))
 }
 
-pub(super) fn timestamp(
-    millis: i64,
-    operation: &'static str,
-) -> SharedMetadataResult<DateTime<Utc>> {
-    DateTime::from_timestamp_millis(millis)
-        .ok_or_else(|| malformed(operation, "lease expiry is out of range"))
+pub(super) fn timestamp(millis: i64, operation: &'static str) -> SharedMetadataResult<Timestamp> {
+    Timestamp::from_millisecond(millis)
+        .map_err(|_| malformed(operation, "lease expiry is out of range"))
 }
 
 /// Number of 1 MiB chunks for a checkpoint of `len` bytes.
@@ -1265,7 +1262,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use redis::{Arg, Value};
     use sha2::{Digest, Sha256};
     use tokio_util::sync::CancellationToken;
@@ -1307,8 +1304,7 @@ mod tests {
         LeaseToken {
             owner: "publisher".to_owned(),
             fencing_token: token,
-            expires_at: DateTime::<Utc>::from_timestamp_millis(1_700_000_000_000)
-                .expect("timestamp in range"),
+            expires_at: Timestamp::from_millisecond(1_700_000_000_000).expect("timestamp in range"),
         }
     }
 

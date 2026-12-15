@@ -7,7 +7,7 @@
 use crate::snapshot_worker::{SNAPSHOT_ARTIFACT_FORMAT_VERSION, SNAPSHOT_ARTIFACT_SCHEMA_VERSION};
 use crate::{StudioVfs, VfsConfigValidated, VfsResult};
 use crate::{VfsMeta, into_vfs_meta};
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -37,7 +37,7 @@ use tokio::fs;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-const CACHE_IDLE_TTL: ChronoDuration = ChronoDuration::days(7);
+const CACHE_IDLE_TTL: SignedDuration = SignedDuration::from_hours(24 * 7);
 const DEFAULT_MOUNT_LEASE_TTL: Duration = Duration::from_secs(60);
 const CACHE_LAST_USED_SUFFIX: &str = ".last-used";
 
@@ -258,7 +258,7 @@ pub struct SnapshotMountSession {
     clock: Arc<dyn SnapshotClock>,
     lease_clock: Arc<dyn SnapshotLeaseClock>,
     config: SnapshotMountConfig,
-    cache_last_used: Arc<Mutex<HashMap<SnapshotArtifactCacheKey, DateTime<Utc>>>>,
+    cache_last_used: Arc<Mutex<HashMap<SnapshotArtifactCacheKey, Timestamp>>>,
     metadata_handles: Arc<Mutex<HashMap<SnapshotArtifactCacheKey, Arc<dyn VfsMeta>>>>,
     #[cfg(test)]
     test_clock: Arc<TestClock>,
@@ -314,7 +314,7 @@ impl SnapshotMountSession {
             cache_last_used: Arc::new(Mutex::new(HashMap::new())),
             metadata_handles: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
-            test_clock: Arc::new(TestClock::new(Utc::now())),
+            test_clock: Arc::new(TestClock::new(Timestamp::now())),
             #[cfg(test)]
             test_jobs: Arc::new(TestJobStore::default()),
             #[cfg(test)]
@@ -496,8 +496,7 @@ impl SnapshotMountSession {
             .lock()
             .iter()
             .filter_map(|(cache_key, last_used)| {
-                (now.signed_duration_since(*last_used) >= CACHE_IDLE_TTL)
-                    .then_some(cache_key.clone())
+                (now.duration_since(*last_used) >= CACHE_IDLE_TTL).then_some(cache_key.clone())
             })
             .collect::<Vec<_>>();
 
@@ -636,7 +635,7 @@ impl SnapshotMountSession {
     async fn persist_last_used(
         &self,
         cache_key: &SnapshotArtifactCacheKey,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<(), SnapshotMountError> {
         let path = cache_key.cache_path(&self.config.cache_root);
         let sidecar = last_used_path(&path);
@@ -645,9 +644,12 @@ impl SnapshotMountSession {
             .await
             .map_err(|_| SnapshotMountError::CacheIo)?;
         let temporary = parent.join(format!(".snapshot-last-used-{}.tmp", uuid::Uuid::new_v4()));
-        if fs::write(&temporary, at.to_rfc3339().as_bytes())
-            .await
-            .is_err()
+        if fs::write(
+            &temporary,
+            studiofs_meta::snapshot::format_timestamp(at).as_bytes(),
+        )
+        .await
+        .is_err()
         {
             let _ = fs::remove_file(&temporary).await;
             return Err(SnapshotMountError::CacheIo);
@@ -693,7 +695,7 @@ impl SnapshotMountSession {
             };
             let sidecar = last_used_path(&path);
             let last_used = match fs::read_to_string(sidecar).await {
-                Ok(value) => value.trim().parse::<DateTime<Utc>>().ok(),
+                Ok(value) => value.trim().parse::<Timestamp>().ok(),
                 Err(_) => None,
             };
             let last_used = match last_used {
@@ -709,7 +711,7 @@ impl SnapshotMountSession {
                     else {
                         continue;
                     };
-                    DateTime::<Utc>::from(modified)
+                    Timestamp::try_from(modified).map_err(|_| SnapshotMountError::CacheIo)?
                 }
             };
             self.cache_last_used.lock().insert(
@@ -721,14 +723,14 @@ impl SnapshotMountSession {
     }
 
     #[cfg(test)]
-    fn new_for_tests(root: &Path, now: DateTime<Utc>, volume: SnapshotVolumeContext) -> Self {
+    fn new_for_tests(root: &Path, now: Timestamp, volume: SnapshotVolumeContext) -> Self {
         Self::new_for_tests_with_lease_for(root, now, volume, DEFAULT_MOUNT_LEASE_TTL)
     }
 
     #[cfg(test)]
     fn new_for_tests_with_lease_for(
         root: &Path,
-        now: DateTime<Utc>,
+        now: Timestamp,
         volume: SnapshotVolumeContext,
         lease_for: Duration,
     ) -> Self {
@@ -1216,13 +1218,13 @@ fn unsupported<'a, T>() -> SnapshotPortFuture<'a, T> {
 #[cfg(test)]
 #[derive(Clone)]
 struct TestClock {
-    now: Arc<Mutex<DateTime<Utc>>>,
+    now: Arc<Mutex<Timestamp>>,
     monotonic: Arc<Mutex<Instant>>,
 }
 
 #[cfg(test)]
 impl TestClock {
-    fn new(now: DateTime<Utc>) -> Self {
+    fn new(now: Timestamp) -> Self {
         Self {
             now: Arc::new(Mutex::new(now)),
             monotonic: Arc::new(Mutex::new(Instant::now())),
@@ -1230,33 +1232,31 @@ impl TestClock {
     }
 
     fn advance(&self, duration: Duration) {
-        let Ok(delta) = ChronoDuration::from_std(duration) else {
+        let Ok(delta) = SignedDuration::try_from(duration) else {
             return;
         };
         let mut now = self.now.lock();
-        *now = now
-            .checked_add_signed(delta)
-            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        *now = now.checked_add(delta).unwrap_or(Timestamp::MAX);
         let mut monotonic = self.monotonic.lock();
         if let Some(advanced) = monotonic.checked_add(duration) {
             *monotonic = advanced;
         }
     }
 
-    fn set_now(&self, now: DateTime<Utc>) {
+    fn set_now(&self, now: Timestamp) {
         *self.now.lock() = now;
     }
 }
 
 #[cfg(test)]
 impl SnapshotClock for TestClock {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         *self.now.lock()
     }
 
     fn sleep_until<'a>(
         &'a self,
-        deadline: DateTime<Utc>,
+        deadline: Timestamp,
         cancel: tokio_util::sync::CancellationToken,
     ) -> SnapshotPortFuture<'a, ()> {
         Box::pin(async move {
@@ -1502,12 +1502,11 @@ impl TestMountStore {
         }
     }
 
-    fn expiry(&self, lease_for: Duration) -> DateTime<Utc> {
-        let delta = ChronoDuration::from_std(lease_for).unwrap_or_else(|_| ChronoDuration::zero());
+    fn expiry(&self, lease_for: Duration) -> Timestamp {
         self.clock
             .now()
-            .checked_add_signed(delta)
-            .unwrap_or(DateTime::<Utc>::MAX_UTC)
+            .checked_add(lease_for)
+            .unwrap_or(Timestamp::MAX)
     }
 
     fn matches(lease: &SnapshotMountLease, expected: &SnapshotMountLease) -> bool {
@@ -1623,7 +1622,7 @@ impl SnapshotMountStore for TestMountStore {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, TimeZone, Utc};
+    use jiff::Timestamp;
     use sha2::{Digest, Sha256};
     use std::fs;
     use std::path::Path;
@@ -1661,11 +1660,11 @@ mod tests {
             .expect("test volume identity")
     }
 
-    fn snapshot_id(volume_name: &str, captured_at: DateTime<Utc>) -> SnapshotId {
+    fn snapshot_id(volume_name: &str, captured_at: Timestamp) -> SnapshotId {
         SnapshotId::from_cut(volume_name, captured_at).expect("test snapshot id")
     }
 
-    fn cut(volume_id: i64, captured_at: DateTime<Utc>) -> SnapshotCut {
+    fn cut(volume_id: i64, captured_at: Timestamp) -> SnapshotCut {
         SnapshotCut::new(volume_id, 7, captured_at).expect("test snapshot cut")
     }
 
@@ -1716,13 +1715,13 @@ mod tests {
     #[test]
     fn cache_identity_is_volume_snapshot_and_checksum() {
         let root = studiofs_test_support::workspace_target_tempdir("snapshot-v2-mount-cache-");
-        let captured_at = Utc.with_ymd_and_hms(2026, 8, 14, 9, 0, 0).unwrap();
+        let captured_at = "2026-08-14T09:00:00Z".parse::<Timestamp>().unwrap();
         let first_volume = volume(11, "00000000-0000-0000-0000-000000000011");
         let second_volume = volume(12, "00000000-0000-0000-0000-000000000012");
         let first_snapshot = snapshot_id(&first_volume.volume_name, captured_at);
         let second_snapshot = snapshot_id(
             &first_volume.volume_name,
-            captured_at + chrono::Duration::seconds(1),
+            captured_at + jiff::SignedDuration::from_secs(1),
         );
         let first_checksum = digest(b"first artifact");
         let second_checksum = digest(b"second artifact");
@@ -1775,7 +1774,7 @@ mod tests {
         .expect("long test volume identity");
         let snapshot = snapshot_id(
             &volume_name,
-            Utc.with_ymd_and_hms(2026, 8, 14, 9, 0, 0).unwrap(),
+            "2026-08-14T09:00:00Z".parse::<Timestamp>().unwrap(),
         );
         let key = SnapshotArtifactCacheKey::new(volume, snapshot, digest(b"artifact"));
         let path = key.cache_path(Path::new(r"C:\cache\studiofs"));
@@ -1793,7 +1792,7 @@ mod tests {
         let volume = volume(11, "00000000-0000-0000-0000-000000000011");
         let foreign_snapshot = snapshot_id(
             "snapshot-test-12",
-            Utc.with_ymd_and_hms(2026, 8, 14, 9, 0, 0).unwrap(),
+            "2026-08-14T09:00:00Z".parse::<Timestamp>().unwrap(),
         );
         let key = SnapshotArtifactCacheKey {
             volume,
@@ -1819,7 +1818,7 @@ mod tests {
     #[tokio::test]
     async fn lease_and_checksum_cache_are_fenced() {
         let root = studiofs_test_support::workspace_target_tempdir("snapshot-v2-mount-cache-");
-        let now = Utc.with_ymd_and_hms(2026, 8, 14, 9, 0, 0).unwrap();
+        let now = "2026-08-14T09:00:00Z".parse::<Timestamp>().unwrap();
         let snapshot_volume = volume(21, "00000000-0000-0000-0000-000000000021");
         let snapshot_cut = cut(snapshot_volume.volume_id, now);
         let snapshot = snapshot_id(&snapshot_volume.volume_name, now);
@@ -1979,7 +1978,7 @@ mod tests {
     #[tokio::test]
     async fn mount_rejects_unsupported_artifact_versions_before_download() {
         let root = studiofs_test_support::workspace_target_tempdir("snapshot-v2-mount-cache-");
-        let now = Utc.with_ymd_and_hms(2026, 8, 14, 9, 0, 0).unwrap();
+        let now = "2026-08-14T09:00:00Z".parse::<Timestamp>().unwrap();
         let snapshot_volume = volume(23, "00000000-0000-0000-0000-000000000023");
         let snapshot_cut = cut(snapshot_volume.volume_id, now);
         let snapshot = snapshot_id(&snapshot_volume.volume_name, now);
@@ -2052,7 +2051,7 @@ mod tests {
     #[tokio::test]
     async fn lease_fence_ignores_client_wall_clock_jumps() {
         let root = studiofs_test_support::workspace_target_tempdir("snapshot-v2-mount-cache-");
-        let now = Utc.with_ymd_and_hms(2026, 8, 14, 9, 0, 0).unwrap();
+        let now = "2026-08-14T09:00:00Z".parse::<Timestamp>().unwrap();
         let snapshot_volume = volume(26, "00000000-0000-0000-0000-000000000026");
         let snapshot_cut = cut(snapshot_volume.volume_id, now);
         let snapshot = snapshot_id(&snapshot_volume.volume_name, now);
@@ -2082,12 +2081,16 @@ mod tests {
             .await
             .expect("stop lease renewal");
 
-        harness.test_clock.set_now(now + chrono::Duration::hours(1));
+        harness
+            .test_clock
+            .set_now(now + jiff::SignedDuration::from_hours(1));
         assert!(
             !mount.is_closed(),
             "a client wall clock ahead of the server must not close a new lease"
         );
-        harness.test_clock.set_now(now - chrono::Duration::hours(1));
+        harness
+            .test_clock
+            .set_now(now - jiff::SignedDuration::from_hours(1));
         assert!(
             !mount.is_closed(),
             "a client wall clock behind the server must not extend a lease"
@@ -2103,7 +2106,7 @@ mod tests {
     #[tokio::test]
     async fn last_used_persistence_failure_does_not_abort_mount() {
         let root = studiofs_test_support::workspace_target_tempdir("snapshot-v2-mount-cache-");
-        let now = Utc.with_ymd_and_hms(2026, 8, 14, 9, 0, 0).unwrap();
+        let now = "2026-08-14T09:00:00Z".parse::<Timestamp>().unwrap();
         let snapshot_volume = volume(24, "00000000-0000-0000-0000-000000000024");
         let snapshot_cut = cut(snapshot_volume.volume_id, now);
         let snapshot = snapshot_id(&snapshot_volume.volume_name, now);
@@ -2145,7 +2148,7 @@ mod tests {
     #[tokio::test]
     async fn admission_renews_lease_during_slow_artifact_load() {
         let root = studiofs_test_support::workspace_target_tempdir("snapshot-v2-mount-cache-");
-        let now = Utc.with_ymd_and_hms(2026, 8, 14, 9, 0, 0).unwrap();
+        let now = "2026-08-14T09:00:00Z".parse::<Timestamp>().unwrap();
         let snapshot_volume = volume(25, "00000000-0000-0000-0000-000000000025");
         let snapshot_cut = cut(snapshot_volume.volume_id, now);
         let snapshot = snapshot_id(&snapshot_volume.volume_name, now);
@@ -2199,7 +2202,7 @@ mod tests {
     #[tokio::test]
     async fn idle_cache_expires_after_seven_days_without_active_mount_lease() {
         let root = studiofs_test_support::workspace_target_tempdir("snapshot-v2-mount-cache-");
-        let now = Utc.with_ymd_and_hms(2026, 8, 14, 9, 0, 0).unwrap();
+        let now = "2026-08-14T09:00:00Z".parse::<Timestamp>().unwrap();
         let snapshot_volume = volume(31, "00000000-0000-0000-0000-000000000031");
         let snapshot_cut = cut(snapshot_volume.volume_id, now);
         let snapshot = snapshot_id(&snapshot_volume.volume_name, now);
@@ -2246,12 +2249,12 @@ mod tests {
     #[tokio::test]
     async fn idle_cache_eviction_continues_after_unremovable_artifact() {
         let root = studiofs_test_support::workspace_target_tempdir("snapshot-v2-mount-cache-");
-        let now = Utc.with_ymd_and_hms(2026, 8, 14, 9, 0, 0).unwrap();
+        let now = "2026-08-14T09:00:00Z".parse::<Timestamp>().unwrap();
         let snapshot_volume = volume(32, "00000000-0000-0000-0000-000000000032");
         let blocked_snapshot = snapshot_id(&snapshot_volume.volume_name, now);
         let evict_snapshot = snapshot_id(
             &snapshot_volume.volume_name,
-            now + chrono::Duration::seconds(1),
+            now + jiff::SignedDuration::from_secs(1),
         );
         let blocked_key = SnapshotArtifactCacheKey::new(
             snapshot_volume.clone(),
@@ -2263,7 +2266,9 @@ mod tests {
             evict_snapshot,
             digest(b"evict artifact"),
         );
-        let stale = (now - chrono::Duration::days(8)).to_rfc3339();
+        let stale = studiofs_meta::snapshot::format_timestamp(
+            now - jiff::SignedDuration::from_hours(24 * 8),
+        );
         let blocked_path = blocked_key.cache_path(root.path());
         fs::create_dir_all(&blocked_path).expect("create an unremovable artifact directory");
         fs::write(super::last_used_path(&blocked_path), &stale).expect("write blocked sidecar");
@@ -2284,9 +2289,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persisted_last_used_state_survives_session_restart() {
+    async fn timestamp_contract_persisted_last_used_state_survives_session_restart() {
         let root = studiofs_test_support::workspace_target_tempdir("snapshot-v2-mount-cache-");
-        let now = Utc.with_ymd_and_hms(2026, 8, 14, 9, 0, 0).unwrap();
+        let now = "2026-08-14T09:00:00Z".parse::<Timestamp>().unwrap();
         let snapshot_volume = volume(41, "00000000-0000-0000-0000-000000000041");
         let snapshot_cut = cut(snapshot_volume.volume_id, now);
         let snapshot = snapshot_id(&snapshot_volume.volume_name, now);
@@ -2316,13 +2321,18 @@ mod tests {
             let cache_path = mount.cache_key().cache_path(root.path());
             mount.release().await.expect("release mount lease");
             assert!(mount.metadata().is_none());
-            assert!(super::last_used_path(&cache_path).exists());
+            let sidecar = super::last_used_path(&cache_path);
+            assert_eq!(
+                std::fs::read_to_string(&sidecar).unwrap(),
+                "2026-08-14T09:00:00+00:00"
+            );
+            std::fs::write(sidecar, "2026-08-14T08:59:59.120+00:00").unwrap();
             cache_path
         };
 
         let restarted = SnapshotMountSession::new_for_tests(
             root.path(),
-            now + chrono::Duration::days(7),
+            now + jiff::SignedDuration::from_hours(24 * 7),
             snapshot_volume,
         );
         assert_eq!(
@@ -2339,7 +2349,7 @@ mod tests {
     #[tokio::test]
     async fn missing_last_used_sidecar_uses_cache_mtime_for_indexing() {
         let root = studiofs_test_support::workspace_target_tempdir("snapshot-v2-mount-cache-");
-        let now = Utc::now();
+        let now = Timestamp::now();
         let snapshot_volume = volume(42, "00000000-0000-0000-0000-000000000042");
         let snapshot_cut = cut(snapshot_volume.volume_id, now);
         let snapshot = snapshot_id(&snapshot_volume.volume_name, now);

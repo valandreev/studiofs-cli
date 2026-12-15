@@ -16,7 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 
 use crate::engine::{CheckpointEncoding, MetaError, MetaFormat, MetaInodes, MetaResult};
@@ -144,9 +144,9 @@ fn record_u64(text: &str, operation: &'static str) -> SharedMetadataResult<u64> 
         .map_err(|_| storage(operation, "snapshot record integer is malformed"))
 }
 
-fn millis_to_utc(millis: i64, operation: &'static str) -> SharedMetadataResult<DateTime<Utc>> {
-    DateTime::from_timestamp_millis(millis)
-        .ok_or_else(|| storage(operation, "snapshot timestamp is out of range"))
+fn millis_to_utc(millis: i64, operation: &'static str) -> SharedMetadataResult<Timestamp> {
+    Timestamp::from_millisecond(millis)
+        .map_err(|_| storage(operation, "snapshot timestamp is out of range"))
 }
 
 fn meta_storage(operation: &'static str, error: MetaError) -> SharedMetadataError {
@@ -293,7 +293,7 @@ fn artifact_record(descriptor: &SnapshotArtifactDescriptor) -> ArtifactRecord {
         sha256: descriptor.sha256.to_hex(),
         byte_length: descriptor.byte_length.to_string(),
         cut: descriptor.cut.cut_version().to_string(),
-        verified_ms: descriptor.verified_at.timestamp_millis().to_string(),
+        verified_ms: super::super::unix_millis(descriptor.verified_at).to_string(),
     }
 }
 
@@ -537,8 +537,8 @@ impl SnapshotJobStore for RedisSnapshotBackend {
         Box::pin(async move {
             let keys = self.keys().map_err(|e| port_error(OP_RETRY, e))?;
             let ctx = call_context();
-            let next_retry_ms =
-                u64::try_from(retry.next_retry_at.timestamp_millis()).map_err(|_| {
+            let next_retry_ms = u64::try_from(super::super::unix_millis(retry.next_retry_at))
+                .map_err(|_| {
                     SnapshotPortError::permanent("invalid_retry", "retry deadline is out of range")
                 })?;
             let outcome = retry_wait_job(

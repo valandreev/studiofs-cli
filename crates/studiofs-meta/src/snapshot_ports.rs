@@ -6,7 +6,7 @@ use crate::snapshot::{
     SnapshotArtifactDescriptor, SnapshotCatalogEntry, SnapshotCleanupClaim, SnapshotCreationJob,
     SnapshotCreationLease, SnapshotCut, SnapshotId, SnapshotMountLease, SnapshotSha256, VolumeId,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::Path;
@@ -373,7 +373,8 @@ pub struct SnapshotRetry {
     /// Retry ordinal.
     pub retry_count: u32,
     /// Earliest next retry time.
-    pub next_retry_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::snapshot::serialize_timestamp")]
+    pub next_retry_at: Timestamp,
     /// Safe failure description.
     pub message: RedactedSnapshotMessage,
 }
@@ -675,7 +676,7 @@ pub trait SnapshotPolicyStore: Send + Sync {
         &'a self,
         context: &'a crate::snapshot::SnapshotVolumeContext,
         lease: &'a crate::snapshot::SnapshotPolicyEvaluatorLease,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> SnapshotPortFuture<'a, crate::snapshot::SnapshotPolicyEvaluation>;
 
     /// Releases the evaluator lease only when its owner and fence still match.
@@ -727,11 +728,11 @@ pub trait SnapshotPayloadReader: Send + Sync {
 /// Supplies durable time and cancellation-aware waits.
 pub trait SnapshotClock: Send + Sync {
     /// Returns the current UTC time used by domain decisions.
-    fn now(&self) -> DateTime<Utc>;
+    fn now(&self) -> Timestamp;
     /// Waits until a deadline or cancellation, whichever comes first.
     fn sleep_until<'a>(
         &'a self,
-        deadline: DateTime<Utc>,
+        deadline: Timestamp,
         cancel: CancellationToken,
     ) -> SnapshotPortFuture<'a, ()>;
 }

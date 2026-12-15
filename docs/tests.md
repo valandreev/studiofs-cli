@@ -552,6 +552,35 @@ Its `observed_protocol` lists the checkpoint formats and the event types
 captured in each warm-replay gap, before pruning removes those events. The
 final tree comparison includes payload checksums.
 
+### SFS-1155 Snapshot-Policy Handoff Release Check (Required for 0.3.0)
+
+Status: required, not yet run. The mixed-release matrix above never transfers
+the snapshot evaluator lease, and the single-version timestamp fixtures cannot
+show a skipped or duplicate slot across an upgrade. SFS-999 must record this
+check for the final 0.3.0 release candidate, and that candidate must pass it.
+
+If the Jiff candidate fails, the replacement is not an automatic release
+blocker. Record the affected backend and the evidence, then ask the project
+owner whether to fix and retest, keep the previous dependency for this release,
+or revisit scope. The candidate chosen after that decision still has to pass
+its applicable compatibility and data-safety checks.
+
+Run it once on PostgreSQL and once on the selected Valkey server, with the
+published 0.2.8 binary and the exact 0.3.0 candidate on the same volume:
+
+1. Set one daily policy in `America/Vancouver`. Let the 0.2.8 client hold the
+   evaluator lease and complete a slot.
+2. Stop the 0.2.8 client. Let the candidate take the lease under the same policy
+   generation. Setting the policy again resets the completed slot and would
+   invalidate the check.
+3. Reach the next slot. Assert its expected UTC instant, and exactly one job and
+   one ready snapshot for each of the two slots.
+
+Place the two slots around the 2026 Vancouver rule change where the published
+client can run at that date. Slots are daily and evaluation uses controller
+time, so use disposable runner-owned services with a controlled clock. Never
+change the clock of shared services. Record both binary SHA-256 digests.
+
 ### SFS-1144 Windows/WinFSP Release Verification for redb 5
 
 Run on 2026-12-01 on the Windows reference host. Artifacts stay under

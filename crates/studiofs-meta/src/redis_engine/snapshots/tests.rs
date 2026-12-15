@@ -179,7 +179,7 @@ fn rows(lifecycle: &str, job_state: &str, artifact: Option<&str>) -> CatalogRows
 fn catalog_entry_maps_a_ready_snapshot_with_its_artifact() {
     let id = SnapshotId::from_cut(
         "vol",
-        chrono::DateTime::from_timestamp_millis(CUT_CAPTURED_MS).unwrap(),
+        jiff::Timestamp::from_millisecond(CUT_CAPTURED_MS).unwrap(),
     )
     .unwrap();
     let entry = catalog_entry(
@@ -198,7 +198,7 @@ fn catalog_entry_maps_a_ready_snapshot_with_its_artifact() {
 fn catalog_entry_refuses_an_artifact_for_another_cut() {
     let id = SnapshotId::from_cut(
         "vol",
-        chrono::DateTime::from_timestamp_millis(CUT_CAPTURED_MS).unwrap(),
+        jiff::Timestamp::from_millisecond(CUT_CAPTURED_MS).unwrap(),
     )
     .unwrap();
     let result = catalog_entry(
@@ -213,7 +213,7 @@ fn catalog_entry_refuses_an_artifact_for_another_cut() {
 fn source_descriptor_names_event_bounds_only_when_the_cut_is_ahead() {
     let id = SnapshotId::from_cut(
         "vol",
-        chrono::DateTime::from_timestamp_millis(CUT_CAPTURED_MS).unwrap(),
+        jiff::Timestamp::from_millisecond(CUT_CAPTURED_MS).unwrap(),
     )
     .unwrap();
     let source = SourceRecord {

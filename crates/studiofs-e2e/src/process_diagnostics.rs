@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 #[cfg(not(test))]
 use std::time::{Duration, Instant};
 
-use chrono::{SecondsFormat, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 
 #[cfg(not(test))]
@@ -316,7 +316,7 @@ fn write_metadata(
     dump_error: Option<String>,
 ) -> io::Result<()> {
     let metadata = ProcessDiagnosticMetadata {
-        timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        timestamp: format!("{:.3}", Timestamp::now()),
         pid,
         label,
         status,

@@ -4,8 +4,8 @@ use crate::cli::benchmark_profile_types::{
     ProfileEndpointReport,
 };
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, Utc};
 use flate2::{Compression, write::GzEncoder};
+use jiff::Timestamp;
 use prost::Message as _;
 use pyroscope::backend::pprof::PprofConfig;
 use pyroscope::backend::{BackendConfig, BackendReady, ReportBatch, ReportData, pprof_backend};
@@ -27,7 +27,7 @@ const DEFAULT_SAMPLE_RATE: u32 = 100;
 pub struct BenchmarkProfileSession {
     run_id: String,
     benchmark_mode: String,
-    started_at: DateTime<Utc>,
+    started_at: Timestamp,
     sample_rate: u32,
     cpu_backend: Option<pyroscope::backend::BackendImpl<BackendReady>>,
     memory_backend: Option<pyroscope::backend::BackendImpl<BackendReady>>,
@@ -59,7 +59,7 @@ impl BenchmarkProfileSession {
         let sample_rate = read_sample_rate();
         let app_name = read_app_name(benchmark_mode);
         let endpoint = read_endpoint();
-        let started_at = Utc::now();
+        let started_at = Timestamp::now();
         let mut warnings = Vec::new();
 
         let cpu_config = PprofConfig { sample_rate };
@@ -95,7 +95,7 @@ impl BenchmarkProfileSession {
 
     pub fn finish(mut self, output_dir: &Path) -> Result<BenchmarkProfileResult> {
         let mut artifacts = Vec::new();
-        let finished_at = Utc::now();
+        let finished_at = Timestamp::now();
 
         artifacts.extend(collect_write_path_artifacts(
             output_dir,
@@ -278,18 +278,18 @@ fn write_artifact(
 fn render_cpu_pprof(
     batch: &ReportBatch,
     sample_rate: u32,
-    started_at: DateTime<Utc>,
-    finished_at: DateTime<Utc>,
+    started_at: Timestamp,
+    finished_at: Timestamp,
 ) -> Result<Vec<u8>> {
     let reports = match &batch.data {
         ReportData::Reports(reports) => reports,
         ReportData::RawPprof(bytes) => return Ok(bytes.clone()),
     };
-    let started_at_ns = u64::try_from(started_at.timestamp_nanos_opt().unwrap_or_default())
-        .context("profile start timestamp is before the Unix epoch")?;
+    let started_at_ns =
+        u64::try_from(i64::try_from(started_at.as_nanosecond()).unwrap_or_default())
+            .context("profile start timestamp is before the Unix epoch")?;
     let elapsed_ns = u64::try_from(
-        (finished_at - started_at)
-            .num_nanoseconds()
+        i64::try_from(finished_at.duration_since(started_at).as_nanos())
             .unwrap_or_default()
             .max(0),
     )

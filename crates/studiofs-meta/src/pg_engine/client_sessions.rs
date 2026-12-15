@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tokio_postgres::{GenericClient, Row, Transaction, types::ToSql};
 use uuid::Uuid;
 
@@ -182,7 +182,7 @@ pub(super) async fn register_session_row<C: GenericClient + Sync>(
     capabilities_json: &str,
     validated_epoch: i64,
     lease_seconds: i32,
-) -> MetaResult<Option<(i64, i64, DateTime<Utc>)>> {
+) -> MetaResult<Option<(i64, i64, Timestamp)>> {
     let row = client
         .query_opt(
             REGISTER,
@@ -198,7 +198,8 @@ pub(super) async fn register_session_row<C: GenericClient + Sync>(
         )
         .await
         .map_err(|error| classify_session_pg_error("register client session", error))?;
-    Ok(row.map(|row| (row.get(0), row.get(1), row.get(2))))
+    row.map(|row| Ok((row.get(0), row.get(1), super::read_pg_time(&row, 2)?)))
+        .transpose()
 }
 
 /// Renews an active client session row (fenced UPDATE-only) and returns
@@ -211,7 +212,7 @@ pub(super) async fn renew_session_row<C: GenericClient + Sync>(
     expected_token: i64,
     validated_epoch: i64,
     lease_seconds: i32,
-) -> MetaResult<Option<(i64, i64, DateTime<Utc>)>> {
+) -> MetaResult<Option<(i64, i64, Timestamp)>> {
     let row = client
         .query_opt(
             RENEW,
@@ -226,7 +227,8 @@ pub(super) async fn renew_session_row<C: GenericClient + Sync>(
         )
         .await
         .map_err(|error| classify_session_pg_error("refresh client session", error))?;
-    Ok(row.map(|row| (row.get(0), row.get(1), row.get(2))))
+    row.map(|row| Ok((row.get(0), row.get(1), super::read_pg_time(&row, 2)?)))
+        .transpose()
 }
 
 /// Permanently closes a client session owner row.
@@ -612,7 +614,7 @@ impl PublicationSession {
             owner: owner.owner().to_owned(),
             fencing_token,
             policy_epoch: u64::try_from(returned_epoch).unwrap_or_default(),
-            expires_at: row.get(2),
+            expires_at: super::read_pg_time(&row, 2)?,
         };
         let lease = SessionLease::from_parts(
             owner,
@@ -649,7 +651,7 @@ impl PublicationSession {
         updated_port.fencing_token = row.get(0);
         let returned_epoch: i64 = row.get(1);
         updated_port.policy_epoch = u64::try_from(returned_epoch).unwrap_or_default();
-        updated_port.expires_at = row.get(2);
+        updated_port.expires_at = super::read_pg_time(&row, 2)?;
         self.0 = SessionLease::from_parts(
             self.0.owner().clone(),
             updated_port,
@@ -761,8 +763,8 @@ pub async fn read_client_sessions<C: GenericClient + Sync>(
                 capabilities,
                 policy_epoch: row.get(3),
                 fencing_token: row.get(4),
-                heartbeat_at: row.get(5),
-                lease_expires_at: row.get(6),
+                heartbeat_at: super::read_pg_time(&row, 5)?,
+                lease_expires_at: super::read_pg_time(&row, 6)?,
                 active: row.get(7),
             })
         })

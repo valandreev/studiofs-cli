@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveTime, Utc};
+use jiff::{Timestamp, civil::Time};
 use redis::{Cmd, Value};
 
 use crate::shared_metadata::error::SharedMetadataResult;
@@ -158,7 +158,7 @@ pub struct PolicyState {
     /// The active policy, or `None` when disabled or never set.
     pub record: Option<SnapshotPolicyRecord>,
     /// Latest slot whose snapshot became Ready, when any.
-    pub latest_completed: Option<DateTime<Utc>>,
+    pub latest_completed: Option<Timestamp>,
 }
 
 /// Decodes a split `sfs_snap_policy_load` reply: `ok enabled generation daily_at timezone retention latest`.
@@ -187,9 +187,8 @@ fn policy_state(
                 }
             }
             let generation = int_field(&fields, 1, OP_LOAD)?;
-            let daily_at =
-                NaiveTime::parse_from_str(&text_field(&fields, 2, OP_LOAD)?, DAILY_AT_FORMAT)
-                    .map_err(|_| malformed(OP_LOAD, "stored daily time is malformed"))?;
+            let daily_at = Time::strptime(DAILY_AT_FORMAT, text_field(&fields, 2, OP_LOAD)?)
+                .map_err(|_| malformed(OP_LOAD, "stored daily time is malformed"))?;
             let timezone = text_field(&fields, 3, OP_LOAD)?;
             let retention = int_field(&fields, 4, OP_LOAD)?;
             let record = parse_snapshot_policy_record(generation, daily_at, timezone, retention)
@@ -202,8 +201,8 @@ fn policy_state(
                     .parse::<i64>()
                     .map_err(|_| malformed(OP_LOAD, "stored latest slot is malformed"))?;
                 Some(
-                    DateTime::<Utc>::from_timestamp_millis(millis)
-                        .ok_or_else(|| malformed(OP_LOAD, "stored latest slot is out of range"))?,
+                    Timestamp::from_millisecond(millis)
+                        .map_err(|_| malformed(OP_LOAD, "stored latest slot is out of range"))?,
                 )
             };
             SnapOutcome::Done(PolicyState {
@@ -230,7 +229,7 @@ fn evaluator_refused(operation: &'static str, code: &str) -> SnapshotPortError {
 /// An evaluate refusal that means the policy was cancelled or replaced between the
 /// load and evaluate scripts. PostgreSQL re-reads under FOR UPDATE and reports no
 /// policy, so this is `NoPolicy` (the next poll reloads), not a permanent error.
-fn vanished_policy(code: &str, poll: DateTime<Utc>) -> Option<SnapshotPolicyEvaluation> {
+fn vanished_policy(code: &str, poll: Timestamp) -> Option<SnapshotPolicyEvaluation> {
     matches!(code, "SNAP_POLICY_NONE" | "SNAP_POLICY_STALE")
         .then_some(SnapshotPolicyEvaluation::NoPolicy { next_wake_at: poll })
 }
@@ -250,15 +249,19 @@ fn check_volume(
     }
 }
 
+fn slot_millis(due_at: Timestamp) -> String {
+    super::unix_millis(due_at).to_string()
+}
+
 /// The slot map field for one resolved local slot.
 fn slot_field(
     generation: i64,
-    local_date: chrono::NaiveDate,
+    local_date: jiff::civil::Date,
     policy: &SnapshotDailyPolicy,
 ) -> String {
     format!(
         "{generation}:{local_date}:{}",
-        policy.daily_at().format(DAILY_AT_FORMAT)
+        policy.daily_at().strftime(DAILY_AT_FORMAT)
     )
 }
 
@@ -344,7 +347,7 @@ impl SnapshotPolicyStore for RedisSnapshotBackend {
             let expected = expected_generation
                 .map(|g| g.to_string())
                 .unwrap_or_default();
-            let daily_at = policy.daily_at().format(DAILY_AT_FORMAT).to_string();
+            let daily_at = policy.daily_at().strftime(DAILY_AT_FORMAT).to_string();
             let cmd = policy_set_cmd(
                 keys.snapshot_policy_keys(),
                 &expected,
@@ -477,7 +480,7 @@ impl SnapshotPolicyStore for RedisSnapshotBackend {
         &'a self,
         context: &'a SnapshotVolumeContext,
         lease: &'a SnapshotPolicyEvaluatorLease,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> SnapshotPortFuture<'a, SnapshotPolicyEvaluation> {
         Box::pin(async move {
             check_volume(self, context)?;
@@ -525,7 +528,7 @@ impl SnapshotPolicyStore for RedisSnapshotBackend {
                 }
                 SnapshotPolicySlot::Due { local_date, due_at } => {
                     let field = slot_field(record.generation, local_date, &record.policy);
-                    let due_ms = due_at.timestamp_millis().to_string();
+                    let due_ms = slot_millis(due_at);
                     let server_now = utc_from_millis(
                         server_time_ms(self.transport(), &ctx)
                             .await
@@ -663,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn enabled_policy_round_trips_generation_daily_time_and_latest_slot() {
+    fn timestamp_contract_enabled_policy_round_trips_generation_daily_time_and_latest_slot() {
         let state = policy_state_of(reply(&[
             "ok",
             "1",
@@ -680,13 +683,17 @@ mod tests {
         let record = state.record.expect("enabled policy has a record");
         assert_eq!(record.generation, 3);
         assert_eq!(
-            record.policy.daily_at().format(DAILY_AT_FORMAT).to_string(),
+            record
+                .policy
+                .daily_at()
+                .strftime(DAILY_AT_FORMAT)
+                .to_string(),
             "02:30:00"
         );
         assert_eq!(record.policy.timezone(), "Europe/Kyiv");
         assert_eq!(
             state.latest_completed,
-            DateTime::<Utc>::from_timestamp_millis(1_767_780_000_000)
+            Timestamp::from_millisecond(1_767_780_000_000).ok()
         );
     }
 
@@ -735,9 +742,9 @@ mod tests {
 
     #[test]
     fn cancelled_or_replaced_policy_between_load_and_evaluate_is_no_policy() {
-        let poll = DateTime::parse_from_rfc3339("2026-12-07T10:00:00Z")
-            .expect("fixture time")
-            .with_timezone(&Utc);
+        let poll = "2026-12-07T10:00:00Z"
+            .parse::<Timestamp>()
+            .expect("fixture time");
         for code in ["SNAP_POLICY_NONE", "SNAP_POLICY_STALE"] {
             assert!(
                 matches!(
@@ -754,14 +761,18 @@ mod tests {
     }
 
     #[test]
-    fn slot_field_is_generation_date_and_daily_time() {
+    fn timestamp_contract_slot_field_is_generation_date_and_daily_time() {
         let policy = SnapshotDailyPolicy::new(
-            NaiveTime::from_hms_opt(2, 30, 0).unwrap(),
+            Time::new(2, 30, 0, 0).unwrap(),
             "UTC",
             Duration::from_secs(3600),
         )
         .unwrap();
-        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        assert_eq!(
+            slot_millis("1969-12-31T23:59:59.999999999Z".parse().unwrap()),
+            "-1"
+        );
+        let date = jiff::civil::Date::new(2026, 12, 7).unwrap();
         assert_eq!(slot_field(5, date, &policy), "5:2026-12-07:02:30:00");
     }
 }

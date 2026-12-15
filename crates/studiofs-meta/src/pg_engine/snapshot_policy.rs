@@ -7,14 +7,22 @@ use crate::snapshot::{
 use crate::snapshot_ports::{
     SnapshotPolicyEvaluatorId, SnapshotPolicyStore, SnapshotPortError, SnapshotPortFuture,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 #[cfg(test)]
-use chrono::{NaiveDate, NaiveTime};
+use jiff::{civil::Date, civil::Time};
 use std::time::Duration;
 
 const STALE_POLICY: &str = "snapshot policy generation fenced";
 const POLICY_VOLUME_MISSING: &str = "snapshot policy volume is missing";
 const STALE_EVALUATOR_LEASE: &str = "snapshot policy evaluator lease fenced";
+
+fn evaluator_lease(row: tokio_postgres::Row) -> Result<SnapshotPolicyEvaluatorLease, MetaError> {
+    Ok(SnapshotPolicyEvaluatorLease {
+        owner: row.get(0),
+        expires_at: super::read_pg_time(&row, 1)?,
+        fencing_token: row.get(2),
+    })
+}
 
 fn is_rejection(error: &MetaError) -> bool {
     super::volume_protocol::is_volume_read_policy_rejection(error)
@@ -157,7 +165,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                         row.map(|row| {
                             parse_snapshot_policy_record(
                                 row.get(0),
-                                row.get(1),
+                                super::read_pg_time(&row, 1)?,
                                 row.get(2),
                                 row.get(3),
                             )
@@ -242,12 +250,8 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                                 &[&volume_id, &owner, &lease_ms],
                             )
                             .await
-                            .map_err(|_| pg_failure("claim snapshot policy evaluator lease"))
-                            .map(|row| row.map(|row| SnapshotPolicyEvaluatorLease {
-                                owner: row.get(0),
-                                expires_at: row.get(1),
-                                fencing_token: row.get(2),
-                            }))
+                            .map_err(|_| pg_failure("claim snapshot policy evaluator lease"))?
+                            .map(evaluator_lease).transpose()
                     })
                 },
             )
@@ -284,12 +288,8 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                                 &[&volume_id, &lease.owner, &lease_ms, &lease.fencing_token],
                             )
                             .await
-                            .map_err(|_| pg_failure("renew snapshot policy evaluator lease"))
-                            .map(|row| row.map(|row| SnapshotPolicyEvaluatorLease {
-                                owner: row.get(0),
-                                expires_at: row.get(1),
-                                fencing_token: row.get(2),
-                            }))
+                            .map_err(|_| pg_failure("renew snapshot policy evaluator lease"))?
+                            .map(evaluator_lease).transpose()
                     })
                 },
             )
@@ -306,7 +306,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
         &'a self,
         context: &'a crate::snapshot::SnapshotVolumeContext,
         lease: &'a SnapshotPolicyEvaluatorLease,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> SnapshotPortFuture<'a, SnapshotPolicyEvaluation> {
         let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();
@@ -361,11 +361,11 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                             let generation: i64 = row.get(0);
                             let policy = parse_snapshot_policy_record(
                                 generation,
-                                row.get(1),
+                                super::read_pg_time(&row, 1)?,
                                 row.get(2),
                                 row.get(3),
                             )?;
-                            let latest_completed: Option<DateTime<Utc>> = row.get(4);
+                            let latest_completed: Option<Timestamp> = super::read_pg_time(&row, 4)?;
                             let Some(slot) = policy.policy.latest_due_slot(now, latest_completed) else {
                                 return Ok(SnapshotPolicyEvaluation::NoPolicy {
                                     next_wake_at: next_snapshot_policy_poll(now),
@@ -496,7 +496,6 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     #[test]
     fn missing_policy_volume_is_permanent() {
@@ -514,25 +513,20 @@ mod tests {
     #[test]
     fn skipped_dst_gap_wakes_at_the_next_local_slot() {
         let policy = SnapshotDailyPolicy::new(
-            NaiveTime::from_hms_opt(2, 30, 0).expect("valid policy time"),
+            Time::new(2, 30, 0, 0).expect("valid policy time"),
             "America/New_York",
             Duration::from_secs(60),
         )
         .expect("valid policy");
-        let now = Utc
-            .with_ymd_and_hms(2026, 3, 8, 8, 0, 0)
-            .single()
-            .expect("valid UTC now");
+        let now = "2026-03-08T08:00:00Z".parse::<jiff::Timestamp>().unwrap();
 
         assert_eq!(
             next_snapshot_policy_wake(
                 &policy,
-                NaiveDate::from_ymd_opt(2026, 3, 8).expect("valid local date"),
+                Date::new(2026, 3, 8).expect("valid local date"),
                 now,
             ),
-            Utc.with_ymd_and_hms(2026, 3, 9, 6, 30, 0)
-                .single()
-                .expect("valid next UTC slot")
+            "2026-03-09T06:30:00Z".parse::<jiff::Timestamp>().unwrap()
         );
     }
 }
