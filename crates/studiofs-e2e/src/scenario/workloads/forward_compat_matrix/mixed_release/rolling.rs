@@ -177,6 +177,10 @@ pub(super) fn rolling_release(
                     .split_whitespace()
                     .any(|s| s.strip_prefix("checksum=").is_some_and(is_valid_sha256)))
         })?;
+        // Publish from B as well so its durable outbound cursor covers discovery.
+        write_marker(&b.mount_point, "warm", b"warm")?;
+        expect_bytes(&a, "warm", b"warm")?;
+        wait_for_sync_safe(c, B)?;
         c.unmount(B)?;
         object = offline_sentinel(&b.local_metadata_db, Path::new("seed"), seed.len())?
             .1

@@ -11,7 +11,7 @@
 4. Runs `studiofs-e2e run mounted-forward-compat-matrix --infra compose` and
    prints the path to the published `forward-compat-matrix.json` artifact.
 
-With --mixed-baseline-workspace, run only the published v0.2.5 and current
+With --mixed-baseline-workspace, run published v0.2.5 and the current
 workspace build. --mixed-025-026 is an alias for this mode.
 """
 
@@ -318,7 +318,7 @@ def mixed_pair_inputs(repo: Path, tag: str = V025_TAG) -> tuple[Path, dict]:
         candidate_release = tomllib.load(manifest)["workspace"]["package"]["version"]
     baseline = ensure_published_binary(repo, tag, None, False)
     if baseline is None:
-        raise ValueError(f"the required release release asset is unavailable for {host_key()}")
+        raise ValueError(f"the required {tag} release asset is unavailable for {host_key()}")
     candidate = repo / "target" / "debug" / studiofs_exe_name()
     subprocess.run(
         ["cargo", "build", "-p", "studiofs", "--bin", "studiofs", "--locked",
@@ -388,7 +388,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--mixed-baseline-workspace", "--mixed-025-026", action="store_true",
-        help="run only the published 0.2.5 and current workspace pair (requires Python 3.11+)",
+        help="run published 0.2.5 and, for 0.3.0, 0.2.8 against the workspace (requires Python 3.11+)",
     )
     args = parser.parse_args()
     if args.mixed_baseline_workspace and any((args.crash_rollback, args.v024_bin, args.v022_bin, args.skip_v024, args.skip_v022)):
