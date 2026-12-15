@@ -636,9 +636,9 @@ The release gate still needs these runs on the exact release commit:
 | Pending for the final release | Status |
 | --- | --- |
 | Mixed-version and fault checks on Windows/WinFSP | pending; passed on an earlier commit |
-| Mixed-version and fault checks on native Linux/FUSE | pending; passed only under WSL2 |
-| Policy handoff on PostgreSQL, policy refusal and snapshot readback on Valkey | pending; passed under WSL2 on `2fe741eb7` |
-| macOS/macFUSE | pending |
+| Mixed-version and fault checks on native Linux/FUSE | pending; passed on [`2fe741eb7`](#rolling-release-rehearsal-on-native-linux) |
+| Policy handoff on PostgreSQL, policy refusal and snapshot readback on Valkey | pending; passed under WSL2 on `2fe741eb7`, handoff also on macOS |
+| Mixed-version and fault checks on macOS/macFUSE | pending; passed on [`2fe741eb7`](#rolling-release-verification-on-macos) |
 
 Every check recorded below passed. Some focused checks and the policy handoff ran
 under WSL2 only. The cases under "Not covered" were not run.
@@ -743,8 +743,30 @@ ChaCha20-Poly1305 0.11, HKDF 0.13 and SHA-2 0.11. Checkpoint and event replay
 exercise serde 1.0.230. Expansion, publication and restart exercise standard
 locks, parking_lot 0.12.5 and Tokio 1.54.2. The policy handoff exercises Jiff.
 
-**Not covered:** the November 2026 Vancouver transition, a physically full disk,
-and macOS. None of the failures found came from a dependency update.
+**Not covered:** the November 2026 Vancouver transition and a physically full disk.
+Native Linux and macOS have their own sections. None of the failures found came from a dependency update.
+
+### Rolling release rehearsal on native Linux
+
+Run on 2026-12-15 on commit `2fe741eb7c80d0ae30e1994acd4fcb82cb2724b0` from a clean
+clone. This development run does not qualify the final 0.3.0 release. Reports stay
+under `target/e2e-runs/` on the test host and are not committed.
+
+**Host.** Ubuntu 26.04.1 x86-64 in a KVM virtual machine, kernel 7.0.0-48-generic,
+ext4, FUSE 3.18.2, rustc 1.100.1, Python 3.14.4, Docker 29.10.1, Compose 5.8.1.
+
+| Check | Run ID | Result |
+| --- | --- | --- |
+| Mixed 0.2.5 and candidate, PostgreSQL | `gate-r1` | 4/4 |
+| Mixed 0.2.8 and candidate, PostgreSQL | `gate-r1-028-postgres` | 4/4 |
+| Mixed 0.2.8 and candidate, Valkey | `gate-r1-028-valkey` | 3/3 |
+| Client crash, metadata server outage, S3 outage, PostgreSQL | `gate-r1f-postgres` | 3/3 |
+| The same three faults, Valkey | `gate-r1f-valkey` | 3/3 |
+
+No cell or scenario was skipped or retried. The matrix rebuilds the debug binaries,
+so record hashes after it finishes. Afterward `studiofs` had SHA-256
+`517904459177de01ae5ec66a2994b2b0907fbf01012b65d161db39217961a17c`. The policy
+handoff and the Valkey snapshot checks were not run on this host.
 
 ### Windows/WinFSP Release Verification for redb 5
 
@@ -1347,7 +1369,8 @@ explicitly accepted:
 
 Run on 2026-12-15 for the 0.3.0 candidate, commit
 `2fe741eb7c80d0ae30e1994acd4fcb82cb2724b0`, from a clean checkout. Every check
-below passed. Artifacts stay under `target/` and are not committed.
+below passed. This development run does not qualify the final 0.3.0 release.
+Artifacts stay under `target/` and are not committed.
 
 **Host.** Apple M5 (arm64), macOS 27.2.1 (26B131), macFUSE 5.5.0 with the default
 kernel backend, rustc 1.100.1, Python 3.14.3, OrbStack 2.2.5 with Docker 29.8.2
