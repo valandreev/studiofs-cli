@@ -326,6 +326,24 @@ impl CacheIndex {
         Self::open_database(path.to_path_buf(), db)
     }
 
+    /// Check a stopped index before creating a writable volume marker. Leave new
+    /// and interrupted empty caches for normal initialization. An unclean redb
+    /// file needs its normal exclusive recovery before the revision can be read.
+    pub fn check_mount_format(path: &Path) -> Result<(), CacheIndexError> {
+        if !path.try_exists()? || is_zero_byte_file(path) {
+            return Ok(());
+        }
+        let txn = match ReadOnlyDatabase::open(path) {
+            Ok(db) => db.begin_read(),
+            Err(DatabaseError::RepairAborted) => {
+                Database::open(path).map_err(storage_error)?.begin_read()
+            }
+            Err(error) => return Err(storage_error(error)),
+        }
+        .map_err(storage_error)?;
+        Self::check_format(&txn)
+    }
+
     fn check_format(txn: &ReadTransaction) -> Result<(), CacheIndexError> {
         let counters = match txn.open_table(COUNTERS_TABLE) {
             Ok(counters) => counters,
@@ -2745,6 +2763,10 @@ mod tests {
             txn.commit().unwrap();
         }
         let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            CacheIndex::check_mount_format(&path),
+            Err(CacheIndexError::UnsupportedFormat { found: 3, .. })
+        ));
         assert!(matches!(
             CacheIndex::open(&path),
             Err(CacheIndexError::UnsupportedFormat {

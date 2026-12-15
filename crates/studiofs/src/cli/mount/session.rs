@@ -903,6 +903,18 @@ fn prepare_volume_cache_runtime(
     volume_uuid: &str,
 ) -> anyhow::Result<PreparedVolumeCacheRuntime> {
     let cache_path = cache_dir.join(volume_uuid);
+    let layout = studiofs_cache::runtime::LocalPayloadLayout::from_cache_root(&cache_path);
+    if let Err(error) =
+        studiofs_cache::runtime::CacheIndex::check_mount_format(&layout.redb_index_path)
+    {
+        if matches!(error, studiofs_cache::runtime::CacheIndexError::UnsupportedFormat { expected, found } if found > expected)
+        {
+            anyhow::bail!(
+                "upgrade_required: local_format_newer ({error}). Keep the cache and install a compatible StudioFS release"
+            );
+        }
+        return Err(error.into());
+    }
     let cache_runtime = prepare_local_payload_runtime(&cache_path).map_err(|source| {
         anyhow::anyhow!(
             "failed to prepare local payload runtime at '{}': {source}",
@@ -1410,7 +1422,9 @@ impl MountPlan {
             runtime.block_on(verify_mount_volume_marker(
                 &marker_store,
                 &format_info,
-                self.read_only_mount,
+                self.read_only_mount
+                    || source_meta.pg_sync_status().lifecycle
+                        == studiofs_meta::PgSyncLifecycle::ReadOnlyCompatible,
                 &self.command.meta_dir,
             ))?;
             let backend = backend_factory();
