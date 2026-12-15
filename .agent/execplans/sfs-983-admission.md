@@ -14,6 +14,7 @@ Refuse unreadable shared volumes before mount, snapshot mount or discovery can w
 - [x] (2026-12-15 02:40Z) Completed focused gates. Mixed run sfs983-mixed passed preflight, two-way writes and replay, then exposed DatabaseClosed on unclean cache restart.
 - [x] (2026-12-15 02:41Z) Reproduced the unclean failure in the baseline cache fixture. Retained the redb owner through revision inspection. All five fixture tests passed with pending uploads preserved.
 - [x] (2026-12-15 02:44Z) Mixed run sfs983-mixed-r2 on 561ac683c passed all four cells with no skips. Runner cleanup passed.
+- [x] (2026-12-15) Rebased onto the mupdate split and Jiff. Focused tests, live PostgreSQL and Valkey admission tests, and mixed run sfs983-mixed-r4 passed.
 
 ## Surprises & Discoveries
 
@@ -53,6 +54,6 @@ PostgreSQL initially admitted a missing policy in deferred mode. The same regres
 
 ## Artifacts and Notes
 
-An unclean redb index requires the exclusive database to outlive the format check. The first matrix run and the focused regression both exposed the dropped owner. Revision 3 records the repair. Revision 4 records the Windows rerun against published 0.2.5. The negative mount probe refused the damaged schema. Both clients exchanged writes, bootstrapped, replayed and converged. Readiness remained unknown for a missing index or unverified staging contents, as required.
+An unclean redb index requires the exclusive database to outlive the format check. The first matrix run and the focused regression both exposed the dropped owner. Revision 3 records the repair. Revision 4 records the Windows rerun against published 0.2.5. The negative mount probe refused the damaged schema. Both clients exchanged writes, bootstrapped, replayed and converged. Readiness remained unknown for a missing index or unverified staging contents, as required. Revision 5 treats empty upload shard directories as clean, so the matrix now requires ready after publication. It also follows the rebase onto the mupdate command split: a pre-baseline volume is sent only to the 0.2.5 binary. Run sfs983-mixed-r4 on e327a80c8 passed.
 
 The runner lists scenario 53 for the mixed release matrix. Revision 1 records the corrected access contract. Revision 2 records implementation and live evidence, including the failure before correction. Reproduce the mounted run with `py -3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --run-id sfs983-mixed-r2 --retain always` using a fresh run ID. Use cargo test -p studiofs-meta --lib deferred_mount_admission_checks_policy_before_local_writes -- --ignored to reproduce the six PostgreSQL cases and cargo test -p studiofs-meta --features redis --test redis_mount_live redis_mount_admission_and_discovery -- --ignored for Valkey.
