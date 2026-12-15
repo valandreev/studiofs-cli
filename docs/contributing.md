@@ -114,7 +114,7 @@ itself. The high-level execution model is:
 
 ```
 PR / main push (linux.yml)  →  Quality gates, cargo audit
-                            →  Ubuntu workspace tests, S3 and PostgreSQL tests
+                            →  Ubuntu workspace tests, S3 and PostgreSQL tests (with one mounted Valkey scenario)
                             →  Rocky Linux workspace tests
 
 Manual GitHub Actions  →  Linux mounted E2E (linux-e2e.yml)
@@ -125,7 +125,7 @@ Manual GitHub Actions  →  Linux mounted E2E (linux-e2e.yml)
 | Job | Runner | Gate status |
 |-----|--------|-------------|
 | **Linux** | `ubuntu-24.04` + `rockylinux:9` container | Automatic |
-| **Real mounted E2E** | `ubuntu-24.04` with Docker + `/dev/fuse` | Manual only |
+| **Real mounted E2E** | `ubuntu-24.04` with Docker + `/dev/fuse` | Manual only, except `redis-multi-client-smoke` on Valkey |
 | **macOS** | `macos-latest` | Manual only |
 | **Windows** | `windows-latest` | Manual only |
 

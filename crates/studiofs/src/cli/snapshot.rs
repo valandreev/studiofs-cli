@@ -18,7 +18,7 @@ use studiofs_meta::snapshot::{
     SnapshotRetention, SnapshotVolumeContext, SnapshotVolumeIdentityHint,
 };
 use studiofs_meta::snapshot_ports::SnapshotPolicyStore;
-use studiofs_meta::{FormatInfo, RedbMetaEngine};
+use studiofs_meta::{FormatInfo, MetadataBackend, RedbMetaEngine};
 use studiofs_vfs::{
     DataStoreSnapshotArtifactStore, DataStoreSnapshotPayloadReader, SnapshotWorker,
     SnapshotWorkerConfig, SystemSnapshotClock,
@@ -413,7 +413,18 @@ fn delete_snapshot(volume: &ResolvedVolume, snapshot_id: SnapshotId) -> Result<(
     Ok(())
 }
 
+/// Mounted clients evaluate daily policies only on PostgreSQL volumes.
+fn ensure_daily_policy_runs(backend: MetadataBackend) -> Result<()> {
+    if backend != MetadataBackend::Postgres {
+        return Err(anyhow!(
+            "daily snapshot policies run only on PostgreSQL volumes, so the policy was not changed; create snapshots with `studiofs snapshot <VOLUME_NAME> create` instead"
+        ));
+    }
+    Ok(())
+}
+
 fn set_policy(volume: &ResolvedVolume, args: PolicySetArgs, runtime: &Runtime) -> Result<()> {
+    ensure_daily_policy_runs(volume.format_info.metadata.backend)?;
     let timezone = args
         .timezone
         .unwrap_or_else(|| SnapshotDailyPolicy::DEFAULT_TIMEZONE.to_string());
@@ -673,8 +684,8 @@ fn snapshot_context_error(path: &Path, error: impl std::fmt::Display) -> anyhow:
 mod tests {
     use super::super::parse_for_test;
     use super::{
-        SnapshotCommand, apply_shared_s3_settings, format_catalog_error, format_duration,
-        resolve_volume,
+        SnapshotCommand, apply_shared_s3_settings, ensure_daily_policy_runs, format_catalog_error,
+        format_duration, resolve_volume,
     };
     use std::fs;
     use std::time::Duration;
@@ -1020,6 +1031,14 @@ mod tests {
                 "accepted malformed duration: {value}"
             );
         }
+    }
+
+    #[test]
+    fn daily_policy_is_refused_only_where_no_client_evaluates_it() {
+        let error = ensure_daily_policy_runs(MetadataBackend::RedisCompatible)
+            .expect_err("a Valkey volume must refuse a policy that never runs");
+        assert!(error.to_string().contains("the policy was not changed"));
+        ensure_daily_policy_runs(MetadataBackend::Postgres).expect("PostgreSQL evaluates policies");
     }
 
     #[test]

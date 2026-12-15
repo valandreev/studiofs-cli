@@ -186,38 +186,43 @@ fn full_e2e_selects_every_registered_scenario() {
 }
 
 #[test]
-fn linux_workflow_keeps_tls_keys_and_client_metadata_out_of_uploaded_artifacts() {
-    let workflow = fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/linux-e2e.yml"),
-    )
-    .unwrap();
-    // Only the `path` block of the upload step counts, not the whole workflow.
-    let upload = workflow
-        .split_once("uses: actions/upload-artifact@")
-        .expect("upload-artifact step")
-        .1;
-    // The block scalar is every following line indented deeper than `path:`.
-    let mut lines = upload.lines().skip_while(|line| line.trim() != "path: |");
-    let key_indent = lines
-        .next()
-        .map(|line| line.len() - line.trim_start().len())
-        .expect("multi-line upload path");
-    let paths = lines
-        .take_while(|line| {
-            line.trim().is_empty() || line.len() - line.trim_start().len() > key_indent
-        })
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        paths,
-        [
-            "target/e2e-runs/",
-            "!target/e2e-runs/**/postgres-tls/**",
-            "!target/e2e-runs/**/valkey-tls/**",
-            "!target/e2e-runs/**/client-root/meta/**",
-        ]
-    );
+fn linux_workflows_keep_tls_keys_and_client_metadata_out_of_uploaded_artifacts() {
+    for file in ["linux-e2e.yml", "linux.yml"] {
+        let workflow = fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.github/workflows")
+                .join(file),
+        )
+        .unwrap();
+        // Only the `path` block of the upload step counts, not the whole workflow.
+        let upload = workflow
+            .split_once("uses: actions/upload-artifact@")
+            .expect("upload-artifact step")
+            .1;
+        // The block scalar is every following line indented deeper than `path:`.
+        let mut lines = upload.lines().skip_while(|line| line.trim() != "path: |");
+        let key_indent = lines
+            .next()
+            .map(|line| line.len() - line.trim_start().len())
+            .expect("multi-line upload path");
+        let paths = lines
+            .take_while(|line| {
+                line.trim().is_empty() || line.len() - line.trim_start().len() > key_indent
+            })
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            [
+                "target/e2e-runs/",
+                "!target/e2e-runs/**/postgres-tls/**",
+                "!target/e2e-runs/**/valkey-tls/**",
+                "!target/e2e-runs/**/client-root/meta/**",
+            ],
+            "{file}"
+        );
+    }
 }
 
 #[test]

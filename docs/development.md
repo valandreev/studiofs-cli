@@ -112,7 +112,7 @@ manifest/lockfile, or that workflow, and also supports manual dispatch.
 |-----|--------|---------|
 | **Quality Gates** | `ubuntu-24.04` | `cargo fmt`, clippy (workspace + all-features), `cargo doc`, and `cargo audit` |
 | **License compliance** | `ubuntu-24.04` | Dependency license policy, notice generator self-check, downloadable review bundle, and post-publication release evidence check |
-| **Ubuntu Linux** | `ubuntu-24.04` | Workspace tests, local-first VFS checks, S3/PostgreSQL service-backed tests, and manual mounted libfuse3 E2E (`linux-e2e.yml`) |
+| **Ubuntu Linux** | `ubuntu-24.04` | Workspace tests, local-first VFS checks, S3/PostgreSQL service-backed tests, one mounted Valkey scenario, and manual mounted libfuse3 E2E (`linux-e2e.yml`) |
 | **Rocky Linux** | `rockylinux:9` container | Workspace tests; mounted libfuse3 release validation is required on Rocky 9.4+ |
 | **macOS** | `macos-latest` | Clippy + tests for macOS-owned crates |
 | **Windows** | `windows-latest` | Clippy + tests — explicit `studiofs-winfsp` unit step (exercises `cfg(windows)` code paths) |

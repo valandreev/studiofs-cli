@@ -105,6 +105,8 @@ To recover a file, copy it from the snapshot to a separate folder on an ordinary
 
 ## Daily snapshots without calendar reminders
 
+Daily snapshots work only on volumes that use PostgreSQL. On a Valkey or Redis volume, `policy set` returns an error; create snapshots manually there.
+
 You can set one daily policy for the volume. For example, create snapshots every day at 02:30 Kyiv time and retain ready snapshots for two weeks:
 
 ```bash

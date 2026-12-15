@@ -1,8 +1,8 @@
 name: Linux CI
 
 # Ubuntu quality gates, Ubuntu workspace/service-backed tests, and Rocky Linux
-# workspace tests. License policy runs in license-compliance.yml; mounted E2E
-# runs manually in linux-e2e.yml.
+# workspace tests, plus one mounted Valkey scenario. License policy runs in
+# license-compliance.yml; the remaining mounted E2E runs manually in linux-e2e.yml.
 
 on:
   pull_request:
@@ -188,7 +188,7 @@ jobs:
       - name: Install Linux packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y fuse3 libfuse3-dev
+          sudo apt-get install -y fuse3 jq libfuse3-dev
       - name: Service-backed ignored tests
         run: |
           set -euo pipefail
@@ -332,6 +332,40 @@ jobs:
           run_ignored_tests "studiofs dump/load reachability replacement S3 + PostgreSQL" "" true -p studiofs --test dump_load_test dump_load_rejects_replacing_uuid_with_reachability_or_upload_state
           run_ignored_tests "studiofs dump/load new-server bystander accounting S3 + PostgreSQL" "" true -p studiofs --test dump_load_test dump_load_into_new_metadata_server_ignores_other_volume_accounting
           run_ignored_tests "studiofs dump/load concurrent accounting writer S3 + PostgreSQL" "" true -p studiofs --test dump_load_test dump_load_rejects_accounting_row_committed_while_load_waits
+
+      # Service tests open Valkey metadata directly and miss faults in the mount path.
+      - name: Mounted Valkey smoke
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          test -c /dev/fuse
+          command -v fusermount3
+          RUN_ID="valkey-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cargo build --locked -p studiofs -p studiofs-e2e
+          STATUS=0
+          target/debug/studiofs-e2e run --scenario redis-multi-client-smoke \
+            --studiofs-bin target/debug/studiofs \
+            --root target/e2e-runs \
+            --run-id "${RUN_ID}" \
+            --platform linux-fuse \
+            --meta-backend valkey \
+            --infra compose \
+            --retain always || STATUS=$?
+          python3 .github/scripts/summarize-e2e-report.py "target/e2e-runs/${RUN_ID}" "${STATUS}"
+          # A skipped scenario is not evidence that Valkey mounts.
+          jq -e '[.scenarios[].status] == ["passed"]' "target/e2e-runs/${RUN_ID}/report.json"
+      - name: Upload mounted Valkey smoke artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: valkey-smoke-runs
+          # TLS keys and client metadata DBs (which hold the DSN) stay out of the archive.
+          path: |
+            target/e2e-runs/
+            !target/e2e-runs/**/postgres-tls/**
+            !target/e2e-runs/**/valkey-tls/**
+            !target/e2e-runs/**/client-root/meta/**
+          if-no-files-found: ignore
 
   rocky-tests:
     name: Rocky Linux workspace tests
