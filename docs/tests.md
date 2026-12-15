@@ -636,9 +636,9 @@ The release gate still needs these runs on the exact release commit:
 | Pending for the final release | Status |
 | --- | --- |
 | Mixed-version and fault checks on Windows/WinFSP | pending; passed on an earlier commit |
-| Mixed-version and fault checks on native Linux/FUSE | pending; passed only under WSL2 |
-| Policy handoff on PostgreSQL, policy refusal and snapshot readback on Valkey | pending; passed under WSL2 on `2fe741eb7` |
-| macOS/macFUSE | pending |
+| Mixed-version and fault checks on native Linux/FUSE | pending; passed on [`2fe741eb7`](#rolling-release-rehearsal-on-native-linux) |
+| Policy handoff on PostgreSQL, policy refusal and snapshot readback on Valkey | pending; passed under WSL2 on `2fe741eb7`, handoff also on macOS |
+| Mixed-version and fault checks on macOS/macFUSE | pending; passed on [`2fe741eb7`](#rolling-release-verification-on-macos) |
 
 Every check recorded below passed. Some focused checks and the policy handoff ran
 under WSL2 only. The cases under "Not covered" were not run.
@@ -743,8 +743,30 @@ ChaCha20-Poly1305 0.11, HKDF 0.13 and SHA-2 0.11. Checkpoint and event replay
 exercise serde 1.0.230. Expansion, publication and restart exercise standard
 locks, parking_lot 0.12.5 and Tokio 1.54.2. The policy handoff exercises Jiff.
 
-**Not covered:** the November 2026 Vancouver transition, a physically full disk,
-and macOS. None of the failures found came from a dependency update.
+**Not covered:** the November 2026 Vancouver transition and a physically full disk.
+Native Linux and macOS have their own sections. None of the failures found came from a dependency update.
+
+### Rolling release rehearsal on native Linux
+
+Run on 2026-12-15 on commit `2fe741eb7c80d0ae30e1994acd4fcb82cb2724b0` from a clean
+clone. This development run does not qualify the final 0.3.0 release. Reports stay
+under `target/e2e-runs/` on the test host and are not committed.
+
+**Host.** Ubuntu 26.04.1 x86-64 in a KVM virtual machine, kernel 7.0.0-48-generic,
+ext4, FUSE 3.18.2, rustc 1.100.1, Python 3.14.4, Docker 29.10.1, Compose 5.8.1.
+
+| Check | Run ID | Result |
+| --- | --- | --- |
+| Mixed 0.2.5 and candidate, PostgreSQL | `gate-r1` | 4/4 |
+| Mixed 0.2.8 and candidate, PostgreSQL | `gate-r1-028-postgres` | 4/4 |
+| Mixed 0.2.8 and candidate, Valkey | `gate-r1-028-valkey` | 3/3 |
+| Client crash, metadata server outage, S3 outage, PostgreSQL | `gate-r1f-postgres` | 3/3 |
+| The same three faults, Valkey | `gate-r1f-valkey` | 3/3 |
+
+No cell or scenario was skipped or retried. The matrix rebuilds the debug binaries,
+so record hashes after it finishes. Afterward `studiofs` had SHA-256
+`517904459177de01ae5ec66a2994b2b0907fbf01012b65d161db39217961a17c`. The policy
+handoff and the Valkey snapshot checks were not run on this host.
 
 ### Windows/WinFSP Release Verification for redb 5
 
@@ -1342,6 +1364,102 @@ explicitly accepted:
   `/sbin/mount` error handling, bounded readiness probe, and cleanup-stop
   termination checks); `r7` ran before those driver hardening edits, which are
   verified by `tools/release/test_lsof.py`.
+
+### Rolling release verification on macOS
+
+Run on 2026-12-15 for the 0.3.0 candidate, commit
+`2fe741eb7c80d0ae30e1994acd4fcb82cb2724b0`, from a clean checkout. Every check
+below passed. This development run does not qualify the final 0.3.0 release.
+Artifacts stay under `target/` and are not committed.
+
+**Host.** Apple M5 (arm64), macOS 27.2.1 (26B131), macFUSE 5.5.0 with the default
+kernel backend, rustc 1.100.1, Python 3.14.3, OrbStack 2.2.5 with Docker 29.8.2
+and Compose 5.5.0. Services: `postgres:18-alpine`, Valkey 9.2.1 and
+`rustfs/rustfs:latest`. The repository and client data were on an external APFS
+disk, with mount points under `/Volumes/studiofs`.
+
+| Binary | SHA-256 |
+| --- | --- |
+| Published 0.2.5 | `ce0cf7162ac776242e63eaf6c5599257b226d37d7890384edb94e292aad3fbd9` |
+| Published 0.2.8 | `f59bdda91000270926783df5fe297f43ed8bdfaa4c3c177d9140a0783cbc6fef` |
+| Candidate, debug build, `studiofs 0.3.0-dev.14 (2fe741eb)` | `240e1d3b1b8a5e80b9d56e0f8c841422ca73176b956b3fcfe9f53ec201fe88b1` |
+| Test successor, debug build from the same commit | `b6aa14518b1c0ed9137d200aa8baba16daa39b965784b3086b333a71fd90ff38` |
+
+**Mounted checks.** Reports are in `target/e2e-runs/<run ID>/`.
+
+| Check | Run ID | Result |
+| --- | --- | --- |
+| Mixed 0.2.5 and candidate, PostgreSQL | `s1225-m1` | 4/4 |
+| Mixed 0.2.8 and candidate, PostgreSQL | `s1225-m1-028-postgres` | 4/4 |
+| Mixed 0.2.8 and candidate, Valkey | `s1225-m1-028-valkey` | 3/3 |
+| Client crash, metadata server outage, S3 outage, PostgreSQL | `s1225-m1f-postgres` | 3/3 |
+| The same three faults, Valkey | `s1225-m1f-valkey` | 3/3 |
+
+No cell or scenario was skipped. To repeat the runs, use new run IDs and free
+port ranges:
+
+```sh
+python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --platform macos-fuse --run-id s1225-m1 --retain always --port-range 37200-37249
+target/debug/studiofs-e2e backend-matrix --scenario mounted-client-crash-restart-recovery --scenario postgres-outage-multi-client-recovery --scenario rustfs-outage-multi-client-recovery --studiofs-bin target/debug/studiofs --infra compose --retain always --run-id-prefix s1225-m1f --port-range 37300-37349
+```
+
+In the 0.2.8 runs on both backends:
+
+- One client upgraded to the candidate on its original cache, then rolled back
+  to 0.2.8 on the same cache.
+- The 0.2.8 peer stayed mounted in the same process and kept reading and
+  writing while the other client ran the candidate.
+- The candidate read a snapshot created by 0.2.8 through a cold cache.
+
+The Valkey run killed the candidate in `pending_restart`. The PostgreSQL run
+killed the test successor in `successor_expansion` after its synthetic core
+schema expansion. In both cases, the writer had a pending upload while S3 was
+offline and recovered the file on restart. The 0.2.8 peer then remounted,
+caught up and converged with the writer.
+
+For the candidate on PostgreSQL, the 0.2.5 run `s1225-m1` covered restart with
+unpublished data while S3 was offline and subsequent convergence in
+`dirty_restart_and_convergence`. Run `s1225-m1f-postgres` covered client crash
+recovery.
+
+The PostgreSQL run also read SFEC v1 objects captured from 0.2.0 and 0.2.4.
+
+**Daily policy handoff on PostgreSQL.** One policy generation in
+`America/Vancouver` moved from a 0.2.8 client to the candidate. The slots were
+`2026-12-14T11:40:00Z` and `2026-12-15T11:40:00Z`, each with one completed job
+and one ready snapshot. The first snapshot ID stayed the same. The candidate
+then read both snapshots, and 0.2.8 read the one the candidate created. Output is
+in `target/sfs-1225/policy3.log`. An earlier attempt, `policy2`, passed the same
+slot checks, but its script then failed: it opened a snapshot from a client root
+that a running mount held, and the candidate refused with
+`local redb database is already open`.
+
+**Dependency changes.** These focused tests passed on the same commit:
+
+| Change | Tests | Passed |
+| --- | --- | --- |
+| Standard file locks instead of fs2 | `studiofs` `mount_lock`, `pid_file` and `investigation` filters; `studiofs-e2e` `lifecycle_lock` | 30 + 2 |
+| redb file ownership | `studiofs` `redb_ownership`; `studiofs-meta` `redb_access_`, `redb_44_and_50` and `redb_recovery_` | 2 + 8 |
+| Jiff instead of chrono | `timestamp_contract` and the related snapshot, policy and report filters in `studiofs-meta`, `studiofs-vfs`, `studiofs` and `studiofs-e2e` | 43 + 12 + 9 + 3 |
+| RustCrypto | `rustcrypto_`, `crypto::tests::` and the payload range and checksum filters in five crates | 64 |
+| Full storage errors | `studiofs-bridge` `posix::tests::` | 9 |
+
+The `studiofs-vfs` count includes its `storage_full` tests. The lock tests check
+exclusion between processes on macOS. The candidate keeps `parking_lot` 0.12.5,
+as the [evaluation](perf/parking-lot-013-evaluation.md) recommends. The mounted
+runs, 28 `studiofs-vfs` `lock_order` tests and the normally ignored
+`fsx_like_write_truncate_stress_keeps_overlay_payloads` test passed with it.
+
+**Not covered:**
+
+- A release build or the packaged macOS archive. The mounted runs used the debug
+  candidate.
+- The full `release-gate` scenario set and the FSKit backend.
+- An in-place upgrade of a 0.2.5 cache to 0.3.0. The 0.2.5 runs use separate caches.
+- Daily policies on Valkey. Version 0.3.0 refuses to set them on Valkey.
+  That refusal was not retested on macOS.
+- `parking_lot` 0.13 performance on macOS.
+- The November 2026 Vancouver transition and a physically full disk.
 
 ### WinFSP 0.13.2 bindings verification
 
