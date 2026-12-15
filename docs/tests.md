@@ -491,7 +491,7 @@ coverage and outstanding platform gates.
 
 ### Rolling upgrade and encrypted payloads
 
-The native Linux FUSE and macOS macFUSE smoke commands below have not yet run.
+The Linux FUSE run is recorded below. The macOS macFUSE command remains separate.
 
 ```sh
 python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --platform linux-fuse --run-id mixed-linux --retain always
@@ -598,10 +598,12 @@ final tree comparison includes payload checksums.
 
 ### Snapshot-Policy Handoff Release Check (Required for 0.3.0)
 
-Status: required, not yet run. The mixed-release matrix above never transfers
-the snapshot evaluator lease, and the single-version timestamp fixtures cannot
-show a skipped or duplicate slot across an upgrade. Snapshot scheduling must record this
-check for the final 0.3.0 release candidate, and that candidate must pass it.
+Status: passed on PostgreSQL. It does not apply to Valkey, where no release runs
+daily policies and 0.3.0 refuses to set one. The mixed-release matrix above
+never transfers the snapshot evaluator lease, and the single-version timestamp
+fixtures cannot show a skipped or duplicate slot across an upgrade. Snapshot
+scheduling must record this check for the final 0.3.0 release candidate, and
+that candidate must pass it.
 
 If the Jiff candidate fails, the replacement is not an automatic release
 blocker. Record the affected backend and the evidence, then ask the project
@@ -609,8 +611,8 @@ owner whether to fix and retest, keep the previous dependency for this release,
 or revisit scope. The candidate chosen after that decision still has to pass
 its applicable compatibility and data-safety checks.
 
-Run it once on PostgreSQL and once on the selected Valkey server, with the
-published 0.2.8 binary and the exact 0.3.0 candidate on the same volume:
+Run it on PostgreSQL with the published 0.2.8 binary and the exact 0.3.0
+candidate on the same volume:
 
 1. Set one daily policy in `America/Vancouver`. Let the 0.2.8 client hold the
    evaluator lease and complete a slot.
@@ -621,9 +623,128 @@ published 0.2.8 binary and the exact 0.3.0 candidate on the same volume:
    one ready snapshot for each of the two slots.
 
 Place the two slots around the 2026 Vancouver rule change where the published
-client can run at that date. Slots are daily and evaluation uses controller
-time, so use disposable runner-owned services with a controlled clock. Never
-change the clock of shared services. Record both binary SHA-256 digests.
+client can run at that date. Both releases use the mount's system clock for
+slot selection and controller time for lease fencing. Moving only the
+controller clock cannot advance a daily slot. Use disposable runner-owned
+services. Never change a host or shared service clock. Record both binary hashes.
+
+### Rolling release verification on Windows and WSL2
+
+These are passing development runs. They do not qualify the final 0.3.0 release.
+The release gate still needs these runs on the exact release commit:
+
+| Pending for the final release | Status |
+| --- | --- |
+| Mixed-version and fault checks on Windows/WinFSP | pending; passed on an earlier commit |
+| Mixed-version and fault checks on native Linux/FUSE | pending; passed only under WSL2 |
+| Policy handoff on PostgreSQL, policy refusal and snapshot readback on Valkey | pending; passed under WSL2 on `2fe741eb7` |
+| macOS/macFUSE | pending |
+
+Every check recorded below passed. Some focused checks and the policy handoff ran
+under WSL2 only. The cases under "Not covered" were not run.
+
+The mounted matrix and fault runs on 2026-12-15 used the product code of commit
+`1b2a4aea537c380b7a339d0e84a8c58a010d8400`, before `policy set` was refused on
+Valkey. The Windows checkout had one extra
+commit on top, with documentation and a test helper only.
+
+| | Windows | Linux (WSL2) |
+| --- | --- | --- |
+| System | Windows 11 26300, WinFSP 2.2.26286.14d6e02 | Ubuntu 24.04.5 on WSL2 6.6.114.1, FUSE 3.14.0, ext4 |
+| Python | 3.13.7 | 3.12.3 |
+| Both | x86-64, rustc and Cargo 1.100.1, Docker 29.10.1, Compose 5.8.1, PostgreSQL 18, Valkey 9.2.1, RustFS | same |
+
+| Binary SHA-256 | Windows | Linux (WSL2) |
+| --- | --- | --- |
+| Published 0.2.5 | `3209db3985bf0a83ea3c87920e9a873bf3419aa3d3da3d7c75dbcaf6146eb74c` | `5d9e521dd9aab7488d5307bf56fab73b86a2bdc52c400407c5b1d1f10b027e68` |
+| Published 0.2.8 | `63e213391dce27a11fadfff3fe71d4f7ddd975bfe957add30bd11e0351338e00` | `b41d277c881c2cabe72ea600b62eaa31968ebd60dde84287068b28ea25286931` |
+| Build of `1b2a4aea5` | `6ed3091acae7ee4188916a88e82f9cfc3d13ceebb55fab81fd73961863ab97f5` | `352c100d065118365cad40ad11773035fee394967b749306ed3cf23a65efea38` |
+
+**Mounted compatibility and fault checks.** Run IDs start with `s999-w3` on Windows
+and `s999-l3` on Linux, shown as `P`. Reports are in `target/e2e-runs/<id>/`.
+
+| Check | Run ID | Windows | Linux (WSL2) |
+| --- | --- | --- | --- |
+| Mixed 0.2.5 and candidate, PostgreSQL | `P` | 4/4 | 4/4 |
+| Mixed 0.2.8 and candidate, PostgreSQL | `P-028-postgres` | 4/4 | 4/4 |
+| Mixed 0.2.8 and candidate, Valkey | `P-028-valkey` | 3/3 | 3/3 |
+| Client crash, metadata server outage, S3 outage, PostgreSQL | `Pf-postgres` | 3/3 | 3/3 |
+| The same three faults, Valkey | `Pf-valkey` | 3/3 | 3/3 |
+
+To repeat them, use new run IDs and free port ranges. Set `platform` to
+`windows-winfsp` or `linux-fuse`, and `bin` to `target/debug/studiofs[.exe]`.
+
+```sh
+python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --platform "$platform" --run-id "$P" --retain always --port-range "$mixed"
+target/debug/studiofs-e2e backend-matrix --scenario mounted-client-crash-restart-recovery --scenario postgres-outage-multi-client-recovery --scenario rustfs-outage-multi-client-recovery --studiofs-bin "$bin" --infra compose --retain always --run-id-prefix "${P}f" --port-range "$faults"
+```
+
+**Checks on the earlier commit.** The checks in this paragraph ran on `749f34646d08fa21a92e76695a78ba8d10ddc47a` and were not repeated.
+Product behavior changed once between the two commits: a new Valkey volume can
+finish its first mount again. The first run found that defect, and the final
+Valkey fault runs cover the fix. The other source changes are renames and comments.
+
+- `mounted-logical-quota` on PostgreSQL passed on both platforms. The runner
+  does not support this scenario on Valkey.
+- The VFS `storage_full` tests passed on both platforms, as did the WinFSP
+  `storage_full` tests and, under WSL2, the `studiofs-bridge` `posix::tests::` tests.
+- Under WSL2, these `studiofs-meta` library tests passed:
+  `concurrent_mounts_apply_once` (needs `--features test-successor`),
+  `cutover_dry_run_blocks_active_and_expired_unsupported_sessions_on_live_postgres`,
+  `rolling_expansion_migrate_respects_offline_supported_readers`,
+  `unknown_required_capabilities_never_grant_write_authority` and
+  `timestamp_contract_policy_zone_names_and_vancouver`. The first two need
+  disposable PostgreSQL and `-- --ignored`.
+- Under WSL2 with disposable Valkey,
+  `rolling_expansion_valkey_lost_lease_and_lost_reply_preserve_registry` passed
+  (`-p studiofs-meta --features redis --test redis_mount_live -- --ignored`).
+  0.3.0 ships no Valkey expansion.
+
+**Daily policy handoff on PostgreSQL.** It passed under WSL2 with commit
+`2fe741eb7c80d0ae30e1994acd4fcb82cb2724b0`, which adds only the Valkey policy
+refusal to the product code above (binary SHA-256
+`281afcf3edc0d5bbaf0692a7141135a983ebae75dee068b20ec6c6c5fe67f148`). One policy
+generation moved from a 0.2.8 client to the candidate. The two slots were
+`2026-12-14T11:12:00Z` and `2026-12-15T11:12:00Z`, each with one completed job
+and one ready snapshot. The first snapshot ID stayed the same.
+
+An earlier run on `749f34646` moved the PostgreSQL clock 600 s ahead, through
+libfaketime in its container only. The second slot did not start when the server
+clock reached it, only when the client clock did.
+
+To repeat the handoff:
+
+1. Create a volume with 0.2.8 on disposable PostgreSQL and RustFS. The
+   PostgreSQL server must hold only this volume.
+2. Choose a Vancouver time a few minutes ahead, and calculate today's and
+   yesterday's slots in UTC under the 2025b rules. Run
+   `snapshot <volume> policy set --daily-at <HH:MM> --timezone America/Vancouver --retention 14d`.
+3. Mount the volume with 0.2.8 before that time. The client catches up
+   yesterday's slot. Then run
+   `python3 tools/test_successor/check_policy_slot.py <container> <mount-pid> 1 <yesterday-UTC>`.
+4. Stop 0.2.8 before today's slot, mount the candidate and change a file. After
+   the slot, run the same command with the new PID and `<yesterday-UTC> <today-UTC>`.
+   The first snapshot ID must be the same in both outputs.
+
+**Time zone rules.** Both releases contain the IANA 2025b rules, which place
+03:12 in Vancouver at 11:12Z in December 2026. The 2026f rules place it at
+10:12Z. 0.3.0 keeps 2025b so that old and new clients compute the same slot.
+
+**Daily policies on Valkey.** No release runs them: a mounted client needs the
+PostgreSQL configuration to start the evaluator. A 0.2.8 client stored a policy
+but took no lease within 120 s and created no snapshot. There is no handoff to
+check. On Valkey 9.2.1 with commit `2fe741eb7`, `policy set` returned an error and
+left a policy stored by 0.2.8 unchanged, and `policy cancel` removed it. A manual
+snapshot reached `Ready`. Its read-only mount returned the original file contents
+after the volume changed.
+
+**Updated dependencies.** Reading old encrypted objects exercises
+ChaCha20-Poly1305 0.11, HKDF 0.13 and SHA-2 0.11. Checkpoint and event replay
+exercise serde 1.0.230. Expansion, publication and restart exercise standard
+locks, parking_lot 0.12.5 and Tokio 1.54.2. The policy handoff exercises Jiff.
+
+**Not covered:** the November 2026 Vancouver transition, a physically full disk,
+and macOS. None of the failures found came from a dependency update.
 
 ### Windows/WinFSP Release Verification for redb 5
 
