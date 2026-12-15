@@ -767,3 +767,77 @@ fn redis_mounted_janitor_retires_abandoned_uploads_under_its_lease() {
         .expect("release janitor lock");
     engine.prepare_for_close().expect("close");
 }
+
+#[test]
+#[ignore = "requires STUDIOFS_TEST_REDIS_URL"]
+fn rolling_expansion_valkey_lost_lease_and_lost_reply_preserve_registry() {
+    use studiofs_meta::redis_engine::lua_library::{
+        LuaCommitLayoutRequest, LuaLayoutComponentEntry, commit_layout_cmd,
+        decode_commit_layout_reply,
+    };
+    use studiofs_meta::shared_metadata::SharedMetadataError;
+    let live = LiveVolume::new("rolling");
+    let global = &live.globals;
+    let marker = format!("{}:rolling-probe", global.layout);
+    let run = |cmd: &redis::Cmd| -> redis::Value {
+        live.rt
+            .block_on(live.pool.query(cmd, &CancellationToken::new()))
+            .unwrap()
+    };
+    let registry = || run(redis::cmd("HGETALL").arg(&global.layout));
+    let before = registry();
+    let read = || run(redis::cmd("HGET").arg(&marker).arg("probe"));
+    let acquire = |owner: &str| {
+        assert_eq!(
+            run(redis::cmd("SET")
+                .arg(&global.layout_lock)
+                .arg(owner)
+                .arg("NX")
+                .arg("PX")
+                .arg(10000)),
+            redis::Value::Okay
+        );
+        read()
+    };
+    let commit = |owner: &str| {
+        run(&commit_layout_cmd(
+            [&marker, &global.layout_lock],
+            &LuaCommitLayoutRequest {
+                lock_token: owner.into(),
+                components: vec![LuaLayoutComponentEntry {
+                    name: "probe".into(),
+                    version: 1,
+                    checksum: "0123456789abcdef".into(),
+                }],
+            },
+        ))
+    };
+    assert_eq!(acquire("first"), redis::Value::Nil);
+    // Transfer ownership deterministically instead of waiting for the TTL.
+    run(redis::cmd("SET")
+        .arg(&global.layout_lock)
+        .arg("second")
+        .arg("XX")
+        .arg("PX")
+        .arg(10000));
+    assert!(matches!(
+        decode_commit_layout_reply(commit("first")),
+        Err(SharedMetadataError::LeaseLost { .. })
+    ));
+    assert_eq!(read(), redis::Value::Nil);
+    drop(commit("second")); // committed, but the caller lost its reply
+    let saved = read();
+    assert!(
+        matches!(&saved,redis::Value::BulkString(bytes) if bytes.starts_with(b"1:0123456789abcdef:"))
+    );
+    // A retry re-reads the marker while owning the lease and skips the FCALL.
+    assert_eq!(acquire("retry"), saved);
+    assert_eq!(registry(), before);
+    live.rt
+        .block_on(
+            studiofs_meta::redis_engine::bootstrap::validate_layout_and_library(
+                &live.pool, global, &live.ctx,
+            ),
+        )
+        .unwrap();
+}

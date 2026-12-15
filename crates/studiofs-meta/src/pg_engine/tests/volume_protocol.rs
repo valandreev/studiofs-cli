@@ -1561,6 +1561,7 @@ fn two_volumes_retire_feature_in_turn_then_contract_ddl_passes() {
             version: 1,
             name: "drop retired feature",
             phase: MigrationPhase::Contract,
+            rolling: false,
             contract_feature: Some(FEATURE),
             sql: "SELECT 1",
         };
@@ -1658,6 +1659,7 @@ fn contract_ddl_step_refused_while_any_volume_needs_feature_and_allowed_once_ret
             version: 1,
             name: "drop contracted column",
             phase: MigrationPhase::Contract,
+            rolling: false,
             contract_feature: Some(FEATURE),
             sql: "SELECT 1",
         };

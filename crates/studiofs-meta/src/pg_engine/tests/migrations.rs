@@ -13,6 +13,7 @@ const fn step(version: i32, phase: MigrationPhase, sql: &'static str) -> Migrati
         version,
         name: "test",
         phase,
+        rolling: false,
         contract_feature: match phase {
             MigrationPhase::Contract => Some("sfs1005.test.v1"),
             MigrationPhase::Additive | MigrationPhase::Backfill => None,
@@ -243,4 +244,290 @@ fn migration_registry_applies_resumes_and_refuses_drift_on_live_postgres() {
         Ok(())
     })
     .expect("migration registry scenario");
+}
+
+fn mount_rolling(path: &std::path::Path, writable: bool) -> MetaResult<Arc<dyn crate::MetaEngine>> {
+    crate::open_meta_engine_for_mount(
+        path,
+        crate::MetaOpenOptions {
+            background_poll: false,
+            defer_remote_startup_probes: true,
+            ..Default::default()
+        },
+        Arc::new(if writable {
+            crate::MountAccess::writable_live()
+        } else {
+            crate::MountAccess::default()
+        }),
+    )
+}
+
+#[cfg(not(feature = "test-successor"))]
+#[test]
+#[ignore = "requires STUDIOFS_TEST_PG_DSN"]
+fn rolling_expansion_pg_production_mount_never_locks_or_bootstraps() {
+    let dsn = pg_dsn().unwrap();
+    let volume = PgTestVolume::new(&dsn, "no-ddl");
+    let dir = studiofs_test_support::workspace_target_tempdir("production-");
+    let path = dir.path().join("meta.redb");
+    seed_local(&path, &volume.format_info());
+    let guard = run_async(async {
+        let conn = connect(&dsn).await?;
+        conn.client.batch_execute("SELECT pg_advisory_lock(902202603); ALTER TABLE studiofs_schema_components DROP COLUMN checksum").await.unwrap();
+        Ok(conn)
+    }).unwrap();
+    let engine = mount_rolling(&path, true).unwrap();
+    engine.prepare_for_close().unwrap();
+    drop(engine);
+    run_async(async {
+        assert_eq!(scalar(&guard.client, "SELECT count(*) FROM pg_attribute WHERE attrelid='studiofs_schema_components'::regclass AND attname='checksum' AND NOT attisdropped").await,0);
+        guard.client.batch_execute("DROP TABLE studiofs_schema_components").await.unwrap();
+        Ok(())
+    }).unwrap();
+    assert!(mount_rolling(&path, true).is_err());
+    run_async(async {
+        assert_eq!(
+            scalar(
+                &guard.client,
+                "SELECT (to_regclass('studiofs_schema_components') IS NULL)::int::bigint"
+            )
+            .await,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[cfg(feature = "test-successor")]
+mod rolling_expansion_pg {
+    use super::*;
+
+    fn baseline(dsn: &str) -> PgTestVolume {
+        let volume = PgTestVolume::new(dsn, "rolling");
+        run_async(async {
+            let mut conn = connect(dsn).await?;
+            let client = &mut conn.client;
+            client.batch_execute("DROP TABLE IF EXISTS studiofs_successor_probe;
+                DELETE FROM studiofs_schema_components WHERE component='core'").await.unwrap();
+            ensure_in_tx(client,&registry(&[])).await?;
+            client.batch_execute("CREATE TABLE applied (revision integer);
+                CREATE FUNCTION count_core() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN INSERT INTO applied VALUES (NEW.version); RETURN NEW; END $$;
+                CREATE TRIGGER count_core AFTER UPDATE ON studiofs_schema_components
+                FOR EACH ROW WHEN (NEW.component='core') EXECUTE FUNCTION count_core();
+                CREATE TABLE original_policy AS SELECT policy_epoch, write_requirement FROM volume_protocol JOIN metadata_state USING(vol)").await.unwrap();
+            Ok(())
+        }).unwrap();
+        check(dsn, 1);
+        volume
+    }
+
+    fn check(dsn: &str, version: i64) {
+        run_async(async {
+            let conn = connect(dsn).await?;
+            let c = &conn.client;
+            assert_eq!(scalar(c,"SELECT version::bigint FROM studiofs_schema_components WHERE component='core'").await,version);
+            assert_eq!(scalar(c,"SELECT (to_regclass('studiofs_successor_probe') IS NOT NULL)::int::bigint").await,version-1);
+            assert_eq!(scalar(c,"SELECT count(*) FROM applied").await,version-1);
+            assert_eq!(scalar(c,"SELECT count(*) FROM original_policy JOIN (SELECT policy_epoch, write_requirement FROM volume_protocol JOIN metadata_state USING(vol)) now USING(policy_epoch,write_requirement)").await,1);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires STUDIOFS_TEST_PG_DSN"]
+    fn concurrent_mounts_apply_once() {
+        let dsn = pg_dsn().unwrap();
+        let volume = baseline(&dsn);
+        let dir = studiofs_test_support::workspace_target_tempdir("race-");
+        let paths = ["a", "b"].map(|name| dir.path().join(name));
+        for path in &paths {
+            seed_local(path, &volume.format_info());
+        }
+        let guard = run_async(async {
+            let conn = connect(&dsn).await?;
+            conn.client
+                .batch_execute("SELECT pg_advisory_lock(902202603)")
+                .await
+                .unwrap();
+            Ok(conn)
+        })
+        .unwrap();
+        std::thread::scope(|scope| {
+            let handles = paths.each_ref().map(|path| {
+                scope.spawn(move || {
+                    let engine = mount_rolling(path, true).unwrap();
+                    engine.prepare_for_close().unwrap();
+                })
+            });
+            let both_waiting = run_async(async {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                let mut both = false;
+                while std::time::Instant::now() < deadline {
+                    if scalar(&guard.client,"SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND objid=902202603 AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database())").await >= 2 {
+                        both = true;
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                guard.client.batch_execute("SELECT pg_advisory_unlock(902202603)").await.unwrap();
+                Ok(both)
+            }).unwrap();
+            for h in handles {
+                h.join().unwrap();
+            }
+            check(&dsn, 2);
+            assert!(both_waiting);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires STUDIOFS_TEST_PG_DSN"]
+    fn interruption_before_and_after_commit_preserves_pending_work() {
+        let dsn = pg_dsn().unwrap();
+        let volume = baseline(&dsn);
+        let dir = studiofs_test_support::workspace_target_tempdir("retry-");
+        let path = dir.path().join("meta.redb");
+        seed_local(&path, &volume.format_info());
+        let local = RedbMetaEngine::open(&path).unwrap();
+        local.create_dir(ROOT_INO, b"pending", 0, 0, 0o755).unwrap();
+        let seq = local.get_counter(NEXT_EVENT_SEQ).unwrap();
+        let pending = local.read_events_range(0, seq).unwrap();
+        drop(local);
+        execute_test_sql(
+            &dsn,
+            "ALTER TABLE applied ADD CONSTRAINT interrupt CHECK (revision < 2)".into(),
+        )
+        .unwrap();
+        let error = mount_rolling(&path, true)
+            .err()
+            .expect("failed marker must abort the mount");
+        assert!(error.to_string().contains("mupdate <volume> --dry-run"));
+        check(&dsn, 1);
+        let local = RedbMetaEngine::open(&path).unwrap();
+        assert_eq!(local.read_events_range(0, seq).unwrap(), pending);
+        drop(local);
+        execute_test_sql(&dsn, "ALTER TABLE applied DROP CONSTRAINT interrupt".into()).unwrap();
+        // Interrupt the mount after the schema commit, before it can return
+        // a handle. A non-deferred mount next reserves its first client slot.
+        execute_test_sql(
+            &dsn,
+            "ALTER TABLE counters ADD CONSTRAINT interrupt_slot CHECK (false) NOT VALID".into(),
+        )
+        .unwrap();
+        let interrupted = crate::open_meta_engine_for_mount(
+            &path,
+            crate::MetaOpenOptions {
+                background_poll: false,
+                ..Default::default()
+            },
+            Arc::new(crate::MountAccess::writable_live()),
+        );
+        assert!(interrupted.is_err());
+        check(&dsn, 2);
+        let local = RedbMetaEngine::open(&path).unwrap();
+        assert_eq!(local.read_events_range(0, seq).unwrap(), pending);
+        drop(local);
+        execute_test_sql(
+            &dsn,
+            "ALTER TABLE counters DROP CONSTRAINT interrupt_slot".into(),
+        )
+        .unwrap();
+        let engine = mount_rolling(&path, true).unwrap();
+        engine.lookup(ROOT_INO, b"pending").unwrap();
+        engine.prepare_for_close().unwrap();
+        check(&dsn, 2);
+    }
+
+    #[test]
+    #[ignore = "requires STUDIOFS_TEST_PG_DSN"]
+    fn drift_refuses_ddl_and_newer_additive_core_remains_mountable() {
+        let dsn = pg_dsn().unwrap();
+        let volume = baseline(&dsn);
+        let dir = studiofs_test_support::workspace_target_tempdir("drift-");
+        let path = dir.path().join("meta.redb");
+        seed_local(&path, &volume.format_info());
+        execute_test_sql(
+            &dsn,
+            "UPDATE studiofs_schema_components SET checksum=NULL WHERE component='core'".into(),
+        )
+        .unwrap();
+        assert!(matches!(
+            mount_rolling(&path, true),
+            Err(MetaError::RepairRequired(_))
+        ));
+        check(&dsn, 1);
+        execute_test_sql(
+            &dsn,
+            "UPDATE studiofs_schema_components SET version=3 WHERE component='core'".into(),
+        )
+        .unwrap();
+        mount_rolling(&path, true)
+            .unwrap()
+            .prepare_for_close()
+            .unwrap();
+        run_async(async {
+            let conn = connect(&dsn).await?;
+            assert_eq!(
+                scalar(
+                    &conn.client,
+                    "SELECT version::bigint FROM studiofs_schema_components WHERE component='core'"
+                )
+                .await,
+                3
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires STUDIOFS_TEST_PG_DSN"]
+    fn no_expansion_on_refusal_or_read_only() {
+        let dsn = pg_dsn().unwrap();
+        let volume = baseline(&dsn);
+        let dir = studiofs_test_support::workspace_target_tempdir("refuse-");
+        let path = dir.path().join("meta.redb");
+        seed_local(&path, &volume.format_info());
+        mount_rolling(&path, false)
+            .unwrap()
+            .prepare_for_close()
+            .unwrap();
+        check(&dsn, 1);
+        let mut policy = crate::volume_protocol::VolumeProtocol::baseline();
+        let cap = "metadata.future.v1".to_owned();
+        policy
+            .requirements
+            .features
+            .insert(cap.clone(), crate::volume_protocol::FeatureState::Required);
+        policy.requirements.write.insert(cap);
+        run_async(async {
+            let conn = connect(&dsn).await?;
+            conn.client
+                .execute(
+                    "UPDATE volume_protocol SET requirements=$1::text::jsonb",
+                    &[&policy.encode_requirements().unwrap()],
+                )
+                .await
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let read_only = mount_rolling(&path, true).unwrap();
+        assert!(
+            read_only
+                .create_dir(ROOT_INO, b"refused", 0, 0, 0o755)
+                .is_err()
+        );
+        read_only.prepare_for_close().unwrap();
+        drop(read_only);
+        check(&dsn, 1);
+        volume.update_uuid("other");
+        assert!(matches!(
+            mount_rolling(&path, true),
+            Err(MetaError::UuidMismatch { .. })
+        ));
+        check(&dsn, 1);
+    }
 }

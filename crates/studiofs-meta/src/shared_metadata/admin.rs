@@ -425,9 +425,24 @@ pub struct SchemaComponentRecord {
     pub version: i32,
 }
 
+/// Minimum operator intervention required by the pending schema work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaAction {
+    /// Nothing pending.
+    None,
+    /// Every step is approved for a writable rolling mount.
+    Automatic,
+    /// Requires explicit metadata migration.
+    Explicit,
+    /// Cannot establish compatibility with this binary.
+    Blocked,
+}
+
 /// Backend schema status: what is recorded and which steps would apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedSchemaStatus {
+    /// Classification independent of the human-readable step names.
+    pub action: SchemaAction,
     /// Recorded components.
     pub recorded: Vec<SchemaComponentRecord>,
     /// Display names of the migration steps an upgrade would apply, in order.

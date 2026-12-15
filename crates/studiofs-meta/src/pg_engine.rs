@@ -1531,18 +1531,22 @@ impl PgMetaEngine {
         let remote_runtime = runtime::RemoteRuntime::new("studiofs-pg-remote-runtime")?;
         // A deferred mount postpones catch-up, never controller admission.
         // Finish the read-only probes before even reserving a client slot.
-        let write_refusal = if mount_access.is_some() {
+        let write_refusal = if let Some(access) = &mount_access {
+            let writable_live = access.writable_live;
             let probe = backend.clone();
             let uuid = info.uuid.clone();
-            let (_, _, write) = remote_runtime.block_on(async move {
+            remote_runtime.block_on(async move {
                 tokio::time::timeout(probe.port_deadline_budget(), async {
                     crate::mount_access::admit(&uuid, probe.fetch_remote_uuid(volume_id).await)?;
-                    Self::read_mount_policy(probe, volume_id, true).await
+                    let (_, _, write) = Self::read_mount_policy(probe.clone(), volume_id, true).await?;
+                    if writable_live && write.is_ok() && migrations::has_rolling_steps() {
+                        probe.expand_on_mount().await?;
+                    }
+                    Ok::<_, MetaError>(write.err())
                 })
                 .await
-                .map_err(|_| MetaError::Timeout("metadata mount admission timed out".into()))?
-            })?;
-            write.err()
+                .map_err(|_| MetaError::Timeout("metadata mount admission timed out; recheck with `studiofs mupdate <volume> --dry-run` before retrying".into()))?
+            })?
         } else {
             None
         };

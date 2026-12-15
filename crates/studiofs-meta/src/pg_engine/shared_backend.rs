@@ -234,6 +234,30 @@ impl SharedBackendHandle {
         }
     }
 
+    /// Called only for a writable live mount after successful admission.
+    pub(super) async fn expand_on_mount(&self) -> MetaResult<()> {
+        match self {
+            Self::Postgres { command_pool, command_timeout, .. } => {
+                PgMetaEngine::with_postgres_client_timeout(
+                    Arc::clone(command_pool),
+                    *command_timeout,
+                    "rolling metadata expansion",
+                    |client| Box::pin(super::migrations::expand_on_mount(client)),
+                )
+                .await
+                .map_err(|error| match error {
+                    MetaError::SchemaMigrationPending { .. } => error,
+                    _ => MetaError::RepairRequired(
+                        "Rolling metadata expansion could not be confirmed. Ask an administrator to check schema history and DDL privileges with `studiofs mupdate <volume> --dry-run` before retrying.".into(),
+                    ),
+                })
+            }
+            // Supported Valkey peers require the exact registry and library.
+            #[cfg(feature="redis")]
+            Self::Redis { .. } => Ok(()),
+        }
+    }
+
     /// Check the required objects at admission and after losing remote validation.
     pub(super) async fn revalidate_remote_layout(&self, ctx: &RemoteCallContext) -> MetaResult<()> {
         match self {

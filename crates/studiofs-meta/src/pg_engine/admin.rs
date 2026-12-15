@@ -465,6 +465,7 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
             let (recorded, pending) =
                 migrations::registered_schema_status(&self.client, repair_baseline).await?;
             Ok(SharedSchemaStatus {
+                action: migrations::schema_action(&pending),
                 recorded: recorded
                     .into_iter()
                     .map(|row| SchemaComponentRecord {
