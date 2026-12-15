@@ -19,18 +19,18 @@ No new format, key rotation or data rewrite is required.
 
 ## License and audit evidence
 
-The [reviewed inventory](rust-dependency-inventory.json) covers 682 lock
-entries, including 670 verified registry archives. The eight new package
+The [reviewed inventory](rust-dependency-inventory.json) covers 680 lock
+entries, including 668 verified registry archives. The eight new package
 identities are aead 0.6.1, chacha20poly1305 0.11.0, cipher 0.5.2, hkdf
 0.13.0, inout 0.2.6, poly1305 0.9.1, sha2 0.11.3 and universal-hash 0.6.1.
 Each offers MIT or Apache-2.0 and includes both license texts. Apply the
 existing [MIT choice](rust-dependency-audit.md#distribution-profiles).
 Retained registry identities have unchanged checksums, expressions and
 license evidence. The LF-normalized lockfile SHA-256 is
-`0d7ed8f3730af2b8e14eb650e51099fdcdca5601fdbde7d7a610682bc1be6f2f`.
+`dc90fd792026972e54929c50071c7a5b239e791d58611f4c3915fde54df7516c`.
 
-On 2026-12-15, `cargo audit` reported the same ten allowed warnings on
-the prior and candidate lockfiles (seven unmaintained, one unsound and
+On 2026-12-15, `cargo audit` reported the same eight allowed warnings on
+the prior and candidate lockfiles (five unmaintained, one unsound and
 two yanked). None concern these eight identities. Both notice modes
 reported zero unresolved third-party evidence. The policy probes passed
 and cargo-deny 0.20.2 retained the two WinFsp SPDX deprecation warnings.
