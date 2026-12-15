@@ -1062,8 +1062,9 @@ on this page using `upgrade <volume>` describe **0.2.x** binaries.
 5. To roll back, repeat step 2. **Before replacing the binary**, run
    `studiofs compatibility myvolume` or `studiofs mupdate myvolume --dry-run`
    with the new client and the original `--cache-dir` if customized. Require
-   `Rollback to 0.2.8: ready`. A blocked or unknown result means stop and
-   retain the cache. Reinstall 0.2.8 and remount the same cache, leaving
+   `Rollback to 0.2.8: ready`. The report checks the cache recorded by the
+   last writable 0.3.x mount: another cache is blocked, no record is unknown.
+   A blocked or unknown result means stop and retain the cache. Reinstall 0.2.8 and remount the same cache, leaving
    committed additive schema revisions in place. For example, the 0.2.8
    migration planner rejects the test successor's `core=2` and its report
    says `upgrade_required` even though its mount tolerates that additive

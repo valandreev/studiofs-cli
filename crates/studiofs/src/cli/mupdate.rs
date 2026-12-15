@@ -322,7 +322,7 @@ impl MupdateArgs {
     }
 }
 
-fn cache_matches(record: Option<&str>, selected: &std::path::Path) -> bool {
+pub(super) fn cache_matches(record: Option<&str>, selected: &std::path::Path) -> bool {
     use super::mounted_runtime::normalize_path_for_compare;
     let Some(record) = record.and_then(|s| normalize_path_for_compare(std::path::Path::new(s)))
     else {
@@ -566,7 +566,7 @@ async fn dry_run_report(
     ))
 }
 
-fn render_dry_run(
+pub(super) fn render_dry_run(
     local: &compatibility::LocalFacts,
     shared: &compatibility::SharedFacts,
     probe: Option<&compatibility::RedisServerProbe>,
@@ -909,6 +909,7 @@ mod tests {
             state: CutoverLocalState::default(),
             cache: None,
             staging_clear: false,
+            last_cache: None,
             stores: std::collections::BTreeMap::new(),
         };
         let shared = SharedFacts {
@@ -1122,6 +1123,7 @@ mod tests {
             state: CutoverLocalState::default(),
             cache: None,
             staging_clear: false,
+            last_cache: None,
             stores: Default::default(),
         };
         local.state.local_version = Some(0);

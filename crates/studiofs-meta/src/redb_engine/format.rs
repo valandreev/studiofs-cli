@@ -48,7 +48,18 @@ pub(super) fn local_header(info: &FormatInfo, previous: Option<&[u8]>) -> MetaRe
 impl RedbMetaEngine {
     /// Read the last writable mount's local association under the stopped-cache lock.
     pub fn last_payload_root(&self) -> MetaResult<Option<String>> {
-        let txn = self.begin_read_txn()?;
+        Self::last_payload_root_from_read_txn(&self.begin_read_txn()?)
+    }
+
+    /// Read the same association without opening the stopped cache for writing.
+    pub fn read_last_payload_root(path: impl AsRef<Path>) -> MetaResult<Option<String>> {
+        let txn = Self::open_readonly(path)?
+            .begin_read()
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        Self::last_payload_root_from_read_txn(&txn)
+    }
+
+    fn last_payload_root_from_read_txn(txn: &ReadTransaction) -> MetaResult<Option<String>> {
         let table = txn
             .open_table(SETTINGS_TABLE)
             .map_err(|e| MetaError::Storage(e.to_string()))?;

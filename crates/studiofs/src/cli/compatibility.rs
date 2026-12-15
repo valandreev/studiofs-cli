@@ -33,6 +33,8 @@ use tokio_util::sync::CancellationToken;
 const SESSION_ACTION: &str = "upgrade or unmount that client";
 const UNPUBLISHED_ACTION: &str = "do not reinitialize or clear this cache; mount it with a compatible release so it publishes, or keep it until upgraded";
 const SCHEMA_HISTORY_ACTION: &str = "preserve the cache and have an administrator verify schema history or the Valkey registry and library";
+const LAST_CACHE_ACTION: &str =
+    "pass the --cache-dir the last mount used, or mount once with this release and unmount cleanly";
 const KEEP_CACHE_ACTION: &str = "keep a compatible binary and preserve the cache";
 const UNKNOWN_ACTION: &str = "check that this cache points at the right PostgreSQL database and volume; run `studiofs discover` to list the volumes there";
 const MISSING_POLICY_ACTION: &str = "mounts refuse this volume; do not reinitialize it or clear any cache; restore the metadata backup or ask for support";
@@ -55,6 +57,8 @@ pub(crate) struct LocalFacts {
     /// Dirty bytes and pending uploads from one read-only index transaction.
     pub(crate) cache: Option<(u64, usize)>,
     pub(crate) staging_clear: bool,
+    /// Whether this is the last writable mount's cache; `None` when not recorded.
+    pub(crate) last_cache: Option<bool>,
     /// Local store identities by `VersionIdentity::name`, as `evaluate` expects;
     /// empty for a cache whose volume format still needs `studiofs mupdate`.
     pub(crate) stores: BTreeMap<String, u16>,
@@ -128,7 +132,13 @@ pub(crate) fn read_local_facts(
         BTreeMap::new()
     };
     let root = selected_cache_root(path, cache_dir, &format.uuid)?;
-    read_cache_facts(&root, format, state, stores)
+    let mut facts = read_cache_facts(&root, format, state, stores)?;
+    facts.last_cache = RedbMetaEngine::read_last_payload_root(path)
+        .ok()
+        .flatten()
+        .filter(|record| !record.is_empty())
+        .map(|record| super::mupdate::cache_matches(Some(&record), &root));
+    Ok(facts)
 }
 
 pub(super) fn selected_cache_root(
@@ -178,6 +188,7 @@ pub(super) fn read_cache_facts(
         stores,
         cache,
         staging_clear,
+        last_cache: None,
     })
 }
 
@@ -489,6 +500,10 @@ fn rolling_upgrade(
     if local.state.unpublished_events > 0 {
         return blocked("unpublished_events", UNPUBLISHED_ACTION);
     }
+    // Evidence from another cache says nothing about the one that was mounted.
+    if local.last_cache == Some(false) {
+        return blocked("cache_not_last_used", LAST_CACHE_ACTION);
+    }
     if local.cache.is_some_and(|counts| counts != (0, 0)) {
         return blocked("dirty_cache", UNPUBLISHED_ACTION);
     }
@@ -532,6 +547,10 @@ fn rolling_upgrade(
             "staged_payloads_unchecked",
             "keep the cache and verify staged payloads with a compatible client",
         );
+    }
+    // Before the first 0.3.0 mount no record exists, so only rollback needs it.
+    if matches!(target, Target::Rollback028) && local.last_cache.is_none() {
+        return unknown("last_cache_unverified", LAST_CACHE_ACTION);
     }
     (
         "ready",
@@ -1042,6 +1061,7 @@ mod tests {
             stores,
             cache: Some((0, 0)),
             staging_clear: true,
+            last_cache: Some(true),
         }
     }
 
@@ -1201,6 +1221,62 @@ mod tests {
         std::fs::write(shard.join("payload"), b"pending").unwrap();
         assert!(!inspect().staging_clear);
         assert!(shard.exists());
+    }
+
+    #[test]
+    fn rollback_to_028_requires_the_last_writable_cache_in_both_reports() {
+        use studiofs_meta::{MetaFormat, engine::MetaEngineCore};
+        let dir = studiofs_test_support::workspace_target_tempdir("rollback-cache-");
+        let path = dir.path().join("volume.db");
+        let format = local_facts(CURRENT_FORMAT_VERSION, CutoverLocalState::default()).format;
+        let engine = RedbMetaEngine::open(&path).unwrap();
+        engine.set_format_info(&format).unwrap();
+        drop(engine);
+        let [clean, dirty] = ["clean", "dirty"].map(|name| {
+            let cache = dir.path().join(name);
+            let layout = LocalPayloadLayout::from_cache_root(cache.join(&format.uuid));
+            layout.provision().unwrap();
+            drop(CacheIndex::open(&layout.redb_index_path).unwrap());
+            (cache, layout)
+        });
+        std::fs::create_dir_all(&dirty.1.upload_stage_objects_dir).unwrap();
+        std::fs::write(dirty.1.upload_stage_objects_dir.join("pending"), b"x").unwrap();
+        let verify = |cache: &Path, rolling: &str, rollback: &str| {
+            let local = read_local_facts(&path, Some(cache)).unwrap();
+            let shared = healthy_shared();
+            for text in [
+                report(&local, &shared),
+                super::super::mupdate::render_dry_run(&local, &shared, None, false),
+            ] {
+                assert!(
+                    text.contains(&format!("Rolling upgrade: {rolling}")),
+                    "{text}"
+                );
+                assert!(
+                    text.contains(&format!("Rollback to 0.2.8: {rollback}")),
+                    "{text}"
+                );
+            }
+        };
+        let record = |cache: &Path| {
+            let root = cache.join(&format.uuid).canonicalize().unwrap();
+            RedbMetaEngine::open(&path)
+                .unwrap()
+                .record_payload_root(root.to_str().unwrap())
+                .unwrap();
+        };
+        verify(
+            &clean.0,
+            "ready",
+            "unknown\n  reason: last_cache_unverified",
+        );
+        record(&dirty.0);
+        let other = "blocked\n  reason: cache_not_last_used";
+        verify(&clean.0, other, other);
+        let staged = "unknown\n  reason: staged_payloads_unchecked";
+        verify(&dirty.0, staged, staged);
+        record(&clean.0);
+        verify(&clean.0, "ready", "ready");
     }
 
     #[test]
