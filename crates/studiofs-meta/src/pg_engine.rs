@@ -1931,6 +1931,10 @@ impl PgMetaEngine {
             if defer_remote_startup_probes {
                 if client_slot.is_some() {
                     let _ = engine.bootstrap_allocator_state_local_only();
+                } else {
+                    // Admission already validated the remote identity, so no later
+                    // poll would start the allocator bootstrap.
+                    engine.refresh_pg_sync_lifecycle_for_allocator();
                 }
             } else {
                 let _ = engine.bootstrap_allocator_state_with_retry();

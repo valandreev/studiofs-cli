@@ -405,6 +405,34 @@ fn redis_volume_opens_offline_with_deferred_probes() {
     engine.prepare_for_close().expect("close offline engine");
 }
 
+/// `init` on Redis reserves no client slot, so the first mount must do it.
+#[test]
+#[ignore = "requires live Valkey via STUDIOFS_TEST_REDIS_URL"]
+fn redis_first_deferred_mount_becomes_live_and_allocates() {
+    let volume = LiveVolume::new("first");
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("meta.redb");
+    seed_local(&db, &volume.format);
+    let options = MetaOpenOptions {
+        background_poll: true,
+        ..deferred_open_options()
+    };
+    let engine =
+        studiofs_meta::open_meta_engine_for_mount(&db, options, Default::default()).unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while engine.pg_sync_status().lifecycle != PgSyncLifecycle::Live {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first mount stuck: {:?}",
+            engine.pg_sync_status()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    engine.next_inode().expect("writable allocator");
+    engine.prepare_for_close().unwrap();
+}
+
 #[test]
 fn redis_cold_mount_refuses_unreachable_controller_even_with_local_root() {
     let dir = TempDir::new().unwrap();
