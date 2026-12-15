@@ -628,33 +628,42 @@ slot selection and controller time for lease fencing. Moving only the
 controller clock cannot advance a daily slot. Use disposable runner-owned
 services. Never change a host or shared service clock. Record both binary hashes.
 
-### Rolling release verification on Windows and Linux
+### Rolling release verification on Windows and WSL2
 
-Every check below passed for the 0.3.0 candidate. The mounted compatibility and
-fault checks ran on both platforms; some focused checks and the policy handoff
-ran on Linux only. Daily policies do not run on Valkey, and the cases under
-"Not covered" were not run.
+These are passing development runs. They do not qualify the final 0.3.0 release.
+The release gate still needs these runs on the exact release commit:
+
+| Pending for the final release | Status |
+| --- | --- |
+| Mixed-version and fault checks on Windows/WinFSP | pending; passed on an earlier commit |
+| Mixed-version and fault checks on native Linux/FUSE | pending; passed only under WSL2 |
+| Policy handoff on PostgreSQL, policy refusal and snapshot readback on Valkey | pending; passed under WSL2 on `2fe741eb7` |
+| macOS/macFUSE | pending |
+
+Every check recorded below passed. Some focused checks and the policy handoff ran
+under WSL2 only. The cases under "Not covered" were not run.
 
 The mounted matrix and fault runs on 2026-12-15 used the product code of commit
-`1b2a4aea537c380b7a339d0e84a8c58a010d8400`. The Windows checkout had one extra
+`1b2a4aea537c380b7a339d0e84a8c58a010d8400`, before `policy set` was refused on
+Valkey. The Windows checkout had one extra
 commit on top, with documentation and a test helper only.
 
-| | Windows | Linux |
+| | Windows | Linux (WSL2) |
 | --- | --- | --- |
 | System | Windows 11 26300, WinFSP 2.2.26286.14d6e02 | Ubuntu 24.04.5 on WSL2 6.6.114.1, FUSE 3.14.0, ext4 |
 | Python | 3.13.7 | 3.12.3 |
 | Both | x86-64, rustc and Cargo 1.100.1, Docker 29.10.1, Compose 5.8.1, PostgreSQL 18, Valkey 9.2.1, RustFS | same |
 
-| Binary SHA-256 | Windows | Linux |
+| Binary SHA-256 | Windows | Linux (WSL2) |
 | --- | --- | --- |
 | Published 0.2.5 | `3209db3985bf0a83ea3c87920e9a873bf3419aa3d3da3d7c75dbcaf6146eb74c` | `5d9e521dd9aab7488d5307bf56fab73b86a2bdc52c400407c5b1d1f10b027e68` |
 | Published 0.2.8 | `63e213391dce27a11fadfff3fe71d4f7ddd975bfe957add30bd11e0351338e00` | `b41d277c881c2cabe72ea600b62eaa31968ebd60dde84287068b28ea25286931` |
-| Candidate | `6ed3091acae7ee4188916a88e82f9cfc3d13ceebb55fab81fd73961863ab97f5` | `352c100d065118365cad40ad11773035fee394967b749306ed3cf23a65efea38` |
+| Build of `1b2a4aea5` | `6ed3091acae7ee4188916a88e82f9cfc3d13ceebb55fab81fd73961863ab97f5` | `352c100d065118365cad40ad11773035fee394967b749306ed3cf23a65efea38` |
 
 **Mounted compatibility and fault checks.** Run IDs start with `s999-w3` on Windows
 and `s999-l3` on Linux, shown as `P`. Reports are in `target/e2e-runs/<id>/`.
 
-| Check | Run ID | Windows | Linux |
+| Check | Run ID | Windows | Linux (WSL2) |
 | --- | --- | --- | --- |
 | Mixed 0.2.5 and candidate, PostgreSQL | `P` | 4/4 | 4/4 |
 | Mixed 0.2.8 and candidate, PostgreSQL | `P-028-postgres` | 4/4 | 4/4 |
@@ -678,20 +687,20 @@ Valkey fault runs cover the fix. The other source changes are renames and commen
 - `mounted-logical-quota` on PostgreSQL passed on both platforms. The runner
   does not support this scenario on Valkey.
 - The VFS `storage_full` tests passed on both platforms, as did the WinFSP
-  `storage_full` tests and, on Linux, the `studiofs-bridge` `posix::tests::` tests.
-- On Linux, these `studiofs-meta` library tests passed:
+  `storage_full` tests and, under WSL2, the `studiofs-bridge` `posix::tests::` tests.
+- Under WSL2, these `studiofs-meta` library tests passed:
   `concurrent_mounts_apply_once` (needs `--features test-successor`),
   `cutover_dry_run_blocks_active_and_expired_unsupported_sessions_on_live_postgres`,
   `rolling_expansion_migrate_respects_offline_supported_readers`,
   `unknown_required_capabilities_never_grant_write_authority` and
   `timestamp_contract_policy_zone_names_and_vancouver`. The first two need
   disposable PostgreSQL and `-- --ignored`.
-- On Linux with disposable Valkey,
+- Under WSL2 with disposable Valkey,
   `rolling_expansion_valkey_lost_lease_and_lost_reply_preserve_registry` passed
   (`-p studiofs-meta --features redis --test redis_mount_live -- --ignored`).
   0.3.0 ships no Valkey expansion.
 
-**Daily policy handoff on PostgreSQL.** It passed on Linux with commit
+**Daily policy handoff on PostgreSQL.** It passed under WSL2 with commit
 `2fe741eb7c80d0ae30e1994acd4fcb82cb2724b0`, which adds only the Valkey policy
 refusal to the product code above (binary SHA-256
 `281afcf3edc0d5bbaf0692a7141135a983ebae75dee068b20ec6c6c5fe67f148`). One policy
