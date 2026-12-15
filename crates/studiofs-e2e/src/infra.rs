@@ -1437,8 +1437,16 @@ impl ComposeServiceControl {
     ) -> Result<(), InfraError> {
         let deadline = Instant::now() + limit;
         loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(InfraError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{service} is still listed as running {limit:?} after it was stopped"),
+                )));
+            }
             let mut command = self.compose_command();
-            command.timeout = Some(COMPOSE_DIAGNOSTIC_TIMEOUT);
+            // A slow daemon must not carry the last probe past the deadline.
+            command.timeout = Some(remaining);
             command
                 .args
                 .extend(["ps", "--status", "running", "--quiet", service].map(str::to_string));
@@ -1446,13 +1454,8 @@ impl ComposeServiceControl {
             if output.stdout.trim().is_empty() {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
-                return Err(InfraError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("{service} is still listed as running {limit:?} after it was stopped"),
-                )));
-            }
-            thread::sleep(Duration::from_millis(50));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(Duration::from_millis(50)));
         }
     }
 
@@ -2015,10 +2018,13 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_a_stopped_service_is_bounded() {
-        struct AlwaysRunning;
+    fn wait_for_a_stopped_service_never_exceeds_its_budget() {
+        /// Always lists the service as running; records each probe's timeout.
+        struct AlwaysRunning(std::cell::RefCell<Vec<Duration>>);
         impl CommandExecutor for AlwaysRunning {
-            fn run(&self, _command: &CommandSpec) -> io::Result<CommandOutput> {
+            fn run(&self, command: &CommandSpec) -> io::Result<CommandOutput> {
+                let timeout = command.timeout.expect("every probe must be bounded");
+                self.0.borrow_mut().push(timeout);
                 Ok(CommandOutput {
                     status: 0,
                     stdout: "0123456789ab\n".to_string(),
@@ -2028,13 +2034,22 @@ mod tests {
         }
 
         let control = ComposeServiceControl::for_project("studiofs-e2e-bounded".into()).unwrap();
+        let executor = AlwaysRunning(std::cell::RefCell::default());
+        let limit = Duration::from_millis(200);
         let error = control
-            .wait_until_not_listed_running("postgres", &AlwaysRunning, Duration::ZERO)
+            .wait_until_not_listed_running("postgres", &executor, limit)
             .unwrap_err();
 
         assert!(
             matches!(&error, InfraError::Io(source) if source.kind() == io::ErrorKind::TimedOut),
             "{error:?}"
+        );
+        // Each probe may use only what earlier probes and pauses left.
+        let timeouts = executor.0.into_inner();
+        assert!(
+            timeouts.iter().all(|timeout| *timeout <= limit)
+                && timeouts.windows(2).all(|pair| pair[1] < pair[0]),
+            "probe timeouts {timeouts:?} exceed the {limit:?} budget"
         );
     }
 
