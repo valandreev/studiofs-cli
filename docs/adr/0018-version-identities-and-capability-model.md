@@ -36,11 +36,21 @@ and access rights. A release string or an empty session list cannot grant
 write authority or justify a cutover.
 
 The planned 0.3.0 rollout on format 7 requires no shared-format change.
-Replace the binary and remount. Mounts never run DDL. Only explicit `init`,
-`load` and `mupdate` commands may apply additive, backward-compatible PostgreSQL
-expansion idempotently under existing migration coordination. Keep Valkey
-`P:{global}:layout` and `studiofs_meta_v1` frozen while 0.2.7 or 0.2.8 is
-supported. Both reject unknown or newer components and changed library checksums.
+Replace the binary and remount. The 0.3.0 mount runs no DDL.
+
+For later 0.3.x and 0.N updates, the first upgraded client automatically
+applies pending safe, backward-compatible additions at mount or connect.
+Recheck and apply missing steps idempotently under the PostgreSQL migration
+lock (`MigrationPhase::Additive`) or the Valkey prefix layout lease with an
+ownership check at commit. Supported older peers must stay mounted read/write
+and be able to remount. Reserve `mupdate` for explicit preflight, recovery
+or deliberate cutover. Unsafe or non-additive steps require explicit
+`mupdate` cutover and never run automatically.
+
+Valkey expansion requires every supported peer to tolerate the result.
+Keep `P:{global}:layout` and `studiofs_meta_v1` frozen while 0.2.7 or 0.2.8
+is supported. Their `validate_layout_registry` checks reject unknown or
+newer components and changed library checksums.
 
 Each commit must be safe for an
 older peer and for retry after interruption. Preserve local journals, pending

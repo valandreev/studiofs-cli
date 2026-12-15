@@ -458,11 +458,12 @@ that declares support for 0.2.5 (the compiled test successor of
   backend error. The Janitor requires `payload_gc` to equal exactly 2 and its
   guard triggers to be enabled
   (`crates/studiofs-meta/src/pg_engine/janitor.rs:430`).
-- Writers: DDL runs only from CLI commands: `init`
+- Writers: In the current implementation, DDL runs only from `init`
   (`crates/studiofs/src/cli/init.rs:322`, `crates/studiofs/src/cli/init.rs:420`),
   `load`
   (`crates/studiofs/src/cli/dump_load.rs:413`) and `upgrade`
-  (`crates/studiofs/src/cli/upgrade.rs:43`). Mounts never run DDL.
+  (`crates/studiofs/src/cli/upgrade.rs:43`). Mounts run no DDL in 0.3.0.
+  SFS-984 covers first-client additive expansion for later releases.
 - Database-wide versus per-volume: DDL, functions and triggers are database
   wide; every volume in the database shares them. Format, policy and
   activation are per volume (`metadata_state` row). The DDL uses
@@ -979,15 +980,20 @@ read, create, overwrite, rename and delete, then publish to the same peers.
 | PostgreSQL format 5 or 6 from 0.2.0–0.2.4 | No mixed operation | `volume_format_needs_migration` | Stop all mounts and Janitors, back up, then use **0.2.5** `studiofs upgrade myvolume --dry-run` and `studiofs upgrade myvolume` on each stopped cache [before remounting](user-guide/en/32-upgrades-and-version-compatibility.md#upgrading-a-volume-from-02x-to-025). Never return to a pre-0.2.5 writer. |
 
 **First 0.3.0 client.** The planned 0.3.0 release requires no shared-format
-change on format 7. Replace the binary and remount. Mounts never run DDL.
-Only explicit `init`, `load` and `mupdate` commands may apply additive,
-backward-compatible PostgreSQL expansion. They recheck state and apply
-missing steps idempotently under the existing
-[transaction advisory lock and migration ledger](../crates/studiofs-meta/src/pg_engine/migrations.rs).
-Every committed step must remain usable by older clients after interruption.
+change on format 7. Replace the binary and remount. The 0.3.0 mount runs no DDL.
 
+**Later 0.3.x and 0.N updates.** When a safe, backward-compatible expansion
+is pending, the first upgraded client applies it automatically at mount or
+connect. Under coordination, recheck state and apply only missing steps
+idempotently, including on retry after interruption. Supported older peers
+must retain read/write access throughout and be able to remount after each commit.
+
+On PostgreSQL, run only `MigrationPhase::Additive` steps under the existing
+[transaction advisory lock and migration ledger](../crates/studiofs-meta/src/pg_engine/migrations.rs).
+On Valkey, hold the prefix layout lease and verify ownership at commit.
+Every supported peer must tolerate the resulting layout and library.
 Keep Valkey `P:{global}:layout` and the `studiofs_meta_v1` library frozen
-while 0.2.7 or 0.2.8 is supported. Those clients
+while 0.2.7 or 0.2.8 is supported. Their `validate_layout_registry` checks
 [fail closed](../crates/studiofs-meta/src/redis_engine/keyspace.rs) on unknown
 components, increased component versions or a changed library checksum.
 Keep [ADR 0020](adr/0020-redis-compatible-metadata-keyspace-and-protocol.md)
@@ -1030,10 +1036,11 @@ on this page using `upgrade <volume>` describe **0.2.x** binaries.
 3. With the old binary run `studiofs compatibility myvolume` and
    `studiofs upgrade myvolume --dry-run`. Resolve blockers before replacing
    the binary. Install 0.3.0, keep the same local
-   paths, then run `studiofs compatibility myvolume` and
-   `studiofs mupdate myvolume --dry-run`. Check backend, format, sessions,
+   paths, then run `studiofs compatibility myvolume`. For an optional
+   migration preflight, run `studiofs mupdate myvolume --dry-run`.
+   Check backend, format, sessions,
    pending steps, local layout and unpublished events. Require
-   `compatible_rw` and a plan limited to safe expansion. Stop on an unknown
+   `compatible_rw` and no pending steps for 0.3.0. Stop on an unknown
    result, denied access or a blocker below.
 4. Run `studiofs mount myvolume Z: -d`. The mount validates existing state
    without running DDL. After interruption, repeat preflight before retrying the mount.
@@ -1073,8 +1080,10 @@ account for every offline writer, drain all caches, stop mounts and maintenance,
 and back up shared metadata, stopped local stores, keys, snapshot catalog,
 artifacts and referenced objects consistently. Preserve checkpoint and event
 history needed for replay. Block on unresolved work or snapshot reachability.
-Run `studiofs mupdate myvolume` only for a documented migration after a clean
-dry run. Retry the same step after interruption. Once an incompatible local
+Routine rolling updates require no `mupdate`. Use it for explicit preflight,
+recovery or deliberate cutover. Unsafe or non-additive steps never run
+automatically and require an explicit `mupdate` cutover after a clean dry run.
+Once an incompatible local
 revision or required encoding commits, refuse binary rollback across it.
 Use [disaster recovery](#rollback-limits). Never clear a cache or reinitialize
 a volume to resolve incompatibility.
@@ -1088,12 +1097,19 @@ read-only `studiofs smount myvolume <snapshot-id> Y:` against the original
 cut. Repeat mixed mounts, I/O, reconnect, refusal without data loss and
 rollback on Linux/FUSE and macOS/macFUSE for each backend.
 
-**Implementation gaps.** SFS-984 owns the `mupdate` dry run, safe retry,
-interrupted-upgrade recovery and rollback guards for both backends, including
+On both PostgreSQL and Valkey, start with a supported older peer mounted
+read/write and a candidate with a pending compatible additive step. Use a
+fixture step for 0.3.0, which has none (SFS-985/SFS-999). Mount the first
+upgraded client without `mupdate`. Interrupt before and after commit and
+retry the mount. Verify the step takes effect exactly once and the older
+peer keeps reading and writing throughout, remounts read/write and converges.
+
+**Implementation gaps.** SFS-984 owns automatic expansion, `mupdate`,
+interruption recovery, safe retry and rollback guards for both backends, including
 the Valkey shared-format gap. The [current 0.2.x command](../crates/studiofs/src/cli/upgrade.rs)
 can apply Valkey schema steps but refuses the shared format step. SFS-983
 must extend [compatibility](../crates/studiofs/src/cli/compatibility.rs)
-to report rolling readiness and enforce the same bounded version and capability checks at discovery,
+preflight to report rolling readiness and enforce the same bounded version and capability checks at discovery,
 mount, snapshot mount and write admission, without writing to S3.
 
 ### Capability and refusal examples
