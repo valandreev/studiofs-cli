@@ -1119,8 +1119,8 @@ mod tests {
                 }
             ));
             let message = err.to_string();
-            assert!(message.contains("recreate"));
-            assert!(message.contains("discover"));
+            assert!(message.contains("preserve local caches and backups"));
+            assert!(message.contains("matching StudioFS binary"));
         }
     }
 

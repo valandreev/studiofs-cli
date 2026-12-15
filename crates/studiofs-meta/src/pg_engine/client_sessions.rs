@@ -149,9 +149,13 @@ pub(super) async fn validate_volume_protocol_for_role<C: GenericClient + Sync>(
         .await
         .map_err(|error| classify_session_pg_error("read volume protocol for session", error))?;
     let Some(row) = row else {
-        return Ok(PolicyValidation::Incompatible(
-            crate::volume_protocol::ProtocolRejection::Missing.into(),
-        ));
+        let format = client
+            .query_opt(super::sql::SELECT_METADATA_FORMAT_VERSION, &[&volume])
+            .await
+            .map_err(|error| classify_session_pg_error("read session volume format", error))?
+            .and_then(|row| row.get::<_, Option<i16>>(0))
+            .and_then(|version| u16::try_from(version).ok());
+        return Ok(sessions::missing_policy_validation(format));
     };
     let epoch: i64 = row.get(0);
     let write_requirement: i16 = row.get(1);

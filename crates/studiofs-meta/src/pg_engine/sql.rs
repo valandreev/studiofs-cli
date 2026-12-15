@@ -158,7 +158,6 @@ pub(super) const DELETE_SUPERSEDED_CHECKPOINT_ENCODINGS: &str = r#"
       AND checkpoint_version < $2
     "#;
 
-#[cfg(test)]
 pub(super) const SELECT_METADATA_FORMAT_VERSION: &str =
     "SELECT metadata_format_version FROM metadata_state WHERE vol = $1";
 

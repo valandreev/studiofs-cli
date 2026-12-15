@@ -106,6 +106,8 @@ fn pg_event_log_prune_missing_policy_does_not_discard_connection() {
     assert!(matches!(engine.run_event_log_prune_once(), Ok(None)));
 
     run_async(with_pg_test_client(&dsn, move |mut client| async move {
+        crate::pg_engine::insert_initial_volume_protocol(&client, volume_id, "checkpoint fixture")
+            .await?;
         let tx = client
             .transaction()
             .await

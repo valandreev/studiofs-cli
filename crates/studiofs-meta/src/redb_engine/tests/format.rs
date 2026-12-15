@@ -256,7 +256,7 @@ fn format_info_decode_reports_unsupported_version_before_missing_encryption() {
 }
 
 #[test]
-fn legacy_pg_sync_format_requires_recreate_or_discover() {
+fn legacy_pg_sync_format_preserves_caches_and_recommends_matching_binary() {
     let legacy = serde_json::json!({
         "format_version": 4,
         "name": "legacy-pg-sync",
@@ -282,8 +282,8 @@ fn legacy_pg_sync_format_requires_recreate_or_discover() {
         }
     ));
     let message = err.to_string();
-    assert!(message.contains("recreate"), "error must guide recreation: {message}");
-    assert!(message.contains("discover"), "error must guide discovery: {message}");
+    assert!(message.contains("preserve local caches and backups"), "{message}");
+    assert!(message.contains("matching StudioFS binary"), "{message}");
 }
 
 #[test]

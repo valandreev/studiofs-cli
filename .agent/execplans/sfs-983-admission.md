@@ -8,6 +8,7 @@ Refuse unreadable shared volumes before mount, snapshot mount or discovery can w
 
 ## Progress
 
+- [x] (2026-12-15) Restored epoch-zero publication sessions for format 5 and 6 adoption. All four failing PostgreSQL regressions passed. Format 7 still requires policy. Verified the Valkey initialization fields against tags v0.2.7 and v0.2.8 before completing the mock head.
 - [x] (2026-12-15) Both compatibility and mupdate dry runs require Redis writer admission for readiness. Read-only and unsupported servers block upgrades. Missing or inconclusive probes leave readiness unknown.
 - [x] (2026-12-15) Moved replay resets, visibility filtering, publication fencing and fresh-client persistence after controller admission and before startup validation or catch-up. The refused repair fixture previously reset cursor 42 to 0.
 - [x] (2026-12-15 02:15Z) Verified the access contract, shared adapters and deferred startup on acc45fe58.
