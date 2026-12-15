@@ -2055,6 +2055,13 @@ pub trait MetaEngineCore: Send + Sync + MetaInodes {
         Err(MetaError::Storage("scratch storage is unsupported".into()))
     }
 
+    /// Persist the payload root selected by an admitted writable live mount.
+    fn record_payload_root(&self, _root: &str) -> MetaResult<()> {
+        Err(MetaError::Storage(
+            "cannot record the local payload root".into(),
+        ))
+    }
+
     /// Configure the local cache root where `<cache>/scratch-orphans` and
     /// local payload objects reside, and materialize any pending orphans.
     fn set_scratch_cache_dir(&self, _cache_dir: std::path::PathBuf) -> MetaResult<()> {

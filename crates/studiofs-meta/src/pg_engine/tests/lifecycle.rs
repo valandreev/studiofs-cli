@@ -12811,36 +12811,28 @@ fn retained_losing_restore_published_post_restore_write_survives_replay_before_f
 /// Activates base replacement (tag 23) for reads through the feature cutover
 /// before any client of `volume` opens (SFS-1175).
 fn activate_base_replacement(volume: &PgTestVolume) {
-    use crate::volume_protocol::{
-        CapabilityRole, CutoverLocalState, CutoverPhase, CutoverRequest, OfflineClientPolicy,
-    };
+    // Model a volume already activated by 0.2.8 before this release.
     let volume_id = volume.volume_id;
     run_async(with_pg_test_client(
         &volume.dsn,
         move |mut client| async move {
-            for (phase, roles) in [
-                (CutoverPhase::Expand, vec![]),
-                (CutoverPhase::Migrate, vec![]),
-                (CutoverPhase::Activate, vec![CapabilityRole::Read]),
+            let mut policy = crate::pg_engine::read_volume_protocol(&client, volume_id).await?;
+            let feature = crate::compat::CAP_EVENT_REPLACE_BASE_SLICES_V1.to_owned();
+            use crate::volume_protocol::FeatureState;
+            for state in [
+                FeatureState::Available,
+                FeatureState::Compatible,
+                FeatureState::Required,
             ] {
-                let request = CutoverRequest {
-                    feature: crate::compat::CAP_EVENT_REPLACE_BASE_SLICES_V1.to_owned(),
-                    phase,
-                    roles: roles.into_iter().collect(),
-                    write_requirement: None,
-                    offline_client_policy: OfflineClientPolicy::BlockUnknownWork,
-                };
-                crate::pg_engine::execute_feature_cutover(
-                    &mut client,
-                    volume_id,
-                    None,
-                    &request,
-                    &crate::compat::ClientCapabilities::current(),
-                    "sfs1175-test",
-                    &CutoverLocalState::default(),
-                )
-                .await?;
+                policy.requirements.features.insert(feature.clone(), state);
+                if state == FeatureState::Required {
+                    policy.requirements.read.insert(feature.clone());
+                }
+                policy =
+                    super::volume_protocol::update(&mut client, volume_id, policy.epoch, &policy)
+                        .await?;
             }
+            assert_eq!(policy.epoch, 4);
             Ok(())
         },
     ))
@@ -12902,7 +12894,18 @@ fn retained_losing_restore_later_generation_write_survives_replay_before_flush()
         seed_local(&a_path, &volume.format_info());
         seed_local(&b_path, &volume.format_info());
 
-        let a = retained_test_engine(&a_path);
+        // Admit a writable mount against the legacy policy before publishing.
+        let a = PgMetaEngine::open_inner(
+            &a_path,
+            PgOpenOptions {
+                background_poll: false,
+                fresh_client: false,
+                pg_pool_size: 4,
+                defer_remote_startup_probes: false,
+            },
+            Some(Arc::new(crate::MountAccess::writable_live())),
+        )
+        .unwrap();
         a.compare_and_set_trash_days(0, 7).unwrap().unwrap();
         let winner_parent = a
             .create_dir(ROOT_INO, b"winner-parent", 0, 0, 0o755)

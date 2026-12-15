@@ -585,9 +585,8 @@ pub struct CutoverRequest {
 
 /// Local cache observations fed into cutover readiness checks when available.
 ///
-/// Event publication to PostgreSQL happens only after the corresponding payload
-/// uploads have completed, so `unpublished_events` covers dirty/unpublished
-/// payload work as well.
+/// These are metadata counters only. The CLI separately checks the stopped
+/// payload index and staging area before Activate or Contract.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CutoverLocalState {
     /// Unpublished local metadata events in the inspected local cache.
@@ -643,6 +642,8 @@ pub enum CutoverBlocker {
         /// Unpublished local metadata event count.
         unpublished_events: u64,
     },
+    /// Stopped cache evidence is absent or contains dirty or staged payloads.
+    UnsafeLocalCache,
     /// Local cache has not caught up to the remote metadata head.
     ReplicationLag {
         /// Local applied metadata version.
@@ -685,6 +686,10 @@ impl std::fmt::Display for CutoverBlocker {
                 f,
                 "expired session {session_id} (build {build}) lacks [{}] and may hold unknown offline local work (pass --accept-offline-clients to fence on reconnect)",
                 missing.join(", ")
+            ),
+            Self::UnsafeLocalCache => write!(
+                f,
+                "verify local counters and drain dirty, pending and staged payloads in the stopped cache before retrying"
             ),
             Self::DirtyUnpublishedLocalWork { unpublished_events } => write!(
                 f,
@@ -971,6 +976,32 @@ pub fn evaluate_cutover_readiness(
         }
     };
 
+    // An offline supported writer must be able to return even if no lease
+    // remains. Optional event and payload encodings can already fence it.
+    if request.phase == CutoverPhase::Migrate
+        && let Some(next) = &proposed
+    {
+        let oldest = ClientCapabilities::oldest_supported(actor.backend);
+        if next
+            .check_operations_with_client(
+                &oldest,
+                VolumeRequirements::baseline_for(actor.backend),
+                Some(next.requirements.checkpoint),
+                &BTreeMap::new(),
+                &[
+                    crate::compat::Operation::Bootstrap,
+                    crate::compat::Operation::Replay,
+                    crate::compat::Operation::Publication,
+                ],
+            )
+            .is_err()
+        {
+            blockers.push(CutoverBlocker::InvalidTransition(
+                "migration would exclude a supported reader or writer; keep the feature available"
+                    .into(),
+            ));
+        }
+    }
     let target_protocol = proposed.as_ref().unwrap_or(current);
     let mut changed = false;
     if let Some(prop) = &proposed {
@@ -1475,6 +1506,37 @@ mod tests {
             &ready_shared_state(),
         );
         assert!(report_accepted.is_ready(), "{:?}", report_accepted.blockers);
+    }
+
+    #[test]
+    fn rolling_expansion_migrate_respects_offline_supported_readers() {
+        let feature = crate::compat::CAP_EVENT_REPLACE_BASE_SLICES_V1;
+        let request = CutoverRequest {
+            feature: feature.into(),
+            phase: CutoverPhase::Migrate,
+            roles: BTreeSet::new(),
+            write_requirement: None,
+            offline_client_policy: OfflineClientPolicy::AcceptFence,
+        };
+        for backend in [MetadataBackend::Postgres, MetadataBackend::RedisCompatible] {
+            let mut current = VolumeProtocol::baseline_for(backend);
+            current
+                .requirements
+                .features
+                .insert(feature.into(), FeatureState::Available);
+            let report = evaluate_cutover_readiness(
+                &current,
+                &request,
+                &ClientCapabilities::for_backend(backend),
+                &[],
+                &CutoverLocalState::default(),
+                &ready_shared_state(),
+            );
+            assert_eq!(
+                report.is_ready(),
+                backend == MetadataBackend::RedisCompatible
+            );
+        }
     }
 
     #[test]

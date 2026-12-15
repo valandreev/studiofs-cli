@@ -221,6 +221,10 @@ impl MetaEngineCore for PgMetaEngine {
         )
     }
 
+    fn record_payload_root(&self, root: &str) -> MetaResult<()> {
+        self.local.record_payload_root(root)
+    }
+
     fn set_scratch_cache_dir(&self, cache_dir: std::path::PathBuf) -> MetaResult<()> {
         self.local.set_scratch_cache_dir(cache_dir)
     }

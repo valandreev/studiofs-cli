@@ -1339,7 +1339,7 @@ impl MountPlan {
             &self.command.name,
             &self.command.meta_dir,
             self.command.endpoint.as_deref(),
-            self.command.read_only,
+            self.command.read_only || self.command.snapshot_id.is_some(),
         ) {
             Ok(session) => session,
             Err(error) => {
@@ -1427,6 +1427,15 @@ impl MountPlan {
                         == studiofs_meta::PgSyncLifecycle::ReadOnlyCompatible,
                 &self.command.meta_dir,
             ))?;
+            if self.command.snapshot_id.is_none()
+                && !self.read_only_mount
+                && source_meta.pg_sync_status().lifecycle
+                    != studiofs_meta::PgSyncLifecycle::ReadOnlyCompatible
+            {
+                let root = cache_path.canonicalize()?;
+                // A non-UTF-8 path records no match: cutover refuses, the mount does not.
+                source_meta.record_payload_root(root.to_str().unwrap_or_default())?;
+            }
             let backend = backend_factory();
             let diagnostics_runtime_fingerprint = LiveMountRuntimeFingerprint {
                 bridge: backend.name().to_string(),
@@ -2423,10 +2432,18 @@ fn controller_failure_state(error: &anyhow::Error) -> Option<&'static str> {
     }
 }
 
-fn open_live_mount_meta(name: &str, meta_dir: &Path) -> anyhow::Result<OpenedLiveMountMeta> {
+fn open_live_mount_meta(
+    name: &str,
+    meta_dir: &Path,
+    read_only: bool,
+) -> anyhow::Result<OpenedLiveMountMeta> {
     let db_path = meta_dir.join(format!("{name}.db"));
     debug!("opening volume {name:?} from {db_path:?}");
-    let access = Arc::new(MountAccess::default());
+    let access = Arc::new(if read_only {
+        MountAccess::default()
+    } else {
+        MountAccess::writable_live()
+    });
     let source_meta = open_meta_engine_for_mount(
         &db_path,
         MetaOpenOptions {
@@ -2700,7 +2717,7 @@ fn resolve_mount_meta_session(
         source_meta,
         runtime_meta,
         format_info,
-    } = open_live_mount_meta(name, meta_dir)?;
+    } = open_live_mount_meta(name, meta_dir, read_only)?;
     let mut session = MountMetaSession {
         access,
         source_meta,

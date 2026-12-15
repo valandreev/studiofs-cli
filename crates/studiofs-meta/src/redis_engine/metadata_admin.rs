@@ -25,10 +25,10 @@ use crate::events::decode_event_with_type;
 use crate::schema::FormatInfo;
 use crate::schema::{MetadataBackend, PayloadRefState, RegularFileBaseState};
 use crate::shared_metadata::admin::{
-    AdminFuture, DestroyTarget, RestoreTargetStateKind, SchemaComponentRecord, SharedAdminError,
-    SharedCounterRecord, SharedEventRecord, SharedMetadataAdminBackend, SharedMetadataStateRecord,
-    SharedSchemaStatus, SharedVolumeExport, SharedVolumeHead, SharedVolumeRecord,
-    SharedVolumeRestore, VolumeDestroyStart, rebind_shared_volume_id,
+    AdminFuture, DestroyTarget, RestoreTargetStateKind, SchemaAction, SchemaComponentRecord,
+    SharedAdminError, SharedCounterRecord, SharedEventRecord, SharedMetadataAdminBackend,
+    SharedMetadataStateRecord, SharedSchemaStatus, SharedVolumeExport, SharedVolumeHead,
+    SharedVolumeRecord, SharedVolumeRestore, VolumeDestroyStart, rebind_shared_volume_id,
 };
 use crate::shared_metadata::error::{SharedMetadataError, SharedMetadataResult};
 use crate::shared_metadata::lifecycle::crypto::{
@@ -251,9 +251,12 @@ async fn schema_status(adapter: &RedisEventLogAdapter) -> MetaResult<SharedSchem
     let global = adapter.global_keys();
     let recorded = recorded_components(adapter, &global, &ctx).await?;
     if recorded.is_empty() {
-        // Absent layout: the explicit install is the single pending step.
+        // A stopped volume can recover a missing registry only with its
+        // matching server-wide library. Never install or replace code here.
+        super::bootstrap::ensure_library_loaded(adapter.transport(), &ctx).await?;
         return Ok(SharedSchemaStatus {
             recorded,
+            action: SchemaAction::Explicit,
             pending: vec![INSTALL_STEP.to_owned()],
         });
     }
@@ -261,6 +264,7 @@ async fn schema_status(adapter: &RedisEventLogAdapter) -> MetaResult<SharedSchem
     validate_layout_and_library(adapter.transport(), &global, &ctx).await?;
     Ok(SharedSchemaStatus {
         recorded,
+        action: SchemaAction::None,
         pending: Vec::new(),
     })
 }

@@ -601,6 +601,9 @@ that declares support for 0.2.5 (the compiled test successor of
   newer local authority state. Its read capability
   `event.replace_regular_file_base_slices.v1` is optional. The baseline policy
   does not list it, so new volumes stay mountable by 0.2.5 and 0.2.6 clients.
+  While PostgreSQL clients on 0.2.5 are supported, 0.3.x refuses to migrate
+  this feature regardless of live sessions or `--accept-offline-clients`,
+  and volumes already activated keep working.
   Only the losing retained-restore rebase marks an inode for replacement (in
   the optional local `pending_base_replacement` table). The local journal
   always stores `PublishRegularFileBaseSlices` (tag 8) and binds the marker
@@ -981,8 +984,9 @@ read, create, overwrite, rename and delete, then publish to the same peers.
 | Valkey with 0.2.5 or 0.2.6 | Unsupported backend | `discover` rejects the unsupported `redis://` and `rediss://` schemes. Decoding Valkey `FormatInfo` returns `MetaError::UpgradeRequired` for the unknown `MetadataBackend` variant `redis_compatible`. | Install 0.2.8 before discovery. |
 | PostgreSQL format 5 or 6 from 0.2.0–0.2.4 | No mixed operation | `volume_format_needs_migration` | Stop all mounts and Janitors, back up, then use **0.2.5** `studiofs upgrade myvolume --dry-run` and `studiofs upgrade myvolume` on each stopped cache [before remounting](user-guide/en/32-upgrades-and-version-compatibility.md#upgrading-a-volume-from-02x-to-025). Never return to a pre-0.2.5 writer. |
 
-**First 0.3.0 client.** The planned 0.3.0 release requires no shared-format
-change on format 7. Replace the binary and remount. The 0.3.0 mount runs no DDL.
+**First 0.3.0 client.** Replace the binary and remount on format 7.
+The production registry has no rolling steps. Mount takes no migration
+lock, creates no registry and runs no DDL.
 
 **Later 0.3.x and 0.N updates.** When a safe, backward-compatible expansion
 is pending, the first upgraded client applies it automatically at mount or
@@ -990,7 +994,12 @@ connect. Under coordination, recheck state and apply only missing steps
 idempotently, including on retry after interruption. Supported older peers
 must retain read/write access throughout and be able to remount after each commit.
 
-On PostgreSQL, run only `MigrationPhase::Additive` steps under the existing
+On PostgreSQL, only a writable live mount that passed identity, schema and
+read/write policy admission can expand the schema. Read-only mounts, snapshot
+mounts, discovery, diagnostics and reconnect checks never expand it. Each
+step needs both `MigrationPhase::Additive` and explicit rolling approval.
+Historical baseline SQL includes backfills and constraint changes.
+The mount rechecks migration history and checksums under the existing
 [transaction advisory lock and migration ledger](../crates/studiofs-meta/src/pg_engine/migrations.rs).
 On Valkey, hold the prefix layout lease and verify ownership at commit.
 Every supported peer must tolerate the resulting layout and library.
@@ -1022,7 +1031,7 @@ Never count offline work as published or add a remote check to each file I/O.
 #### Upgrade one Windows client at a time
 
 These are the 0.3.0 release steps for `myvolume` on WinFSP drive `Z:`.
-The planned 0.3.0 CLI reserves `studiofs upgrade` for program updates and moves
+The 0.3.0 CLI reserves `studiofs upgrade` for program updates and moves
 metadata operations to `studiofs mupdate` (SFS-1224). Examples elsewhere
 on this page using `upgrade <volume>` describe **0.2.x** binaries.
 
@@ -1050,10 +1059,16 @@ on this page using `upgrade <volume>` describe **0.2.x** binaries.
    test file. Where an older peer is available, exchange writes in both
    directions, confirm pending changes arrive and remount that peer before
    upgrading it.
-5. To roll back, repeat step 2, reinstall 0.2.8, check
-   `studiofs compatibility myvolume` and remount the same cache only if
-   compatible. Leave committed additive changes in place. The rolling path
-   never crosses an irreversible boundary.
+5. To roll back, repeat step 2. **Before replacing the binary**, run
+   `studiofs compatibility myvolume` or `studiofs mupdate myvolume --dry-run`
+   with the new client and the original `--cache-dir` if customized. Require
+   `Rollback to 0.2.8: ready`. The report checks the cache recorded by the
+   last writable 0.3.x mount: another cache is blocked, no record is unknown.
+   A blocked or unknown result means stop and retain the cache. Reinstall 0.2.8 and remount the same cache, leaving
+   committed additive schema revisions in place. For example, the 0.2.8
+   migration planner rejects the test successor's `core=2` and its report
+   says `upgrade_required` even though its mount tolerates that additive
+   schema. Never run an older migrator to lower a revision.
 
 #### When to stop or recover
 
@@ -1106,13 +1121,32 @@ upgraded client without `mupdate`. Interrupt before and after commit and
 retry the mount. Verify the step takes effect exactly once and the older
 peer keeps reading and writing throughout, remounts read/write and converges.
 
-**Implementation gaps.** SFS-984 owns automatic expansion, `mupdate`,
-interruption recovery, safe retry and rollback guards for both backends, including
-the Valkey shared-format gap. The [current 0.2.x command](../crates/studiofs/src/cli/upgrade.rs)
-can apply Valkey schema steps but refuses the shared format step. SFS-983
-must extend [compatibility](../crates/studiofs/src/cli/compatibility.rs)
-preflight to report rolling readiness and enforce the same bounded version and capability checks at discovery,
-mount, snapshot mount and write admission, without writing to S3.
+**Interruption and recovery.** PostgreSQL commits the SQL and checksummed
+ledger marker together. Failure before commit rolls both back. A lost reply
+after commit leaves a marker that the next admitted mount skips. On timeout,
+unknown history or missing DDL privileges, keep existing peers running and
+have an administrator recheck `studiofs mupdate myvolume --dry-run` with
+the new binary. Resolve privileges or history before retrying. A pending
+explicit migration needs the stopped, backed-up procedure above.
+
+On Valkey, `mupdate` verifies the binding, UUID, format, registry, loaded
+library and policy. Format 7 to 7 succeeds without writes. No other format
+transition is supported. Only an absent registry with a matching library
+can be recovered explicitly. Check `studiofs mupdate myvolume --repair-schema --dry-run`
+and backups before `studiofs mupdate myvolume --repair-schema`. Recovery
+uses the prefix lease and verifies the resulting state. On lease loss or an
+unknown outcome repeat preflight. Preserve partial or mismatched registries
+for administrator recovery.
+
+The rollback check uses the 0.2.8 reader and writer profile independently
+of rolling readiness for the oldest peer. It requires local revision 6,
+a supported clean payload index, known counters, clear staging, format 7,
+write requirement 1, compatible replay capabilities and a readable serving
+checkpoint. It evaluates declared encodings and available descriptors.
+The release matrix verifies actual tail replay and cold object reads.
+Activate and Contract recheck metadata and payload evidence with the local
+metadata lock held. An incompatible local revision or required encoding
+ends binary rollback at commit, even if a later policy change is reversible.
 
 ### Capability and refusal examples
 
@@ -1264,6 +1298,12 @@ Operators drive per-volume Expand–Migrate–Activate–Contract transitions th
 - `expand` (`available`) and `migrate` (`compatible`) must keep supported
   clients writable. Block the phase if its declaration alone would fence
   a reader, as with tag 23 on a mixed PostgreSQL volume.
+- Before `activate` or `contract`, including a dry run, select the payload
+  cache recorded by the last writable live mount. Pass the same `--cache-dir`
+  if needed. If the record is missing or unreadable, mount once with this
+  release and unmount cleanly. Older clients ignore this additive local redb
+  setting. If one used a different cache after the record was written, mount
+  once with this release using that cache and unmount cleanly before cutover.
 - `activate` (`required`) atomically checks readiness under the `volumes` and
   `metadata_state` row locks used by publication, raises `write_requirement`
   when gating a write capability, and fences stale writers.

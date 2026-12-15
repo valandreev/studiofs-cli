@@ -9,6 +9,9 @@ use std::sync::Mutex;
 #[derive(Default)]
 pub struct MountAccess {
     state: Mutex<State>,
+    pub(crate) writable_live: bool,
+    #[cfg(all(test, feature = "test-successor"))]
+    pub(crate) expansion_barrier: Option<std::sync::Arc<tokio::sync::Barrier>>,
 }
 
 #[derive(Default)]
@@ -20,6 +23,15 @@ enum State {
 }
 
 impl MountAccess {
+    /// Opt in to backward-compatible schema expansion on a writable live mount.
+    /// Snapshot and read-only mounts use the default access latch.
+    pub fn writable_live() -> Self {
+        Self {
+            writable_live: true,
+            ..Self::default()
+        }
+    }
+
     /// Register the native bridge's nonblocking graceful shutdown request once.
     pub fn on_revoked(&self, request_shutdown: impl FnOnce() + Send + 'static) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());

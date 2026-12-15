@@ -2063,8 +2063,10 @@ fn run_baseline_successor_pair(
                     format!("expanded {SUCCESSOR_XATTR_CAPABILITY} to available"),
                 );
 
-                // 2. Migrate (`compatible`)
-                controller.run_cli(
+                // An optional event already fences baseline readers. Verify the
+                // refusal before simulating a previously migrated volume.
+                let before_migrate = observe_shared_state(config)?;
+                let refusal = controller.run_cli_allow_failure(
                     CLIENT_SUCCESSOR,
                     "cutover-migrate",
                     vec![
@@ -2076,11 +2078,18 @@ fn run_baseline_successor_pair(
                         "migrate".into(),
                     ],
                 )?;
+                assert_refusal(
+                    "unsafe event migration",
+                    &refusal,
+                    &["migration would exclude a supported reader or writer"],
+                )?;
+                assert_shared_state_unchanged(config, &before_migrate, "refused migration")?;
+                seed_compatible_xattr_policy(config)?;
                 record_op(
                     ops,
-                    "cutover_migrate_compatible",
+                    "cutover_migrate_refused",
                     CellStatus::Passed,
-                    format!("migrated {SUCCESSOR_XATTR_CAPABILITY} to compatible"),
+                    "unsafe migration refused; seeded a previously migrated policy for activation checks",
                 );
 
                 // 3. Activate while baseline session is ACTIVE -> MUST BE REFUSED.
@@ -2227,19 +2236,8 @@ fn run_baseline_successor_pair(
                     "deactivated compatible -> available and verified baseline remount + write",
                 );
 
-                // 6. Re-migrate and activate with `--role read --accept-offline-clients`.
-                controller.run_cli(
-                    CLIENT_SUCCESSOR,
-                    "cutover-remigrate",
-                    vec![
-                        "mupdate".into(),
-                        config.volume_name.clone(),
-                        "--feature".into(),
-                        SUCCESSOR_XATTR_CAPABILITY.into(),
-                        "--phase".into(),
-                        "migrate".into(),
-                    ],
-                )?;
+                // 6. Restore the legacy fixture to exercise the offline activation fence.
+                seed_compatible_xattr_policy(config)?;
                 expire_all_client_sessions(config)?;
                 let before_activation = observe_shared_state(config)?;
                 let activate = vec![
@@ -3677,6 +3675,61 @@ fn wait_for_active_sessions(
         }
         std::thread::sleep(POLL_INTERVAL);
     }
+}
+
+/// Only this isolated test fixture models an existing compatible event policy.
+/// Use the policy writer so history and the publication fence advance together.
+fn seed_compatible_xattr_policy(config: &ClientControllerConfig) -> Result<(), ScenarioError> {
+    use studiofs_meta::compat::ClientCapabilities;
+    use studiofs_meta::pg_engine::{read_volume_protocol, update_volume_protocol};
+    use studiofs_meta::volume_protocol::FeatureState;
+
+    let name = config.volume_name.clone();
+    with_pg(
+        config,
+        "seed previously migrated policy",
+        |mut client| async move {
+            let tx = client
+                .transaction()
+                .await
+                .map_err(pg_err("begin policy fixture"))?;
+            let volume: i64 = tx
+                .query_one("SELECT vol FROM volumes WHERE name = $1", &[&name])
+                .await
+                .map_err(pg_err("find fixture volume"))?
+                .try_get(0)
+                .map_err(pg_err("decode fixture volume"))?;
+            let mut policy = read_volume_protocol(&tx, volume)
+                .await
+                .map_err(io::Error::other)?;
+            if policy.requirements.features.get(SUCCESSOR_XATTR_CAPABILITY)
+                != Some(&FeatureState::Available)
+            {
+                return Err(io::Error::other(
+                    "expected an available xattr feature before fixture setup",
+                )
+                .into());
+            }
+            policy
+                .requirements
+                .features
+                .insert(SUCCESSOR_XATTR_CAPABILITY.into(), FeatureState::Compatible);
+            let mut actor = ClientCapabilities::current();
+            actor.read.insert(SUCCESSOR_XATTR_CAPABILITY);
+            update_volume_protocol(
+                &tx,
+                volume,
+                policy.epoch,
+                &policy,
+                &actor,
+                "matrix-legacy-fixture",
+            )
+            .await
+            .map_err(io::Error::other)?;
+            tx.commit().await.map_err(pg_err("commit policy fixture"))?;
+            Ok(())
+        },
+    )
 }
 
 fn active_baseline_sessions(config: &ClientControllerConfig) -> Result<Vec<String>, ScenarioError> {

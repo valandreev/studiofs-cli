@@ -149,7 +149,7 @@ async fn inspect_loaded_library(
 
 /// Confirms `studiofs_meta_v1` is loaded AND its actual loaded source code
 /// checksum matches this binary's [`studiofs_meta_v1_checksum`].
-async fn ensure_library_loaded(
+pub(super) async fn ensure_library_loaded(
     transport: &dyn RedisCommandTransport,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<()> {

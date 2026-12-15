@@ -17,6 +17,11 @@ use studiofs_meta::{
 const CLI_DEADLINE: Duration = Duration::from_secs(60);
 
 fn run_cli(root: &Path, args: &[&str]) -> Output {
+    // ProjectDirs resolves both known folders under the isolated Windows profile.
+    #[cfg(windows)]
+    for folder in ["AppData/Roaming", "AppData/Local"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
     studiofs_test_support::output_within(
         Command::new(env!("CARGO_BIN_EXE_studiofs"))
             .args(args)
@@ -96,13 +101,13 @@ fn sfs1140_cli_probes_leave_cache_unchanged_and_surface_busy() {
     );
     assert!(String::from_utf8_lossy(&status.stdout).contains("Pending uploads:    1"));
 
-    // With no PostgreSQL binding, both commands stop after their local probe.
+    // With no shared authority binding, both commands stop after their local probe.
     for args in &probes[1..] {
         let output = run_cli(root, args);
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("no PostgreSQL authority binding"),
+            stderr.contains("no shared metadata authority binding"),
             "{args:?}: {stderr}"
         );
     }

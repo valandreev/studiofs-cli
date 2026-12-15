@@ -67,6 +67,8 @@ pub const LOCAL_PAYLOAD_INDEX_FORMAT: VersionIdentity = VersionIdentity {
 /// What a binary can read, write and maintain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientCapabilities {
+    /// Backend whose supported peers must remain writable during migration.
+    pub backend: MetadataBackend,
     /// Shared volume formats this binary serves.
     pub volume_format: VersionIdentity,
     /// Capabilities this binary can read and replay.
@@ -103,6 +105,7 @@ impl ClientCapabilities {
     #[must_use]
     pub fn for_backend(backend: MetadataBackend) -> Self {
         Self {
+            backend,
             volume_format: SHARED_VOLUME_FORMAT,
             read: BTreeSet::from([
                 CAP_EVENT_CODEC_V1,
@@ -140,6 +143,15 @@ impl ClientCapabilities {
         ];
         client.checkpoint_format.current = crate::version::BASELINE_SERVING_CHECKPOINT_FORMAT;
         client.checkpoint_schema.current = crate::version::BASELINE_SERVING_CHECKPOINT_SCHEMA;
+        client
+    }
+
+    /// The 0.2.8 binary understands tag 23 on both backends. Keep successor
+    /// encodings and local revisions out of this rollback profile.
+    #[must_use]
+    pub fn rollback_to_028(backend: MetadataBackend) -> Self {
+        let mut client = Self::oldest_supported(backend);
+        client.read.insert(CAP_EVENT_REPLACE_BASE_SLICES_V1);
         client
     }
 
@@ -686,6 +698,28 @@ mod tests {
                 .as_ref()
                 .map(|refusal| refusal.reason.as_str()),
         )
+    }
+
+    #[test]
+    fn rollback_to_028_checks_replay_local_stores_and_checkpoint() {
+        let client = ClientCapabilities::rollback_to_028(MetadataBackend::Postgres);
+        let mut volume = VolumeRequirements::baseline();
+        volume.read.insert(CAP_EVENT_REPLACE_BASE_SLICES_V1.into());
+        let mut local = baseline_local();
+        local.insert(LOCAL_METADATA_LAYOUT.name.into(), 6);
+        assert!(evaluate(&client, &volume, &local).allows(Operation::Replay));
+        for (name, revision) in [
+            (LOCAL_METADATA_LAYOUT.name, 7),
+            (LOCAL_PAYLOAD_INDEX_FORMAT.name, 3),
+        ] {
+            let mut newer = local.clone();
+            newer.insert(name.to_owned(), revision);
+            assert!(!evaluate(&client, &volume, &newer).allows(Operation::Publication));
+        }
+        volume.checkpoint.as_mut().unwrap().format += 1;
+        assert!(!evaluate(&client, &volume, &local).allows(Operation::Bootstrap));
+        volume.read.insert("event.future.v2".into());
+        assert!(!evaluate(&client, &volume, &local).allows(Operation::Replay));
     }
 
     #[test]

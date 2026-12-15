@@ -20,7 +20,9 @@ use studiofs_meta::redis_transport::{
     RedisTransportError, RedisTransportResult, evaluate_admission,
 };
 use studiofs_meta::schema::{CURRENT_FORMAT_VERSION, FormatInfo, MetadataBackend};
-use studiofs_meta::shared_metadata::admin::{SchemaComponentRecord, SharedMetadataAdminBackend};
+use studiofs_meta::shared_metadata::admin::{
+    SchemaAction, SchemaComponentRecord, SharedMetadataAdminBackend,
+};
 use studiofs_meta::version::{LOCAL_METADATA_LAYOUT, SHARED_WRITE_REQUIREMENT};
 use studiofs_meta::volume_protocol::{
     CutoverLocalState, ProtocolRejection, VolumeProtocol, missing_capabilities_for_session,
@@ -30,6 +32,10 @@ use tokio_util::sync::CancellationToken;
 
 const SESSION_ACTION: &str = "upgrade or unmount that client";
 const UNPUBLISHED_ACTION: &str = "do not reinitialize or clear this cache; mount it with a compatible release so it publishes, or keep it until upgraded";
+const SCHEMA_HISTORY_ACTION: &str = "preserve the cache and have an administrator verify schema history or the Valkey registry and library";
+const LAST_CACHE_ACTION: &str =
+    "pass the --cache-dir the last mount used, or mount once with this release and unmount cleanly";
+const KEEP_CACHE_ACTION: &str = "keep a compatible binary and preserve the cache";
 const UNKNOWN_ACTION: &str = "check that this cache points at the right PostgreSQL database and volume; run `studiofs discover` to list the volumes there";
 const MISSING_POLICY_ACTION: &str = "mounts refuse this volume; do not reinitialize it or clear any cache; restore the metadata backup or ask for support";
 const SCHEMA_ACTION: &str = "back up the metadata, then run `studiofs mupdate <volume> --dry-run` to preview the pending schema migrations";
@@ -51,6 +57,8 @@ pub(crate) struct LocalFacts {
     /// Dirty bytes and pending uploads from one read-only index transaction.
     pub(crate) cache: Option<(u64, usize)>,
     pub(crate) staging_clear: bool,
+    /// Whether this is the last writable mount's cache; `None` when not recorded.
+    pub(crate) last_cache: Option<bool>,
     /// Local store identities by `VersionIdentity::name`, as `evaluate` expects;
     /// empty for a cache whose volume format still needs `studiofs mupdate`.
     pub(crate) stores: BTreeMap<String, u16>,
@@ -76,6 +84,7 @@ pub(crate) struct SharedFacts {
     pub(crate) recorded: Vec<SchemaComponentRecord>,
     /// Display names of the schema migration steps an upgrade would apply.
     pub(crate) pending: Vec<String>,
+    pub(crate) action: SchemaAction,
     /// A schema component newer than this binary maintains; versions only.
     pub(crate) schema_newer: Option<String>,
     /// `None` when the volume has no shared row.
@@ -115,17 +124,43 @@ pub(crate) fn read_local_facts(
         .context("Cannot read local metadata. Nothing was changed")?;
     // The layout reader decodes strictly and refuses formats 5/6; their
     // report comes from the volume format instead.
-    let mut stores = if format.format_version == CURRENT_FORMAT_VERSION {
+    let stores = if format.format_version == CURRENT_FORMAT_VERSION {
         let layout = RedbMetaEngine::read_local_revision(path)
             .context("Cannot read the local metadata layout; nothing was changed")?;
         BTreeMap::from([(LOCAL_METADATA_LAYOUT.name.to_owned(), layout)])
     } else {
         BTreeMap::new()
     };
+    let root = selected_cache_root(path, cache_dir, &format.uuid)?;
+    let mut facts = read_cache_facts(&root, format, state, stores)?;
+    facts.last_cache = RedbMetaEngine::read_last_payload_root(path)
+        .ok()
+        .flatten()
+        .filter(|record| !record.is_empty())
+        .map(|record| super::mupdate::cache_matches(Some(&record), &root));
+    Ok(facts)
+}
+
+pub(super) fn selected_cache_root(
+    path: &Path,
+    cache_dir: Option<&Path>,
+    uuid: &str,
+) -> anyhow::Result<std::path::PathBuf> {
     let settings = super::settings::load_studiofs_config()?;
-    let cache_dir = super::mount::resolve_cache_dir_for_mount(&settings, cache_dir)
-        .unwrap_or_else(|| path.with_file_name("cache"));
-    let layout = LocalPayloadLayout::from_cache_root(cache_dir.join(&format.uuid));
+    Ok(
+        super::mount::resolve_cache_dir_for_mount(&settings, cache_dir)
+            .unwrap_or_else(|| path.with_file_name("cache"))
+            .join(uuid),
+    )
+}
+
+pub(super) fn read_cache_facts(
+    root: &Path,
+    format: FormatInfo,
+    state: CutoverLocalState,
+    mut stores: BTreeMap<String, u16>,
+) -> anyhow::Result<LocalFacts> {
+    let layout = LocalPayloadLayout::from_cache_root(root);
     let cache = match CacheIndex::read_status(&layout.redb_index_path) {
         Ok((stats, pending)) => Some((stats.dirty_bytes, pending)),
         Err(CacheIndexError::UnsupportedFormat { found, .. }) => {
@@ -153,22 +188,36 @@ pub(crate) fn read_local_facts(
         stores,
         cache,
         staging_clear,
+        last_cache: None,
     })
 }
 
+pub(super) fn verify_volume_uuid(local: &str, remote: &str) -> anyhow::Result<()> {
+    if local.is_empty() || remote != local {
+        bail!(
+            "Shared volume UUID does not match this cache. Check the local binding before retrying."
+        );
+    }
+    Ok(())
+}
+
 /// Reads the shared side of the report. `repair_schema` matches `mupdate --repair-schema`.
-/// Refuses when `volume` now names a volume other than `volume_uuid`.
+/// Refuses when the shared id no longer identifies the local volume.
 pub(crate) async fn read_shared_facts(
     admin: &mut dyn SharedMetadataAdminBackend,
     volume: i64,
-    volume_uuid: &str,
+    local: &FormatInfo,
     repair_schema: bool,
 ) -> anyhow::Result<SharedFacts> {
-    let (recorded, pending, schema_newer) = match admin.schema_status(repair_schema).await {
-        Ok(status) => (status.recorded, status.pending, None),
-        Err(MetaError::UpgradeRequired { reason }) => {
-            (Vec::new(), Vec::new(), Some(reason.to_string()))
-        }
+    let (recorded, pending, action, schema_newer) = match admin.schema_status(repair_schema).await {
+        Ok(status) => (status.recorded, status.pending, status.action, None),
+        Err(MetaError::UpgradeRequired { reason }) => (
+            Vec::new(),
+            Vec::new(),
+            SchemaAction::Blocked,
+            Some(reason.to_string()),
+        ),
+        Err(MetaError::RepairRequired(_)) => (Vec::new(), Vec::new(), SchemaAction::Blocked, None),
         Err(error) => return Err(error.into()),
     };
     // Backend error text may echo connection data; keep only the operation.
@@ -176,20 +225,21 @@ pub(crate) async fn read_shared_facts(
         .read_volume_head(volume)
         .await
         .map_err(|_| anyhow!("reading the shared volume format failed"))?;
-    if let Some(head) = &head
-        && head.uuid != volume_uuid
-    {
-        bail!(
-            "volume id {volume} now names another volume (shared UUID {}, local {volume_uuid}); this cache is stale",
-            head.uuid
-        );
+    if let Some(head) = &head {
+        verify_volume_uuid(&local.uuid, &head.uuid)?;
     }
     let (shared_format, remote_head) = match head {
         Some(head) => (head.format, Some(head.head_version)),
         None => (None, None),
     };
-    let schema_ready = pending.is_empty() && schema_newer.is_none();
-    let policy = if !schema_ready || shared_format != Some(CURRENT_FORMAT_VERSION) {
+    let schema_ready = matches!(action, SchemaAction::None | SchemaAction::Automatic);
+    // Valkey policy is independently readable even during explicit recovery
+    // of an absent registry. Check it before permitting a registry write.
+    let inspect_policy = schema_ready
+        || (local.metadata.backend == MetadataBackend::RedisCompatible
+            && action == SchemaAction::Explicit
+            && repair_schema);
+    let policy = if !inspect_policy || shared_format != Some(CURRENT_FORMAT_VERSION) {
         SharedPolicy::NotRead
     } else {
         match admin.collect_cutover_shared_state(volume).await {
@@ -212,6 +262,7 @@ pub(crate) async fn read_shared_facts(
     Ok(SharedFacts {
         recorded,
         pending,
+        action,
         schema_newer,
         shared_format,
         remote_head,
@@ -253,8 +304,17 @@ fn volume_refusal(local: &LocalFacts, shared: &SharedFacts) -> Option<VolumeRefu
             action: upgrade,
         });
     }
-    // A pending schema prevents reading the actual policy on either backend.
-    if shared.shared_format == Some(CURRENT_FORMAT_VERSION) && !shared.pending.is_empty() {
+    if shared.action == SchemaAction::Blocked {
+        return Some(VolumeRefusal {
+            overall: "unknown",
+            reason: "schema_history_unverified".to_owned(),
+            action: SCHEMA_HISTORY_ACTION,
+        });
+    }
+    // Only explicit migrations can prevent policy inspection.
+    if shared.shared_format == Some(CURRENT_FORMAT_VERSION)
+        && shared.action == SchemaAction::Explicit
+    {
         return Some(VolumeRefusal {
             overall: "unknown",
             reason: "schema_migrations_pending".to_owned(),
@@ -325,9 +385,16 @@ fn decide(
     }
 }
 
+#[derive(Clone, Copy)]
+enum Target {
+    OldestSupported,
+    Rollback028,
+}
+
 /// Readiness is stricter than this client's ability to mount. Only require
 /// ordinary reader/writer operations from the oldest supported release.
 fn rolling_upgrade(
+    target: Target,
     local: &LocalFacts,
     shared: &SharedFacts,
     overall: &str,
@@ -337,7 +404,8 @@ fn rolling_upgrade(
     let blocked = |reason: &str, action| ("blocked", reason.to_owned(), action);
     let unknown = |reason: &str, action| ("unknown", reason.to_owned(), action);
     // A pre-baseline volume is adopted by 0.2.5 first; mupdate cannot do it.
-    if !shared.pending.is_empty() && overall != Compatibility::NeedsMigration.as_str() {
+    if shared.action == SchemaAction::Explicit && overall != Compatibility::NeedsMigration.as_str()
+    {
         return blocked("schema_migrations_pending", SCHEMA_ACTION);
     }
     let backend = local.format.metadata.backend;
@@ -365,12 +433,25 @@ fn rolling_upgrade(
         }
     }
     if overall == "unknown" {
-        return unknown(reason.unwrap_or("volume_policy_unchecked"), UNKNOWN_ACTION);
+        let reason = reason.unwrap_or("volume_policy_unchecked");
+        return unknown(
+            reason,
+            if reason == "schema_history_unverified" {
+                SCHEMA_HISTORY_ACTION
+            } else {
+                UNKNOWN_ACTION
+            },
+        );
     }
     if overall != Compatibility::CompatibleRw.as_str() {
         return blocked(
             reason.unwrap_or("client_incompatible"),
-            "resolve the reported compatibility refusal before upgrading",
+            match target {
+                Target::OldestSupported => {
+                    "resolve the reported compatibility refusal before upgrading"
+                }
+                Target::Rollback028 => KEEP_CACHE_ACTION,
+            },
         );
     }
     let (
@@ -383,13 +464,29 @@ fn rolling_upgrade(
     else {
         return unknown("volume_policy_unchecked", UNKNOWN_ACTION);
     };
-    let oldest = ClientCapabilities::oldest_supported(backend);
-    let profile = if backend == MetadataBackend::RedisCompatible {
-        "0.2.7"
-    } else {
-        "0.2.5"
+    let (client, profile) = match target {
+        Target::OldestSupported => (
+            ClientCapabilities::oldest_supported(backend),
+            if backend == MetadataBackend::RedisCompatible {
+                "0.2.7"
+            } else {
+                "0.2.5"
+            },
+        ),
+        Target::Rollback028 => {
+            if local.format.format_version != 7 || format != 7 || policy.write_requirement != 1 {
+                return blocked("rollback_boundary_crossed", KEEP_CACHE_ACTION);
+            }
+            if !local.stores.contains_key(LOCAL_METADATA_LAYOUT.name) {
+                return unknown(
+                    "local_revision_unchecked",
+                    "verify the stopped local metadata layout",
+                );
+            }
+            (ClientCapabilities::rollback_to_028(backend), "0.2.8")
+        }
     };
-    let decision = decide(&oldest, backend, policy, format, checkpoints, &local.stores);
+    let decision = decide(&client, backend, policy, format, checkpoints, &local.stores);
     if let Some(refusal) = decision.reason {
         return blocked(
             &format!(
@@ -397,11 +494,15 @@ fn rolling_upgrade(
                 refusal.reason.as_str(),
                 refusal.subject
             ),
-            "keep the previous line writable and postpone the upgrade",
+            KEEP_CACHE_ACTION,
         );
     }
     if local.state.unpublished_events > 0 {
         return blocked("unpublished_events", UNPUBLISHED_ACTION);
+    }
+    // Evidence from another cache says nothing about the one that was mounted.
+    if local.last_cache == Some(false) {
+        return blocked("cache_not_last_used", LAST_CACHE_ACTION);
     }
     if local.cache.is_some_and(|counts| counts != (0, 0)) {
         return blocked("dirty_cache", UNPUBLISHED_ACTION);
@@ -447,10 +548,17 @@ fn rolling_upgrade(
             "keep the cache and verify staged payloads with a compatible client",
         );
     }
+    // Before the first 0.3.0 mount no record exists, so only rollback needs it.
+    if matches!(target, Target::Rollback028) && local.last_cache.is_none() {
+        return unknown("last_cache_unverified", LAST_CACHE_ACTION);
+    }
     (
         "ready",
         format!("{profile} supports read/write and this cache is clean"),
-        "upgrade one client at a time",
+        match target {
+            Target::OldestSupported => "upgrade one client at a time",
+            Target::Rollback028 => "replace only the binary and remount the same cache",
+        },
     )
 }
 
@@ -556,7 +664,7 @@ pub(crate) fn format_report(
         SharedPolicy::Missing => "missing".to_owned(),
         SharedPolicy::Newer(_) => "written by a newer StudioFS".to_owned(),
         SharedPolicy::NotRead
-            if !shared.pending.is_empty()
+            if shared.action == SchemaAction::Explicit
                 && shared.shared_format == Some(CURRENT_FORMAT_VERSION) =>
         {
             format!(
@@ -662,9 +770,35 @@ pub(crate) fn format_report(
     if let Some(reason) = &overall_reason {
         lines.push(format!("  reason: {reason}"));
     }
-    let (state, reason, action) =
-        rolling_upgrade(local, shared, overall, overall_reason.as_deref(), redis);
+    let (state, reason, action) = rolling_upgrade(
+        Target::OldestSupported,
+        local,
+        shared,
+        overall,
+        overall_reason.as_deref(),
+        redis,
+    );
     lines.push(format!("Rolling upgrade: {state}"));
+    lines.push(format!("  reason: {reason}"));
+    lines.push(format!("  action: {action}"));
+    lines.push(format!(
+        "Schema action: {}",
+        match shared.action {
+            SchemaAction::None => "none",
+            SchemaAction::Automatic => "automatic expansion on writable mount",
+            SchemaAction::Explicit => "explicit mupdate required",
+            SchemaAction::Blocked => "blocked",
+        }
+    ));
+    let (state, reason, action) = rolling_upgrade(
+        Target::Rollback028,
+        local,
+        shared,
+        overall,
+        overall_reason.as_deref(),
+        redis,
+    );
+    lines.push(format!("Rollback to 0.2.8: {state}"));
     lines.push(format!("  reason: {reason}"));
     lines.push(format!("  action: {action}"));
     lines.push("Actions".to_owned());
@@ -854,13 +988,9 @@ impl CompatibilityArgs {
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(45), async {
                     let mut admin = binding.open_admin().await?;
-                    let shared = read_shared_facts(
-                        admin.as_mut(),
-                        binding.volume_id,
-                        &local.format.uuid,
-                        false,
-                    )
-                    .await;
+                    let shared =
+                        read_shared_facts(admin.as_mut(), binding.volume_id, &local.format, false)
+                            .await;
                     admin.abort().await;
                     Ok::<_, anyhow::Error>(format_report(
                         &ClientCapabilities::for_backend(local.format.metadata.backend),
@@ -931,6 +1061,7 @@ mod tests {
             stores,
             cache: Some((0, 0)),
             staging_clear: true,
+            last_cache: Some(true),
         }
     }
 
@@ -956,6 +1087,7 @@ mod tests {
                 component: POSTGRES_PAYLOAD_GC_SCHEMA.name.to_owned(),
                 version: i32::from(POSTGRES_PAYLOAD_GC_SCHEMA.current),
             }],
+            action: SchemaAction::None,
             pending: Vec::new(),
             schema_newer: None,
             shared_format: Some(CURRENT_FORMAT_VERSION),
@@ -1050,6 +1182,7 @@ mod tests {
                 .insert(TAG_23.to_owned(), FeatureState::Required);
             shared.policy = read_policy(policy, vec![baseline_checkpoint()]);
             let text = report(&local, &shared);
+            assert!(text.contains("Rollback to 0.2.8: ready"), "{text}");
             assert!(text.contains("Overall: compatible_rw"), "{text}");
             if backend == MetadataBackend::Postgres {
                 assert!(
@@ -1091,6 +1224,62 @@ mod tests {
     }
 
     #[test]
+    fn rollback_to_028_requires_the_last_writable_cache_in_both_reports() {
+        use studiofs_meta::{MetaFormat, engine::MetaEngineCore};
+        let dir = studiofs_test_support::workspace_target_tempdir("rollback-cache-");
+        let path = dir.path().join("volume.db");
+        let format = local_facts(CURRENT_FORMAT_VERSION, CutoverLocalState::default()).format;
+        let engine = RedbMetaEngine::open(&path).unwrap();
+        engine.set_format_info(&format).unwrap();
+        drop(engine);
+        let [clean, dirty] = ["clean", "dirty"].map(|name| {
+            let cache = dir.path().join(name);
+            let layout = LocalPayloadLayout::from_cache_root(cache.join(&format.uuid));
+            layout.provision().unwrap();
+            drop(CacheIndex::open(&layout.redb_index_path).unwrap());
+            (cache, layout)
+        });
+        std::fs::create_dir_all(&dirty.1.upload_stage_objects_dir).unwrap();
+        std::fs::write(dirty.1.upload_stage_objects_dir.join("pending"), b"x").unwrap();
+        let verify = |cache: &Path, rolling: &str, rollback: &str| {
+            let local = read_local_facts(&path, Some(cache)).unwrap();
+            let shared = healthy_shared();
+            for text in [
+                report(&local, &shared),
+                super::super::mupdate::render_dry_run(&local, &shared, None, false),
+            ] {
+                assert!(
+                    text.contains(&format!("Rolling upgrade: {rolling}")),
+                    "{text}"
+                );
+                assert!(
+                    text.contains(&format!("Rollback to 0.2.8: {rollback}")),
+                    "{text}"
+                );
+            }
+        };
+        let record = |cache: &Path| {
+            let root = cache.join(&format.uuid).canonicalize().unwrap();
+            RedbMetaEngine::open(&path)
+                .unwrap()
+                .record_payload_root(root.to_str().unwrap())
+                .unwrap();
+        };
+        verify(
+            &clean.0,
+            "ready",
+            "unknown\n  reason: last_cache_unverified",
+        );
+        record(&dirty.0);
+        let other = "blocked\n  reason: cache_not_last_used";
+        verify(&clean.0, other, other);
+        let staged = "unknown\n  reason: staged_payloads_unchecked";
+        verify(&dirty.0, staged, staged);
+        record(&clean.0);
+        verify(&clean.0, "ready", "ready");
+    }
+
+    #[test]
     fn compatibility_report_bounds_empty_upload_shards_across_branches() {
         let dir = studiofs_test_support::workspace_target_tempdir("compat-shards-");
         for shard in ["ab/cd", "ef/01"] {
@@ -1113,6 +1302,37 @@ mod tests {
     }
 
     #[test]
+    fn rollback_to_028_requires_known_local_and_shared_state() {
+        let mut local = local_facts(
+            7,
+            CutoverLocalState {
+                local_version: Some(10),
+                unpublished_events: 0,
+            },
+        );
+        let mut shared = healthy_shared();
+        local.stores.clear();
+        assert!(report(&local, &shared).contains("Rollback to 0.2.8: unknown"));
+        local.stores.insert(LOCAL_METADATA_LAYOUT.name.into(), 7);
+        assert!(report(&local, &shared).contains("Rollback to 0.2.8: blocked"));
+        local.stores.insert(LOCAL_METADATA_LAYOUT.name.into(), 6);
+        shared.action = SchemaAction::Blocked;
+        let text = report(&local, &shared);
+        for target in ["Rolling upgrade", "Rollback to 0.2.8"] {
+            assert!(text.contains(&format!("{target}: unknown\n  reason: schema_history_unverified\n  action: {SCHEMA_HISTORY_ACTION}")), "{text}");
+        }
+        assert!(text.contains(&format!("  - {SCHEMA_HISTORY_ACTION}")));
+        assert!(!text.contains(UNKNOWN_ACTION));
+        shared.action = SchemaAction::None;
+        let mut policy = VolumeProtocol::baseline();
+        policy.write_requirement = 2;
+        shared.policy = read_policy(policy, vec![baseline_checkpoint()]);
+        assert!(report(&local, &shared).contains("Rollback to 0.2.8: blocked"));
+        shared.policy = read_policy(VolumeProtocol::baseline(), vec![]);
+        assert!(report(&local, &shared).contains("Rollback to 0.2.8: unknown"));
+    }
+
+    #[test]
     fn compatibility_report_checks_schema_cache_and_missing_evidence() {
         let mut local = local_facts(
             CURRENT_FORMAT_VERSION,
@@ -1123,6 +1343,14 @@ mod tests {
         );
         let mut shared = healthy_shared();
         shared.pending.push("core".into());
+        shared.action = SchemaAction::Automatic;
+        let automatic = report(&local, &shared);
+        assert!(
+            automatic.contains("Rolling upgrade: ready")
+                && automatic.contains("Schema action: automatic"),
+            "{automatic}"
+        );
+        shared.action = SchemaAction::Explicit;
         shared.policy = SharedPolicy::NotRead;
         let text = report(&local, &shared);
         assert!(
@@ -1146,7 +1374,8 @@ mod tests {
             local.staging_clear = staging;
             let text = report(&local, &shared);
             assert!(
-                text.contains(&format!("Rolling upgrade: {reason}")),
+                text.contains(&format!("Rolling upgrade: {reason}"))
+                    && text.contains(&format!("Rollback to 0.2.8: {reason}")),
                 "{text}"
             );
         }
@@ -1303,6 +1532,7 @@ mod tests {
         let mut local = local_facts(CURRENT_FORMAT_VERSION, CutoverLocalState::default());
         local.format.metadata.backend = MetadataBackend::RedisCompatible;
         let shared = SharedFacts {
+            action: SchemaAction::Explicit,
             pending: vec!["studiofs_meta_v1 layout".to_owned()],
             policy: SharedPolicy::NotRead,
             ..healthy_shared()
@@ -1361,6 +1591,10 @@ Overall: compatible_ro
 Rolling upgrade: blocked
   reason: write_capability_missing (table.future_writer.v1)
   action: resolve the reported compatibility refusal before upgrading
+Schema action: none
+Rollback to 0.2.8: blocked
+  reason: write_capability_missing (table.future_writer.v1)
+  action: keep a compatible binary and preserve the cache
 Actions
   - upgrade StudioFS to a release that supports this volume
   - upgrade or unmount that client
@@ -1423,6 +1657,7 @@ Actions
             let shared = SharedFacts {
                 recorded: Vec::new(),
                 shared_format: Some(format),
+                action: SchemaAction::Explicit,
                 pending: vec!["baseline".to_owned()],
                 policy: SharedPolicy::NotRead,
                 ..healthy_shared()

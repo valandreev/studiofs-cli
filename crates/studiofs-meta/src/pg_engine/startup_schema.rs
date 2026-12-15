@@ -38,6 +38,8 @@ const MOUNT_COMPONENTS: &[MountComponent] = &[
         name: super::migrations::CORE_COMPONENT,
         identity: POSTGRES_CORE_SCHEMA,
         tables: &[
+            #[cfg(feature = "test-successor")]
+            "studiofs_successor_probe",
             "volumes",
             "counters",
             "event_log",
@@ -218,6 +220,13 @@ impl PgMetaEngine {
     pub(super) async fn validate_mount_components<C: tokio_postgres::GenericClient + Sync>(
         client: &C,
     ) -> MetaResult<()> {
+        Self::validate_mount_baseline(client, false).await
+    }
+
+    pub(super) async fn validate_mount_baseline<C: tokio_postgres::GenericClient + Sync>(
+        client: &C,
+        before_expansion: bool,
+    ) -> MetaResult<()> {
         let ([components, tables, objects], triggers) = required_objects();
         let row = client
             .query_one(
@@ -242,6 +251,25 @@ impl PgMetaEngine {
                         })?;
             for row in rows {
                 recorded.insert(row.get::<_, String>(0), row.get::<_, i32>(1));
+            }
+        }
+        // A rolling step owns only its new objects. Never excuse damage to
+        // an older object in the same component, or a missing registry row.
+        let mut missing = missing;
+        if before_expansion {
+            for component in MOUNT_COMPONENTS {
+                let Some(version) = recorded.get_mut(component.name) else {
+                    continue;
+                };
+                for step in super::migrations::MIGRATIONS {
+                    if step.component == component.name
+                        && version.checked_add(1) == Some(step.version)
+                        && super::migrations::eligible(step)
+                    {
+                        missing.retain(|entry| !step.supplies_mount_object(entry));
+                        *version = step.version;
+                    }
+                }
             }
         }
         if let Some(message) = mount_schema_refusal(&recorded, &missing) {
