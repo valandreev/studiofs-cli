@@ -792,6 +792,11 @@ snapshot mount form and is always read-only; unmount it with ordinary `umount`.
 An omitted policy timezone is persisted as `UTC`. Retention durations use
 integer values with `s`, `m`, `h`, `d`, or `w` suffixes (for example `7d`).
 
+Daily policies run only on PostgreSQL volumes. On a Valkey or Redis volume no
+mounted client evaluates them, so `policy set` returns an error and changes
+nothing. `policy show` and `policy cancel` still work there, for a policy that an
+older release stored. Manual snapshots work on every shared backend.
+
 ## Multi-Client Workflow
 
 Production snippets should use HTTPS S3 endpoints and TLS-capable PostgreSQL
