@@ -19,7 +19,7 @@ async fn scalar(client: &tokio_postgres::Client, sql: &str, volume: i64) -> i64 
         .get(0)
 }
 
-async fn update(
+pub(super) async fn update(
     client: &mut tokio_postgres::Client,
     volume: i64,
     expected: u64,
