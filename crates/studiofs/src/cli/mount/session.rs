@@ -3442,6 +3442,41 @@ mod tests {
     }
 
     #[test]
+    fn prepare_volume_cache_runtime_refuses_newer_index_before_provisioning() {
+        use studiofs_cache::runtime::cache_index::INDEX_FORMAT_VERSION;
+
+        let temp = studiofs_test_support::workspace_target_tempdir("newer-cache-");
+        let layout = LocalPayloadLayout::from_cache_root(temp.path().join("volume-uuid"));
+        std::fs::create_dir_all(&layout.index_dir).unwrap();
+        drop(studiofs_cache::runtime::CacheIndex::open(&layout.redb_index_path).unwrap());
+        {
+            let db = redb::Database::open(&layout.redb_index_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.open_table(redb::TableDefinition::<&str, u64>::new("counters"))
+                .unwrap()
+                .insert("index_format_version", INDEX_FORMAT_VERSION + 1)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+
+        let Err(error) = prepare_volume_cache_runtime(temp.path(), "volume-uuid") else {
+            panic!("newer cache index was accepted");
+        };
+        assert!(
+            error
+                .to_string()
+                .starts_with("upgrade_required: local_format_newer"),
+            "{error}"
+        );
+        assert!(
+            !marker_verified_record_path(temp.path(), "volume-uuid")
+                .try_exists()
+                .unwrap()
+        );
+        assert!(!layout.payload_root.try_exists().unwrap());
+    }
+
+    #[test]
     fn snapshot_mount_runtime_does_not_reopen_live_payload_database() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let live = prepare_volume_cache_runtime(temp.path(), "volume-uuid")

@@ -86,6 +86,27 @@ pub(crate) struct SharedFacts {
     pub(crate) sessions: Option<Vec<ClientSession>>,
 }
 
+// Publication leaves both levels of shard directories behind. Share one
+// entry budget across the tree and never follow links or descend further.
+fn upload_stage_clear(root: &Path, budget: usize) -> bool {
+    fn visit(dir: &Path, depth: u8, remaining: &mut usize) -> std::io::Result<bool> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if depth == 0 || *remaining == 0 || !entry.file_type()?.is_dir() {
+                return Ok(false);
+            }
+            *remaining -= 1;
+            if !visit(&entry.path(), depth - 1, remaining)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    let mut remaining = budget;
+    visit(root, 2, &mut remaining).unwrap_or(false)
+}
+
 pub(crate) fn read_local_facts(
     path: &Path,
     cache_dir: Option<&Path>,
@@ -118,10 +139,7 @@ pub(crate) fn read_local_facts(
         }
         Err(_) => None,
     };
-    // One directory entry is enough to lose proof of an empty stage. Shard
-    // directories can outlive uploads, so do not infer a count or walk them.
-    let staging_clear = std::fs::read_dir(&layout.upload_stage_objects_dir)
-        .is_ok_and(|mut entries| entries.next().is_none())
+    let staging_clear = upload_stage_clear(&layout.upload_stage_objects_dir, 4096)
         && matches!(
             layout
                 .cache_root
@@ -1028,10 +1046,34 @@ mod tests {
         let facts = inspect();
         assert_eq!(facts.cache, Some((0, 0)));
         assert!(facts.staging_clear);
-        let shard = layout.upload_stage_objects_dir.join("ab");
-        std::fs::create_dir(&shard).unwrap();
+        let shard = layout.upload_stage_objects_dir.join("ab/cd");
+        std::fs::create_dir_all(&shard).unwrap();
+        assert!(inspect().staging_clear);
+        std::fs::write(shard.join("payload"), b"pending").unwrap();
         assert!(!inspect().staging_clear);
         assert!(shard.exists());
+    }
+
+    #[test]
+    fn compatibility_report_bounds_empty_upload_shards_across_branches() {
+        let dir = studiofs_test_support::workspace_target_tempdir("compat-shards-");
+        for shard in ["ab/cd", "ef/01"] {
+            std::fs::create_dir_all(dir.path().join(shard)).unwrap();
+        }
+        let mut local = local_facts(
+            CURRENT_FORMAT_VERSION,
+            CutoverLocalState {
+                local_version: Some(10),
+                unpublished_events: 0,
+            },
+        );
+        local.staging_clear = upload_stage_clear(dir.path(), 4);
+        assert!(report(&local, &healthy_shared()).contains("Rolling upgrade: ready"));
+        local.staging_clear = upload_stage_clear(dir.path(), 3);
+        assert!(
+            report(&local, &healthy_shared())
+                .contains("Rolling upgrade: unknown\n  reason: staged_payloads_unchecked")
+        );
     }
 
     #[test]

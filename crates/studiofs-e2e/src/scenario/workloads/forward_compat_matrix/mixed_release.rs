@@ -719,14 +719,12 @@ fn preflight(
     }
     let compatibility = controller.run_cli(client, &format!("{phase}-compatibility"), args)?;
     if client == CANDIDATE {
-        // Discovery alone has no payload index. After publication an empty
-        // shard may still exist, so the bounded report can lack stage proof.
+        // Discovery alone has no payload index.
         let report = &compatibility.stdout;
         let expected = if phase == "before-first-candidate-mount" {
             report.contains("Rolling upgrade: unknown\n  reason: cache_counters_unchecked")
         } else {
             report.lines().any(|line| line == "Rolling upgrade: ready")
-                || report.contains("Rolling upgrade: unknown\n  reason: staged_payloads_unchecked")
         };
         if !expected {
             return Err(io::Error::other(format!(

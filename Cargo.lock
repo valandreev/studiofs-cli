@@ -5090,6 +5090,7 @@ dependencies = [
  "proc-macro2",
  "prost",
  "pyroscope",
+ "redb 5.0.0",
  "redis",
  "reqwest",
  "rustls",
