@@ -1,6 +1,6 @@
 # Logical volume quota
 
-SFS-1058 defines an optional maximum for logical file data in one volume. It is an admission limit for each client's locally authoritative view, not a strict cluster-wide cap or an S3 spending limit. A client may accept writes while disconnected, and two clients can each admit growth using stale peer usage; after replication their aggregate logical usage can exceed the configured maximum. Writes must not wait for PostgreSQL or S3 to decide admission.
+The quota policy defines an optional maximum for logical file data in one volume. It is an admission limit for each client's locally authoritative view, not a strict cluster-wide cap or an S3 spending limit. A client may accept writes while disconnected, and two clients can each admit growth using stale peer usage; after replication their aggregate logical usage can exceed the configured maximum. Writes must not wait for PostgreSQL or S3 to decide admission.
 
 ## Using a quota
 

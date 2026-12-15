@@ -1,7 +1,7 @@
 # Metadata Engine
 
 This page describes `studiofs-meta` under the canonical mounted-IO contract in
-[juicefs-local-first-rust-contract.md](./juicefs-local-first-rust-contract.md).
+[local-first-rust-contract.md](./local-first-rust-contract.md).
 The canonical PostgreSQL lifecycle, replay, and authority contract is
 [pg-sync-contract.md](./pg-sync-contract.md).
 Terms such as `base` and `overlay` below are metadata-internal names.
@@ -133,7 +133,7 @@ Local embedded serving store.
 - `metadata_redb_physical_file_bytes` reports the logical file length from `std::fs::metadata().len()`, not filesystem-allocated disk blocks; it is separate from redb stored/fragmented bytes, which do not count logical StudioFS rows or scan table values
 - successful page-stat samples are reused for five seconds; after that, diagnostics reads attempt a refresh through nonblocking writer/database gates. The stats-only write transaction can serialize metadata writes and durability barriers for the duration of a refresh. A busy gate or concurrent refresh returns the last sample, even if stale; page gauges are omitted until the first successful sample. Read-only snapshot mounts omit page gauges because redb (through 5.0) exposes them only through a write transaction
 - compaction counters and local prune totals/last-attempt values reset when the local engine opens; the inclusive local prune frontier is persisted in the redb counter table
-- `local_dentry_mutations` can grow with distinct local namespace authority changes. No safe incremental reclaim cutoff is established; a full serving-checkpoint replacement clears the table with the local journal. Legacy local state written by an unreleased SFS-735 build with a positive prune frontier but no summary-coverage marker fails closed during pruning, foreign rename apply, or local snapshot import; recovery requires replacing local state from a serving checkpoint.
+- `local_dentry_mutations` can grow with distinct local namespace authority changes. No safe incremental reclaim cutoff is established; a full serving-checkpoint replacement clears the table with the local journal. Legacy local state written by an unreleased checkpoint build with a positive prune frontier but no summary-coverage marker fails closed during pruning, foreign rename apply, or local snapshot import; recovery requires replacing local state from a serving checkpoint.
 
 ### `PgMetaEngine`
 
@@ -143,7 +143,7 @@ Runtime behavior:
 - foreground ops (`create`, `rename`, `unlink`, `truncate`, block staging) mutate local `redb`
 - local mutations append to the local metadata event log
 - background flush projects remote-visible deltas into PostgreSQL `event_log`
-- background pull (SFS-699) applies newer foreign delta pages as complete
+- background pull applies newer foreign delta pages as complete
   `batch_version` units toward an explicit frozen target, with batch-count and
   response-byte limits
 - restart/reopen rebuilds pending replication state from the local event log when
@@ -171,7 +171,7 @@ passed to foreign apply. A cursor at or above the floor continues normal
 replay; structural missing or non-contiguous batches remain
 `MetaError::ReplayGap`. Either condition records the client as `Degraded` and
 blocks new mutations. Startup catch-up attempts checkpoint import/rebase under
-SFS-712 while preserving local state. On success, replay resumes from the
+Checkpoint recovery while preserving local state. On success, replay resumes from the
 imported checkpoint; if recovery cannot proceed, the client remains degraded
 and read-only.
 
@@ -424,9 +424,9 @@ and deleting source rows remain guards until their immutable source row is
 removed; empty sources do not pin event history. Each transaction removes a bounded
 number of batch groups and advances `event_log_prune_floor` only when all lower
 rows are gone. This work is outside foreground writes, flushes, and startup;
-SFS-711 owns explicit replay-gap/rebootstrap-required reporting for cursors
+The replay layer owns explicit replay-gap/rebootstrap-required reporting for cursors
 below the persisted floor; checkpoint import/rebase recovery consumes this
-signal in SFS-712.
+signal in Checkpoint recovery.
 
 The test successor publishes a tagged encoding alongside the baseline in
 `serving_checkpoint_encodings`. Both copies describe the same cut. Bootstrap
@@ -980,7 +980,7 @@ Local-only staged state must never leak into checkpoint.
 4. Convert write-side namespace ops to write only overlay state.
 5. Tighten conflict detection from inode-scoped to exact inode/name scoped rules.
 
-## SFS-45: orphan/dangling namespace recovery
+## orphan/dangling namespace recovery
 
 To harden interrupted-copy and open-unlink crash scenarios, metadata and VFS now
 use a unified undo-recovery path with explicit intent records.

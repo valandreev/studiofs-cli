@@ -1,4 +1,4 @@
-"""SFS-1040 R8: large values, per-command event-loop stalls, memory caps, maxmemory policy.
+"""R8: large values, per-command event-loop stalls, memory caps, maxmemory policy.
 
 Containers are started one at a time through the harness. Uncapped configs share
 one container per server for R8.1/R8.2/R8.3/R8.6. Memory-capped configs run their

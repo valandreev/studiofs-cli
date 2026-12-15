@@ -1908,7 +1908,7 @@ mod tests {
     }
 
     #[test]
-    fn table_output_uses_juicefs_stats_style_sections() {
+    fn table_output_uses_grouped_stats_sections() {
         let options = PerfOptions {
             mountpoint: Some(PathBuf::from("Z:")),
             interval: Duration::from_secs(1),

@@ -1,4 +1,4 @@
-//! Fenced global Janitor lock over `gc:lock` (SFS-1045 WU2).
+//! Fenced global Janitor lock over `gc:lock`.
 //!
 //! Implements [`SharedJanitorLockPort`](crate::shared_metadata::ports::SharedJanitorLockPort) for [`RedisEventLogAdapter`] on the
 //! generic single-flight fenced lease in `studiofs_meta_v1.lua`. Lua decides
@@ -8,7 +8,7 @@
 //!
 //! An ambiguous outcome (a transport failure or malformed reply after the
 //! `FCALL` may have run) is resolved by the read-only `sfs_janitor_lock_read`.
-//! A write is never re-sent. The Lua primitive is reused by SFS-1047 for
+//! A write is never re-sent. The Lua primitive is reused by lifecycle operations for
 //! snapshot and deletion leases.
 
 use std::time::Duration;

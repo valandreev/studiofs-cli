@@ -2944,7 +2944,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_batch_submission_overlaps_terminal_cleanup_without_leaks() {
+    fn upload_transition_batch_submission_overlaps_terminal_cleanup_without_leaks() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let inner = temp_cached_store(&dir).0.local_payload_backend.clone();
         let backend = Arc::new(RecordingOwnedPayloadBackend::new(inner));
@@ -3003,7 +3003,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_submit_pins_before_reading_payload_stats() {
+    fn upload_transition_submit_pins_before_reading_payload_stats() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let inner = temp_cached_store(&dir).0.local_payload_backend.clone();
         let backend = Arc::new(RecordingOwnedPayloadBackend::new(inner));
@@ -3024,7 +3024,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_zero_byte_staging_does_not_read_completion_stats() {
+    fn upload_transition_zero_byte_staging_does_not_read_completion_stats() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let inner = temp_cached_store(&dir).0.local_payload_backend.clone();
         let backend = Arc::new(RecordingOwnedPayloadBackend::new(inner));
@@ -3048,7 +3048,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_completion_uses_known_payload_length_or_legacy_stats() {
+    fn upload_transition_completion_uses_known_payload_length_or_legacy_stats() {
         for payload_len in [7, 0] {
             let dir = studiofs_test_support::workspace_target_tempdir("test-");
             let inner = temp_cached_store(&dir).0.local_payload_backend.clone();
@@ -3078,7 +3078,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_staged_backend_transitions_do_not_hold_accounting_lock() {
+    fn upload_transition_staged_backend_transitions_do_not_hold_accounting_lock() {
         for unpin_only in [false, true] {
             let dir = studiofs_test_support::workspace_target_tempdir("test-");
             let inner = temp_cached_store(&dir).0.local_payload_backend.clone();
@@ -3119,7 +3119,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_staged_and_terminal_transitions_lock_pending_byte_accounting() {
+    fn upload_transition_staged_and_terminal_transitions_lock_pending_byte_accounting() {
         for transition in 0..3 {
             let dir = studiofs_test_support::workspace_target_tempdir("test-");
             let (store, _rx) = temp_cached_store(&dir);
@@ -3170,7 +3170,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_rebased_staged_bytes_follow_accepted_geometry() {
+    fn upload_transition_rebased_staged_bytes_follow_accepted_geometry() {
         for payload_len in [3, 0, 9] {
             let dir = studiofs_test_support::workspace_target_tempdir("test-");
             let (store, rx) = temp_cached_store(&dir);
@@ -3222,7 +3222,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_staged_pending_bytes_follow_accepted_updates() {
+    fn upload_transition_staged_pending_bytes_follow_accepted_updates() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let (store, _rx) = temp_cached_store(&dir);
         store.put(101, b"payload", false).unwrap();
@@ -3273,7 +3273,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_closed_staging_does_not_count_pending_bytes() {
+    fn upload_transition_closed_staging_does_not_count_pending_bytes() {
         for detached in [false, true] {
             let dir = studiofs_test_support::workspace_target_tempdir("test-");
             let (store, rx) = temp_cached_store(&dir);
@@ -3301,7 +3301,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_closed_staged_update_preserves_pending_bytes() {
+    fn upload_transition_closed_staged_update_preserves_pending_bytes() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let (store, rx) = temp_cached_store(&dir);
         store.put(101, b"payload", false).unwrap();
@@ -3321,7 +3321,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1213_unrelated_pin_completes_during_backend_transition() {
+    fn unrelated_pin_completes_during_backend_transition() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let inner = temp_cached_store(&dir).0.local_payload_backend.clone();
         let backend = Arc::new(RecordingOwnedPayloadBackend::new(inner));
@@ -3354,7 +3354,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_backend_pin_transitions_hold_the_logical_pin_lock() {
+    fn upload_transition_backend_pin_transitions_hold_the_logical_pin_lock() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let inner = temp_cached_store(&dir).0.local_payload_backend.clone();
         let backend = Arc::new(RecordingOwnedPayloadBackend::new(inner));
@@ -3398,7 +3398,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_ignored_submissions_retain_only_the_active_upload_pin() {
+    fn upload_transition_ignored_submissions_retain_only_the_active_upload_pin() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let (store, _rx) = temp_cached_store(&dir);
         store.put(101, b"payload", false).unwrap();
@@ -3417,7 +3417,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_duplicate_batches_keep_one_pin_per_object() {
+    fn upload_transition_duplicate_batches_keep_one_pin_per_object() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let (store, _rx) = temp_cached_store(&dir);
         store.put(101, b"payload", false).unwrap();
@@ -3442,7 +3442,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_epoch_update_and_rebase_reuse_the_upload_pin() {
+    fn upload_transition_epoch_update_and_rebase_reuse_the_upload_pin() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let (store, _rx) = temp_cached_store(&dir);
         store.put(101, b"payload", false).unwrap();
@@ -3469,7 +3469,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_closed_submission_releases_only_provisional_pins() {
+    fn upload_transition_closed_submission_releases_only_provisional_pins() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let (store, rx) = temp_cached_store(&dir);
         store.put(101, b"payload", false).unwrap();
@@ -3491,7 +3491,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs752_failed_retry_preserves_the_existing_owner() {
+    fn upload_transition_failed_retry_preserves_the_existing_owner() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let (store, mut rx) = temp_cached_store(&dir);
         store.put(101, b"payload", false).unwrap();
@@ -3645,7 +3645,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1211_empty_hot_replacement_retires_old_bytes() {
+    fn empty_hot_replacement_retires_old_bytes() {
         let mut state = UploadHotState::new(4);
         state.insert(1, Bytes::from_static(b"aa"));
         state.insert(2, Bytes::from_static(b"bb"));
@@ -3656,7 +3656,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1211_oversized_hot_item_preserves_unrelated_entries() {
+    fn oversized_hot_item_preserves_unrelated_entries() {
         let mut state = UploadHotState::new(4);
         state.insert(1, Bytes::from_static(b"aa"));
         state.insert(2, Bytes::from_static(b"bb"));
@@ -3671,7 +3671,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1211_page_rounding_overflow_rejects_write_before_allocation() {
+    fn page_rounding_overflow_rejects_write_before_allocation() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let (store, _rx) = temp_cached_store(&dir);
         let mut writer = store.open_writer_slice(writer_config());

@@ -164,5 +164,5 @@ Moving a tracked file whose payload is not cached into a scratch directory
 returns `EXDEV`, so applications copy instead of renaming.
 
 Rename across the discard boundary (`.Spotlight-V100`, `.fseventsd`, reserved
-trash roots) was fixed separately (SFS-1073); this decision does not cover
-discard semantics. Native WinFSP validation is a separate gate (SFS-1084).
+trash roots) was fixed separately; this decision does not cover
+discard semantics. Native WinFSP validation is a separate gate.

@@ -54,7 +54,7 @@ jobs:
       - name: cargo clippy (all features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Test-successor release guard
-        # SFS-1131: a release profile must refuse the test-only feature.
+        # A release profile must refuse the test-only feature.
         run: |
           mkdir -p target
           python3 tools/test_successor/test_build.py
@@ -143,7 +143,7 @@ jobs:
           timeout 20s dbus-run-session -- cargo test --locked -p studiofs --bin studiofs \
             tray::supported::tests::linux_backend_updates_and_stops_without_a_watcher \
             -- --exact --ignored --nocapture
-          timeout 20s env DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/studiofs-sfs-884 \
+          timeout 20s env DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/studiofs-missing-bus \
             cargo test --locked -p studiofs --bin studiofs \
             tray::supported::tests::linux_backend_returns_error_without_a_session_bus \
             -- --exact --ignored --nocapture

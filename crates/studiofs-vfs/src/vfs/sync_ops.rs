@@ -1371,7 +1371,7 @@ impl StudioVfs {
 
         if persist_dirty_attr_inline {
             // The inline persist updates the inode row, which an unwritten
-            // queued create has not committed yet (SFS-950).
+            // queued create has not committed yet.
             self.wait_for_deferred_namespace_metadata(ino).await?;
         }
         let dirty_attr = match dirty_attr_persist_policy {
@@ -2346,7 +2346,7 @@ impl StudioVfs {
             // Without a dirty attr the handle snapshot is only a fallback: a
             // pending-slice commit can rebase local metadata to a newer epoch
             // without refreshing handles, and a write on the older epoch is
-            // then clipped to the metadata EOF (SFS-921).
+            // then clipped to the metadata EOF.
             if dirty_attr.is_none()
                 && open_attr.as_ref().is_some_and(|open| {
                     self.sync_meta()

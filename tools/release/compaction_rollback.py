@@ -1,8 +1,8 @@
-"""SFS-1161: verify 0.2.5 rollback after a real 0.2.6 local redb compaction.
+"""Verify 0.2.5 rollback after a real 0.2.6 local redb compaction.
 
 Usage (repository root, `.env` or environment variables present):
 
-    python3 tools/release/sfs1161_compaction_rollback.py <run-id> [--candidate target/release/studiofs] [--mode startup|idle]
+    python3 tools/release/compaction_rollback.py <run-id> [--candidate target/release/studiofs] [--mode startup|idle]
 
 Default `--mode startup` exercises the unmodified 0.2.6 production compaction path
 (`run_startup_local_metadata_compaction` -> `RedbMetaEngine::compact_local_storage` ->
@@ -58,7 +58,7 @@ import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import sfs1144_windows_cache_upgrade as base  # noqa: E402
+import windows_cache_upgrade as base  # noqa: E402
 
 ROOT = base.ROOT
 EXE = base.EXE
@@ -73,7 +73,7 @@ COMPACTION_MIN_FRAGMENTATION_DENOM = 4
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 RUNTIME_STATS_FILE = ".studiofs-runtime-stats"
 CHURN_PREFIX = "churn/"
-CHURN_SURVIVOR_DATA = b"sfs1161-churn-survivor\n"
+CHURN_SURVIVOR_DATA = b"compact-churn-survivor\n"
 DRAIN_KEYS = ("unpublished.new", "unpublished.old", "pending_uploads.new", "pending_uploads.old")
 
 
@@ -340,7 +340,7 @@ def run_churn_until_worthwhile(
     """
     deleted_paths: list[str] = []
     kept_paths: list[str] = []
-    xattr_payload = (b"sfs1161-compaction-churn-xattr-" * 70)[:2048]
+    xattr_payload = (b"compact-compaction-churn-xattr-" * 70)[:2048]
     xattr_supported = True
     stats: dict[str, int] = {}
 
@@ -357,7 +357,7 @@ def run_churn_until_worthwhile(
             src.write_bytes(b"")
             if xattr_supported:
                 try:
-                    xattr_supported = set_user_xattr(src, "user.sfs1161", xattr_payload)
+                    xattr_supported = set_user_xattr(src, "user.compact", xattr_payload)
                 except OSError as exc:
                     # Only a missing xattr feature downgrades the churn; EIO/ENOTCONN/ENOSPC fail the run.
                     if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
@@ -517,7 +517,7 @@ def drain_after_rollback(run: Run, c: base.Client, vol: str, evidence: dict[str,
 
 
 def sequence(run: Run, args: argparse.Namespace, evidence: dict[str, object]) -> None:
-    vol = f"sfs1161-{run.out.name}"
+    vol = f"compact-{run.out.name}"
     c = base.Client(run, "client", base.mount_point(run, "P:", vol))
     fresh = base.Client(run, "fresh", base.mount_point(run, "R:", vol))
     expected: dict[str, tuple[int, str]] = {}

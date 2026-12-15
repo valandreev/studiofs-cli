@@ -1,4 +1,4 @@
-//! PostgreSQL storage of the per-volume protocol policy (SFS-1007).
+//! PostgreSQL storage of the per-volume protocol policy.
 //!
 //! The policy record is `volume_protocol` (epoch, required sets, checkpoint
 //! identity and feature states). Its write requirement lives in the
@@ -117,7 +117,7 @@ fn requirement_i16(value: u16) -> MetaResult<i16> {
 
 /// Writes the baseline policy for a volume that has none; never changes an
 /// existing policy. `init` and `load` call it in the transaction that creates
-/// the volume, and the format 5/6 adoption (SFS-1132) reuses it.
+/// the volume, and the format 5/6 adoption reuses it.
 ///
 /// # Errors
 ///

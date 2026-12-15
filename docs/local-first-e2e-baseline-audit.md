@@ -9,17 +9,17 @@ work before more mounted scenarios are added.
 
 Reviewed Linear scope:
 
-- SFS-309 through SFS-316: Contract/Core harness, namespace integrity,
+- Core validation: Contract/Core harness, namespace integrity,
   chunk/slice resolution, Local First durability boundaries, upload replay,
   publication visibility, metadata authority/headroom, and reachability/GC.
-- SFS-317 through SFS-329: client-root isolation, real E2E runner,
+- Mounted validation: client-root isolation, real E2E runner,
   Docker-backed infrastructure, multi-client control, bootstrap/discovery,
   mounted-tree validation, artifacts, smoke, outage, crash/restart, collision,
   and manual RWX E2E workflow.
 
 Artifact-backed repository checks:
 
-- `docs/juicefs-local-first-rust-contract.md` defines `flush`, `fsync`, and
+- `docs/local-first-rust-contract.md` defines `flush`, `fsync`, and
   last-handle close as local boundaries, not peer visibility boundaries.
 - `docs/e2e-runner-contract.md` keeps mounted validation on public mount trees
   and keeps scenario orchestration outside VFS, metadata, cache, FUSE, and
@@ -29,24 +29,24 @@ Artifact-backed repository checks:
 
 ## Local First contract conflicts
 
-No accepted Contract/Core issue in SFS-309 through SFS-316 conflicts with the
+No accepted core validation requirement conflicts with the
 current Local First model. Those issues distinguish active writer state,
 locally durable state, uploaded payloads, published metadata, and peer-visible
 state.
 
 Potential conflict area in the accepted real E2E set:
 
-- SFS-327 crash/restart wording must be read as recovery of data that crossed a
+- Crash/restart wording must be read as recovery of data that crossed a
   documented local durability boundary. It must not require preserving bytes
   that existed only in volatile OS cache after an unclean crash. In this
   context, volatile OS cache also covers StudioFS-side dirty writer/cached-store
   pages that have not crossed the explicit local boundary, including
   landing-zone acceptance or cached-store staging/metadata commit needed for the
   scenario mode being tested.
-- SFS-325 and SFS-326 must keep temporary peer invisibility during PostgreSQL or
+- Outage scenarios must keep temporary peer invisibility during PostgreSQL or
   RustFS/S3 outage as expected behavior until publication and convergence are
   possible.
-- SFS-324, SFS-325, SFS-326, SFS-327, and SFS-328 must not turn every close or
+- Mounted recovery scenarios must not turn every close or
   remount into a forced remote publication boundary.
 
 ## Failure Classification
@@ -123,15 +123,15 @@ The accepted baseline depends on:
 Before rerunning broad Windows mounted sweeps, rewrite scenario contracts where
 needed so they state the Local First expectation directly:
 
-- SFS-403: PostgreSQL outage must validate writer recovery first, then
+- PostgreSQL outage must validate writer recovery first, then
   publication after PostgreSQL returns.
-- SFS-404: crash/restart must validate recovered writer checksum after a local
+- recovery: crash/restart must validate recovered writer checksum after a local
   durability boundary, not bytes that only lived in volatile OS cache.
-- SFS-406: runner diagnostics should stay minimal and preserve the first
+- diagnostics: runner diagnostics should stay minimal and preserve the first
   failure while the Local First baseline is being stabilized.
-- SFS-407: deterministic simulation should be replanned from accepted Local
+- simulation replan: deterministic simulation should be replanned from accepted Local
   First contracts rather than from canceled post-baseline assumptions.
-- SFS-408: mounted levels 9+ must pass through the promotion gate in
+- promotion: mounted levels 9+ must pass through the promotion gate in
   `docs/e2e-runner-contract.md` before new deeper mounted scenarios are added
   or trusted.
 

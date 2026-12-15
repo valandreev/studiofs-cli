@@ -1,4 +1,4 @@
-//! Redis-compatible shared metadata transport (SFS-1042).
+//! Redis-compatible shared metadata transport.
 //!
 //! Connects to standalone Redis OSS (>= 8.0.3) and Valkey (>= 8.1.3) servers
 //! over `redis://` or `rediss://` (certified on Valkey 9.2.1; the others are

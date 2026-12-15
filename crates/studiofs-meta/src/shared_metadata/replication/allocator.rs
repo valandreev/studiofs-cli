@@ -1,5 +1,5 @@
 //! Backend-neutral local inode/payload allocator window management, paired
-//! namespace bootstrap retry, and quiescent payload watermark capture (SFS-1035).
+//! namespace bootstrap retry, and quiescent payload watermark capture.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};

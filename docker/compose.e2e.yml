@@ -1,7 +1,7 @@
 name: studiofs-e2e
 
 services:
-  # TLS server (SFS-1174). Before `up`, the runner writes a per-run CA, a
+  # TLS server. Before `up`, the runner writes a per-run CA, a
   # localhost/127.0.0.1 server certificate and pg_hba.conf to the directory named
   # by STUDIOFS_E2E_POSTGRES_TLS_DIR; a manual `up` must provide that directory.
   # PostgreSQL refuses a key with group/world access, and a Windows bind mount
@@ -73,11 +73,11 @@ services:
     volumes:
       - rustfs-data:/data
 
-  # Certified Redis-compatible metadata server (SFS-1052). Enabled only for
+  # Certified Redis-compatible metadata server. Enabled only for
   # `--meta-backend valkey` runs through COMPOSE_PROFILES=valkey. The settings
   # are the ones StudioFS admission requires: AOF with `appendfsync always`,
   # `noeviction`, and an ACL user while the `default` user is disabled.
-  # Port 6380 is a TLS listener (SFS-1167). Before `up`, the runner writes a
+  # Port 6380 is a TLS listener. Before `up`, the runner writes a
   # per-run CA and server certificate to the directory named by
   # STUDIOFS_E2E_VALKEY_TLS_DIR; a manual `up` must provide that directory.
   valkey:

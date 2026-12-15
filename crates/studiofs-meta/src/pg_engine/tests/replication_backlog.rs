@@ -400,7 +400,7 @@ fn reject_oversized_test_event(pg: &mut PgMetaEngine, name: &[u8]) -> u64 {
     pg.remote_format_validated.store(true, Ordering::Release);
     pg.sync_max_response_bytes_per_page = 1;
     let cursor = pg.flushed_event_seq.load(Ordering::SeqCst);
-    pg.set_xattr(ROOT_INO, b"user.sfs726.oversized", name, 0)
+    pg.set_xattr(ROOT_INO, b"user.replay.oversized", name, 0)
         .expect("append oversized xattr and ctime events");
     // Every event exceeds the 1-byte page, so each is rejected into one merged range.
     while pg.replication_backlog().pending_ops > 0 {
@@ -3003,7 +3003,7 @@ fn flush_path_pending_restore_recomputes_counters_without_serving_replay() {
 
     pg.create_dir(ROOT_INO, b"still-pending", 0, 0, 0o755)
         .expect("create independent pending event");
-    pg.set_xattr(ROOT_INO, b"user.sfs890.oversized", &[b'x'; 128], 0)
+    pg.set_xattr(ROOT_INO, b"user.budget.oversized", &[b'x'; 128], 0)
         .expect("create oversized pending event");
     let claimed = pg
         .local_journal()
@@ -3057,7 +3057,7 @@ fn oversized_event_rejects_only_its_sequence_and_restores_independent_events() {
         .expect("read published range end");
     let oversized_start = published_end;
     pg.local
-        .set_xattr(ROOT_INO, b"user.sfs726.oversized", &[b'x'; 8 * 1024], 0)
+        .set_xattr(ROOT_INO, b"user.replay.oversized", &[b'x'; 8 * 1024], 0)
         .expect("append one oversized event and its small ctime event");
     pg.local
         .set_xattr(ROOT_INO, b"user.small.after", b"ok", 0)
@@ -3190,7 +3190,7 @@ fn oversized_event_gap_survives_local_delete_and_retries_after_restart() {
     .expect("open metadata engine with a small event cap");
     let cursor_before_rejected_event = pg.flushed_event_seq.load(Ordering::SeqCst);
     let oversized_value = vec![b'x'; 8192];
-    pg.set_xattr(ROOT_INO, b"user.sfs726", &oversized_value, 0)
+    pg.set_xattr(ROOT_INO, b"user.replay", &oversized_value, 0)
         .expect("write oversized local event");
     let error = pg
         .flush_metadata()
@@ -3272,7 +3272,7 @@ fn oversized_event_gap_survives_local_delete_and_retries_after_restart() {
         .expect("replay published event on a fresh client");
     assert_eq!(
         verifier
-            .get_xattr(ROOT_INO, b"user.sfs726")
+            .get_xattr(ROOT_INO, b"user.replay")
             .expect("read published root xattr"),
         Some(oversized_value)
     );
@@ -3354,7 +3354,7 @@ fn processed_local_ranges_stop_masking_foreign_dentries_across_rejected_gap() {
     assert!(
         overlay
             .xattr_keys
-            .contains(&encode_xattr_key(ROOT_INO, b"user.sfs726.oversized")),
+            .contains(&encode_xattr_key(ROOT_INO, b"user.replay.oversized")),
         "the rejected event should retain local authority"
     );
     assert!(
@@ -3405,7 +3405,7 @@ fn completed_overlay_conflicts_are_removed_during_self_ack_replay() {
         .get_counter(NEXT_EVENT_SEQ)
         .expect("read self event start");
     pg.local
-        .set_xattr(ROOT_INO, b"user.sfs726.self", b"published", 0)
+        .set_xattr(ROOT_INO, b"user.replay.self", b"published", 0)
         .expect("append self event");
     let self_event_end = pg
         .local
@@ -3505,7 +3505,7 @@ fn replay_ack_and_completed_suffix_persist_in_one_redb_transaction() {
         .get_counter(NEXT_EVENT_SEQ)
         .expect("read replay event start");
     pg.local
-        .set_xattr(ROOT_INO, b"user.sfs726.visible", b"published", 0)
+        .set_xattr(ROOT_INO, b"user.replay.visible", b"published", 0)
         .expect("append visible event to be self-acknowledged");
     let acknowledged_cursor = pg
         .local
@@ -4531,7 +4531,7 @@ fn poisoned_hidden_window_cache_falls_back_without_failing_the_mutation() {
     );
 }
 
-/// SFS-929 with real PostgreSQL: the bootstrap checkpoint predates a
+/// With real PostgreSQL: the bootstrap checkpoint predates a
 /// published parent directory, and an uploaded child is unpublished at the
 /// crash. Repair startup must judge the child against head, not the checkpoint.
 #[test]
@@ -4617,7 +4617,7 @@ fn redb_repair_unpublished_child_scenario(tail_batches: usize, expect_restored: 
     let dsn = pg_dsn().expect("PostgreSQL regression requires STUDIOFS_TEST_PG_DSN");
     let dir = studiofs_test_support::workspace_target_tempdir("test-");
     let path = dir.path().join("meta.redb");
-    let volume = PgTestVolume::new(&dsn, "pg-sfs929-repair-child-after-checkpoint");
+    let volume = PgTestVolume::new(&dsn, "pg-journal-repair-child-after-checkpoint");
     seed_local(&path, &volume.format_info());
     let options = PgOpenOptions {
         background_poll: false,
@@ -4667,7 +4667,7 @@ fn redb_repair_unpublished_child_scenario(tail_batches: usize, expect_restored: 
         .expect("mark child uploaded")
     );
     // The crash happens before the child create reaches PostgreSQL; model the
-    // lost local journal tail the SFS-929 evidence showed.
+    // lost local journal tail observed during recovery.
     let next = pg.local.get_counter(NEXT_EVENT_SEQ).expect("next event");
     pg.local_journal()
         .persist_flushed_event_seq(next)
@@ -4727,7 +4727,7 @@ fn redb_repair_preserves_sparse_published_graph_and_pending_overlay() {
     let dsn = pg_dsn().expect("PostgreSQL regression requires STUDIOFS_TEST_PG_DSN");
     let dir = studiofs_test_support::workspace_target_tempdir("test-");
     let path = dir.path().join("meta.redb");
-    let volume = PgTestVolume::new(&dsn, "pg-sfs1024-repair-sparse-pending");
+    let volume = PgTestVolume::new(&dsn, "pg-offline-repair-sparse-pending");
     seed_local(&path, &volume.format_info());
     let options = PgOpenOptions {
         background_poll: false,
@@ -4943,14 +4943,14 @@ fn oversized_child_purge_group_total_rejects_the_whole_group() {
     assert_child_purge_group_rejected_whole(&pg, purge);
 }
 
-/// SFS-1172: a failed publication may have committed with its reply lost.
+/// A failed publication may have committed with its reply lost.
 /// One bounded recovery page may not reach it, so the next flush must replay
 /// to the remote head before it publishes, or committed events would go out
 /// again under a new identity.
 #[test]
 fn failed_publication_replays_to_remote_head_before_next_publish() {
     let (_dir, pg) = temp_pg_engine_for_unit();
-    pg.create_dir(ROOT_INO, b"sfs1172-pending", 0, 0, 0o755)
+    pg.create_dir(ROOT_INO, b"tls-pending", 0, 0, 0o755)
         .expect("create pending event");
     let publishes = std::cell::Cell::new(0_u32);
     let catch_ups = std::cell::Cell::new(0_u32);

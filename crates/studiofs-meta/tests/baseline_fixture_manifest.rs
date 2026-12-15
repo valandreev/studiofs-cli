@@ -1,4 +1,4 @@
-//! SFS-1002 drift gate: every pinned persisted-format fixture must match the
+//! Drift gate: every pinned persisted-format fixture must match the
 //! SHA-256 recorded in `tests/fixtures/baseline-0.2.5/manifest.json`, and every
 //! file in the pinned fixture directories must be listed there.
 

@@ -5522,8 +5522,8 @@ mod tests {
         assert_eq!(attrs.len(), 4);
         let after_seq = meta.get_counter(NEXT_EVENT_SEQ).unwrap();
 
-        // Explicit rename promotion journals with its own per-inode order
-        // (SFS-1125): descending sibling keys, an unconditional SetAttr, child
+        // Explicit rename promotion journals with its own per-inode order:
+        // descending sibling keys, an unconditional SetAttr, child
         // AddEntry before SetSymlinkTarget, and the root bound by RenameEntry.
         let journal: Vec<String> =
             meta.read_events_range(before_seq, after_seq)

@@ -1,4 +1,4 @@
-//! SFS-1005: the PostgreSQL migration registry against a live database.
+//! Tests for the PostgreSQL migration registry against a live database.
 
 use super::*;
 use crate::pg_engine::migrations::{
@@ -9,13 +9,13 @@ use crate::pg_engine::migrations::{
 
 const fn step(version: i32, phase: MigrationPhase, sql: &'static str) -> Migration {
     Migration {
-        component: "sfs1005",
+        component: "migration_fixture",
         version,
         name: "test",
         phase,
         rolling: false,
         contract_feature: match phase {
-            MigrationPhase::Contract => Some("sfs1005.test.v1"),
+            MigrationPhase::Contract => Some("migration_fixture.test.v1"),
             MigrationPhase::Additive | MigrationPhase::Backfill => None,
         },
         sql,
@@ -25,17 +25,17 @@ const fn step(version: i32, phase: MigrationPhase, sql: &'static str) -> Migrati
 const ADDITIVE: Migration = step(
     1,
     MigrationPhase::Additive,
-    "CREATE TABLE sfs1005_t (a INT, b INT); CREATE TABLE sfs1005_log (version INT); INSERT INTO sfs1005_t (a) VALUES (7);",
+    "CREATE TABLE migration_fixture_t (a INT, b INT); CREATE TABLE migration_fixture_log (version INT); INSERT INTO migration_fixture_t (a) VALUES (7);",
 );
 const BACKFILL: Migration = step(
     2,
     MigrationPhase::Backfill,
-    "UPDATE sfs1005_t SET b = a; INSERT INTO sfs1005_log VALUES (2);",
+    "UPDATE migration_fixture_t SET b = a; INSERT INTO migration_fixture_log VALUES (2);",
 );
 const CONTRACT: Migration = step(
     3,
     MigrationPhase::Contract,
-    "ALTER TABLE sfs1005_t ALTER b SET NOT NULL",
+    "ALTER TABLE migration_fixture_t ALTER b SET NOT NULL",
 );
 
 fn registry(extra: &[Migration]) -> Vec<Migration> {
@@ -97,7 +97,7 @@ async fn applied(
     Ok(migrate_with(client, registry, false)
         .await?
         .into_iter()
-        .filter(|step| step.component == "sfs1005")
+        .filter(|step| step.component == "migration_fixture")
         .map(|step| step.version)
         .collect())
 }
@@ -124,7 +124,7 @@ fn migration_registry_applies_resumes_and_refuses_drift_on_live_postgres() {
         ensure_in_tx(client, &[baseline]).await?;
         client.batch_execute(
             "INSERT INTO volumes (vol, name, uuid, block_size) VALUES
-                (1, 'baseline', 'sfs1014-baseline', 4096), (2, 'legacy', 'sfs1014-legacy', 4096);
+                (1, 'baseline', 'fence-baseline', 4096), (2, 'legacy', 'fence-legacy', 4096);
              INSERT INTO metadata_state
                  (vol, metadata_format_version, version, snapshot, checkpoint_sha256, checkpoint_publication_state, checkpoint_generation)
              VALUES
@@ -196,17 +196,17 @@ fn migration_registry_applies_resumes_and_refuses_drift_on_live_postgres() {
             ensure_in_tx(client, &full).await,
             Err(MetaError::SchemaMigrationPending { version: 2, phase: "backfill", .. })
         ));
-        assert_eq!(scalar(client, "SELECT count(*) FROM pg_class WHERE relname = 'sfs1005_t' AND relnamespace = current_schema()::regnamespace").await, 0);
+        assert_eq!(scalar(client, "SELECT count(*) FROM pg_class WHERE relname = 'migration_fixture_t' AND relnamespace = current_schema()::regnamespace").await, 0);
         ensure_in_tx(client, &registry(&[ADDITIVE])).await?;
 
         // An interrupted backfill rolls back and leaves the recorded version.
-        let broken = registry(&[ADDITIVE, step(2, MigrationPhase::Backfill, "INSERT INTO sfs1005_log VALUES (2); UPDATE sfs1005_missing SET b = 1")]);
+        let broken = registry(&[ADDITIVE, step(2, MigrationPhase::Backfill, "INSERT INTO migration_fixture_log VALUES (2); UPDATE migration_fixture_missing SET b = 1")]);
         let Err(MetaError::Storage(message)) = migrate_with(client, &broken, false).await else {
             panic!("expected the broken backfill to fail");
         };
-        assert!(message.contains("sfs1005 2") && message.contains("42P01"), "{message}");
-        assert_eq!(scalar(client, "SELECT version::BIGINT FROM studiofs_schema_components WHERE component = 'sfs1005'").await, 1);
-        assert_eq!(scalar(client, "SELECT count(*) FROM sfs1005_log").await, 0);
+        assert!(message.contains("migration_fixture 2") && message.contains("42P01"), "{message}");
+        assert_eq!(scalar(client, "SELECT version::BIGINT FROM studiofs_schema_components WHERE component = 'migration_fixture'").await, 1);
+        assert_eq!(scalar(client, "SELECT count(*) FROM migration_fixture_log").await, 0);
 
         // Retrying with the fixed step resumes the backfill; the contract step
         // waits until every volume has a policy, then runs only here.
@@ -214,20 +214,20 @@ fn migration_registry_applies_resumes_and_refuses_drift_on_live_postgres() {
             panic!("contract must wait for the policy-less legacy volume");
         };
         assert!(message.contains("'legacy'"), "{message}");
-        assert_eq!(scalar(client, "SELECT version::BIGINT FROM studiofs_schema_components WHERE component = 'sfs1005'").await, 2);
+        assert_eq!(scalar(client, "SELECT version::BIGINT FROM studiofs_schema_components WHERE component = 'migration_fixture'").await, 2);
         crate::pg_engine::insert_initial_volume_protocol(client, 2, "upgraded legacy").await?;
         assert_eq!(applied(client, &full).await?, [3]);
         assert_eq!(applied(client, &full).await?, Vec::<i32>::new());
-        assert_eq!(scalar(client, "SELECT count(*) FROM sfs1005_t WHERE b = 7").await, 1);
-        assert_eq!(scalar(client, "SELECT count(*) FROM pg_attribute WHERE attrelid = 'sfs1005_t'::regclass AND attname = 'b' AND attnotnull").await, 1);
+        assert_eq!(scalar(client, "SELECT count(*) FROM migration_fixture_t WHERE b = 7").await, 1);
+        assert_eq!(scalar(client, "SELECT count(*) FROM pg_attribute WHERE attrelid = 'migration_fixture_t'::regclass AND attname = 'b' AND attnotnull").await, 1);
 
         // Recorded history that differs from the registry is refused.
-        let drifted = registry(&[ADDITIVE, step(2, MigrationPhase::Backfill, "UPDATE sfs1005_t SET b = a + 1"), CONTRACT]);
+        let drifted = registry(&[ADDITIVE, step(2, MigrationPhase::Backfill, "UPDATE migration_fixture_t SET b = a + 1"), CONTRACT]);
         assert!(matches!(migrate_with(client, &drifted, false).await, Err(MetaError::RepairRequired(_))));
         assert!(matches!(ensure_in_tx(client, &drifted).await, Err(MetaError::RepairRequired(_))));
 
         // Concurrent migrators serialize: the step runs once.
-        let next = registry(&[ADDITIVE, BACKFILL, CONTRACT, step(4, MigrationPhase::Backfill, "INSERT INTO sfs1005_log VALUES (4)")]);
+        let next = registry(&[ADDITIVE, BACKFILL, CONTRACT, step(4, MigrationPhase::Backfill, "INSERT INTO migration_fixture_log VALUES (4)")]);
         let mut other = connect(&dsn).await?;
         let (left, right) = tokio::join!(applied(client, &next), applied(&mut other.client, &next));
         // The lock is database-wide; a parallel test may hold it past the 2s
@@ -239,7 +239,7 @@ fn migration_registry_applies_resumes_and_refuses_drift_on_live_postgres() {
         let mut runs: Vec<i32> = tolerate(left)?.into_iter().chain(tolerate(right)?).collect();
         runs.sort_unstable();
         assert_eq!(runs, [4]);
-        assert_eq!(scalar(client, "SELECT count(*) FROM sfs1005_log WHERE version = 4").await, 1);
+        assert_eq!(scalar(client, "SELECT count(*) FROM migration_fixture_log WHERE version = 4").await, 1);
         assert_eq!(scalar(client, &format!("SELECT version::BIGINT FROM studiofs_schema_components WHERE component = '{CORE_COMPONENT}'")).await, 1);
         Ok(())
     })

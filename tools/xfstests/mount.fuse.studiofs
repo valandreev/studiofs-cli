@@ -24,7 +24,7 @@ def mount_command(source, target, options, env):
     opts = set(filter(None, options.split(",")))
     if opts - {"rw", "ro", "defaults", "noatime", "allow_other", "default_permissions"}:
         raise ValueError("unsupported mount options; see harness README")
-    # noatime is accepted as a no-op: StudioFS never updates atime on reads (SFS-937).
+    # noatime is accepted as a no-op: StudioFS never updates atime on reads.
     command = [env["STUDIOFS_BINARY"], "mount", source, target, "--foreground",
                "--allow-other=true"]
     if "ro" in opts:

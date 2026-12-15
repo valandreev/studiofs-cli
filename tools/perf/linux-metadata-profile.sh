@@ -8,7 +8,7 @@
 #   - a perf call-graph profile of the mount process (perf.data per phase);
 #   - the top inclusive pg-meta-poll stacks.
 #
-# Phases (same as the 2026-10-24 Linux audit and SFS-905):
+# Phases (same as the 2026-10-24 Linux audit and Linux profiling):
 #   rename        N renames in one directory
 #   create        N x (create + write 4 KiB + close)
 #   parallel      8 processes doing rename + unlink

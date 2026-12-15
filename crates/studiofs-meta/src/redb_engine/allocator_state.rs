@@ -1,8 +1,3 @@
-#![allow(
-    dead_code,
-    reason = "SFS-632 wires this staged private state into PostgreSQL-backed local roots."
-)]
-
 use super::*;
 use crate::allocator_state::AllocatorStateV1;
 
@@ -175,7 +170,7 @@ mod tests {
     use crate::allocator_state::AllocatorRecord;
 
     #[test]
-    fn sfs623_allocator_state_replace_forces_immediate_durability() {
+    fn id_reservation_allocator_state_replace_forces_immediate_durability() {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let engine = RedbMetaEngine::open_relaxed_for_test(dir.path().join("meta.redb"));
         let state = AllocatorStateV1::new(
@@ -191,7 +186,7 @@ mod tests {
         assert_eq!(engine.immediate_barriers_for_test(), 1);
     }
 
-    /// SFS-1149: the pending self-replay row keeps the 0.2.5 postcard layout
+    /// The pending self-replay row keeps the 0.2.5 postcard layout
     /// `(cursor varint, batches: Vec<Vec<event wire bytes>>)` around the
     /// pinned 0.2.5 event bytes, and a truncated row fails closed.
     #[test]

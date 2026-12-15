@@ -3,7 +3,7 @@
 `studiofs-data` handles object I/O against S3-compatible storage and object encoding/decoding.
 
 This document follows the canonical chunk/slice/payload-object vocabulary from
-[juicefs-local-first-rust-contract.md](./juicefs-local-first-rust-contract.md).
+[local-first-rust-contract.md](./local-first-rust-contract.md).
 The transparent remote-object encryption boundary is defined in
 [encryption-at-rest-contract.md](./encryption-at-rest-contract.md).
 Transport requirements for S3-compatible object storage and PostgreSQL are
@@ -58,7 +58,7 @@ replace SFEC and SFEC does not replace TLS.
 Known limit: two concurrent full destroys of the same volume, with a new
 same-name volume initialized between them, can remove the new volume's marker
 and its `<volume>/objects/` on either backend. Do not run concurrent destroys of
-one volume; this path is deliberately not fenced, consistent with SFS-1169.
+one volume; this path is deliberately not fenced.
 
 Files in StudioFS are split into fixed-size chunks (default 16 MiB). Each chunk is assigned a globally unique, sequential 64-bit object ID.
 

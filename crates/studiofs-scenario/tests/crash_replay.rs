@@ -12,7 +12,7 @@ use studiofs_scenario::crash_replay::{
 #[test]
 fn crash_replay_suite_covers_required_restart_interleavings_across_seeds() {
     let report = run_crash_replay_suite(CrashReplaySuiteConfig {
-        scenario: "sfs338-crash-replay-suite".to_string(),
+        scenario: "replay-crash-replay-suite".to_string(),
         seeds: vec![1, 2, 3],
         families: vec![
             CrashReplayFamily::CrashAfterDurabilityBeforeUploadCompletion,
@@ -49,7 +49,7 @@ fn crash_replay_suite_covers_required_restart_interleavings_across_seeds() {
 #[test]
 fn stale_pending_upload_or_publish_events_never_override_newer_epochs() {
     let report = run_crash_replay_suite(CrashReplaySuiteConfig {
-        scenario: "sfs338-stale-publish-race".to_string(),
+        scenario: "replay-stale-publish-race".to_string(),
         seeds: (1..=8).collect(),
         families: vec![CrashReplayFamily::StalePendingUploadEventsRaceNewerEpochs],
     });
@@ -71,7 +71,7 @@ fn stale_pending_upload_or_publish_events_never_override_newer_epochs() {
 #[test]
 fn deep_crash_replay_seeds_cover_more_than_parity_order_signatures() {
     let report = run_crash_replay_suite(CrashReplaySuiteConfig {
-        scenario: "sfs358-crash-replay-seed-coverage".to_string(),
+        scenario: "seed-crash-replay-seed-coverage".to_string(),
         seeds: (1..=16).collect(),
         families: vec![
             CrashReplayFamily::CrashAfterDurabilityBeforeUploadCompletion,
@@ -112,14 +112,14 @@ fn deep_crash_replay_seeds_cover_more_than_parity_order_signatures() {
 #[test]
 fn crash_replay_failures_include_replayable_counterexample_trace() {
     let report = run_crash_replay_suite(CrashReplaySuiteConfig {
-        scenario: "sfs338-counterexample".to_string(),
+        scenario: "replay-counterexample".to_string(),
         seeds: vec![13],
         families: vec![CrashReplayFamily::InjectedInvariantFailure],
     });
 
     assert!(!report.passed);
     let failure = report.failures.first().expect("failure is reported");
-    assert_eq!(failure.scenario, "sfs338-counterexample");
+    assert_eq!(failure.scenario, "replay-counterexample");
     assert_eq!(failure.family, CrashReplayFamily::InjectedInvariantFailure);
     assert_eq!(failure.seed, 13);
     assert_eq!(failure.violated_invariant, "injected_counterexample");
@@ -134,12 +134,12 @@ fn crash_replay_failures_include_replayable_counterexample_trace() {
 
 #[test]
 fn crash_replay_failure_writes_replayable_counterexample_artifact() {
-    let artifact_dir = unique_temp_dir("sfs339-counterexample-artifacts");
+    let artifact_dir = unique_temp_dir("artifact-counterexample-artifacts");
     std::fs::create_dir_all(artifact_dir.path()).expect("create artifact dir");
 
     let report = run_crash_replay_suite_with_artifacts(
         CrashReplaySuiteConfig {
-            scenario: "sfs339-counterexample-artifact".to_string(),
+            scenario: "artifact-counterexample-artifact".to_string(),
             seeds: vec![13],
             families: vec![CrashReplayFamily::InjectedInvariantFailure],
         },
@@ -156,7 +156,7 @@ fn crash_replay_failure_writes_replayable_counterexample_artifact() {
 
     let artifact = read_crash_replay_counterexample(artifact_path)
         .expect("counterexample artifact can be read");
-    assert_eq!(artifact.scenario, "sfs339-counterexample-artifact");
+    assert_eq!(artifact.scenario, "artifact-counterexample-artifact");
     assert_eq!(artifact.seed, 13);
     assert_eq!(artifact.family, CrashReplayFamily::InjectedInvariantFailure);
     assert_eq!(
@@ -194,12 +194,12 @@ fn crash_replay_failure_writes_replayable_counterexample_artifact() {
 
 #[test]
 fn crash_replay_rejects_unknown_planned_trace_operations() {
-    let artifact_dir = unique_temp_dir("sfs501-crash-replay-unknown-op");
+    let artifact_dir = unique_temp_dir("decode-crash-replay-unknown-op");
     std::fs::create_dir_all(artifact_dir.path()).expect("create artifact dir");
 
     let report = run_crash_replay_suite_with_artifacts(
         CrashReplaySuiteConfig {
-            scenario: "sfs501-crash-replay-unknown-op".to_string(),
+            scenario: "decode-crash-replay-unknown-op".to_string(),
             seeds: vec![13],
             families: vec![CrashReplayFamily::InjectedInvariantFailure],
         },
@@ -231,7 +231,7 @@ fn crash_replay_rejects_unknown_planned_trace_operations() {
     match error {
         CrashReplayArtifactError::DecodeTraceOperation(error) => {
             assert_eq!(error.kind(), "future_crash_operation");
-            assert!(error.context().contains("sfs501-crash-replay-unknown-op"));
+            assert!(error.context().contains("decode-crash-replay-unknown-op"));
             assert!(error.context().contains("step 4"));
         }
         other => panic!("unexpected error: {other:?}"),
@@ -240,12 +240,12 @@ fn crash_replay_rejects_unknown_planned_trace_operations() {
 
 #[test]
 fn crash_replay_rejects_missing_planned_trace_operations() {
-    let artifact_dir = unique_temp_dir("sfs501-crash-replay-missing-op");
+    let artifact_dir = unique_temp_dir("decode-crash-replay-missing-op");
     std::fs::create_dir_all(artifact_dir.path()).expect("create artifact dir");
 
     let report = run_crash_replay_suite_with_artifacts(
         CrashReplaySuiteConfig {
-            scenario: "sfs501-crash-replay-missing-op".to_string(),
+            scenario: "decode-crash-replay-missing-op".to_string(),
             seeds: vec![13],
             families: vec![CrashReplayFamily::InjectedInvariantFailure],
         },
@@ -277,7 +277,7 @@ fn crash_replay_rejects_missing_planned_trace_operations() {
     match error {
         CrashReplayArtifactError::DecodeTraceOperation(error) => {
             assert_eq!(error.kind(), "missing planned operation kind");
-            assert!(error.context().contains("sfs501-crash-replay-missing-op"));
+            assert!(error.context().contains("decode-crash-replay-missing-op"));
             assert!(error.context().contains("step 4"));
         }
         other => panic!("unexpected error: {other:?}"),
@@ -286,12 +286,12 @@ fn crash_replay_rejects_missing_planned_trace_operations() {
 
 #[test]
 fn crash_replay_reports_artifact_operation_log_inconsistency() {
-    let artifact_dir = unique_temp_dir("sfs501-crash-replay-log-inconsistency");
+    let artifact_dir = unique_temp_dir("decode-crash-replay-log-inconsistency");
     std::fs::create_dir_all(artifact_dir.path()).expect("create artifact dir");
 
     let report = run_crash_replay_suite_with_artifacts(
         CrashReplaySuiteConfig {
-            scenario: "sfs501-crash-replay-log-inconsistency".to_string(),
+            scenario: "decode-crash-replay-log-inconsistency".to_string(),
             seeds: vec![13],
             families: vec![CrashReplayFamily::InjectedInvariantFailure],
         },
@@ -326,7 +326,7 @@ fn crash_replay_reports_artifact_operation_log_inconsistency() {
 
 #[test]
 fn counterexample_artifact_path_uses_unknown_for_empty_sanitized_scenarios() {
-    let artifact_dir = unique_temp_dir("sfs339-empty-scenario-artifact");
+    let artifact_dir = unique_temp_dir("artifact-empty-scenario-artifact");
     std::fs::create_dir_all(artifact_dir.path()).expect("create artifact dir");
 
     let report = run_crash_replay_suite_with_artifacts(
@@ -349,13 +349,13 @@ fn counterexample_artifact_path_uses_unknown_for_empty_sanitized_scenarios() {
 
 #[test]
 fn artifact_write_failures_are_collected_across_all_failing_seeds() {
-    let artifact_root_dir = unique_temp_dir("sfs339-artifact-root-file");
+    let artifact_root_dir = unique_temp_dir("artifact-artifact-root-file");
     let artifact_root_file = artifact_root_dir.path().join("not-a-directory");
     std::fs::write(&artifact_root_file, b"not a directory").expect("create artifact root file");
 
     let error = run_crash_replay_suite_with_artifacts(
         CrashReplaySuiteConfig {
-            scenario: "sfs339-write-failure-collection".to_string(),
+            scenario: "artifact-write-failure-collection".to_string(),
             seeds: vec![13, 14],
             families: vec![CrashReplayFamily::InjectedInvariantFailure],
         },
@@ -378,7 +378,7 @@ fn artifact_write_failures_are_collected_across_all_failing_seeds() {
 #[test]
 fn replay_idempotence_does_not_treat_memory_only_dirty_loss_as_failure() {
     let report = run_crash_replay_suite(CrashReplaySuiteConfig {
-        scenario: "sfs338-memory-only-dirty-loss".to_string(),
+        scenario: "replay-memory-only-dirty-loss".to_string(),
         seeds: vec![5],
         families: vec![CrashReplayFamily::MemoryOnlyDirtyCrash],
     });

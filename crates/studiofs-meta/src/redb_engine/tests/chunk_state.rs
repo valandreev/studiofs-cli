@@ -2599,12 +2599,12 @@ fn redb_base_graph_publish_sets_committed_head() {
 }
 
 #[test]
-fn sfs314_publish_requires_all_overlay_payloads_uploaded() {
+fn overlay_visibility_publish_requires_all_overlay_payloads_uploaded() {
     let engine = temp_engine();
     let file = engine
         .create_file(
             ROOT_INO,
-            b"sfs314-publish-ready-boundary.bin",
+            b"overlay-publish-ready-boundary.bin",
             1000,
             1000,
             0o644,
@@ -2667,12 +2667,12 @@ fn sfs314_publish_requires_all_overlay_payloads_uploaded() {
 }
 
 #[test]
-fn sfs314_uploaded_payload_does_not_replace_peer_visible_base_before_publish() {
+fn overlay_visibility_uploaded_payload_does_not_replace_peer_visible_base_before_publish() {
     let engine = temp_engine();
     let file = engine
         .create_file(
             ROOT_INO,
-            b"sfs314-peer-visibility-boundary.bin",
+            b"overlay-peer-visibility-boundary.bin",
             1000,
             1000,
             0o644,
@@ -2742,12 +2742,12 @@ fn sfs314_uploaded_payload_does_not_replace_peer_visible_base_before_publish() {
 }
 
 #[test]
-fn sfs314_partial_publish_preserves_base_tail_and_committed_size() {
+fn overlay_visibility_partial_publish_preserves_base_tail_and_committed_size() {
     let engine = temp_engine();
     let file = engine
         .create_file(
             ROOT_INO,
-            b"sfs314-partial-publish-base-tail.bin",
+            b"overlay-partial-publish-base-tail.bin",
             1000,
             1000,
             0o644,
@@ -2818,12 +2818,12 @@ fn sfs314_partial_publish_preserves_base_tail_and_committed_size() {
 }
 
 #[test]
-fn sfs314_metadata_only_apply_keeps_attrs_and_file_graph_consistent() {
+fn overlay_visibility_metadata_only_apply_keeps_attrs_and_file_graph_consistent() {
     let engine = temp_engine();
     let file = engine
         .create_file(
             ROOT_INO,
-            b"sfs314-metadata-only-apply.bin",
+            b"overlay-metadata-only-apply.bin",
             1000,
             1000,
             0o644,
@@ -2879,7 +2879,7 @@ fn sfs314_metadata_only_apply_keeps_attrs_and_file_graph_consistent() {
 
 #[test]
 fn test_stored_slices_cover_huge_sparse_range_without_walking_holes() {
-    // SFS-958: 1 byte at 2^63-2 with logical size 2^63-1 spans ~2^37 chunks.
+    // 1 byte at 2^63-2 with logical size 2^63-1 spans ~2^37 chunks.
     let engine = temp_engine();
     let ino = 42;
     let size = i64::MAX as u64;

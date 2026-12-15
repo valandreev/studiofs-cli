@@ -1,4 +1,4 @@
-# Valkey VPS sizing benchmark (SFS-1051)
+# Valkey VPS sizing benchmark
 
 Measures how much StudioFS metadata a memory-capped Valkey 9.2.1 holds, what
 AOF rewrites, restarts and cold client joins cost, and how `appendfsync always`

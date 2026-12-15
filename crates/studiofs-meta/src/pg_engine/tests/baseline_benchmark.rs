@@ -1,4 +1,4 @@
-//! SFS-1033 compact PostgreSQL baseline benchmark (publish/replay throughput and checkpoint latency).
+//! Compact PostgreSQL baseline benchmark (publish/replay throughput and checkpoint latency).
 
 use super::*;
 
@@ -13,7 +13,7 @@ fn percentile_ms(samples: &[f64], percentile: f64) -> f64 {
 }
 
 #[test]
-#[ignore = "requires STUDIOFS_TEST_PG_DSN; SFS-1033 baseline timing benchmark"]
+#[ignore = "requires STUDIOFS_TEST_PG_DSN; baseline timing benchmark"]
 fn pg_baseline_publish_replay_and_checkpoint_timing() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required for baseline benchmark");
     let volume = PgTestVolume::new(&dsn, "pg-baseline-bench");

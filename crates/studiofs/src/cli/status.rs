@@ -1432,7 +1432,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1140_status_reports_locked_cache_index() {
+    fn redb_access_status_reports_locked_cache_index() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let volume_uuid = Uuid::new_v4();
         let _mounted_backend = open_local_payload_backend(tmp.path(), &volume_uuid.to_string())

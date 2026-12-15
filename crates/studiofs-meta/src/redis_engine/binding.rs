@@ -1,4 +1,4 @@
-//! Connects a volume's [`RedisConfig`](crate::schema::RedisConfig) binding to an admitted adapter (SFS-1048).
+//! Connects a volume's [`RedisConfig`](crate::schema::RedisConfig) binding to an admitted adapter.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,7 +66,7 @@ pub fn volume_binding(format_info: &crate::schema::FormatInfo) -> MetaResult<&Re
         .ok_or_else(|| MetaError::Storage("this volume has no Redis authority binding".to_owned()))
 }
 
-/// Bounded wait for the one-shot format read and connect (SFS-1048).
+/// Bounded wait for the one-shot format read and connect.
 const FORMAT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// [`connect_volume_adapter`] for synchronous callers, through the shared one-shot bridge.

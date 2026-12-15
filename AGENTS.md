@@ -77,7 +77,7 @@ Linear issues and GitHub comments are written in English.
 
 Read these entry points as needed:
 
-- `docs/juicefs-local-first-rust-contract.md` — canonical mounted-IO contract
+- `docs/local-first-rust-contract.md` — canonical mounted-IO contract
 - `docs/architecture.md` — system boundaries and data flow
 - `docs/agents-coding-guide.md` — detailed Rust and lifecycle rules
 - `docs/local-first-validation-matrix.md` — invariant-to-test mapping

@@ -649,16 +649,16 @@ fn test_rmdir_changed_target_is_not_removed() {
 fn test_rmdir_uses_inode_kind_for_legacy_directory_entry() {
     let engine = temp_engine();
     let dir = engine
-        .create_dir(ROOT_INO, b"ajadisktest.dat", 1000, 1000, 0o755)
+        .create_dir(ROOT_INO, b"disk-test.dat", 1000, 1000, 0o755)
         .unwrap();
 
-    let removed = engine.remove_entry(ROOT_INO, b"ajadisktest.dat").unwrap();
+    let removed = engine.remove_entry(ROOT_INO, b"disk-test.dat").unwrap();
     assert_eq!(removed.ino, dir.ino);
     assert_eq!(removed.kind, FileType::Directory);
     engine
         .add_entry(
             ROOT_INO,
-            b"ajadisktest.dat",
+            b"disk-test.dat",
             &DirEntryValue {
                 ino: dir.ino,
                 kind: FileType::RegularFile,
@@ -666,13 +666,13 @@ fn test_rmdir_uses_inode_kind_for_legacy_directory_entry() {
         )
         .unwrap();
 
-    let lookup = engine.lookup(ROOT_INO, b"ajadisktest.dat").unwrap();
+    let lookup = engine.lookup(ROOT_INO, b"disk-test.dat").unwrap();
     assert_eq!(lookup.kind, FileType::RegularFile);
     assert_eq!(engine.get_attr(dir.ino).unwrap().kind, FileType::Directory);
 
-    engine.rmdir(ROOT_INO, b"ajadisktest.dat").unwrap();
+    engine.rmdir(ROOT_INO, b"disk-test.dat").unwrap();
 
-    assert!(engine.lookup(ROOT_INO, b"ajadisktest.dat").is_err());
+    assert!(engine.lookup(ROOT_INO, b"disk-test.dat").is_err());
     assert!(engine.get_attr(dir.ino).is_err());
     assert_eq!(engine.get_attr(ROOT_INO).unwrap().nlink, 2);
 }
@@ -681,14 +681,14 @@ fn test_rmdir_uses_inode_kind_for_legacy_directory_entry() {
 fn test_unlink_rejects_legacy_directory_entry_with_stale_file_dentry_kind() {
     let engine = temp_engine();
     let dir = engine
-        .create_dir(ROOT_INO, b"ajadisktest.dat", 1000, 1000, 0o755)
+        .create_dir(ROOT_INO, b"disk-test.dat", 1000, 1000, 0o755)
         .unwrap();
 
-    engine.remove_entry(ROOT_INO, b"ajadisktest.dat").unwrap();
+    engine.remove_entry(ROOT_INO, b"disk-test.dat").unwrap();
     engine
         .add_entry(
             ROOT_INO,
-            b"ajadisktest.dat",
+            b"disk-test.dat",
             &DirEntryValue {
                 ino: dir.ino,
                 kind: FileType::RegularFile,
@@ -696,9 +696,9 @@ fn test_unlink_rejects_legacy_directory_entry_with_stale_file_dentry_kind() {
         )
         .unwrap();
 
-    let result = engine.unlink(ROOT_INO, b"ajadisktest.dat");
+    let result = engine.unlink(ROOT_INO, b"disk-test.dat");
     assert!(matches!(result, Err(MetaError::IsADirectory(ino)) if ino == dir.ino));
-    assert_eq!(engine.lookup(ROOT_INO, b"ajadisktest.dat").unwrap().ino, dir.ino);
+    assert_eq!(engine.lookup(ROOT_INO, b"disk-test.dat").unwrap().ino, dir.ino);
     assert_eq!(engine.get_attr(ROOT_INO).unwrap().nlink, 3);
 }
 
@@ -922,7 +922,7 @@ fn test_rename_no_replace_does_not_overwrite_concurrently_created_destination() 
 
 #[test]
 fn concurrent_links_to_one_name_admit_exactly_one() {
-    // generic/089's t_mtab lock relies on link() returning EEXIST (SFS-932).
+    // generic/089's t_mtab lock relies on link() returning EEXIST.
     let engine = Arc::new(temp_engine());
     for round in 0..32 {
         let lock = format!("lock-{round}").into_bytes();

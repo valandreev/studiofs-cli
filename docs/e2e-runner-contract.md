@@ -73,7 +73,7 @@ Required initial run flags and environment:
 | `--timeout <duration>` | Timeout for each supervised scenario child process, such as `30m`. Defaults to five minutes. |
 
 `backend-matrix` runs one scenario selection once per metadata backend
-(SFS-1050). `--run-id-prefix` must satisfy the runner's safe run-ID rules so
+(backend matrix). `--run-id-prefix` must satisfy the runner's safe run-ID rules so
 the summary cannot escape `--root`. Each backend runs as its own run,
 `<prefix>-postgres` and `<prefix>-valkey`, with its own sandbox and Compose
 project, and the command writes `<root>/<prefix>-backend-matrix.json`. Without
@@ -138,7 +138,7 @@ progress lines or cleanup events.
 
 ## Adversarial Runner Cleanup Proof
 
-SFS-381 is the adversarial proof layer over the supervised runner model. It is
+Adversarial cleanup tests provide evidence over the supervised runner model. It is
 an infra-disabled runner self-test surface and does not add or renumber a
 mounted scenario. The accepted scenario 16 remains
 `mounted-open-handle-convergence`.
@@ -169,7 +169,7 @@ cargo test -p studiofs-e2e scenario::tests::namespace_collision_timeout_does_not
 
 ## Local First Baseline Gate
 
-`local-first-baseline-gate` is the explicit SFS-405 gate for rerunning the
+`local-first-baseline-gate` is the explicit mounted baseline gate for rerunning the
 accepted mounted scenario 1-8 baseline after the Local First contract rewrites.
 It is operator-started, uses the same per-run sandbox/report schema as `run`,
 and does not become part of the default fast suite.
@@ -180,14 +180,14 @@ Recommended Windows/WinFSP command:
 cargo build -p studiofs
 cargo run -p studiofs-e2e -- local-first-baseline-gate `
   --studiofs-bin target\debug\studiofs.exe `
-  --run-id-prefix sfs405-baseline `
+  --run-id-prefix mounted-baseline `
   --iterations 3 `
   --seed 405 `
   --port-range 29700-29800
 ```
 
-Each iteration records a stable run ID (`sfs405-baseline-01`,
-`sfs405-baseline-02`, and so on), writes the normal `report.json`,
+Each iteration records a stable run ID (`mounted-baseline-01`,
+`mounted-baseline-02`, and so on), writes the normal `report.json`,
 `preflight.json`, `cleanup.json`, mounted-tree validation artifacts, scenario
 summaries, and Docker diagnostics. Failures should be classified from those
 artifacts as product bug, harness bug, environment drift, or invalid test

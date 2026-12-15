@@ -2325,7 +2325,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs754_foreground_eviction_coalesces_and_bounds_sync_barriers() {
+    fn foreground_eviction_coalesces_and_bounds_sync_barriers() {
         // Preserve both a shared-shard fixture and a fixture with 129 distinct shards.
         for (object_ids, expected_shards, file_syncs, dir_syncs) in [
             (vec![107, 632], 1, 3, 5),
@@ -2341,7 +2341,7 @@ mod tests {
                 "eviction barrier fixture shard distribution changed; update object IDs"
             );
             for sync_mode in [LocalPayloadSyncMode::Durable, LocalPayloadSyncMode::Fast] {
-                let temp = studiofs_test_support::workspace_target_tempdir("sfs754-");
+                let temp = studiofs_test_support::workspace_target_tempdir("remove-");
                 let layout = LocalPayloadLayout::from_cache_root(temp.path());
                 create_v3_marker(&layout);
                 let backend = LocalPayloadBackendRuntime::open_with_reconcile_mode(
@@ -2394,9 +2394,9 @@ mod tests {
     }
 
     #[test]
-    fn sfs754_absent_removal_skips_durable_mutations_and_clears_runtime_state() {
+    fn absent_removal_skips_durable_mutations_and_clears_runtime_state() {
         for sync_mode in [LocalPayloadSyncMode::Durable, LocalPayloadSyncMode::Fast] {
-            let temp = studiofs_test_support::workspace_target_tempdir("sfs754-");
+            let temp = studiofs_test_support::workspace_target_tempdir("remove-");
             let layout = LocalPayloadLayout::from_cache_root(temp.path());
             create_v3_marker(&layout);
             let backend = LocalPayloadBackendRuntime::open_with_budget_and_sync_mode(
@@ -2457,8 +2457,8 @@ mod tests {
     }
 
     #[test]
-    fn sfs754_absent_batch_uses_one_index_read_transaction() {
-        let temp = studiofs_test_support::workspace_target_tempdir("sfs754-");
+    fn absent_batch_uses_one_index_read_transaction() {
+        let temp = studiofs_test_support::workspace_target_tempdir("remove-");
         let layout = LocalPayloadLayout::from_cache_root(temp.path());
         create_v3_marker(&layout);
         let backend = LocalPayloadBackendRuntime::open(LocalPayloadBackendConfig {
@@ -2483,8 +2483,8 @@ mod tests {
     }
 
     #[test]
-    fn sfs754_absence_probe_errors_do_not_mutate_removal_state() {
-        let temp = studiofs_test_support::workspace_target_tempdir("sfs754-");
+    fn absence_probe_errors_do_not_mutate_removal_state() {
+        let temp = studiofs_test_support::workspace_target_tempdir("remove-");
         let layout = LocalPayloadLayout::from_cache_root(temp.path());
         create_v3_marker(&layout);
         let backend = LocalPayloadBackendRuntime::open(LocalPayloadBackendConfig {
@@ -2528,10 +2528,10 @@ mod tests {
     }
 
     #[test]
-    fn sfs754_unlink_failure_reports_error_and_recovers_without_harming_indexed_payloads() {
+    fn unlink_failure_reports_error_and_recovers_without_harming_indexed_payloads() {
         for sync_mode in [LocalPayloadSyncMode::Durable, LocalPayloadSyncMode::Fast] {
             for operation in ["single", "batch", "eviction"] {
-                let temp = studiofs_test_support::workspace_target_tempdir("sfs754-");
+                let temp = studiofs_test_support::workspace_target_tempdir("remove-");
                 let layout = LocalPayloadLayout::from_cache_root(temp.path());
                 create_v3_marker(&layout);
                 let config = LocalPayloadBackendConfig {
@@ -2558,7 +2558,7 @@ mod tests {
                 let result = match operation {
                     "single" => backend.remove(90),
                     "batch" => backend.remove_batch(&[90, 91]),
-                    _ => backend.evict_to_target_bytes(7, "sfs754").map(|_| ()),
+                    _ => backend.evict_to_target_bytes(7, "removal").map(|_| ()),
                 };
                 assert!(
                     matches!(result, Err(LocalPayloadBackendError::Io(ref error))
@@ -2632,9 +2632,9 @@ mod tests {
     }
 
     #[test]
-    fn sfs754_failed_removal_intent_preserves_payload_and_index() {
+    fn failed_removal_intent_preserves_payload_and_index() {
         for sync_mode in [LocalPayloadSyncMode::Durable, LocalPayloadSyncMode::Fast] {
-            let temp = studiofs_test_support::workspace_target_tempdir("sfs754-");
+            let temp = studiofs_test_support::workspace_target_tempdir("remove-");
             let layout = LocalPayloadLayout::from_cache_root(temp.path());
             create_v3_marker(&layout);
             let backend = LocalPayloadBackendRuntime::open_with_budget_and_sync_mode(
@@ -2662,10 +2662,10 @@ mod tests {
     }
 
     #[test]
-    fn sfs754_failed_index_removal_preserves_payloads_until_intent_recovery() {
+    fn failed_index_removal_preserves_payloads_until_intent_recovery() {
         for sync_mode in [LocalPayloadSyncMode::Durable, LocalPayloadSyncMode::Fast] {
             for operation in ["single", "batch", "eviction"] {
-                let temp = studiofs_test_support::workspace_target_tempdir("sfs754-");
+                let temp = studiofs_test_support::workspace_target_tempdir("remove-");
                 let layout = LocalPayloadLayout::from_cache_root(temp.path());
                 create_v3_marker(&layout);
                 let backend = LocalPayloadBackendRuntime::open_with_budget_and_sync_mode(
@@ -2684,7 +2684,7 @@ mod tests {
                 let result = match operation {
                     "single" => backend.remove(90),
                     "batch" => backend.remove_batch(&[90, 91]),
-                    _ => backend.evict_to_target_bytes(7, "sfs754").map(|_| ()),
+                    _ => backend.evict_to_target_bytes(7, "removal").map(|_| ()),
                 };
                 assert!(
                     matches!(result, Err(LocalPayloadBackendError::Other(_))),
@@ -2721,9 +2721,9 @@ mod tests {
     }
 
     #[test]
-    fn sfs754_live_removal_retry_and_reindexed_payload_survive_intent_replay() {
+    fn live_removal_retry_and_reindexed_payload_survive_intent_replay() {
         for sync_mode in [LocalPayloadSyncMode::Durable, LocalPayloadSyncMode::Fast] {
-            let temp = studiofs_test_support::workspace_target_tempdir("sfs754-");
+            let temp = studiofs_test_support::workspace_target_tempdir("remove-");
             let layout = LocalPayloadLayout::from_cache_root(temp.path());
             create_v3_marker(&layout);
             let config = LocalPayloadBackendConfig {
@@ -3048,7 +3048,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1202_evict_corrupt_discards_handle_reopened_before_unlink() {
+    fn evict_corrupt_discards_handle_reopened_before_unlink() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let backend = small_budget_backend(temp.path());
         backend
@@ -3198,8 +3198,8 @@ mod tests {
     }
 
     #[test]
-    fn sfs1141_process_exit_replays_dirty_and_uploading_payloads_from_existing_index() {
-        const CHILD_ROOT: &str = "STUDIOFS_SFS1141_PAYLOAD_CRASH_ROOT";
+    fn redb_recovery_process_exit_replays_dirty_and_uploading_payloads_from_existing_index() {
+        const CHILD_ROOT: &str = "STUDIOFS_TEST_PAYLOAD_CRASH_ROOT";
         const INTERRUPTED: i32 = 41;
         let open = |root: &Path| {
             LocalPayloadBackendRuntime::open_with_reconcile_mode(
@@ -3235,7 +3235,7 @@ mod tests {
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "runtime::tests::sfs1141_process_exit_replays_dirty_and_uploading_payloads_from_existing_index",
+                    "runtime::tests::redb_recovery_process_exit_replays_dirty_and_uploading_payloads_from_existing_index",
                 ])
                 .env(CHILD_ROOT, dir.path()),
             Duration::from_secs(60),
@@ -3575,7 +3575,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs753_failed_index_put_clears_intent_after_payload_rollback() {
+    fn failed_index_put_clears_intent_after_payload_rollback() {
         for sync_mode in [LocalPayloadSyncMode::Durable, LocalPayloadSyncMode::Fast] {
             let temp = studiofs_test_support::workspace_target_tempdir("test-");
             let layout = LocalPayloadLayout::from_cache_root(temp.path());
@@ -3629,7 +3629,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs753_failed_index_batch_clears_intent_after_payload_rollback() {
+    fn failed_index_batch_clears_intent_after_payload_rollback() {
         for sync_mode in [LocalPayloadSyncMode::Durable, LocalPayloadSyncMode::Fast] {
             let temp = studiofs_test_support::workspace_target_tempdir("test-");
             let layout = LocalPayloadLayout::from_cache_root(temp.path());
@@ -3705,7 +3705,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs753_failed_repeat_put_preserves_indexed_pending_payload() {
+    fn failed_repeat_put_preserves_indexed_pending_payload() {
         for sync_mode in [LocalPayloadSyncMode::Durable, LocalPayloadSyncMode::Fast] {
             for batch in [false, true] {
                 let temp = studiofs_test_support::workspace_target_tempdir("test-");
@@ -3832,7 +3832,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs753_concurrent_same_id_put_rollback_keeps_indexed_payload() {
+    fn concurrent_same_id_put_rollback_keeps_indexed_payload() {
         use std::sync::Arc;
         use std::sync::mpsc::sync_channel;
 
@@ -3920,7 +3920,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs753_directory_barrier_failure_retains_indexed_payload_and_intent() {
+    fn directory_barrier_failure_retains_indexed_payload_and_intent() {
         for batch in [false, true] {
             let temp = studiofs_test_support::workspace_target_tempdir("test-");
             let layout = LocalPayloadLayout::from_cache_root(temp.path());
@@ -3994,7 +3994,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs753_payload_mutation_batch_gates_are_unique_and_allow_other_stripes() {
+    fn payload_mutation_batch_gates_are_unique_and_allow_other_stripes() {
         use std::sync::Arc;
         use std::sync::mpsc::sync_channel;
 
@@ -4037,7 +4037,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs753_single_put_crash_recovery_is_lightweight_and_repeatable() {
+    fn single_put_crash_recovery_is_lightweight_and_repeatable() {
         for sync_mode in [LocalPayloadSyncMode::Durable, LocalPayloadSyncMode::Fast] {
             let temp = studiofs_test_support::workspace_target_tempdir("test-");
             let layout = LocalPayloadLayout::from_cache_root(temp.path());
@@ -4883,8 +4883,8 @@ mod tests {
     }
 
     #[test]
-    fn sfs891_storage_stats_track_pinned_bytes_without_index_lookups() {
-        let temp = studiofs_test_support::workspace_target_tempdir("sfs891-");
+    fn storage_stats_track_pinned_bytes_without_index_lookups() {
+        let temp = studiofs_test_support::workspace_target_tempdir("stats-");
         let layout = LocalPayloadLayout::from_cache_root(temp.path());
         create_v3_marker(&layout);
         let backend = LocalPayloadBackendRuntime::open_with_budget(
@@ -4943,7 +4943,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1202_pin_after_selection_uses_next_candidate() {
+    fn pin_after_selection_uses_next_candidate() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let backend = small_budget_backend(temp.path());
         for id in 1..=3 {
@@ -4959,7 +4959,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1202_rewrite_after_selection_protects_dirty_data_and_continues() {
+    fn rewrite_after_selection_protects_dirty_data_and_continues() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let backend = small_budget_backend(temp.path());
         for id in 1..=3 {

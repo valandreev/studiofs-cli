@@ -1,4 +1,4 @@
-//! Mounted Linux FUSE regression for SFS-1162: a SIGKILLed mount must
+//! Mounted Linux FUSE regression: a SIGKILLed mount must
 //! auto-unmount without leaving a stale `ENOTCONN` mount point behind, and a
 //! fresh mount on the same path must succeed without manual `fusermount3`.
 //!
@@ -394,7 +394,7 @@ fn run_mount_child(mount_point: PathBuf) {
         fixture.vfs(),
         fixture.runtime().handle().clone(),
         mount_point,
-        "sfs1162-auto-unmount",
+        "fuse-auto-unmount",
         false,
     );
     studiofs_linux_fuse::mount_with_request(request).expect("serve Linux FUSE mount");
@@ -408,7 +408,7 @@ fn mounted_sigkill_auto_unmounts_and_allows_remount() {
         return;
     }
 
-    let temp = studiofs_test_support::workspace_target_tempdir("sfs1162-auto-unmount-");
+    let temp = studiofs_test_support::workspace_target_tempdir("fuse-auto-unmount-");
     let mount_point = temp.path().join("mnt");
     fs::create_dir_all(&mount_point).expect("create mount point");
     let mount_point = fs::canonicalize(&mount_point).expect("canonicalize mount point");
@@ -527,7 +527,7 @@ fn mounted_sigkill_with_open_handle_and_spaced_path_auto_unmounts() {
         return;
     }
 
-    let temp = studiofs_test_support::workspace_target_tempdir("sfs1162-open-handle-");
+    let temp = studiofs_test_support::workspace_target_tempdir("fuse-open-handle-");
     let mount_point = temp.path().join("mnt with spaces");
     fs::create_dir_all(&mount_point).expect("create spaced mount point");
     let mount_point = fs::canonicalize(&mount_point).expect("canonicalize spaced mount point");

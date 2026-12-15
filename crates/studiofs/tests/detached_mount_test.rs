@@ -89,7 +89,7 @@ fn detached_mount_accepts_first_root_create_on_return() {
     let mount_parent = temp.path().join("mnt");
     let cache_dir = temp.path().join("cache");
     std::fs::create_dir_all(&mount_parent).expect("create mount parent");
-    let name = format!("sfs902-{}", Uuid::new_v4().simple());
+    let name = format!("mount-{}", Uuid::new_v4().simple());
     let raw_pg = required_env("STUDIOFS_TEST_PG_DSN");
     let studio_dsn = tokio::runtime::Runtime::new()
         .expect("build runtime")
@@ -139,12 +139,12 @@ fn detached_mount_accepts_first_root_create_on_return() {
     );
 
     // No polling: the first create must succeed as soon as `--detach` returns.
-    std::fs::write(mount_root.join("first-create"), b"sfs-902")
+    std::fs::write(mount_root.join("first-create"), b"mounted")
         .expect("first create in mount root after detached mount returned");
     std::fs::create_dir(mount_root.join("first-dir"))
         .expect("first mkdir in mount root after detached mount returned");
     assert_eq!(
         std::fs::read(mount_root.join("first-create")).expect("read first create"),
-        b"sfs-902"
+        b"mounted"
     );
 }

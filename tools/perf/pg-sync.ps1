@@ -24,7 +24,7 @@ Set-StrictMode -Version Latest
 $scenario = "mounted-large-history-cold-bootstrap-convergence"
 $replayBatches = 128
 $timestamp = [DateTime]::UtcNow.ToString("yyyyMMddTHHmmssfffZ")
-$runRoot = Join-Path $OutputRoot ("sfs-718-pg-sync-{0}-{1}" -f $timestamp, $PID)
+$runRoot = Join-Path $OutputRoot ("pg-sync-{0}-{1}" -f $timestamp, $PID)
 $e2eRoot = Join-Path $runRoot "e2e-runs"
 $null = New-Item -ItemType Directory -Path $runRoot -Force
 $null = New-Item -ItemType Directory -Path $e2eRoot -Force
@@ -278,7 +278,7 @@ if (-not [string]::IsNullOrWhiteSpace($SelectedCase)) {
     $availableCases = @($cases | ForEach-Object { $_.name })
     $unknownCases = @($selectedCaseNames | Where-Object { $availableCases -notcontains $_ })
     if ($unknownCases.Count -gt 0) {
-        throw "Unknown SFS-718 case(s): $($unknownCases -join ', ')"
+        throw "Unknown PostgreSQL sync case(s): $($unknownCases -join ', ')"
     }
     $cases = @($cases | Where-Object { $selectedCaseNames -contains $_.name })
 }
@@ -320,7 +320,7 @@ $results = [System.Collections.Generic.List[object]]::new()
 try {
     foreach ($matrixCase in $cases) {
         for ($iteration = 1; $iteration -le $Runs; $iteration++) {
-            $runId = "sfs718-{0}-{1:D2}-{2:D2}" -f $matrixCase.name, $iteration, (Get-Random -Minimum 1000 -Maximum 9999)
+            $runId = "pg-sync-{0}-{1:D2}-{2:D2}" -f $matrixCase.name, $iteration, (Get-Random -Minimum 1000 -Maximum 9999)
             $cellDir = Join-Path $runRoot ("{0}\run-{1:D2}" -f $matrixCase.name, $iteration)
             $null = New-Item -ItemType Directory -Path $cellDir -Force
             $reportPath = Join-Path $cellDir "report.json"
@@ -424,7 +424,7 @@ try {
             $metrics | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $metricsPath -Encoding utf8
             $results.Add($metrics)
             if (-not ($metrics.scenario_passed -and $metrics.telemetry_complete)) {
-                Write-Warning "SFS-718 cell failed; retained artifacts: $cellDir"
+                Write-Warning "PostgreSQL sync cell failed; retained artifacts: $cellDir"
             }
         }
     }
@@ -460,5 +460,5 @@ $summaryPath = Join-Path $runRoot "summary.json"
 $summary | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $summaryPath -Encoding utf8
 $summary | ConvertTo-Json -Depth 10
 if ($summary.failed_cells -gt 0) {
-    throw "SFS-718 benchmark matrix failed; inspect $runRoot"
+    throw "PostgreSQL sync benchmark matrix failed; inspect $runRoot"
 }

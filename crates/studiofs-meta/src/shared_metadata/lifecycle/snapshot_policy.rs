@@ -1,4 +1,4 @@
-//! Backend-neutral Snapshot v2 catalog, job, policy scheduling, and remote backend contracts (SFS-1038).
+//! Backend-neutral Snapshot v2 catalog, job, policy scheduling, and remote backend contracts.
 
 use std::time::Duration;
 

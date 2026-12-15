@@ -1,20 +1,20 @@
-"""SFS-1144/1145/1146: upgrade a stopped 0.2.5 cache to 0.2.6 on WinFSP, Linux FUSE or macFUSE, then roll back.
+"""upgrade a stopped 0.2.5 cache to 0.2.6 on WinFSP, Linux FUSE or macFUSE, then roll back.
 
 Usage (repository root, `.env` present):
 
-    py -3 tools/release/sfs1144_windows_cache_upgrade.py <run-id> [--candidate target/release/studiofs.exe]
-    python3 tools/release/sfs1144_windows_cache_upgrade.py <run-id> [--candidate target/release/studiofs]
+    py -3 tools/release/windows_cache_upgrade.py <run-id> [--candidate target/release/studiofs.exe]
+    python3 tools/release/windows_cache_upgrade.py <run-id> [--candidate target/release/studiofs]
 
-On Linux (SFS-1145) mount points are directories under the run directory, artifacts go to
+On Linux mount points are directories under the run directory, artifacts go to
 target/sfs-1145/upgrade/<run-id>/ and the schema is `sfs1145_<run-id>`; Linux needs libfuse3
-(`fusermount3`) instead of WinFSP. macOS (SFS-1146) works the same way with macFUSE, under
+(`fusermount3`) instead of WinFSP. macOS works the same way with macFUSE, under
 target/sfs-1146/ and schema `sfs1146_<run-id>`; mount state comes from `/sbin/mount` and
 residual handles from `lsof`. Process environment variables also override the `.env`
 S3 endpoint and bucket, so a run can target disposable local services.
 
 Uses the `.env` RustFS bucket and PostgreSQL, isolated in schema `sfs1144_<run-id>`,
 and the published v0.2.5 Windows binary, downloaded and SHA-256-verified the
-same way as the SFS-1142 matrix. Prerequisites: WinFSP, `psql` (creates and drops
+same way as the mixed-release matrix. Prerequisites: WinFSP, `psql` (creates and drops
 the schema) and an authenticated `gh` (downloads v0.2.5) on PATH. The S3 keys
 and the DSN must be at least 8 characters so logs can be redacted; process
 environment variables override `.env`. `studiofs init` takes the S3 keys and the
@@ -111,7 +111,7 @@ def load_compat_matrix():
 
 def load_env(path=None):
     """Read `.env` when present, then apply process overrides; `.env` is optional when the
-    environment supplies every required key (as the SFS-1161 reproduce command does)."""
+    environment supplies every required key (as the compaction rollback command does)."""
     path = ROOT / ".env" if path is None else path
     env = {}
     if path.is_file():
@@ -314,7 +314,7 @@ class Client:
             env=self.env, stdout=log, stderr=subprocess.STDOUT,
         )
         deadline = time.monotonic() + MOUNT_TIMEOUT_S
-        probe = self.path(f".sfs1144-probe-{self.step}")
+        probe = self.path(f".upgrade-probe-{self.step}")
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError(f"{ver} mount exited early ({self.proc.returncode})")
@@ -460,7 +460,7 @@ class Client:
                 code, out = self.cli(v, args, f"stopped{self.step}-{cmd}", expect_ok=False)
                 after = {str(p): sha(p.read_bytes()) for p in self.redb_files(vol)}
                 reports[f"{cmd}.{v}.exit"] = code
-                # Only 0.2.5 status may rewrite stopped files (fixed by SFS-1140, documented exception).
+                # Only 0.2.5 status may rewrite stopped files (fixed by redb access, documented exception).
                 fatal = v == "new" or cmd != "status"
                 self.run.check(f"{self.label} {v} {cmd} after {ver} step {self.step} leaves redb files unchanged",
                                before == after, fatal=fatal)

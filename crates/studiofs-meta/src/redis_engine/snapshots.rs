@@ -1,5 +1,4 @@
-//! Redis Snapshot v2 catalog, creation jobs, cut capture, and payload proofs
-//! (SFS-1047 WU5).
+//! Redis Snapshot v2 catalog, creation jobs, cut capture, and payload proofs.
 //!
 //! This module is the wire layer: it builds the `studiofs_meta_v1` snapshot
 //! `FCALL`s, decodes their replies strictly, and runs them through the shared
@@ -10,7 +9,7 @@
 //!
 //! [`backend::RedisSnapshotBackend`](crate::redis_engine::snapshots::backend::RedisSnapshotBackend) adapts these operations to the port traits
 //! and the detached `RemoteSnapshotBackend` handle. Cleanup and mount leases are
-//! in `snapshot_leases`, and automatic policies are in `snapshot_policy` (SFS-1047 WU6).
+//! in `snapshot_leases`, and automatic policies are in `snapshot_policy`.
 
 pub mod backend;
 

@@ -3258,7 +3258,7 @@ where
     Run: FnMut(&str, &[&str], &Path) -> io::Result<std::process::Output>,
     IsActive: FnMut(&Path) -> io::Result<bool>,
 {
-    // Keep this fallback for pre-SFS-1162 published binaries (v0.2.2/v0.2.4/v0.2.5)
+    // Keep this fallback for older published binaries (v0.2.2/v0.2.4/v0.2.5)
     // in forward-compat matrices and pre-existing stale mounts, while tolerating
     // a concurrent auto-unmount detaching the mount before or during an attempt.
     let attempts: &[(&str, &[&str])] = &[

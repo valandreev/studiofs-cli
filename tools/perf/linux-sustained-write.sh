@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Back-to-back sustained sequential write series for Linux (SFS-893).
+# Back-to-back sustained sequential write series for Linux.
 #
 # Runs N single-job fio sequential writes (psync, end_fsync=1) into distinct
 # files under --target and records, per run: throughput, the foreground write

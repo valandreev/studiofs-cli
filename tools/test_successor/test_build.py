@@ -20,7 +20,7 @@ def identity(name: str, current: int, min_supported: int = 1) -> dict:
 def change(change_id: str, kind: str, rollback: str, bump: tuple[str, int, int] | None = None) -> dict:
     return {
         "id": change_id,
-        "issue": "SFS-0",
+        "issue": "test-change",
         "kind": kind,
         "rollback": rollback,
         "bump": None if bump is None else {"identity": bump[0], "baseline": bump[1], "successor": bump[2]},

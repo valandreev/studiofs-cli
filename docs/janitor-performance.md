@@ -1,6 +1,6 @@
 # CLI janitor performance baseline
 
-## Progress output (SFS-977)
+## Progress output
 
 The CLI emits a readable progress line every five seconds, beginning before the first local metadata open. It reports the active phase and its elapsed time. Counts are `unknown` until work updates them; while a blocking provider call is pending they represent completed work and attempted calls, not a fabricated completion. Phase values include `metadata_open`, `storage_setup`, `waiting_for_cycle`, `global_lock`, `protection`, `metadata_eligibility`, `listing`, `head`, `metadata_claim`, `delete`, `metadata_finish`, `object_scan`, and `cycle_summary`.
 
@@ -12,13 +12,13 @@ Text mode remains suitable for redirected output and terminals on Windows. JSONL
 
 `studiofs janitor` logs the duration of metadata open, global lock acquisition, protection metadata reads, initial object listing, fallback HEAD requests, batch deletion work, object work, and the full lock-held cycle. It also logs the listed entry count, peak buffered candidates, scanned count, time to the first listed entry, time to the first orphan candidate, and OpenDAL HEAD/DELETE call counts. These are logical OpenDAL calls; retries can create additional HTTP requests.
 
-## Independent request budgets (SFS-974)
+## Independent request budgets
 
 The command accepts `--s3-requests-per-second` (default 4, range 1–32). The pipeline issues PostgreSQL commands and S3 requests one at a time, so the earlier `--pg-concurrency` and `--s3-concurrency` options had no effect and were removed. Request starts (LIST pagination, stat/HEAD, each canonical fragment DELETE) are paced at OpenDAL's HTTP request layer.
 
 The provider-neutral pipeline deletes up to 64 claimed objects in one batch and buffers at most one eligibility batch (1,000 candidates); the rate and transport limits therefore remain effective if provider internals add parallel requests later. Existing deadlines bound listing to 60 seconds and stat/HEAD to 20 seconds and a claimed delete batch to 40 seconds; PostgreSQL janitor commands use the metadata session's command timeout. These are per-process budgets, not cluster-wide coordination. The mounted VFS janitor is unchanged.
 
-## Retries, backoff and overload (SFS-975)
+## Retries, backoff and overload
 
 OpenDAL's `RetryLayer` sits outside the request gate, so each retry attempt passes the in-flight limit and rate pacing again. It retries only temporary errors, at most 3 times per request, with jittered exponential backoff. The request gate is adaptive: an HTTP 429/503 response or a transport failure doubles the spacing between request starts (up to 8 s) and pauses every request for the provider's `Retry-After` or the new spacing (at most 30 s); every other response shrinks the spacing by 1/8 back toward `--s3-requests-per-second`. The cycle summary prints per-cycle deltas for `s3_throttled` and `s3_retries`, and the current `s3_request_interval_ms` (initialized to the configured interval before the first request), plus `head errors` for objects skipped because their age probe failed transiently.
 
@@ -26,7 +26,7 @@ OpenDAL marks every error leaving its retry layer as persistent, so the janitor 
 
 The public OpenDAL `Lister` does not expose how many S3 pages it fetched. Production output therefore marks `list_pages=unavailable`. The test fixture below counts actual S3-compatible HTTP list requests. It uses the real OpenDAL S3 operator pointed at a loopback TCP server and never contacts external services.
 
-## Streaming listing (SFS-969)
+## Streaming listing
 
 The CLI consumes the remote listing through OpenDAL `lister_with(prefix).recursive(true)`. Entries are evaluated as pages arrive and grouped into eligibility batches of `MAX_JANITOR_ELIGIBILITY_BATCH` (1,000). Memory holds one provider page plus one batch, independent of the number of keys. Keys of one object are merged only when adjacent, which matches S3's lexicographic listing order. A file key listed out of order fails the cycle, because merged object age depends on seeing every key of an object together; batches processed before that key keep their results.
 
@@ -42,11 +42,11 @@ The fixture serves 20,005 old object keys in 21 1,000-key S3 pages through the r
 
 `janitor_stalled_opendal_page_times_out_after_first_page_was_processed` uses the same loopback S3 with a second page that never arrives. The first page's 15 full batches are evaluated before the timeout ends the cycle.
 
-## Object age (SFS-970)
+## Object age
 
 Keys are accepted only when `canonical_object_delete_keys` reformats the parsed object ID back to the exact listed key (legacy key or one fragment key under the configured prefix); any other key is counted as `skipped_non_canonical` and never touched. Adjacent keys of one object are merged into one candidate, and its age is the newest `LastModified` across those keys, so a young fragment protects an old legacy key. Only keys listed without `LastModified` get a HEAD, each bounded by a 20-second timeout. A missing, failed, or future-dated timestamp makes the age unknown and the object is skipped. When PostgreSQL has a pending-deletion timestamp, the stricter of that age and the listed age decides, and no HEAD is sent. CLI and mounted janitor share the grace rule in `studiofs_data::janitor` (`janitor_age`, `pending_deletion_age`).
 
-The earlier eager baseline (SFS-964, main commit `37c33f3f`) fetched all three pages of a 2,505-key fixture before the first HEAD and materialized all 2,505 entries.
+The earlier eager baseline (main commit `37c33f3f`) fetched all three pages of a 2,505-key fixture before the first HEAD and materialized all 2,505 entries.
 
 ## Standalone janitor ownership
 
@@ -68,26 +68,26 @@ S3 operators advertising `start_after` resume after the last listed key. An unfi
 
 Checkpoints bind the volume UUID, endpoint, bucket, normalized data prefix, and listing strategy. A supported scope change starts at the beginning. Missing tables, malformed state, and unknown checkpoint versions fail closed; an older binary cannot reset or overwrite a newer version.
 
-## Schema version, deployment and recovery (SFS-980)
+## Schema version, deployment and recovery
 
 The payload GC queue (`snapshot_payload_gc_candidates`), sweep checkpoint (`snapshot_payload_sweep_checkpoints`) and upload fences share schema version 2, recorded in `studiofs_schema_components` as `payload_gc`.
 
-- **Deploy.** The schema is the `core` baseline migration of the PostgreSQL migration registry (SFS-1005, `crates/studiofs-meta/src/pg_engine/migrations.rs`). It applies in one PostgreSQL transaction, and the `payload_gc` marker is its last statement. An interrupted or failed application therefore leaves either the previous schema or the complete new one, never a marker without its tables. `studiofs init` and `studiofs load` apply it to a database that has not recorded it. To deploy onto an existing metadata database, stop its mounts and janitors and run `studiofs mupdate NAME` with the new binary; `--dry-run` shows what would run. The CLI janitor performs no runtime DDL.
+- **Deploy.** The schema is the `core` baseline migration of the PostgreSQL migration registry (`crates/studiofs-meta/src/pg_engine/migrations.rs`). It applies in one PostgreSQL transaction, and the `payload_gc` marker is its last statement. An interrupted or failed application therefore leaves either the previous schema or the complete new one, never a marker without its tables. `studiofs init` and `studiofs load` apply it to a database that has not recorded it. To deploy onto an existing metadata database, stop its mounts and janitors and run `studiofs mupdate NAME` with the new binary; `--dry-run` shows what would run. The CLI janitor performs no runtime DDL.
 - **Retry.** Reapplying the DDL is idempotent. It keeps existing queue, checkpoint and fence rows, recreates dropped guard triggers, and never lowers the recorded version.
 - **Refusal.** CLI and mounted Janitors validate the volume maintenance policy, the `payload_gc` version and the required deletion guards after taking the per-volume Janitor lock. A missing capability reports `maintenance_capability_missing` before a sweep can write a cursor or send S3 DELETE. The same statement that authorizes a payload claim locks the policy epoch and stamps the transaction for the server-side claim trigger. Dry runs use the same admission check.
 - **Rollback limit.** There is no down-migration. A binary built for an older version refuses a newer schema rather than relabelling it; roll back by redeploying the matching binary, not by editing the marker. Do not lower the marker by hand: an older janitor would then run against tables it does not understand.
 - **Recovery.** Stop the database's mounts and janitors and run `studiofs mupdate NAME --repair-schema` to re-create a dropped guard or table of the baseline; a schema that was never recorded is deployed by `studiofs init` or a plain `studiofs mupdate NAME`. A disabled watermark guard is not re-enabled by the DDL; re-enable it with `ALTER TABLE snapshot_payload_upload_watermarks ENABLE TRIGGER USER`.
 - **Dump and load.** A dump carries no GC queue, checkpoint or upload ledger. `studiofs load` refuses a target volume that still holds rows in any of those tables, and a loaded volume starts with an empty queue and a fresh scan, so every object is again judged by the normal protections and grace window.
 
-## Large-volume benchmark (SFS-979)
+## Large-volume benchmark
 
-The measured 1K/100K live and 1M synthetic matrix, the reasons for keeping the current defaults, and the reproduction commands are in `docs/perf/sfs-979-janitor-benchmark.md`. In short, memory stays flat and S3 and PostgreSQL load stay bounded. SFS-1064 cut the PostgreSQL round trips that limited throughput.
+The measured 1K/100K live and 1M synthetic matrix, the reasons for keeping the current defaults, and the reproduction commands are in `docs/perf/sfs-979-janitor-benchmark.md`. In short, memory stays flat and S3 and PostgreSQL load stay bounded. Batched operations cut the PostgreSQL round trips that limited throughput.
 
-## PostgreSQL round trips (SFS-1064)
+## PostgreSQL round trips
 
 The janitor session prepares its statements once per connection and pipelines statements when execution order allows it. An eligibility batch of up to 1,000 candidates costs one round trip. Checkpoint saves check the maintenance policy inside the write transaction. Deletions are claimed in batches of up to 64 objects with one set-based statement, sent only after the transaction acquires the `metadata_state` share lock and authorizes the worker at the current policy epoch. This normally takes two round trips. If activation races the lock, the worker rereads the policy under the lock. Settlement finishes each claim under its fencing token and acknowledges or defers its GC queue row in one statement. A batch starts its deletes only while its 60-second claim lease covers its 40-second S3 work bound. Otherwise, it releases its claims for retry without deferring the queue rows. A stop releases unattempted claims the same way.
 
-## SFS-1065: S3 multi-object deletion
+## S3 multi-object deletion
 
 The CLI submits all canonical keys of an admitted claim batch through OpenDAL's batched deleter, respecting the provider capability and S3's 1,000-key limit. At the current 64-object claim size this is 128 keys per healthy request. Every actual HTTP request, including retries and single-key recovery, passes the existing adaptive rate gate. `delete_attempted` continues counting canonical keys submitted to the adapter; it is not an HTTP request count.
 
@@ -95,11 +95,11 @@ Starting with OpenDAL 0.59, a successful deleter close confirms every submitted 
 
 The remaining deletion allowance bounds each claim batch, so the cap cannot overshoot. Cancellation during an admitted batch drains all its keys and settles every claim before returning; cancellation before submission releases the claims. A successful object requires confirmation of every key and its fenced PostgreSQL finish.
 
-Local loopback HTTP tests exercise batched partial failure, unsupported-provider fallback, throttle retries and a sustained throttle that sends no single-key DELETEs. The Backblaze B2 live adapter smoke passed with one batch POST for four keys, zero single-key fallback DELETEs, and the protected sentinel intact. Cleanup removed all nine scratch version/marker entries; none remain. Live PostgreSQL/RustFS throughput and adversarial evidence remain pending because the configured Docker daemon was unavailable. The historical SFS-979 measurements above are not measurements of multi-delete.
+Local loopback HTTP tests exercise batched partial failure, unsupported-provider fallback, throttle retries and a sustained throttle that sends no single-key DELETEs. The Backblaze B2 live adapter smoke passed with one batch POST for four keys, zero single-key fallback DELETEs, and the protected sentinel intact. Cleanup removed all nine scratch version/marker entries; none remain. Live PostgreSQL/RustFS throughput and adversarial evidence remain pending because the configured Docker daemon was unavailable. The historical listing benchmark measurements above are not measurements of multi-delete.
 
-Backblaze B2 was selected as the production-provider class. B2 buckets are always versioned: a name-only delete adds a delete marker and retains older versions. The janitor's existing key-based deletion contract therefore confirms logical absence, not reclamation of historical versions. A tiny disposable B2 batch smoke must inspect version history as well as HEAD/list absence; explicit version deletion or lifecycle cleanup is outside SFS-1065. See [B2 bucket versions](https://www.backblaze.com/docs/cloud-storage-s3-compatible-api-bucket-versions) and [B2 Delete Objects](https://www.backblaze.com/apidocs/s3-delete-objects). Repeated name-only confirmations preserve logical absence but may add markers.
+Backblaze B2 was selected as the production-provider class. B2 buckets are always versioned: a name-only delete adds a delete marker and retains older versions. The janitor's existing key-based deletion contract therefore confirms logical absence, not reclamation of historical versions. A tiny disposable B2 batch smoke must inspect version history as well as HEAD/list absence; explicit version deletion or lifecycle cleanup is outside the live smoke test. See [B2 bucket versions](https://www.backblaze.com/docs/cloud-storage-s3-compatible-api-bucket-versions) and [B2 Delete Objects](https://www.backblaze.com/apidocs/s3-delete-objects). Repeated name-only confirmations preserve logical absence but may add markers.
 
-## Release gate (SFS-981)
+## Release gate
 
 The CLI janitor deletes by default, without `--dry-run`. Do not tag a release
 that contains it until all three gates below pass on the release commit. This
@@ -113,9 +113,9 @@ falls back to `.env`, so set every variable explicitly to disposable resources.
 
 | Gate | Proves | Command |
 | --- | --- | --- |
-| Safety (SFS-978) | Referenced, snapshot-pinned, uploading and delayed-publication payloads survive; dry run changes nothing; budgets, checkpoints, PG restart, kill/restart and lock exclusion recover | `cargo test -p studiofs --bin studiofs sfs978_ -- --nocapture`, then `cargo build -p studiofs --bin studiofs` and `cargo test -p studiofs --bin studiofs live_cli_disposable_ -- --ignored --nocapture --test-threads=1` (needs `STUDIOFS_TEST_PG_DSN` and `STUDIOFS_S3_*`); the PG restart is `cargo run -p studiofs-e2e -- run janitor-postgres-restart-recovery --studiofs-bin target/debug/studiofs --infra compose` |
-| Scale (SFS-979) | Flat memory, bounded S3/PG load, completed sweeps without losing referenced objects | `cargo build --release -p studiofs --bin studiofs --tests`, then `cargo test -p studiofs --bin studiofs --release janitor_synthetic_listing_benchmark -- --ignored --nocapture` and `cargo run -p studiofs-e2e -- run janitor-live-benchmark --studiofs-bin target/release/studiofs --infra compose` |
-| Migration (SFS-980) | Atomic, repeatable schema deployment; janitor refuses missing, interrupted, drifted or newer schema; `load` refuses targets holding GC rows | `cargo test -p studiofs-meta --lib payload_gc_version_marker_is_the_last_statement_and_never_downgrades`, `cargo test -p studiofs-meta --lib janitor_refuses_missing_interrupted_drifted_or_unsupported_gc_schema -- --ignored --nocapture` and `cargo test -p studiofs --test dump_load_test dump_load_rejects_replacing_uuid_with_reachability_or_upload_state -- --ignored --nocapture` |
+| Safety | Referenced, snapshot-pinned, uploading and delayed-publication payloads survive; dry run changes nothing; budgets, checkpoints, PG restart, kill/restart and lock exclusion recover | `cargo test -p studiofs --bin studiofs janitor_safety_ -- --nocapture`, then `cargo build -p studiofs --bin studiofs` and `cargo test -p studiofs --bin studiofs live_cli_disposable_ -- --ignored --nocapture --test-threads=1` (needs `STUDIOFS_TEST_PG_DSN` and `STUDIOFS_S3_*`); the PG restart is `cargo run -p studiofs-e2e -- run janitor-postgres-restart-recovery --studiofs-bin target/debug/studiofs --infra compose` |
+| Scale | Flat memory, bounded S3/PG load, completed sweeps without losing referenced objects | `cargo build --release -p studiofs --bin studiofs --tests`, then `cargo test -p studiofs --bin studiofs --release janitor_synthetic_listing_benchmark -- --ignored --nocapture` and `cargo run -p studiofs-e2e -- run janitor-live-benchmark --studiofs-bin target/release/studiofs --infra compose` |
+| Migration | Atomic, repeatable schema deployment; janitor refuses missing, interrupted, drifted or newer schema; `load` refuses targets holding GC rows | `cargo test -p studiofs-meta --lib payload_gc_version_marker_is_the_last_statement_and_never_downgrades`, `cargo test -p studiofs-meta --lib janitor_refuses_missing_interrupted_drifted_or_unsupported_gc_schema -- --ignored --nocapture` and `cargo test -p studiofs --test dump_load_test dump_load_rejects_replacing_uuid_with_reachability_or_upload_state -- --ignored --nocapture` |
 
 Deployment: build and publish the release, apply the schema once with
 `studiofs init` (expected `already exists` exit, never followed by `destroy`),
@@ -126,7 +126,7 @@ There is no schema downgrade, and an older binary refuses the newer schema.
 ### Recorded run: 2026-11-11, Windows 11, Docker 29.9.3
 
 - Safety: 2 deterministic and 6 disposable PostgreSQL 18/RustFS tests passed
-  (92 s). This closes the SFS-978 Windows Docker gap.
+  (92 s). This closes the Windows Docker gap.
 - Migration: both schema tests passed against a disposable PostgreSQL 18. The
   dump/load test was not run, so this gate is still incomplete.
 - Scale, synthetic: 1M keys with 1,000 orphans completed in 90 s, peak RSS
@@ -135,8 +135,8 @@ There is no schema downgrade, and an older binary refuses the newer schema.
   4 S3 requests/s): the first run deleted 500 objects in 13.5 s (exit 2,
   capped), the second completed with nothing left (exit 0). No live or
   foreground object was missing; peak RSS 17 MiB, peak PostgreSQL CPU 7%.
-  This is the first live RustFS measurement with SFS-1065 multi-delete; the
-  same cycle took 268 s after SFS-1064 alone. Artifacts:
+  This is the first live RustFS measurement with multi-delete; the
+  same cycle took 268 s before multi-delete. Artifacts:
   `target/janitor-benchmark/live-sfs981-windows-1000-o50-pg100ms-rps4.json`,
   `synthetic-1000000-fault0.json`.
 - Not covered: Windows console Ctrl+C delivery (the SIGINT drain step is

@@ -1,4 +1,4 @@
-//! Redis keyspace registry for the `studiofs_meta_v1` engine (SFS-1043).
+//! Redis keyspace registry for the `studiofs_meta_v1` engine.
 //!
 //! Every key carries exactly one hash tag: `{global}` for deployment keys and
 //! `{v:<volume_id>}` for volume keys. The per-operation key slices below are the
@@ -234,7 +234,7 @@ pub struct VolumeKeys {
     /// `snap:cleanup:q`, the snapshot cleanup queue.
     pub snap_cleanup_q: String,
     /// `snap:cleanup:lease_exp`, the live snapshot cleanup lease expiry index
-    /// (maintained by SFS-1047 writers; read by the maintenance probe).
+    /// (maintained by lifecycle writers; read by the maintenance probe).
     pub snap_cleanup_lease_exp: String,
     /// `snap:mounts`, the snapshot mount leases.
     pub snap_mounts: String,
@@ -253,10 +253,10 @@ pub struct VolumeKeys {
     /// `gc:uploads`, the payload upload ledger.
     pub gc_uploads: String,
     /// `gc:uploads:open`, the reconcile candidate index of uploading and
-    /// retry_wait objects, keyed by zero-padded object id (SFS-1047 WU3).
+    /// retry_wait objects, keyed by zero-padded object id.
     pub gc_uploads_open: String,
     /// `gc:uploads:lease_exp`, the live object reconcile lease expiry index for
-    /// `delete_pending` objects (maintained by SFS-1047 writers).
+    /// `delete_pending` objects (maintained by lifecycle writers).
     pub gc_uploads_lease_exp: String,
     /// `gc:cand`, the GC candidate queue.
     pub gc_cand: String,
@@ -476,7 +476,7 @@ impl VolumeKeys {
         ]
     }
 
-    /// `KEYS` for `sfs_restore_volume_begin` (SFS-1165).
+    /// `KEYS` for `sfs_restore_volume_begin`.
     #[must_use]
     pub fn restore_volume_begin_keys(&self) -> [&str; 6] {
         [
@@ -489,7 +489,7 @@ impl VolumeKeys {
         ]
     }
 
-    /// `KEYS` for `sfs_restore_event_page` (SFS-1165).
+    /// `KEYS` for `sfs_restore_event_page`.
     #[must_use]
     pub fn restore_event_page_keys(&self) -> [&str; 3] {
         [
@@ -499,7 +499,7 @@ impl VolumeKeys {
         ]
     }
 
-    /// `KEYS` for `sfs_restore_reachability` (SFS-1165).
+    /// `KEYS` for `sfs_restore_reachability`.
     #[must_use]
     pub fn restore_reachability_keys(&self) -> [&str; 4] {
         [
@@ -510,7 +510,7 @@ impl VolumeKeys {
         ]
     }
 
-    /// `KEYS` for `sfs_seed_trash_authority` (SFS-1047 WU2).
+    /// `KEYS` for `sfs_seed_trash_authority`.
     #[must_use]
     pub fn seed_trash_authority_keys(&self) -> [&str; 2] {
         [self.meta.as_str(), self.trash_auth.as_str()]
@@ -542,7 +542,7 @@ impl VolumeKeys {
         [self.meta.as_str(), self.gc_lock.as_str()]
     }
 
-    /// `KEYS` for `sfs_frag_upload_begin` (SFS-1047 WU3), in script order.
+    /// `KEYS` for `sfs_frag_upload_begin`, in script order.
     #[must_use]
     pub fn frag_upload_begin_keys(&self) -> [&str; 5] {
         [
@@ -856,7 +856,7 @@ impl VolumeKeys {
 
     /// Dynamic `snap:proofs:<snapshot_id>` hash of one snapshot's verified payload
     /// proofs, in the same `{v:<vol_id>}` hash slot. Reclaimed by snapshot cleanup
-    /// (SFS-1047 WU6) or volume destroy through the `snap:cat` index, never `KEYS`.
+    /// or volume destroy through the `snap:cat` index, never `KEYS`.
     #[must_use]
     pub fn snapshot_proofs_key(&self, snapshot_id: &str) -> String {
         let base = self

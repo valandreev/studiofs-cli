@@ -1,5 +1,5 @@
 //! Backend-neutral notification subscription, reconnect backoff, and
-//! fallback-poll reconciliation drivers (SFS-1037).
+//! fallback-poll reconciliation drivers.
 //!
 //! Notifications are strictly at-least-once hints; correctness never depends on
 //! delivery. Every subscription performs a mandatory safety refresh on connect

@@ -78,7 +78,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn sfs1213_blocking_pool_keeps_mount_runtime_and_thread() {
+    fn blocking_pool_keeps_mount_runtime_and_thread() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -103,7 +103,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1213_single_worker_can_drive_nested_spawn() {
+    fn single_worker_can_drive_nested_spawn() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1213_concurrent_callers_can_complete_in_reverse_order() {
+    fn concurrent_callers_can_complete_in_reverse_order() {
         let (entered, ready) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let first = std::thread::spawn(move || {
@@ -138,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1213_current_thread_can_drive_nested_runtime_work() {
+    fn current_thread_can_drive_nested_runtime_work() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -153,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1213_nested_local_task_can_drive_a_borrowing_future() {
+    fn nested_local_task_can_drive_a_borrowing_future() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()

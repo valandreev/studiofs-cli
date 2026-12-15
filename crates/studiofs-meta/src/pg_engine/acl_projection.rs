@@ -1,4 +1,4 @@
-//! PostgreSQL-only `acl_rules` mirror projection helper (SFS-1038).
+//! PostgreSQL-only `acl_rules` mirror projection helper.
 //!
 //! Foreground ACL reads are served from local `redb` populated via `MetaEvent`
 //! replay and serving checkpoints. PostgreSQL maintains the `acl_rules` mirror

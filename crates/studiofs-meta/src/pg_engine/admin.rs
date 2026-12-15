@@ -1,5 +1,5 @@
 //! PostgreSQL implementation of the backend-neutral CLI administration port
-//! [`crate::shared_metadata::admin::SharedMetadataAdminBackend`] (SFS-1039).
+//! [`crate::shared_metadata::admin::SharedMetadataAdminBackend`].
 //!
 //! The SQL text here moved verbatim from `crates/studiofs/src/cli/{init,
 //! discovery,destroy,dump_load}.rs`; statement order and transaction
@@ -211,7 +211,7 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
         &'a mut self,
         _name: &'a str,
     ) -> AdminFuture<'a, MetaResult<bool>> {
-        // ponytail: PostgreSQL reclaim is out of SFS-1048 scope; its interrupted
+        // ponytail: PostgreSQL reclaim is out of the Redis adapter; its interrupted
         // init keeps the existing destroy/UUID-adoption recovery.
         Box::pin(async { Ok(false) })
     }

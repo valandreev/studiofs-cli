@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Starts a local Redis test server (plain + TLS) for the SFS-1042 live tests.
+Starts a local Redis test server (plain + TLS) for the transport live tests.
 
 .DESCRIPTION
 Generates a private test CA, a server certificate for localhost/127.0.0.1, a
@@ -146,7 +146,7 @@ $Password = -join (1..32 | ForEach-Object {
         '{0:x2}' -f [System.Security.Cryptography.RandomNumberGenerator]::GetInt32(256)
     })
 
-# Satisfies the SFS-1042 admission rules: AOF always, no rewrite fsync skip, noeviction.
+# Satisfies the admission rules: AOF always, no rewrite fsync skip, noeviction.
 Set-Content -LiteralPath (Join-Path $ServerDir "redis.conf") -Value @(
     "bind 0.0.0.0"
     "protected-mode no"

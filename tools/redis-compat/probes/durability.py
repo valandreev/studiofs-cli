@@ -1,4 +1,4 @@
-"""SFS-1040 durability probes R2.1-R2.4.
+"""durability probes R2.1-R2.4.
 
 R2.1 ACK-then-SIGKILL: publication batches are acknowledged, the server is
      SIGKILLed right after the last ACK, and the restarted state is checked for

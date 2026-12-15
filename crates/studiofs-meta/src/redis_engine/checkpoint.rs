@@ -1,4 +1,4 @@
-//! Chunked, lease-fenced serving checkpoints and replay-safe pruning (SFS-1044).
+//! Chunked, lease-fenced serving checkpoints and replay-safe pruning.
 //!
 //! A serving checkpoint is uploaded as immutable chunks of at most 1 MiB into a
 //! *staging generation* (`chk:staging`, `chk:parts`, `chk:blob:<gen>:<idx>`)

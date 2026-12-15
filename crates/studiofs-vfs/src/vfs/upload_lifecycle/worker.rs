@@ -2806,7 +2806,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn sfs1207_cancelled_ledger_leader_releases_followers_and_allows_restart() {
+    async fn cancelled_ledger_leader_releases_followers_and_allows_restart() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let engine = RedbMetaEngine::open(tmp.path().join("meta.redb")).expect("open ledger");
         let meta = MetaExecutor::new(Arc::new(engine) as Arc<dyn VfsMeta>);
@@ -3892,7 +3892,7 @@ mod tests {
         );
     }
 
-    /// SFS-922: an upload completing after two size changes still names an
+    /// An upload completing after two size changes still names an
     /// older epoch while its object already backs the current overlay. A
     /// rewrite advanced redb one epoch past the dirty attr of a pending
     /// extension, so the next commit clipped the accepted write to the old EOF.

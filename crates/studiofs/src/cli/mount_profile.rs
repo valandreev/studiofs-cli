@@ -48,7 +48,7 @@ impl std::fmt::Debug for ProfileEndpoint {
 }
 
 #[test]
-fn sfs1206_profile_debug_hides_credentials_and_url() {
+fn profile_debug_hides_credentials_and_url() {
     let endpoint = ProfileEndpoint {
         url: "https://marker.invalid/?key=marker".into(),
         username: Some("marker-user".into()),

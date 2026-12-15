@@ -15,7 +15,7 @@
 //!   serve background workers, bootstrap/discover, and CLI admin/maintenance
 //!   commands. Cross-client hard file locks are the existing foreground
 //!   exception: `flock` acquire and release wait for the shared backend within
-//!   the remote lock command deadline. SFS-1037 owns extraction of that path.
+//!   the remote lock command deadline.
 //!
 //! Maintenance-fenced destructive operations for Snapshot v2 and Janitor GC
 //! remain on the existing port seams in [`crate::snapshot_ports`] and
@@ -277,7 +277,7 @@ pub trait SharedSessionPort: Send + Sync {
     ) -> SharedMetadataFuture<'a, u64>;
 }
 
-/// Cross-client hard file-lock lease port (extraction owned by SFS-1037).
+/// Cross-client hard file-lock lease port.
 ///
 /// This is the existing foreground exception to local-only metadata serving.
 /// When cross-client hard locks are enabled, `flock` acquire and release wait
@@ -429,7 +429,7 @@ pub trait SharedRetainedAuthorityPort: Send + Sync {
     ) -> SharedMetadataFuture<'a, Vec<crate::trash::RetainedEntry>>;
 }
 
-/// Global per-volume janitor exclusion lease port (SFS-1037).
+/// Global per-volume janitor exclusion lease port.
 ///
 /// PostgreSQL retains its session-scoped advisory lock (`pg_janitor_lock_key`)
 /// in `pg_engine/janitor.rs` because the lock is bound directly to the janitor

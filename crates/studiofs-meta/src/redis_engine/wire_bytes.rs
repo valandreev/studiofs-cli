@@ -1,4 +1,4 @@
-//! Exact RESP2 wire-size arithmetic for Redis event-stream entries (SFS-1043).
+//! Exact RESP2 wire-size arithmetic for Redis event-stream entries.
 //!
 //! `events:idx` stores the exact encoded size of each batch so that replay can
 //! plan a page before issuing `XRANGE`. The formulas here must agree byte for

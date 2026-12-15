@@ -48,7 +48,7 @@ fn winfsp_cached_handle_reloads_after_queue_overflow() {
         "requested WinFSP test drive is already assigned"
     );
 
-    let (_tmp, vfs, context, queue) = make_test_context("sfs873-overflow-mounted");
+    let (_tmp, vfs, context, queue) = make_test_context("overflow-mounted");
     let runtime = context
         ._test_runtime
         .as_ref()
@@ -77,8 +77,8 @@ fn winfsp_cached_handle_reloads_after_queue_overflow() {
             .expect("release initial writer");
     });
 
-    let options =
-        crate::parse_mount_options("StudioFS-SFS873-Overflow").expect("parse WinFSP mount options");
+    let options = crate::parse_mount_options("StudioFS-Invalidation-Overflow")
+        .expect("parse WinFSP mount options");
     let mut volume_params = VolumeParams::new();
     volume_params.case_sensitive_search(true);
     volume_params.case_preserved_names(true);

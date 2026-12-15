@@ -40,7 +40,7 @@ reqsign-aws-v4 = { version = "~3.3.0", default-features = false }
 reqsign-core = { version = "3.3", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
 # Security floors for tokio, tokio-postgres, rustls and webpki-roots follow the
-# SFS-882 advisory fixes; Cargo.lock pins the reviewed resolution.
+# Security advisory fixes; Cargo.lock pins the reviewed resolution.
 # Async
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "macros", "fs", "io-util", "net", "signal"] }
 tokio-util = "0.7"
@@ -109,7 +109,7 @@ tempfile = "3"
 home = "0.5"
 dotenvy = "0.15"
 url = "2"
-# Redis-compatible shared metadata transport (SFS-1042); TLS comes from the workspace rustls stack.
+# Redis-compatible shared metadata transport; TLS comes from the workspace rustls stack.
 redis = { version = "1.8.4", default-features = false, features = ["tokio-comp"] }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 smallvec = "1"

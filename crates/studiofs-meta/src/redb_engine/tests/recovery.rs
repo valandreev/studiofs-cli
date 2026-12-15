@@ -33,7 +33,7 @@ fn test_recover_pending_create_intent_removes_dangling_dentry() {
 #[test]
 fn recover_undo_logs_keeps_linked_inode_with_legacy_deferred_delete() {
     // Earlier builds recorded a deferred delete when one name of a hard-linked
-    // file was unlinked while open (SFS-932).
+    // file was unlinked while open.
     let engine = temp_engine();
     let attr = engine
         .create_file(ROOT_INO, b"legacy-open-link.txt", 1000, 1000, 0o644)
@@ -591,8 +591,8 @@ fn test_repeated_pending_and_deferred_cycles_do_not_accumulate_undo_logs() {
 }
 
 #[test]
-fn sfs1141_process_exit_recovers_metadata_barrier_and_consistent_volatile_tail() {
-    const CHILD_PATH: &str = "STUDIOFS_SFS1141_METADATA_CRASH_PATH";
+fn redb_recovery_process_exit_recovers_metadata_barrier_and_consistent_volatile_tail() {
+    const CHILD_PATH: &str = "STUDIOFS_TEST_METADATA_CRASH_PATH";
     const INTERRUPTED: i32 = 41;
     const BEFORE: &[u8] = b"before-rename";
     const AFTER: &[u8] = b"after-rename";
@@ -625,7 +625,7 @@ fn sfs1141_process_exit_recovers_metadata_barrier_and_consistent_volatile_tail()
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "redb_engine::tests::sfs1141_process_exit_recovers_metadata_barrier_and_consistent_volatile_tail",
+                "redb_engine::tests::redb_recovery_process_exit_recovers_metadata_barrier_and_consistent_volatile_tail",
             ])
             .env(CHILD_PATH, &path),
         Duration::from_secs(60),

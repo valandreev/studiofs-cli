@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts a local Redis test server (plain + TLS) for the SFS-1042 live tests.
+# Starts a local Redis test server (plain + TLS) for the transport live tests.
 # Bash port of start-redis-test-server.ps1 for Linux and macOS (bash 3.2+).
 #
 # Generates a private test CA, a server certificate for localhost/127.0.0.1, a
@@ -160,7 +160,7 @@ mkdir -p "$CA_DIR" "$SERVER_DIR"
 
 PASSWORD="$(openssl rand -hex 32)"
 
-# Satisfies the SFS-1042 admission rules: AOF always, no rewrite fsync skip, noeviction.
+# Satisfies the admission rules: AOF always, no rewrite fsync skip, noeviction.
 # AOF goes to /tmp because the image's /data belongs to uid redis, not the invoking user.
 cat >"$SERVER_DIR/redis.conf" <<EOF
 dir /tmp

@@ -1,8 +1,8 @@
 //! Backend-neutral checkpoints, bootstrap selection, event-log pruning, and
-//! volume version policy decisions (SFS-1036).
+//! volume version policy decisions.
 //!
 //! These state machines decide *when* and *whether* to act; every remote step
-//! goes through the SFS-1034 ports in [`crate::shared_metadata::ports`]. A
+//! goes through the ports in [`crate::shared_metadata::ports`]. A
 //! backend adapter supplies only the atomic primitives:
 //!
 //! - fenced checkpoint publication under a single-flight checkpoint lease

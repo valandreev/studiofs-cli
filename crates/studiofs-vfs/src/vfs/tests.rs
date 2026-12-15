@@ -1303,9 +1303,9 @@ fn os_cache_rename_overwrite_retires_only_truly_displaced_inode() {
 }
 
 #[test]
-fn sfs856_rename_overwrite_preserves_displaced_open_handle_data() {
+fn displaced_entry_rename_overwrite_preserves_displaced_open_handle_data() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs856-rename-open-handle");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "entry-rename-open-handle");
     let _guard = rt.enter();
     rt.block_on(async {
         for (name, sync_before_rename) in [("buffered", false), ("fsynced", true)] {
@@ -1448,9 +1448,9 @@ fn sfs856_rename_overwrite_preserves_displaced_open_handle_data() {
 }
 
 #[test]
-fn sfs856_rename_overwrite_of_closed_file_does_not_wait_for_cache_eviction() {
+fn displaced_entry_rename_overwrite_of_closed_file_does_not_wait_for_cache_eviction() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs856-rename-deferred-eviction");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "entry-rename-deferred-eviction");
     let _guard = rt.enter();
     rt.block_on(async {
         let displaced = vfs
@@ -1518,9 +1518,9 @@ fn sfs856_rename_overwrite_of_closed_file_does_not_wait_for_cache_eviction() {
 }
 
 #[test]
-fn sfs856_rename_overwrite_keeps_displaced_inode_reachable_by_hardlink() {
+fn displaced_entry_rename_overwrite_keeps_displaced_inode_reachable_by_hardlink() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs856-rename-hardlink");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "entry-rename-hardlink");
     let _guard = rt.enter();
     rt.block_on(async {
         for (name, keep_open_handle, sync_before_rename) in [
@@ -1654,9 +1654,9 @@ fn sfs856_rename_overwrite_keeps_displaced_inode_reachable_by_hardlink() {
 }
 
 #[test]
-fn sfs856_rename_onto_same_inode_keeps_both_names_and_bytes() {
+fn displaced_entry_rename_onto_same_inode_keeps_both_names_and_bytes() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs856-same-inode-rename");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "entry-same-inode-rename");
     let _guard = rt.enter();
     rt.block_on(async {
         let payload = b"buffered hardlink payload";
@@ -1690,12 +1690,12 @@ fn sfs856_rename_onto_same_inode_keeps_both_names_and_bytes() {
 }
 
 #[test]
-fn sfs856_final_unlink_preserves_open_inode_until_last_handle_closes() {
+fn displaced_entry_final_unlink_preserves_open_inode_until_last_handle_closes() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs856-final-unlink");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "entry-final-unlink");
     let _guard = rt.enter();
     rt.block_on(async {
-        let name = b"sfs856-final-unlink.txt";
+        let name = b"entry-final-unlink.txt";
         let bytes = b"retained through both open handles";
         let attr = vfs.create(ROOT_INO, name, 0, 0, 0o644).expect("create");
         let first = vfs
@@ -3458,7 +3458,7 @@ pub(super) fn make_unstarted_test_vfs_at(
 }
 
 #[test]
-fn sfs1211_read_ranges_at_max_offset_are_empty() {
+fn read_ranges_at_max_offset_are_empty() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "max-offset");
     assert!(
@@ -3468,7 +3468,7 @@ fn sfs1211_read_ranges_at_max_offset_are_empty() {
 }
 
 #[test]
-fn sfs1211_ignored_read_at_max_offset_returns_eof() {
+fn ignored_read_at_max_offset_returns_eof() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "ignored-max-offset");
     rt.block_on(async {
@@ -3479,7 +3479,7 @@ fn sfs1211_ignored_read_at_max_offset_returns_eof() {
 }
 
 #[test]
-fn sfs1211_read_into_at_max_offset_leaves_buffer_untouched() {
+fn read_into_at_max_offset_leaves_buffer_untouched() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "regular-max-offset");
     rt.block_on(async {
@@ -3496,7 +3496,7 @@ fn sfs1211_read_into_at_max_offset_leaves_buffer_untouched() {
 }
 
 #[test]
-fn sfs1211_local_set_dispatches_sync_rename_to_blocking_pool() {
+fn local_set_dispatches_sync_rename_to_blocking_pool() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "local-set-rename");
     assert_eq!(
@@ -3521,7 +3521,7 @@ fn sfs1211_local_set_dispatches_sync_rename_to_blocking_pool() {
 }
 
 #[test]
-fn sfs1211_current_thread_sync_operation_returns_error() {
+fn current_thread_sync_operation_returns_error() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "current-thread");
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3630,8 +3630,8 @@ fn counted_debug_pending_path_suffix() -> Option<DebugPendingPathSuffix> {
 #[test]
 fn vfs_bootstrap_reads_debug_pending_path_suffix_once_for_repeated_probes() {
     let candidates = [
-        format!("sfs-743-probe-{}-a", std::process::id()),
-        format!("sfs-743-probe-{}-b", std::process::id()),
+        format!("probe-{}-a", std::process::id()),
+        format!("probe-{}-b", std::process::id()),
     ];
     let ambient_suffix = std::env::var(DEBUG_PENDING_PATH_SUFFIX_ENV)
         .ok()
@@ -6293,13 +6293,13 @@ fn flush_queues_runtime_upload_immediately_after_local_durability() {
 }
 
 #[test]
-fn sfs312_write_is_visible_from_writer_state_before_local_durability_boundary() {
+fn local_boundary_write_is_visible_from_writer_state_before_local_durability_boundary() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs-312-writer-state-visible");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "writer-state-visible");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-312-writer-state-visible.bin", 0, 0, 0o644)
+            .create(1, b"writer-state-visible.bin", 0, 0, 0o644)
             .expect("create writer-state file");
         let fh = vfs
             .open_file(attr.ino, OpenFlags::RDWR, false)
@@ -6332,13 +6332,13 @@ fn sfs312_write_is_visible_from_writer_state_before_local_durability_boundary() 
 }
 
 #[test]
-fn sfs312_flush_materializes_local_slice_boundary_without_remote_visibility() {
+fn local_boundary_flush_materializes_local_slice_boundary_without_remote_visibility() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs-312-flush-boundary");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "flush-boundary");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-312-flush-boundary.bin", 0, 0, 0o644)
+            .create(1, b"flush-boundary.bin", 0, 0, 0o644)
             .expect("create flush-boundary file");
         let fh = vfs
             .open_file(attr.ino, OpenFlags::RDWR, false)
@@ -6378,13 +6378,13 @@ fn sfs312_flush_materializes_local_slice_boundary_without_remote_visibility() {
 }
 
 #[test]
-fn sfs312_fsync_persists_local_state_without_remote_visibility() {
+fn local_boundary_fsync_persists_local_state_without_remote_visibility() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs-312-fsync-boundary");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "fsync-boundary");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-312-fsync-boundary.bin", 0, 0, 0o644)
+            .create(1, b"fsync-boundary.bin", 0, 0, 0o644)
             .expect("create fsync-boundary file");
         let fh = vfs
             .open_file(attr.ino, OpenFlags::RDWR, false)
@@ -6427,13 +6427,13 @@ fn sfs312_fsync_persists_local_state_without_remote_visibility() {
 }
 
 #[test]
-fn sfs312_last_handle_release_drains_local_durability_boundary() {
+fn local_boundary_last_handle_release_drains_local_durability_boundary() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs-312-release-boundary");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "release-boundary");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-312-release-boundary.bin", 0, 0, 0o644)
+            .create(1, b"release-boundary.bin", 0, 0, 0o644)
             .expect("create release-boundary file");
         let fh = vfs
             .open_file(attr.ino, OpenFlags::RDWR, false)
@@ -6919,7 +6919,7 @@ fn seed_unreferenced_warm_payload(vfs: &StudioVfs, object_id: u64) {
 
 #[test]
 fn shutdown_reclaims_displaced_dirty_payload_after_overwrite_and_truncate() {
-    let tmp = studiofs_test_support::workspace_target_tempdir("sfs-1032-dirty-");
+    let tmp = studiofs_test_support::workspace_target_tempdir("scrub-dirty-");
     let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "retire-dirty");
     let _guard = rt.enter();
     rt.block_on(async {
@@ -6944,7 +6944,7 @@ fn shutdown_reclaims_displaced_dirty_payload_after_overwrite_and_truncate() {
 
 #[test]
 fn shutdown_reclaims_displaced_uploaded_payload_but_keeps_current_dirty_payload() {
-    let tmp = studiofs_test_support::workspace_target_tempdir("sfs-1032-uploaded-");
+    let tmp = studiofs_test_support::workspace_target_tempdir("scrub-uploaded-");
     let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retire-uploaded");
     let _guard = rt.enter();
     rt.block_on(async {
@@ -6971,7 +6971,7 @@ fn shutdown_reclaims_displaced_uploaded_payload_but_keeps_current_dirty_payload(
 
 #[test]
 fn retired_payload_reclamation_waits_for_open_handles_and_keeps_referenced_payloads() {
-    let tmp = studiofs_test_support::workspace_target_tempdir("sfs-1032-handles-");
+    let tmp = studiofs_test_support::workspace_target_tempdir("scrub-handles-");
     let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retire-handles");
     let _guard = rt.enter();
     rt.block_on(async {
@@ -7014,7 +7014,7 @@ fn retired_payload_reclamation_waits_for_open_handles_and_keeps_referenced_paylo
 
 #[test]
 fn retired_payload_reclamation_preserves_canceled_upload_restored_in_metadata() {
-    let tmp = studiofs_test_support::workspace_target_tempdir("sfs-1032-restore-");
+    let tmp = studiofs_test_support::workspace_target_tempdir("scrub-restore-");
     let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retire-restore");
     let _guard = rt.enter();
     rt.block_on(async {
@@ -7053,7 +7053,7 @@ fn retired_payload_reclamation_preserves_canceled_upload_restored_in_metadata() 
 
 #[test]
 fn retired_payload_recheck_keeps_object_restored_after_first_scan() {
-    let tmp = studiofs_test_support::workspace_target_tempdir("sfs-1032-recheck-");
+    let tmp = studiofs_test_support::workspace_target_tempdir("scrub-recheck-");
     let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retire-recheck");
     let _guard = rt.enter();
     rt.block_on(async {
@@ -7120,7 +7120,7 @@ fn retired_payload_recheck_keeps_object_restored_after_first_scan() {
 
 #[test]
 fn retired_payload_barrier_defers_removal_for_prefetch_started_before_recheck() {
-    let tmp = studiofs_test_support::workspace_target_tempdir("sfs-1032-barrier-");
+    let tmp = studiofs_test_support::workspace_target_tempdir("scrub-barrier-");
     let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "retire-barrier");
     let _guard = rt.enter();
     rt.block_on(async {
@@ -7153,7 +7153,7 @@ fn retired_payload_barrier_defers_removal_for_prefetch_started_before_recheck() 
 
 #[test]
 fn retired_payload_reclamation_skips_busy_inode_without_queueing_on_its_gate() {
-    let tmp = studiofs_test_support::workspace_target_tempdir("sfs-1032-busy-");
+    let tmp = studiofs_test_support::workspace_target_tempdir("scrub-busy-");
     let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "retire-busy");
     let _guard = rt.enter();
     rt.block_on(async {
@@ -7187,7 +7187,7 @@ fn retired_payload_reclamation_skips_busy_inode_without_queueing_on_its_gate() {
 
 #[test]
 fn retired_payload_reclamation_retries_stage_cleanup_failure() {
-    let tmp = studiofs_test_support::workspace_target_tempdir("sfs-1032-retry-");
+    let tmp = studiofs_test_support::workspace_target_tempdir("scrub-retry-");
     let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "retire-retry");
     let _guard = rt.enter();
     rt.block_on(async {
@@ -12306,13 +12306,13 @@ fn zeroio_snapshot_loads_last_graceful_shutdown_after_restart() {
 #[test]
 fn local_first_shutdown_reports_and_recovers_memory_only_writer_state() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs-312-shutdown-writer-state");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "shutdown-writer-state");
     let _guard = rt.enter();
-    let payload = b"sfs-312-memory-only-before-shutdown";
+    let payload = b"memory-only-before-shutdown";
 
     let ino = rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-312-shutdown-writer-state.bin", 0, 0, 0o644)
+            .create(1, b"shutdown-writer-state.bin", 0, 0, 0o644)
             .expect("create shutdown writer-state file");
         let fh = vfs
             .open_file(attr.ino, OpenFlags::RDWR, false)
@@ -12467,7 +12467,7 @@ fn cache_runtime_tuning_enforces_bounds() {
 }
 
 #[test]
-fn cache_runtime_tuning_defaults_match_juicefs_sized_windows() {
+fn cache_runtime_tuning_defaults_match_default_windows() {
     let derived =
         derive_cache_runtime_tuning(100 * 1024 * 1024 * 1024, 16 * 1024 * 1024, 64 * 1024 * 1024);
 
@@ -12991,18 +12991,18 @@ fn sustained_write_window_resets_after_idle_or_seek() {
 }
 
 #[test]
-fn sfs740_sustained_write_streams_are_retired_after_last_handle() {
+fn sustained_write_streams_are_retired_after_last_handle() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let config = VfsConfig {
         disable_background_slab_flush: true,
         ..VfsConfig::default()
     };
-    let (rt, vfs, _meta) = make_unstarted_test_vfs_with_config(&tmp, "sfs740-retire-many", config);
+    let (rt, vfs, _meta) = make_unstarted_test_vfs_with_config(&tmp, "writer-retire-many", config);
     let _guard = rt.enter();
 
     rt.block_on(async {
         for index in 0..64 {
-            let name = format!("sfs740-{index}.txt");
+            let name = format!("writer-{index}.txt");
             let attr = vfs
                 .create(ROOT_INO, name.as_bytes(), 0, 0, 0o644)
                 .expect("create file");
@@ -13047,18 +13047,18 @@ fn sfs740_sustained_write_streams_are_retired_after_last_handle() {
 }
 
 #[test]
-fn sfs740_sustained_write_state_survives_partial_close() {
+fn sustained_write_state_survives_partial_close() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let config = VfsConfig {
         disable_background_slab_flush: true,
         ..VfsConfig::default()
     };
-    let (rt, vfs, _meta) = make_unstarted_test_vfs_with_config(&tmp, "sfs740-live-stream", config);
+    let (rt, vfs, _meta) = make_unstarted_test_vfs_with_config(&tmp, "writer-live-stream", config);
     let _guard = rt.enter();
 
     rt.block_on(async {
         let attr = vfs
-            .create(ROOT_INO, b"sfs740-live.txt", 0, 0, 0o644)
+            .create(ROOT_INO, b"writer-live.txt", 0, 0, 0o644)
             .expect("create file");
         let first = vfs
             .open_file(attr.ino, OpenFlags::RDWR, false)
@@ -13158,18 +13158,18 @@ fn sfs740_sustained_write_state_survives_partial_close() {
 }
 
 #[test]
-fn sfs740_sustained_write_state_restarts_after_reopen() {
+fn sustained_write_state_restarts_after_reopen() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let config = VfsConfig {
         disable_background_slab_flush: true,
         ..VfsConfig::default()
     };
-    let (rt, vfs, _meta) = make_unstarted_test_vfs_with_config(&tmp, "sfs740-reopen", config);
+    let (rt, vfs, _meta) = make_unstarted_test_vfs_with_config(&tmp, "writer-reopen", config);
     let _guard = rt.enter();
 
     rt.block_on(async {
         let attr = vfs
-            .create(ROOT_INO, b"sfs740-reopen.txt", 0, 0, 0o644)
+            .create(ROOT_INO, b"writer-reopen.txt", 0, 0, 0o644)
             .expect("create file");
         let first = vfs
             .open_file(attr.ino, OpenFlags::RDWR, false)
@@ -13229,14 +13229,14 @@ fn sfs740_sustained_write_state_restarts_after_reopen() {
 }
 
 #[test]
-fn sfs740_first_writer_after_zero_count_starts_a_fresh_streak() {
+fn first_writer_after_zero_count_starts_a_fresh_streak() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs740-first-writer-epoch");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "writer-first-writer-epoch");
     let _guard = rt.enter();
 
     rt.block_on(async {
         let attr = vfs
-            .create(ROOT_INO, b"sfs740-first-writer.txt", 0, 0, 0o644)
+            .create(ROOT_INO, b"writer-first-writer.txt", 0, 0, 0o644)
             .expect("create file");
         let stale_start_ms = now_unix_millis().saturating_sub(SUSTAINED_WRITE_DELAY_START_MS);
         vfs.state.sustained_write_streams.lock().insert(
@@ -13276,14 +13276,14 @@ fn sfs740_first_writer_after_zero_count_starts_a_fresh_streak() {
 }
 
 #[test]
-fn sfs740_read_only_handle_write_does_not_change_live_writer_streak() {
+fn read_only_handle_write_does_not_change_live_writer_streak() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs740-read-only-write");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "writer-read-only-write");
     let _guard = rt.enter();
 
     rt.block_on(async {
         let attr = vfs
-            .create(ROOT_INO, b"sfs740-read-only.txt", 0, 0, 0o644)
+            .create(ROOT_INO, b"writer-read-only.txt", 0, 0, 0o644)
             .expect("create file");
         let writer = vfs
             .open_file(attr.ino, OpenFlags::RDWR, false)
@@ -13328,13 +13328,13 @@ fn sfs740_read_only_handle_write_does_not_change_live_writer_streak() {
 }
 
 #[test]
-fn sfs740_read_only_final_close_does_not_take_sustained_tracker_lock() {
+fn read_only_final_close_does_not_take_sustained_tracker_lock() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs740-read-only-close");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "writer-read-only-close");
     let _guard = rt.enter();
 
     let attr = vfs
-        .create(ROOT_INO, b"sfs740-read-only-close.txt", 0, 0, 0o644)
+        .create(ROOT_INO, b"writer-read-only-close.txt", 0, 0, 0o644)
         .expect("create file");
     let reader = vfs
         .open_file(attr.ino, OpenFlags::RDONLY, false)
@@ -13390,19 +13390,19 @@ fn sfs740_read_only_final_close_does_not_take_sustained_tracker_lock() {
 }
 
 #[test]
-fn sfs740_closed_writer_does_not_resurrect_tracking_while_reader_is_open() {
+fn closed_writer_does_not_resurrect_tracking_while_reader_is_open() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let config = VfsConfig {
         disable_background_slab_flush: true,
         ..VfsConfig::default()
     };
     let (rt, vfs, _meta) =
-        make_unstarted_test_vfs_with_config(&tmp, "sfs740-closed-handle", config);
+        make_unstarted_test_vfs_with_config(&tmp, "writer-closed-handle", config);
     let _guard = rt.enter();
 
     rt.block_on(async {
         let attr = vfs
-            .create(ROOT_INO, b"sfs740-closed.txt", 0, 0, 0o644)
+            .create(ROOT_INO, b"writer-closed.txt", 0, 0, 0o644)
             .expect("create file");
         let fh = vfs
             .open_file(attr.ino, OpenFlags::RDWR, false)
@@ -13556,7 +13556,7 @@ fn write_admission_governor_handles_empty_drain_and_runway() {
 }
 
 #[test]
-fn default_readahead_tracks_the_juicefs_sized_buffer_budget() {
+fn default_readahead_tracks_the_default_buffer_budget() {
     let buffer_blocks = derive_buffer_blocks_default(DEFAULT_READ_BUFFER_MB, 4 * 1024 * 1024);
     let readahead_max_width = derive_readahead_max_width(
         DEFAULT_READ_BUFFER_MB,
@@ -14922,11 +14922,11 @@ fn ignored_entry_writes_preserve_synthetic_attr_size() {
 #[test]
 fn same_mount_read_keeps_opportunistic_handle_write_visible_after_local_dirty_clear() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_test_vfs(&tmp, "sfs-245-opportunistic-handle-read");
+    let (rt, vfs, meta) = make_test_vfs(&tmp, "opportunistic-handle-read");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-245-opportunistic-handle-read.txt", 0, 0, 0o644)
+            .create(1, b"opportunistic-handle-read.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -14962,11 +14962,11 @@ fn same_mount_read_keeps_opportunistic_handle_write_visible_after_local_dirty_cl
 #[test]
 fn same_mount_read_prefers_newer_opportunistic_writer_stack_spans() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_test_vfs(&tmp, "sfs-245-overlapping-writer-stack");
+    let (rt, vfs, _meta) = make_test_vfs(&tmp, "overlapping-writer-stack");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-245-overlapping-writer-stack.txt", 0, 0, 0o644)
+            .create(1, b"overlapping-writer-stack.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh1 = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -14992,7 +14992,7 @@ fn same_mount_read_prefers_newer_opportunistic_writer_stack_spans() {
 #[test]
 fn writer_stack_global_dirty_cap_drains_older_inodes_after_limit_drop() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_test_vfs(&tmp, "sfs-245-writer-stack-global-cap");
+    let (rt, vfs, _meta) = make_test_vfs(&tmp, "writer-stack-global-cap");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr1 = vfs.create(1, b"cap-a.txt", 0, 0, 0o644).unwrap();
@@ -15321,11 +15321,11 @@ fn completed_block_materialization_respects_eager_batch_limit() {
 #[test]
 fn completed_block_materialization_uses_prefetched_object_ids() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs-545-completed-prefetch-ids");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "completed-prefetch-ids");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-545-completed-prefetch-ids.bin", 0, 0, 0o644)
+            .create(1, b"completed-prefetch-ids.bin", 0, 0, 0o644)
             .unwrap();
         let fh = vfs.open_file(attr.ino, OpenFlags::RDWR, false).unwrap();
         let block_size = vfs.block_size as usize;
@@ -15362,7 +15362,7 @@ fn storage_full_survives_writer_stack_materialization_and_next_write() {
     let db_path = tmp.path().join("meta.redb");
     let meta = Arc::new(RedbMetaEngine::open(&db_path).expect("open RedbMetaEngine"));
     meta.init_root(0, 0).expect("init root");
-    let format_info = test_format_info("sfs-746-writer-stack-capacity-error");
+    let format_info = test_format_info("writer-stack-capacity-error");
     meta.set_format_info(&format_info).expect("set format info");
     let data_config = DataStoreConfig::from(&format_info);
     let cache_dir = tmp.path().join("cache");
@@ -15476,11 +15476,11 @@ fn storage_full_survives_writer_stack_materialization_and_next_write() {
 #[test]
 fn completed_block_materialization_does_not_join_gapped_prefetch_batches() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs-545-gapped-prefetch-ids");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "gapped-prefetch-ids");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-545-gapped-prefetch-ids.bin", 0, 0, 0o644)
+            .create(1, b"gapped-prefetch-ids.bin", 0, 0, 0o644)
             .unwrap();
         let fh = vfs.open_file(attr.ino, OpenFlags::RDWR, false).unwrap();
         let block_size = vfs.block_size as usize;
@@ -15522,11 +15522,11 @@ fn completed_block_materialization_does_not_join_gapped_prefetch_batches() {
 #[test]
 fn completed_block_prefetch_caps_skipped_range_queue() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-545-prefetch-queue-cap");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "prefetch-queue-cap");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-545-prefetch-queue-cap.bin", 0, 0, 0o644)
+            .create(1, b"prefetch-queue-cap.bin", 0, 0, 0o644)
             .unwrap();
         let fh = vfs.open_file(attr.ino, OpenFlags::RDWR, false).unwrap();
         let block_size = vfs.block_size as usize;
@@ -15558,14 +15558,14 @@ fn completed_block_prefetch_caps_skipped_range_queue() {
 #[test]
 fn completed_block_prefetch_does_not_skip_due_to_other_inode_range() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-545-prefetch-inode-affinity");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "prefetch-inode-affinity");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr_a = vfs
-            .create(1, b"sfs-545-prefetch-inode-affinity-a.bin", 0, 0, 0o644)
+            .create(1, b"prefetch-inode-affinity-a.bin", 0, 0, 0o644)
             .unwrap();
         let attr_b = vfs
-            .create(1, b"sfs-545-prefetch-inode-affinity-b.bin", 0, 0, 0o644)
+            .create(1, b"prefetch-inode-affinity-b.bin", 0, 0, 0o644)
             .unwrap();
         let fh_a = vfs.open_file(attr_a.ino, OpenFlags::RDWR, false).unwrap();
         let block_size = vfs.block_size as usize;
@@ -15594,11 +15594,11 @@ fn completed_block_prefetch_does_not_skip_due_to_other_inode_range() {
 #[test]
 fn ingress_pressure_counts_buffered_writer_stack_bytes() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_test_vfs(&tmp, "sfs-257-ingress-pressure-writer-stack");
+    let (rt, vfs, _meta) = make_test_vfs(&tmp, "ingress-pressure-writer-stack");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-257-ingress-pressure-writer-stack.txt", 0, 0, 0o644)
+            .create(1, b"ingress-pressure-writer-stack.txt", 0, 0, 0o644)
             .unwrap();
         let fh = vfs.open_file(attr.ino, OpenFlags::RDWR, false).unwrap();
         let payload = b"buffer-me";
@@ -15643,18 +15643,17 @@ fn ingress_pressure_counts_buffered_writer_stack_bytes() {
 #[test]
 fn opportunistic_deferred_write_rechecks_hard_pressure_without_inline_fallback() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) =
-        make_unstarted_test_vfs(&tmp, "sfs-306-deferred-backpressure-nonblocking");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "deferred-backpressure-nonblocking");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-305-deferred-backpressure-recheck.txt", 0, 0, 0o644)
+            .create(1, b"deferred-backpressure-recheck.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
 
         let pressure_attr = vfs
-            .create(1, b"sfs-305-existing-pressure.txt", 0, 0, 0o644)
+            .create(1, b"existing-pressure.txt", 0, 0, 0o644)
             .unwrap();
         let pressure_fh = vfs
             .open_file(pressure_attr.ino, OpenFlags::RDWR, false)
@@ -15740,11 +15739,11 @@ fn opportunistic_deferred_write_rechecks_hard_pressure_without_inline_fallback()
 #[test]
 fn opportunistic_sustained_pre_drain_schedules_without_inline_materialization() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-306-sustained-pre-drain-nonblocking");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sustained-pre-drain-nonblocking");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-306-sustained-pre-drain.bin", 0, 0, 0o644)
+            .create(1, b"sustained-pre-drain.bin", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -15803,17 +15802,17 @@ fn opportunistic_sustained_pre_drain_schedules_without_inline_materialization() 
 #[test]
 fn deferred_write_keeps_writeback_path_when_soft_dirty_budget_is_full() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-305-deferred-soft-writeback");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "deferred-soft-writeback");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-305-deferred-soft-writeback.txt", 0, 0, 0o644)
+            .create(1, b"deferred-soft-writeback.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
 
         let pressure_attr = vfs
-            .create(1, b"sfs-305-existing-soft-writeback-pressure.txt", 0, 0, 0o644)
+            .create(1, b"existing-soft-writeback-pressure.txt", 0, 0, 0o644)
             .unwrap();
         let pressure_fh = vfs
             .open_file(pressure_attr.ino, OpenFlags::RDWR, false)
@@ -15863,7 +15862,7 @@ fn deferred_write_keeps_writeback_path_when_soft_dirty_budget_is_full() {
         );
         assert!(
             vfs.state.writer_stack.has_dirty_writers(ino),
-            "soft dirty-budget pressure should preserve JuiceFS-like writeback acceptance instead of forcing inline sync materialization"
+            "soft dirty-budget pressure should preserve buffered writeback acceptance instead of forcing inline sync materialization"
         );
 
         vfs.release_fh(fh).await.unwrap();
@@ -15899,7 +15898,7 @@ fn writer_stack_write_invalidates_attr_cache_without_kernel_notify() {
             fh,
             attr.ino,
             0,
-            b"juicefs-style-invalidate",
+            b"write-invalidate",
             LocalSyncPolicy::Opportunistic,
         )
         .await
@@ -15908,7 +15907,7 @@ fn writer_stack_write_invalidates_attr_cache_without_kernel_notify() {
         assert_eq!(
             invalidator.snapshot(),
             Vec::<Ino>::new(),
-            "accepted local writes should not notify the kernel cache invalidator; the write reply already carries fresh file info for the writer, matching JuiceFS"
+            "accepted local writes should not notify the kernel cache invalidator; the write reply already carries fresh file info for the writer"
         );
 
         vfs.release_fh(fh).await.unwrap();
@@ -15982,11 +15981,11 @@ fn namespace_invalidation_includes_runtime_only_inodes() {
 #[test]
 fn inode_write_keeps_partial_state_buffered_until_flush() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_test_vfs(&tmp, "sfs-245-inode-write-direct");
+    let (rt, vfs, meta) = make_test_vfs(&tmp, "inode-write-direct");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-245-inode-write-direct.txt", 0, 0, 0o644)
+            .create(1, b"inode-write-direct.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let payload = b"inode-direct";
@@ -16025,11 +16024,11 @@ fn inode_write_keeps_partial_state_buffered_until_flush() {
 #[test]
 fn write_fh_default_buffers_partial_state_until_flush() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_test_vfs(&tmp, "sfs-257-write-fh-default-buffered");
+    let (rt, vfs, meta) = make_test_vfs(&tmp, "write-fh-default-buffered");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-257-write-fh-default-buffered.txt", 0, 0, 0o644)
+            .create(1, b"write-fh-default-buffered.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -16066,11 +16065,11 @@ fn write_fh_default_buffers_partial_state_until_flush() {
 #[test]
 fn write_fh_buffers_partial_tail_after_full_block_boundary_until_flush() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs-257-write-fh-full-block-plus-tail");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "write-fh-full-block-plus-tail");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-257-write-fh-full-block-plus-tail.txt", 0, 0, 0o644)
+            .create(1, b"write-fh-full-block-plus-tail.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -16112,11 +16111,11 @@ fn write_fh_buffers_partial_tail_after_full_block_boundary_until_flush() {
 #[test]
 fn write_fh_routes_mounted_write_through_writer_stack() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-292-write-fh-writer-stack");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "write-fh-writer-stack");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-292-write-fh-writer-stack.txt", 0, 0, 0o644)
+            .create(1, b"write-fh-writer-stack.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -16138,11 +16137,11 @@ fn write_fh_routes_mounted_write_through_writer_stack() {
 #[test]
 fn write_through_writes_use_single_strict_materialization_stage() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-307-write-through-single-stage");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "write-through-single-stage");
     let _guard = rt.enter();
     rt.block_on(async {
         let direct_attr = vfs
-            .create(1, b"sfs-307-write-through-direct.txt", 0, 0, 0o644)
+            .create(1, b"write-through-direct.txt", 0, 0, 0o644)
             .unwrap();
         let direct_fh = vfs
             .open_file(direct_attr.ino, OpenFlags::RDWR, false)
@@ -16177,7 +16176,7 @@ fn write_through_writes_use_single_strict_materialization_stage() {
         );
 
         let deferred_attr = vfs
-            .create(1, b"sfs-307-write-through-deferred.txt", 0, 0, 0o644)
+            .create(1, b"write-through-deferred.txt", 0, 0, 0o644)
             .unwrap();
         let deferred_fh = vfs
             .open_file(deferred_attr.ino, OpenFlags::RDWR, false)
@@ -16223,11 +16222,11 @@ fn write_through_writes_use_single_strict_materialization_stage() {
 #[test]
 fn write_fh_does_not_allocate_object_ids_before_materialization() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs-292-write-fh-no-object-ids");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "write-fh-no-object-ids");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-292-write-fh-no-object-ids.txt", 0, 0, 0o644)
+            .create(1, b"write-fh-no-object-ids.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -16254,7 +16253,7 @@ fn write_fh_does_not_allocate_object_ids_before_materialization() {
 #[test]
 fn write_path_steady_drain_quota_uses_configured_chunk() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (_rt, vfs, _meta) = make_test_vfs(&tmp, "sfs-257-write-fh-multi-block-burst");
+    let (_rt, vfs, _meta) = make_test_vfs(&tmp, "write-fh-multi-block-burst");
 
     let snapshot = vfs.write_path_observability_snapshot();
     assert_eq!(
@@ -16270,11 +16269,11 @@ fn write_path_steady_drain_quota_uses_configured_chunk() {
 #[test]
 fn opportunistic_write_fh_uses_writer_cache_without_landing_journal() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-284-no-landing-zone");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "no-landing-zone");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-284-no-landing-zone.txt", 0, 0, 0o644)
+            .create(1, b"no-landing-zone.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -16320,11 +16319,11 @@ fn opportunistic_write_fh_uses_writer_cache_without_landing_journal() {
 fn opportunistic_write_fh_foreground_boundary_stays_local_first_until_flush() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     // Keep upload workers stopped so this observes the foreground boundary, not uploader timing.
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-547-foreground-boundary");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "foreground-boundary");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(ROOT_INO, b"sfs-547-foreground-boundary.txt", 0, 0, 0o644)
+            .create(ROOT_INO, b"foreground-boundary.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -16371,12 +16370,10 @@ fn opportunistic_write_fh_foreground_boundary_stays_local_first_until_flush() {
 #[test]
 fn fsync_does_not_use_landing_journal_for_ordinary_writeback() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-285-no-landing-fsync");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "no-landing-fsync");
     let _guard = rt.enter();
     rt.block_on(async {
-        let attr = vfs
-            .create(1, b"sfs-285-no-landing-fsync.txt", 0, 0, 0o644)
-            .unwrap();
+        let attr = vfs.create(1, b"no-landing-fsync.txt", 0, 0, 0o644).unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
         let payload = b"writer-cache-fsync-boundary";
@@ -16403,11 +16400,11 @@ fn fsync_does_not_use_landing_journal_for_ordinary_writeback() {
 #[test]
 fn last_handle_release_does_not_use_landing_journal_for_ordinary_writeback() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-285-no-landing-release");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "no-landing-release");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-285-no-landing-release.txt", 0, 0, 0o644)
+            .create(1, b"no-landing-release.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -16434,16 +16431,14 @@ fn last_handle_release_does_not_use_landing_journal_for_ordinary_writeback() {
 #[test]
 fn startup_replays_legacy_landed_write_after_restart() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let volume_suffix = "sfs-284-landing-restart";
+    let volume_suffix = "landing-restart";
     let payload = b"restart-visible-landed";
 
     let ino = {
         let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, volume_suffix);
         let _guard = rt.enter();
         rt.block_on(async {
-            let attr = vfs
-                .create(1, b"sfs-284-landing-restart.txt", 0, 0, 0o644)
-                .unwrap();
+            let attr = vfs.create(1, b"landing-restart.txt", 0, 0, 0o644).unwrap();
             let ino = attr.ino;
             let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
             vfs.landing_zone
@@ -16504,10 +16499,10 @@ fn startup_replays_legacy_landed_write_after_restart() {
 #[test]
 fn mounted_flush_does_not_retire_landing_zone_while_startup_recovery_is_running() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-664-mounted-recovery");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "mounted-recovery");
     let _guard = rt.enter();
     let ino = vfs
-        .create(1, b"sfs-664-mounted-recovery.txt", 0, 0, 0o644)
+        .create(1, b"mounted-recovery.txt", 0, 0, 0o644)
         .expect("create recovery inode")
         .ino;
     vfs.landing_zone
@@ -16556,10 +16551,10 @@ fn mounted_flush_does_not_retire_landing_zone_while_startup_recovery_is_running(
 #[test]
 fn startup_recovery_retires_only_fully_replayed_inodes_after_failure() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-664-partial-recovery");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "partial-recovery");
     let _guard = rt.enter();
     let completed_ino = vfs
-        .create(1, b"sfs-664-completed.txt", 0, 0, 0o644)
+        .create(1, b"completed.txt", 0, 0, 0o644)
         .expect("create completed inode")
         .ino;
     let failed_ino = u64::MAX;
@@ -16618,14 +16613,14 @@ fn startup_recovery_retires_only_fully_replayed_inodes_after_failure() {
 #[test]
 fn startup_recovery_retains_all_segments_for_partially_replayed_inode() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-664-interleaved-recovery");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "interleaved-recovery");
     let _guard = rt.enter();
     let partial_ino = vfs
-        .create(1, b"sfs-664-partial.txt", 0, 0, 0o644)
+        .create(1, b"partial.txt", 0, 0, 0o644)
         .expect("create partial inode")
         .ino;
     let completed_ino = vfs
-        .create(1, b"sfs-664-completed.txt", 0, 0, 0o644)
+        .create(1, b"completed.txt", 0, 0, 0o644)
         .expect("create completed inode")
         .ino;
     let partial_first = b"partial-first";
@@ -16702,12 +16697,12 @@ fn drain_lag_pacing_attribution_scales_drain_lag_share_to_actual_wait() {
 #[test]
 fn write_path_observability_reports_writer_cache_drain_lag_without_landing_journal() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-287-drain-lag-observability");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "drain-lag-observability");
     let _guard = rt.enter();
     rt.block_on(async {
         vfs.set_max_dirty_bytes(128 * 1024 * 1024);
         let attr = vfs
-            .create(1, b"sfs-287-drain-lag-observability.txt", 0, 0, 0o644)
+            .create(1, b"drain-lag-observability.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -16772,11 +16767,11 @@ fn write_path_observability_reports_writer_cache_drain_lag_without_landing_journ
 #[test]
 fn write_fh_aligned_full_block_callback_is_accepted_immediately() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs-257-write-fh-aligned-full-block");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "write-fh-aligned-full-block");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-257-write-fh-aligned-full-block.txt", 0, 0, 0o644)
+            .create(1, b"write-fh-aligned-full-block.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -16818,11 +16813,11 @@ fn write_fh_aligned_full_block_callback_is_accepted_immediately() {
 #[test]
 fn write_fh_sub_block_callbacks_batch_completed_blocks_until_flush() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_test_vfs(&tmp, "sfs-257-write-fh-sub-block-burst");
+    let (rt, vfs, meta) = make_test_vfs(&tmp, "write-fh-sub-block-burst");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-257-write-fh-sub-block-burst.txt", 0, 0, 0o644)
+            .create(1, b"write-fh-sub-block-burst.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -16882,7 +16877,7 @@ fn writer_page_size_override_reaches_mounted_writer_stack() {
         ..VfsConfig::default()
     };
     let (_rt, vfs, _meta) =
-        make_unstarted_test_vfs_with_config(&tmp, "sfs-471-writer-page-size-config", cfg);
+        make_unstarted_test_vfs_with_config(&tmp, "writer-page-size-config", cfg);
 
     assert_eq!(vfs.state.writer_stack.page_size(), 64 * 1024);
 }
@@ -16895,7 +16890,7 @@ fn writer_page_size_override_is_capped_to_block_size() {
         ..VfsConfig::default()
     };
     let (_rt, vfs, _meta) =
-        make_unstarted_test_vfs_with_config(&tmp, "sfs-471-writer-page-size-capped", cfg);
+        make_unstarted_test_vfs_with_config(&tmp, "writer-page-size-capped", cfg);
 
     assert_eq!(vfs.state.writer_stack.page_size(), vfs.block_size as usize);
 }
@@ -16925,11 +16920,11 @@ fn small_writer_pages_preserve_sparse_read_flush_and_accounting() {
         writer_page_size: Some(64 * 1024),
         ..VfsConfig::default()
     };
-    let (rt, vfs, meta) = make_test_vfs_with_config(&tmp, "sfs-471-small-writer-pages-sparse", cfg);
+    let (rt, vfs, meta) = make_test_vfs_with_config(&tmp, "small-writer-pages-sparse", cfg);
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-471-small-writer-pages-sparse.bin", 0, 0, 0o644)
+            .create(1, b"small-writer-pages-sparse.bin", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -16981,12 +16976,11 @@ fn small_writer_pages_materialize_completed_block_once() {
         writer_page_size: Some(64 * 1024),
         ..VfsConfig::default()
     };
-    let (rt, vfs, meta) =
-        make_test_vfs_with_config(&tmp, "sfs-471-small-writer-pages-completed", cfg);
+    let (rt, vfs, meta) = make_test_vfs_with_config(&tmp, "small-writer-pages-completed", cfg);
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-471-small-writer-pages-completed.bin", 0, 0, 0o644)
+            .create(1, b"small-writer-pages-completed.bin", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -17026,11 +17020,11 @@ fn small_writer_pages_materialize_completed_block_once() {
 #[test]
 fn inode_write_overwrite_updates_current_slice_graph_over_published_base() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs-245-inode-write-overwrite");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "inode-write-overwrite");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-245-inode-write-overwrite.txt", 0, 0, 0o644)
+            .create(1, b"inode-write-overwrite.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let baseline = b"published-baseline";
@@ -17350,7 +17344,7 @@ fn test_open_unlink_handle_accepts_followup_write_until_release() {
 
 #[test]
 fn unlink_of_open_hardlink_keeps_inode_for_remaining_name() {
-    // generic/089 (SFS-932): FUSE delivers RELEASE after close(), so the
+    // generic/089: FUSE delivers RELEASE after close(), so the
     // t_mtab pid name can be unlinked while its create handle is still open.
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, _meta) = make_test_vfs(&tmp, "open-hardlink-unlink");
@@ -17919,9 +17913,9 @@ fn test_rename_over_existing_target_discards_pending_local_state() {
 }
 
 #[test]
-fn sfs1177_background_payload_rename_does_not_recreate_displaced_inode() {
+fn background_payload_rename_does_not_recreate_displaced_inode() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs1177-payload-then-attr");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "rename-payload-then-attr");
     let _guard = rt.enter();
     rt.block_on(async {
         let source = vfs
@@ -18806,7 +18800,7 @@ fn deferred_namespace_create_is_visible_before_background_commit() {
     });
 }
 
-/// SFS-950: opening an unwritten deferred create must not treat its admitted
+/// Opening an unwritten deferred create must not treat its admitted
 /// attributes as published metadata; reads stay local until the create commits.
 #[test]
 fn deferred_create_without_writes_reads_empty_before_commit() {
@@ -19575,9 +19569,9 @@ fn epoch_publication_with_deferred_setattr_reports_published_attr() {
 }
 
 #[test]
-fn sfs930_rename_over_directory_with_deferred_setattr_reports_zero_links() {
-    let tmp = studiofs_test_support::workspace_target_tempdir("sfs930-deferred-dir-");
-    let (rt, vfs, _meta) = make_test_vfs(&tmp, "sfs930-deferred-dir");
+fn directory_lifetime_rename_over_directory_with_deferred_setattr_reports_zero_links() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("dir-deferred-dir-");
+    let (rt, vfs, _meta) = make_test_vfs(&tmp, "dir-deferred-dir");
     let _guard = rt.enter();
     rt.block_on(async {
         vfs.mkdir(ROOT_INO, b"dir1", 0, 0, 0o755)
@@ -19760,7 +19754,7 @@ fn unlink_one_of_two_links_with_deferred_setattr_reports_committed_ctime() {
 }
 
 /// Create a file, commit its deferred create, queue an attr-only setattr, and
-/// unlink the file before the setattr batch commits (SFS-910).
+/// unlink the file before the setattr batch commits.
 fn assert_unlink_after_deferred_setattr_keeps_mount_writable(
     volume_suffix: &str,
     args: SetattrArgs,
@@ -24480,11 +24474,11 @@ fn flush_fh_default_config_enforces_strict_local_durability() {
 #[test]
 fn flush_fh_materializes_opportunistic_writer_stack_state_into_overlay_slices() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_test_vfs(&tmp, "sfs-245-flush-writer-stack");
+    let (rt, vfs, meta) = make_test_vfs(&tmp, "flush-writer-stack");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-245-flush-writer-stack.txt", 0, 0, 0o644)
+            .create(1, b"flush-writer-stack.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -24576,11 +24570,11 @@ fn size_changing_setattr_syncs_materialized_writer_stack_payloads() {
 #[test]
 fn flush_fh_materializes_writer_stack_state_through_strict_local_barrier() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-245-flush-without-ordered-flush");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "flush-without-ordered-flush");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-245-flush-without-ordered-flush.txt", 0, 0, 0o644)
+            .create(1, b"flush-without-ordered-flush.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -24621,11 +24615,11 @@ fn flush_fh_materializes_writer_stack_state_through_strict_local_barrier() {
 #[test]
 fn write_fh_empty_payload_is_a_noop_for_writer_stack_state() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-245-empty-handle-write");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "empty-handle-write");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-245-empty-handle-write.txt", 0, 0, 0o644)
+            .create(1, b"empty-handle-write.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -24656,11 +24650,11 @@ fn write_fh_empty_payload_is_a_noop_for_writer_stack_state() {
 #[test]
 fn writer_stack_dirty_attrs_keep_nanos_timestamps() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_test_vfs(&tmp, "sfs-245-handle-write-nanos");
+    let (rt, vfs, _meta) = make_test_vfs(&tmp, "handle-write-nanos");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-245-handle-write-nanos.txt", 0, 0, 0o644)
+            .create(1, b"handle-write-nanos.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -24879,11 +24873,11 @@ fn release_fh_default_config_enforces_strict_local_durability() {
 #[test]
 fn release_fh_materializes_opportunistic_writer_stack_state() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_test_vfs(&tmp, "sfs-245-release-writer-stack");
+    let (rt, vfs, meta) = make_test_vfs(&tmp, "release-writer-stack");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-245-release-writer-stack.txt", 0, 0, 0o644)
+            .create(1, b"release-writer-stack.txt", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -25014,11 +25008,11 @@ fn release_fh_invalidates_attrs_after_local_state_was_flushed_while_writer_open(
 #[test]
 fn release_fh_drains_tail_after_deferred_completed_block_materialization() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs-301-release-deferred-tail");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "release-deferred-tail");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-301-release-deferred-tail.bin", 0, 0, 0o644)
+            .create(1, b"release-deferred-tail.bin", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -25606,11 +25600,11 @@ fn deferred_materialization_coalesces_synchronous_small_callbacks() {
 fn deferred_materialization_drains_idle_tail_before_close() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     // Keep queued uploads observable without an uploader consuming them.
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-301-idle-tail-before-close");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "idle-tail-before-close");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-301-idle-tail-before-close.bin", 0, 0, 0o644)
+            .create(1, b"idle-tail-before-close.bin", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -25663,11 +25657,11 @@ fn deferred_materialization_drains_idle_tail_before_close() {
 fn deferred_materialization_drains_tail_after_write_handle_closes_with_reader_open() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     // Keep queued uploads observable without an uploader consuming them.
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-301-idle-tail-reader-open");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "idle-tail-reader-open");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-301-idle-tail-reader-open.bin", 0, 0, 0o644)
+            .create(1, b"idle-tail-reader-open.bin", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let writer = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -25714,12 +25708,10 @@ fn deferred_materialization_drains_tail_after_write_handle_closes_with_reader_op
 #[test]
 fn deferred_materialization_keeps_hot_open_writer_task_for_next_full_block() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-546-hot-writer-drain");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "hot-writer-drain");
     let _guard = rt.enter();
     rt.block_on(async {
-        let attr = vfs
-            .create(1, b"sfs-546-hot-writer-drain.bin", 0, 0, 0o644)
-            .unwrap();
+        let attr = vfs.create(1, b"hot-writer-drain.bin", 0, 0, 0o644).unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
         let block_size = vfs.block_size as usize;
@@ -25798,11 +25790,11 @@ fn deferred_materialization_keeps_hot_open_writer_task_for_next_full_block() {
 #[test]
 fn deferred_materialization_reschedules_write_that_arrives_while_inflight_finishes() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_test_vfs(&tmp, "sfs-301-inflight-reschedule-tail");
+    let (rt, vfs, _meta) = make_test_vfs(&tmp, "inflight-reschedule-tail");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-301-inflight-reschedule-tail.bin", 0, 0, 0o644)
+            .create(1, b"inflight-reschedule-tail.bin", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -26133,11 +26125,11 @@ fn deferred_inode_gate_wait_returns_when_guard_released_before_entry_cleanup() {
 #[test]
 fn strict_deferred_write_waits_for_inflight_materialization() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-301-strict-waits-inflight");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "strict-waits-inflight");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-301-strict-waits-inflight.bin", 0, 0, 0o644)
+            .create(1, b"strict-waits-inflight.bin", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -26179,11 +26171,11 @@ fn strict_deferred_write_waits_for_inflight_materialization() {
 #[test]
 fn explicit_winfsp_flush_waits_for_deferred_last_handle_release_barrier() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-427-flush-waits-release");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "flush-waits-release");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-427-flush-waits-release.bin", 0, 0, 0o644)
+            .create(1, b"flush-waits-release.bin", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -26231,10 +26223,10 @@ fn assert_deferred_release_clears_with_materializer_queued_behind_its_session(
     unlink_before_close: bool,
 ) {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-954-release-materializer");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "release-materializer");
     let _guard = rt.enter();
     rt.block_on(async {
-        let name = b"sfs-954-release-materializer.tmp";
+        let name = b"release-materializer.tmp";
         let attr = vfs.create(1, name, 0, 0, 0o644).unwrap();
         let ino = attr.ino;
         let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
@@ -26501,11 +26493,11 @@ fn deferred_release_drains_many_tiny_closed_files_promptly() {
 #[test]
 fn deferred_release_barrier_replaces_older_inflight_marker() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-427-release-replaces-marker");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "release-replaces-marker");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-427-release-replaces-marker.bin", 0, 0, 0o644)
+            .create(1, b"release-replaces-marker.bin", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
 
@@ -26885,11 +26877,11 @@ fn release_fh_cancelled_while_waiting_for_materialization_still_invalidates_attr
 #[test]
 fn deferred_release_barrier_registration_holds_lock_before_marker_is_visible() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-427-release-atomic-register");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "release-atomic-register");
     let _guard = rt.enter();
     rt.block_on(async {
         let attr = vfs
-            .create(1, b"sfs-427-release-atomic-register.bin", 0, 0, 0o644)
+            .create(1, b"release-atomic-register.bin", 0, 0, 0o644)
             .unwrap();
         let ino = attr.ino;
 
@@ -28609,7 +28601,7 @@ fn foreign_hard_lock_blocks_unlink_and_rename() {
 }
 
 #[test]
-fn sfs623_read_only_allocator_blocks_new_mutations_but_keeps_reads_open() {
+fn id_reservation_read_only_allocator_blocks_new_mutations_but_keeps_reads_open() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, _meta) = make_test_vfs(&tmp, "offline-read-only-authority");
     let attr = vfs
@@ -28992,7 +28984,7 @@ fn fsx_copy_then_shrink_and_sparse_growth_zeroes_old_destination() {
     }
 }
 
-/// SFS-921: once a strict flush clears the dirty attr, local metadata can move
+/// Once a strict flush clears the dirty attr, local metadata can move
 /// to a newer epoch than the handle's snapshot; the pending-slice commit
 /// rebases epochs without refreshing open handles. A write based on that stale
 /// snapshot looked older than metadata, so the next commit clipped it to the
@@ -29243,7 +29235,7 @@ fn admit_held_deferred_create(
     attr
 }
 
-// SFS-957: the xattr ctime touch needs the inode row a queued create has not committed.
+// The xattr ctime touch needs the inode row a queued create has not committed.
 #[test]
 fn xattr_mutations_settle_pending_deferred_create() {
     const XATTR_CREATE: u32 = 1;
@@ -29393,7 +29385,7 @@ fn xattr_mutations_reject_runtime_stats_file() {
     }
 }
 
-// SFS-961: a background task aborted at the shutdown join deadline leaves its
+// A background task aborted at the shutdown join deadline leaves its
 // spawn_blocking metadata call running. Shutdown must wait for that owner
 // before the final local metadata barrier instead of handing it to runtime
 // teardown, where it panics on a stopped timer driver and leaves redb dirty.
@@ -29457,7 +29449,7 @@ fn shutdown_waits_for_metadata_call_orphaned_by_background_abort() {
     });
 }
 
-// SFS-961: an orphaned metadata call that outlives the owner limit fails
+// An orphaned metadata call that outlives the owner limit fails
 // shutdown instead of blocking unmount forever.
 #[test]
 fn shutdown_fails_when_orphaned_metadata_call_exceeds_owner_limit() {
@@ -29501,7 +29493,7 @@ fn shutdown_fails_when_orphaned_metadata_call_exceeds_owner_limit() {
     rt.block_on(vfs.meta.wait_for_idle());
 }
 
-// SFS-961: a final local metadata sync that misses its deadline stays owned by
+// A final local metadata sync that misses its deadline stays owned by
 // shutdown until it finishes (within the owner limit) instead of running into
 // runtime teardown with redb still open.
 #[test]
@@ -29558,15 +29550,15 @@ fn shutdown_joins_timed_out_metadata_sync_within_owner_limit() {
 
 #[test]
 fn startup_replay_finishes_for_huge_sparse_file_with_pending_upload() {
-    // SFS-958 (xfstests generic/525): 1 byte at 2^63-2 left pending upload.
+    // xfstests generic/525: 1 byte at 2^63-2 left pending upload.
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let offset = i64::MAX as u64 - 1;
     let ino = {
-        let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs-958-huge-sparse-replay");
+        let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "huge-sparse-replay");
         let _guard = rt.enter();
         rt.block_on(async {
             let ino = vfs
-                .create(ROOT_INO, b"sfs-958-huge-sparse.bin", 0, 0, 0o644)
+                .create(ROOT_INO, b"huge-sparse.bin", 0, 0, 0o644)
                 .expect("create sparse file")
                 .ino;
             let fh = vfs

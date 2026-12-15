@@ -1,5 +1,5 @@
 //! Backend-neutral retained trash lifecycle sweeps, deferred orphan finalization,
-//! and terminal conflict classification (SFS-1035).
+//! and terminal conflict classification.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;

@@ -48,7 +48,7 @@ pub(super) const PENDING_REGULAR_FILE_RECOVERY_TABLE: TableDefinition<u64, &[u8]
     TableDefinition::new("pending_regular_file_recovery");
 
 /// Regular files whose next local publication replaces the peers' whole base
-/// graph (SFS-1175): set to `0` by the losing retained-restore rebase, bound to
+/// graph: set to `0` by the losing retained-restore rebase, bound to
 /// the journal sequence of the resulting `PublishRegularFileBaseSlices` event
 /// when authored, and cleared once that sequence is acknowledged or local inode
 /// state is discarded. Local-only; 0.2.5/0.2.6 binaries ignore the table.

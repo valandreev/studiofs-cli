@@ -1,5 +1,5 @@
 //! Deployment layout validation, explicit init/upgrade installation, session and
-//! allocator helpers, and volume creation/teardown over `studiofs_meta_v1` (SFS-1043).
+//! allocator helpers, and volume creation/teardown over `studiofs_meta_v1`.
 //!
 //! Mount, read, and write paths call only [`validate_layout_and_library`](crate::redis_engine::bootstrap::validate_layout_and_library). It
 //! never installs or replaces anything. [`install_layout_and_library`](crate::redis_engine::bootstrap::install_layout_and_library),

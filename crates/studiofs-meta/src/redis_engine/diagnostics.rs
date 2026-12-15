@@ -1,4 +1,4 @@
-//! Thread-safe diagnostics for the Redis metadata engine (SFS-1043).
+//! Thread-safe diagnostics for the Redis metadata engine.
 //!
 //! The recorder holds monotonic counters and the last publish and replay-page
 //! metrics. Diagnostics never gate a publish or replay, so a poisoned lock is

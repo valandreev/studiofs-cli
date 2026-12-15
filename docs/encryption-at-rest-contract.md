@@ -13,7 +13,7 @@ older plaintext remote volumes. The current contract has no legacy plaintext
 remote-object fallback.
 
 The mounted IO contract in
-[juicefs-local-first-rust-contract.md](./juicefs-local-first-rust-contract.md)
+[local-first-rust-contract.md](./local-first-rust-contract.md)
 remains the source of truth for foreground writeback behavior. Encryption must
 fit that shape instead of changing foreground visibility, flush, fetch,
 publication, or peer-convergence semantics.
@@ -151,7 +151,7 @@ This contract protects against object storage and bucket compromise. It protects
 remote payload object confidentiality and integrity for encrypted payload
 fragments, and it detects payload tampering or object-key/object-fragment swaps
 before plaintext reaches the STFS decoder.
-Transport encryption is a separate SFS-452 contract: SFEC protects remote
+Transport encryption is a separate contract: SFEC protects remote
 payload confidentiality and integrity at rest, while TLS protects credentials,
 metadata/key-material links, and network transport. TLS does not replace SFEC
 and SFEC does not replace TLS.

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Run the SFS-906 fsx profiles with fixed seeds (docs/posix-conformance.md).
+# Run the fsx profiles with fixed seeds (docs/posix-conformance.md).
 #
 # Usage: run-fsx.sh <label> <test-dir> <run-dir> [profile...]
 #
 # Profiles: default nommap small large large-nommap (all when none is given).
 # The `large` profiles use a 64 MiB file with up to 1 MiB ops, so they cross the
-# 4 MiB chunk and overlay-queue boundaries (SFS-885). The `.fsxops` and
+# 4 MiB chunk and overlay-queue boundaries. The `.fsxops` and
 # `.fsxgood` files of a failing run are kept in <run-dir>/fsx-<label>/.
 set -u
 

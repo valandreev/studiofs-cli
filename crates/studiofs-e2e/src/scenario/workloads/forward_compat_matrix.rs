@@ -1,7 +1,7 @@
-//! Supported-release forward-compatibility integration and mounted E2E matrix (SFS-1019).
+//! Supported-release forward-compatibility integration and mounted E2E matrix.
 //!
 //! Runs the 0.2.5 baseline binary and the compiled, versioned `test-successor`
-//! binary (SFS-1131) — plus the published `v0.2.4` binary for the fenced-client
+//! binary — plus the published `v0.2.4` binary for the fenced-client
 //! upgrade cell — against isolated Compose PostgreSQL + RustFS services with a
 //! dedicated local `redb` database per client.
 //!
@@ -142,17 +142,17 @@ const CORE_MIGRATION_FAULT: SqlFault = SqlFault {
 
 const CORE_EXPANSION_GATE: SqlFault = SqlFault {
     name: "core expansion gate",
-    install: "CREATE FUNCTION sfs985_pause_core() RETURNS trigger LANGUAGE plpgsql AS $$
+    install: "CREATE FUNCTION rolling_upgrade_pause_core() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
              PERFORM set_config('lock_timeout', '0', true);
              PERFORM pg_advisory_xact_lock(985, 2);
              RETURN NEW;
          END $$;
-         CREATE TRIGGER sfs985_pause_core AFTER UPDATE ON studiofs_schema_components
+         CREATE TRIGGER rolling_upgrade_pause_core AFTER UPDATE ON studiofs_schema_components
          FOR EACH ROW WHEN (NEW.component = 'core' AND NEW.version = 2)
-         EXECUTE FUNCTION sfs985_pause_core();",
-    remove: "DROP TRIGGER IF EXISTS sfs985_pause_core ON studiofs_schema_components;
-         DROP FUNCTION IF EXISTS sfs985_pause_core();",
+         EXECUTE FUNCTION rolling_upgrade_pause_core();",
+    remove: "DROP TRIGGER IF EXISTS rolling_upgrade_pause_core ON studiofs_schema_components;
+         DROP FUNCTION IF EXISTS rolling_upgrade_pause_core();",
 };
 
 const ADOPTION_FAULT: SqlFault = SqlFault {
@@ -2052,7 +2052,7 @@ fn run_baseline_successor_pair(
             },
         )?;
 
-        // Cell 5: Session expiry and SFS-1017 feature cutover / activation refusal + reversible rollback.
+        // Cell 5: Session expiry and feature cutover / activation refusal + reversible rollback.
         run_cell(
             config,
             &mut pair.cells,

@@ -1,4 +1,4 @@
-//! Opt-in capture of the persisted bytes a published release writes at `init` (SFS-1002).
+//! Opt-in capture of the persisted bytes a published release writes at `init`.
 //!
 //! Run with `--studiofs-bin <published studiofs>` and `--infra compose`. The
 //! scenario formats one volume with that binary against the runner's Compose

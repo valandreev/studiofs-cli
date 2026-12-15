@@ -3,7 +3,7 @@ name: Linux mounted E2E
 # Real libfuse3 mounts against Docker Compose infrastructure. Manual-only:
 # the full run takes up to 30 minutes. `backend-matrix` runs the shared
 # PostgreSQL/Valkey 9.2.1 scenario selection once per metadata backend
-# (SFS-1050) and fails unless both backends pass.
+# and fails unless both backends pass.
 
 on:
   workflow_dispatch:

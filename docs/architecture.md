@@ -1,7 +1,7 @@
 # Architecture Overview
 
 The canonical mounted-IO contract lives in
-[juicefs-local-first-rust-contract.md](./juicefs-local-first-rust-contract.md).
+[local-first-rust-contract.md](./local-first-rust-contract.md).
 This page summarizes the same architecture at system level.
 
 The canonical PostgreSQL lifecycle and replay contract lives in
@@ -24,7 +24,7 @@ and [ADR 0020](./adr/0020-redis-compatible-metadata-keyspace-and-protocol.md).
 ## System Design
 
 StudioFS mounts S3-compatible object storage as a local-first filesystem with a
-JuiceFS-equivalent, Rust-native chunk/slice/payload-object data plane.
+Rust-native chunk/slice/payload-object data plane.
 
 Core principles:
 - Foreground metadata operations read and write local `redb`; the local `redb`
@@ -110,11 +110,11 @@ E2E validation.
   steady-state PostgreSQL calls; `client-slot:<slot>` remains only the
   replication identity used for self-batch detection
 
-The SFS-639 rollout gate is operational: upgrade every client that can read or
+The rollout gate is operational: upgrade every client that can read or
 write the shared event log to a build containing the dual-read codec before
 allowing a client with the new writer to publish events. Older writers remain
 readable during that window, but older readers cannot consume the new envelope;
-the minimum reader version for new writes is therefore the SFS-639 build.
+the minimum reader version for new writes is therefore the build that introduced them.
 
 Core invariants:
 - opening local metadata does not require replaying remote history

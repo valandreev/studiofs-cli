@@ -17,11 +17,11 @@ StudioFS already has a local-first VFS, local `redb` metadata with PostgreSQL
 bootstrap and replication, persistent payload caching and background upload,
 Snapshot v2, remote encryption, platform bridges, runtime telemetry, and mounted
 benchmark/E2E tooling. These are foundations to improve, not features to rebuild.
-Frame-aligned encrypted cold reads are also implemented (SFS-787); further
+Frame-aligned encrypted cold reads are also implemented; further
 optimization requires new measurements.
 
 See the [architecture](architecture.md),
-[mounted I/O contract](juicefs-local-first-rust-contract.md),
+[mounted I/O contract](local-first-rust-contract.md),
 [encryption contract](encryption-at-rest-contract.md), and
 [metadata and snapshots](metadata.md).
 
@@ -29,10 +29,10 @@ See the [architecture](architecture.md),
 
 | Workstream | Focus | Canonical references and tracking |
 | --- | --- | --- |
-| Local-first correctness and recovery | Preserve same-mount visibility, local durability, background publication, and recovery under crash, disk-full, remote outages, and multi-client activity. | [I/O contract](juicefs-local-first-rust-contract.md), [validation matrix](local-first-validation-matrix.md), [PG sync contract](pg-sync-contract.md); established validation families SFS-270 and SFS-402. |
-| Platform bridges | Stabilize Windows WinFSP, legacy macFUSE, and Linux libfuse3 using native mounted evidence and application workloads. FSKit remains experimental and deferred. | [Platform bridges](platform-bridges.md), [Linux parity ADR](adr/0004-linux-mount-targets-platform-bridge-parity.md), [Linux release gate](local-first-validation-matrix.md#sfs-610-linux-platform-release-gate); completed baselines SFS-598 and SFS-610. |
-| Performance and responsiveness | Measure latency, throughput, CPU, RSS, cache behavior, and upload backlog on comparable hosts and real media workloads. | [Benchmark methodology](perf/benchmark-methodology.md), [benchmark validation](perf/benchmark-validation.md); baseline families SFS-301, SFS-495, and SFS-612. |
-| Public distribution | Complete licensing, provenance, dependency notices, and native driver distribution checks before public release. | [Contributing](contributing.md); [native distribution terms](legal/platform-distribution.md); active release family SFS-848 through SFS-854. |
+| Local-first correctness and recovery | Preserve same-mount visibility, local durability, background publication, and recovery under crash, disk-full, remote outages, and multi-client activity. | [I/O contract](local-first-rust-contract.md), [validation matrix](local-first-validation-matrix.md), [PG sync contract](pg-sync-contract.md); established validation families local validation and baseline audit. |
+| Platform bridges | Stabilize Windows WinFSP, legacy macFUSE, and Linux libfuse3 using native mounted evidence and application workloads. FSKit remains experimental and deferred. | [Platform bridges](platform-bridges.md), [Linux parity ADR](adr/0004-linux-mount-targets-platform-bridge-parity.md), [Linux release gate](local-first-validation-matrix.md#linux-platform-release-gate); completed baselines Linux parity and Linux platform release gate. |
+| Performance and responsiveness | Measure latency, throughput, CPU, RSS, cache behavior, and upload backlog on comparable hosts and real media workloads. | [Benchmark methodology](perf/benchmark-methodology.md), [benchmark validation](perf/benchmark-validation.md); baseline families performance report, throughput, and Windows metadata. |
+| Public distribution | Complete licensing, provenance, dependency notices, and native driver distribution checks before public release. | [Contributing](contributing.md); [native distribution terms](legal/platform-distribution.md). |
 
 The validation families above include completed work. Their contracts and evidence
 remain the stabilization baseline; linking them does not reopen those issues or
@@ -47,28 +47,28 @@ imply that every platform gate has been rerun for the current revision.
   is best-effort. Windows per-file ACL persistence/SetSecurity is unsupported;
   existing volume roles should not be mistaken for per-file Windows ACLs.
 - Historical parity results do not guarantee current cross-platform performance.
-  The documented SFS-612 metadata-create baseline is Windows-only and a manual
+  The documented Windows metadata-create baseline is Windows-only and a manual
   sample; comparable Linux/macOS measurements remain a documentation evidence
   gap. The PG sync contract also retains high-RTT and sustained-write catch-up
   validation gates. Focused/unit success does not replace service or mounted runs.
 
 ## 0.2.6 — maintenance
 
-The SFS-883 migration updates OpenDAL, AWS signing, HTTP transport, and the
+The migration updates OpenDAL, AWS signing, HTTP transport, and the
 Wayland protocol scanner to close the two `quick-xml` advisories. The local
 metadata and payload-index database moves from redb 4.4.0 to 5.0.0 with no
-persisted-format change (SFS-1137 through SFS-1146, SFS-1161), and the
-dependency audit issues SFS-1148 through SFS-1154 update lru, postcard,
+persisted-format change, and the
+dependency updates cover lru, postcard,
 winfsp, rand, sysinfo, serde-saphyr and compatible crates. 0.2.6 is a release
 candidate pending the combined gate in
 `.agent/execplans/SFS-1147-026-release-gate.md`; the chrono and chrono-tz
-maintenance warnings move to 0.3.0 (SFS-1155). The 0.3.0 release gates build
+maintenance warnings move to 0.3.0. The 0.3.0 release gates build
 on this dependency baseline.
 
 ## Migration and compatibility gates
 
 - **Current metadata boundary:** the [PG sync contract](pg-sync-contract.md)
-  (SFS-695 / SFS-696) establishes format v5.
+  establishes format v5.
   Legacy test-disk state is rejected; there is no automatic migration, dual-read,
   or dual-write path across that boundary. Follow documented recreate or discover
   guidance rather than assuming an in-place upgrade.
@@ -77,7 +77,7 @@ on this dependency baseline.
   test mixed-version operation inside it before promising rolling upgrades. Evolve schemas
   with expand/migrate/contract changes and track schema, event, object-format,
   and capability compatibility explicitly. Versioned events
-  (SFS-639) are an existing building
+  are an existing building
   block, not proof that arbitrary old clients can safely write new formats.
   Preserve formats understood by supported clients; incompatible mutations need
   explicit read-only or fail-closed behavior. New negotiation cannot retrofit
@@ -86,17 +86,15 @@ on this dependency baseline.
   The [bridge document](platform-bridges.md#macos-backend-selection) records the
   stale-mount/reboot limitation: crash/restart acceptance and full mounted parity
   require a clean-host rerun after a fix or upgrade. After that fix, revalidate
-  mounted semantics and lifecycle
-  (SFS-670), evaluate the planned zero-copy path (SFS-671), and run
-  controlled benchmarks with an explicit GO/NO-GO decision
-  (SFS-672). Default promotion and legacy removal (SFS-673 / SFS-674) remain
+  mounted semantics and lifecycle, evaluate the planned zero-copy path, and run
+  controlled benchmarks with an explicit GO/NO-GO decision. Default promotion and legacy removal remain
   gated follow-ups.
   Legacy macFUSE stays the default meanwhile.
 
 ## Proposed directions after 0.2.0
 
 These groups summarize the product discussion in
-SFS-508. They are proposals,
+the roadmap. They are proposals,
 not approved feature scope. Their order and version assignment may change freely.
 Detailed design, user validation, and acceptance criteria belong in dedicated
 issues when a direction is selected.
@@ -109,7 +107,7 @@ issues when a direction is selected.
 - Clear sync/activity states across CLI, dashboard, and tray: local acceptance,
   local durability, upload, publication, catch-up, and degraded operation.
   Improve shutdown guidance around pending work while retaining crash recovery;
-  extend the existing tray (SFS-86).
+  extend the existing tray.
 - Online cache resize that preserves dirty, pinned, and unpublished data and
   reports when the requested capacity cannot safely be reached.
 - Friendly installers/updates, saved mounts, optional auto-mount, and client
@@ -121,7 +119,7 @@ issues when a direction is selected.
   backlog; user-directed warmup/pinning with visible capacity costs. Build on
   the [existing cache](cache.md).
 - Project-aware prefetch through optional DCC helpers, using existing sequence
-  prefetch (SFS-19); portable volume
+  prefetch; portable volume
   and path identities without promising automatic rewriting of application links.
 - Snapshot browse/diff and individual file restore; lock-owner/status UX,
   read-only workspace profiles, and measured creative I/O presets. Extend existing
@@ -150,7 +148,7 @@ issues when a direction is selected.
   improvements beyond the implemented baseline, and adaptive RAM/SSD placement.
 - Small-object packing only if measurements justify read, encryption, metadata,
   and garbage-collection complexity. The canceled
-  SFS-109 is not a commitment to
+  This roadmap is not a commitment to
   revive chunk grouping.
 - Multi-volume runtime sharing where deployments demonstrate a need; a native
   LAN peer cache only after the simpler proxy experiment establishes value.

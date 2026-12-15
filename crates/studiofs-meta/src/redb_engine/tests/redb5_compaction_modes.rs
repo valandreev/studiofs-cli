@@ -1,4 +1,4 @@
-// SFS-1143: redb 5 `CompactionMode::Balanced` vs `Maximum` on disposable
+// redb 5 `CompactionMode::Balanced` vs `Maximum` on disposable
 // copies of one churned metadata database. Measurement only: the shipping
 // runtime keeps `Balanced` (`redb_engine/gc.rs`).
 

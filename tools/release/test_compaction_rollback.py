@@ -1,4 +1,4 @@
-"""Unit tests for SFS-1161 compaction log parsing, runtime-stats thresholds, and streaming hashes."""
+"""Unit tests for compaction log parsing, runtime-stats thresholds, and streaming hashes."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import sfs1161_compaction_rollback as driver  # noqa: E402
+import compaction_rollback as driver  # noqa: E402
 
 
 class RuntimeStatsParsingTests(unittest.TestCase):

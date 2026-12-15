@@ -5814,9 +5814,9 @@ mod tests {
     }
 
     #[test]
-    fn sfs815_no_replace_missing_source_precedes_filtered_destination_rejection() {
-        let tmp = studiofs_test_support::workspace_target_tempdir("sfs815-missing-source-");
-        let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sfs815-missing-source");
+    fn no_replace_missing_source_precedes_filtered_destination_rejection() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("rename-missing-source-");
+        let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "rename-missing-source");
 
         assert!(matches!(
             vfs.rename(ROOT_INO, b"missing", ROOT_INO, b".fseventsd", false),
@@ -5825,9 +5825,9 @@ mod tests {
     }
 
     #[test]
-    fn sfs815_no_replace_returns_collision_for_filtered_destination() {
-        let tmp = studiofs_test_support::workspace_target_tempdir("sfs815-filtered-");
-        let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs815-filtered");
+    fn no_replace_returns_collision_for_filtered_destination() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("rename-filtered-");
+        let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "rename-filtered");
         let source = meta.create_file(ROOT_INO, b"source", 0, 0, 0o644).unwrap();
         let target =
             vfs.create_ignored_entry(ROOT_INO, b".fseventsd", 0, 0, 0o600, FileType::RegularFile);
@@ -5842,9 +5842,9 @@ mod tests {
 
     /// Period 0 refuses a no-replace move onto an existing trash name and keeps the source.
     #[test]
-    fn sfs815_no_replace_preserves_source_for_trash_collision() {
-        let tmp = studiofs_test_support::workspace_target_tempdir("sfs815-trash-");
-        let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs815-trash");
+    fn no_replace_preserves_source_for_trash_collision() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("rename-trash-");
+        let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "rename-trash");
         let source = meta.create_file(ROOT_INO, b"source", 0, 0, 0o644).unwrap();
         let trash = meta
             .create_dir(ROOT_INO, b"$RECYCLE.BIN", 0, 0, 0o755)
@@ -5866,9 +5866,9 @@ mod tests {
 
     /// Period 0 with a fresh trash name is a direct delete (OS "do not use the Recycle Bin").
     #[test]
-    fn sfs815_period_zero_fresh_trash_name_is_direct_delete() {
-        let tmp = studiofs_test_support::workspace_target_tempdir("sfs815-direct-");
-        let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs815-direct");
+    fn period_zero_fresh_trash_name_is_direct_delete() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("rename-direct-");
+        let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "rename-direct");
         meta.create_file(ROOT_INO, b"source", 0, 0, 0o644).unwrap();
         let trash = meta
             .create_dir(ROOT_INO, b"$RECYCLE.BIN", 0, 0, 0o755)
@@ -5882,10 +5882,10 @@ mod tests {
 
     /// A positive period retains a move into the trash root as one `$R` view.
     #[test]
-    fn sfs815_positive_period_retains_trash_root_move() {
+    fn positive_period_retains_trash_root_move() {
         use studiofs_meta::trash::MetaVolumeSettings;
-        let tmp = studiofs_test_support::workspace_target_tempdir("sfs815-retain-");
-        let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "sfs815-retain");
+        let tmp = studiofs_test_support::workspace_target_tempdir("rename-retain-");
+        let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "rename-retain");
         meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
         meta.create_file(ROOT_INO, b"source", 0, 0, 0o644).unwrap();
         let trash = meta

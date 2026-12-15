@@ -69,7 +69,7 @@ impl Default for RuntimeStatsSnapshot {
 }
 
 impl RuntimeStatsSnapshot {
-    /// Render a stable, JuiceFS-style local stats text surface.
+    /// Render a stable local stats text surface.
     ///
     /// Each non-comment line has `kind name unit value`. Histogram bucket lines
     /// have `histogram_bucket name le_ns count`.

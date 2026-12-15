@@ -96,7 +96,7 @@ series.
 2. **The slowdown starts when the kernel starts writing the cache disk.** In
    Fast cache mode, `fsync` drains StudioFS state into local payload files but
    does not fsync them (see
-   [`juicefs-local-first-rust-contract.md`](../juicefs-local-first-rust-contract.md#4-flush-fsync-and-close)).
+   [`juicefs-local-first-rust-contract.md`](../local-first-rust-contract.md#4-flush-fsync-and-close)).
    The first two ext4 runs therefore end with about 2 and 4 GiB of host dirty
    pages and only 16 to 18 MiB on disk. Run 3 crosses the 10%
    `dirty_background_ratio` threshold, about 4.5 GiB here. Background writeback

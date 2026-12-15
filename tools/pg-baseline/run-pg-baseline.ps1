@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    SFS-1033 reproducible PostgreSQL baseline gate runner (Windows + Docker Desktop).
+    Reproducible PostgreSQL baseline gate runner (Windows + Docker Desktop).
 
 .DESCRIPTION
     Starts a disposable postgres:18-alpine container, exports STUDIOFS_TEST_PG_DSN
@@ -50,7 +50,7 @@ $HostOs = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
 $TotalPassed = 0
 $FailedSteps = 0
 $BenchPublishJson = ""
-$BenchSfs720Json = ""
+$CheckpointBenchJson = ""
 
 function Invoke-BaselineStep {
     param(
@@ -173,7 +173,7 @@ function Invoke-BaselineStep {
                 $script:BenchPublishJson = $MetricJson
             }
             else {
-                $script:BenchSfs720Json = $MetricJson
+                $script:CheckpointBenchJson = $MetricJson
             }
         }
         catch {
@@ -274,10 +274,10 @@ try {
 
     # Representative PostgreSQL benchmarks
     Invoke-BaselineStep "bench_publish_replay_checkpoint"     "Benchmark (publish/replay/ckpt)" "studiofs-meta" "--lib" "" "pg_engine::tests::baseline_benchmark::pg_baseline_publish_replay_and_checkpoint_timing" $true @{} $PgDsn
-    Invoke-BaselineStep "bench_sfs720_checkpoint_scalability" "Benchmark (SFS-720 checkpoint)"  "studiofs-meta" "--lib" "" "pg_engine::tests::checkpoint_scalability::sfs720_checkpoint_scalability" $true @{ SFS720_NAMESPACE_SIZES = "1000,10000"; SFS720_SAMPLES = "2" } $PgDsn
+    Invoke-BaselineStep "bench_sfs720_checkpoint_scalability" "Benchmark (checkpoint scalability)"  "studiofs-meta" "--lib" "" "pg_engine::tests::checkpoint_scalability::checkpoint_scalability" $true @{ SFS720_NAMESPACE_SIZES = "1000,10000"; SFS720_SAMPLES = "2" } $PgDsn
 
     $BenchPublishOut = if ($BenchPublishJson) { $BenchPublishJson } else { '{"error": "not captured"}' }
-    $BenchSfs720Out = if ($BenchSfs720Json) { $BenchSfs720Json } else { '{"error": "not captured"}' }
+    $CheckpointBenchOut = if ($CheckpointBenchJson) { $CheckpointBenchJson } else { '{"error": "not captured"}' }
 
     @"
 
@@ -288,9 +288,9 @@ try {
 $BenchPublishOut
 ``````
 
-### SFS-720 Checkpoint Scalability (1,000 and 10,000 entries, 2 samples per size)
+### Checkpoint Scalability (1,000 and 10,000 entries, 2 samples per size)
 ``````json
-$BenchSfs720Out
+$CheckpointBenchOut
 ``````
 
 ## Verdict

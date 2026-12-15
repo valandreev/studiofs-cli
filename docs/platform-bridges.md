@@ -60,7 +60,7 @@ Path walks are centralized in VFS `NamespaceResolver`:
 
 ## Linux access time
 
-The [canonical access-time contract](juicefs-local-first-rust-contract.md#linux-access-time-contract)
+The [canonical access-time contract](local-first-rust-contract.md#linux-access-time-contract)
 supports explicit `atime` changes, but file reads preserve stored `atime`,
 including reads of data, holes, and EOF through read-only and writable handles.
 Directory reads preserve the directory's stored `atime`. Handle release does not
@@ -216,7 +216,7 @@ Cargo feature, an approved provider, and an internal volume mount root, for
 example:
 
 ```bash
-STUDIOFS_FSKIT_MOUNT_ROOT=/Volumes/studiofs/target/sfs-670-validation \
+STUDIOFS_FSKIT_MOUNT_ROOT=/Volumes/studiofs/target/fskit-validation \
 cargo test -p studiofs-macfuse --features fskit-mount-sanity \
   --test fskit_mount_sanity fskit_ -- \
   --ignored --nocapture --test-threads=1
@@ -303,7 +303,7 @@ principal is independent and unchanged. Full Windows per-file ACL persistence
 is future work scoped separately.
 
 `STUDIOFS_WINFSP_SECTOR_SIZE` and `STUDIOFS_WINFSP_ALLOCATION_UNIT_SIZE` are the primary WinFSP bridge throughput geometry controls for local payload I/O.
-The metadata timeout fields are mount-time WinFSP parameters. SFS-677 health
+The metadata timeout fields are mount-time WinFSP parameters. health
 gates new read-only file-cache admission through `Create.Opened.DisableCache`;
 it does not mutate those kernel metadata TTLs live. On an unsafe transition,
 StudioFS retires its known cache generations and enqueues the root and known
@@ -594,13 +594,13 @@ stable content generation enables `keep_cache`. Locally dirty content opens
 without it, so the kernel purges the inode's cached pages before serving the
 handle. A first or changed generation is read with direct I/O until it is
 stable, because a queued peer invalidation may not have refreshed the kernel's
-cached file size yet (ADR 0011, SFS-901 amendment). Set
+cached file size yet (ADR 0011, dirty-read amendment). Set
 `STUDIOFS_LINUX_FUSE_CACHE_POLICY=direct` and remount for the operational
 rollback.
 
 Linux nonempty write callbacks on `direct_io` handles clear `security.capability`
 before accepting data, because the kernel skips buffered-write privilege removal
-for them (SFS-933). Handles the kernel accepted without `direct_io` skip the
+for them. Handles the kernel accepted without `direct_io` skip the
 lookup: the kernel already ran `file_remove_privs`. Empty writes and kernel
 writeback callbacks retain it; delayed
 writeback must not strip a capability installed after the original write.
@@ -608,12 +608,12 @@ Other xattrs are preserved. Removal errors fail the write before data acceptance
 
 The same direct-I/O write path, and `open(O_TRUNC)` (atomic O_TRUNC makes the
 kernel skip its setattr privilege kill), clear setuid, and clear setgid only
-when group execute is set, matching ext4 (SFS-936). `HANDLE_KILLPRIV` is not
+when group execute is set, matching ext4. `HANDLE_KILLPRIV` is not
 negotiated, so `truncate`/`ftruncate` and kernel-buffered writes keep relying
 on the kernel. Callers with uid 0 stand in for `CAP_FSETID` and keep the bits.
 
 Shared mappings of `direct_io` handles require `FUSE_DIRECT_IO_ALLOW_MMAP`
-(kernel 6.6+); without it `mmap(MAP_SHARED)` fails with `ENODEV` (SFS-916).
+(kernel 6.6+); without it `mmap(MAP_SHARED)` fails with `ENODEV`.
 Negotiation is disabled by default. Set `STUDIOFS_FUSE_DIRECT_IO_MMAP=1` to
 request the flag: libfuse 3.17+ negotiates it as
 `FUSE_CAP_DIRECT_IO_ALLOW_MMAP` from `init`. Older libfuse drops capability
@@ -624,8 +624,8 @@ it, and forwards every other request and reply unchanged, splice included.
 libfuse older than 3.13 has no custom IO hook; with opt-in, the mount logs a
 warning and shared writable mappings of `direct_io` handles keep failing with
 `ENODEV`. The opt-in first reproduced durable size loss after a mapped write
-under the adaptive policy; SFS-921 and SFS-922 fixed the two causes, and the
-flag stays opt-in until broader mounted validation. SFS-1021 also identified
+under the adaptive policy; the EOF and writeback changes addressed the two causes, and the
+flag stays opt-in until broader mounted validation. Mounted compatibility testing also identified
 metadata self-replay rewinding a newer local base or filling truncate
 tombstones, independently of mapped writeback. Self-publish replay preserves
 those tombstones and skips graphs older than local committed state that has not
@@ -849,7 +849,7 @@ plus `open` and honors `direct_io`, but measured runs then fail `mmap` page-ins 
 files with `SIGBUS` (`ENOTSUP`), which the UBC-backed create handle avoids.
 
 A read-only handle that gets `direct_io` has no UBC or kernel read-ahead.
-An `F_NOCACHE` reader such as AJA System Test or NLE playback bypasses UBC
+An `F_NOCACHE` reader such as the reference benchmark tool or NLE playback bypasses UBC
 even on a cached handle and issues callbacks one at a time. The adapter cannot
 observe that per-descriptor hint, so it opts all read-only handles into VFS
 sequential RAM read-ahead (`StudioVfs::enable_sequential_ram_readahead`).
@@ -873,7 +873,7 @@ are released, while its overlapping tail remains available for reuse.
 A lead never ends inside the next request: when a callback is larger than the
 configured depth, the lead extends to the request size plus one chunk.
 WinFSP opts in read-only handles that run without the cache manager
-(`FILE_FLAG_NO_BUFFERING`, as AJA System Test opens files, or the
+(`FILE_FLAG_NO_BUFFERING`, as the reference benchmark tool opens files, or the
 conservative cache policy); cached WinFSP handles keep cache-manager
 read-ahead. Write-capable handles and the Linux bridge do not use RAM read-ahead.
 

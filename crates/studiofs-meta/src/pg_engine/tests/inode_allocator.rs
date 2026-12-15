@@ -76,7 +76,7 @@ fn trusted_pg_allocator_enters_live_lifecycle_and_losing_headroom_enters_pending
 }
 
 #[test]
-fn sfs623_recovery_trusted_state_allocates_offline_after_reopen() {
+fn id_reservation_recovery_trusted_state_allocates_offline_after_reopen() {
     let (dir, pg) = temp_pg_engine_for_unit();
     let first = pg.next_inode().expect("allocate first inode");
     let reserved_through = pg
@@ -282,7 +282,7 @@ fn allocator_refill_does_not_hold_runtime_lock_during_local_persistence() {
 }
 
 #[test]
-fn sfs623_recovery_exhausted_persisted_record_is_read_only() {
+fn id_reservation_recovery_exhausted_persisted_record_is_read_only() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let state = AllocatorStateV1::new(
         AllocatorRecord::new(1, COUNTER_LIMIT).expect("exhausted inode namespace"),
@@ -302,7 +302,7 @@ fn sfs623_recovery_exhausted_persisted_record_is_read_only() {
 }
 
 #[test]
-fn sfs623_recovery_final_inode_refill_marks_authority_read_only() {
+fn id_reservation_recovery_final_inode_refill_marks_authority_read_only() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let state = AllocatorStateV1::new(
         AllocatorRecord::new(1, COUNTER_LIMIT - 1).expect("final inode namespace"),
@@ -323,7 +323,7 @@ fn sfs623_recovery_final_inode_refill_marks_authority_read_only() {
 }
 
 #[test]
-fn sfs623_recovery_final_payload_refill_marks_authority_read_only() {
+fn id_reservation_recovery_final_payload_refill_marks_authority_read_only() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let state = AllocatorStateV1::new(
         AllocatorRecord::new(1, 0).expect("available inode namespace"),
@@ -344,7 +344,7 @@ fn sfs623_recovery_final_payload_refill_marks_authority_read_only() {
 }
 
 #[test]
-fn sfs623_recovery_overflow_keeps_authority_read_only_until_reopen() {
+fn id_reservation_recovery_overflow_keeps_authority_read_only_until_reopen() {
     let (dir, pg) = temp_pg_engine_for_unit();
     let remaining = 5_000;
     let state = AllocatorStateV1::new(
@@ -382,7 +382,7 @@ fn sfs623_recovery_overflow_keeps_authority_read_only_until_reopen() {
 }
 
 #[test]
-fn sfs623_recovery_untrustworthy_state_is_read_only_offline() {
+fn id_reservation_recovery_untrustworthy_state_is_read_only_offline() {
     let (dir, pg) = temp_pg_engine_for_unit();
     pg.local
         .write_invalid_allocator_state_for_test()
@@ -405,7 +405,7 @@ fn sfs623_recovery_untrustworthy_state_is_read_only_offline() {
 
 #[test]
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
-fn sfs623_pg_allocator_two_fresh_roots_receive_four_unique_namespaces() {
+fn id_reservation_pg_allocator_two_fresh_roots_receive_four_unique_namespaces() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required for this ignored test");
     let dir_a = studiofs_test_support::workspace_target_tempdir("test-");
     let dir_b = studiofs_test_support::workspace_target_tempdir("test-");
@@ -508,7 +508,7 @@ fn sfs623_pg_allocator_two_fresh_roots_receive_four_unique_namespaces() {
 
 #[test]
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
-fn sfs623_pg_allocator_retired_inode_counter_is_removed_during_bootstrap() {
+fn id_reservation_pg_allocator_retired_inode_counter_is_removed_during_bootstrap() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required for this ignored test");
     let volume = PgTestVolume::new(&dsn, "pg-allocator-retired-counter");
     let dir = studiofs_test_support::workspace_target_tempdir("test-");
@@ -567,7 +567,7 @@ fn sfs623_pg_allocator_retired_inode_counter_is_removed_during_bootstrap() {
 
 #[test]
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
-fn sfs623_pg_allocator_untrustworthy_state_mints_fresh_pair_online() {
+fn id_reservation_pg_allocator_untrustworthy_state_mints_fresh_pair_online() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required for this ignored test");
     let volume = PgTestVolume::new(&dsn, "pg-allocator-untrustworthy-recovery");
     let dir = studiofs_test_support::workspace_target_tempdir("test-");
@@ -595,7 +595,7 @@ fn sfs623_pg_allocator_untrustworthy_state_mints_fresh_pair_online() {
 
 #[test]
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
-fn sfs623_pg_allocator_invalid_namespace_does_not_commit() {
+fn id_reservation_pg_allocator_invalid_namespace_does_not_commit() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required for this ignored test");
     let volume = PgTestVolume::new(&dsn, "pg-allocator-invalid-namespace");
     let dir = studiofs_test_support::workspace_target_tempdir("test-");
@@ -646,7 +646,7 @@ fn sfs623_pg_allocator_invalid_namespace_does_not_commit() {
 
 #[test]
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
-fn sfs623_pg_allocator_watermarks_persist_monotonically_across_reopen() {
+fn id_reservation_pg_allocator_watermarks_persist_monotonically_across_reopen() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required for this ignored test");
     let volume = PgTestVolume::new(&dsn, "pg-allocator-watermark-reopen");
     let dir = studiofs_test_support::workspace_target_tempdir("test-");

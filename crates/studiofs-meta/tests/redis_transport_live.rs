@@ -1,4 +1,4 @@
-//! Env-gated live tests for the Redis-compatible transport (SFS-1042).
+//! Env-gated live tests for the Redis-compatible transport.
 //!
 //! Every test is `#[ignore]` and skips with an `eprintln!` note when its
 //! `STUDIOFS_TEST_REDIS_URL` / `STUDIOFS_TEST_REDIS_TLS_URL` variables are unset.
@@ -387,7 +387,7 @@ async fn subscriber_once(label: &'static str, url: String) {
     assert_eq!(received, payload, "{label}");
 }
 
-// Regression for SFS-1046 review P2. The caller polls `next_message` with a
+// The caller polls `next_message` with a
 // deadline shorter than `response_timeout`, so every poll drops the call. Before
 // the keepalive was kept across calls, each dropped PING was discarded and the
 // `response_timeout` never expired, so the loop only saw poll timeouts. The

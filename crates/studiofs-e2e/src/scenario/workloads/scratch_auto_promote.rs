@@ -1,4 +1,4 @@
-//! Mounted acceptance for automatic scratch promotion when ignore rules are removed (SFS-1081).
+//! Mounted acceptance for automatic scratch promotion when ignore rules are removed.
 
 use super::*;
 

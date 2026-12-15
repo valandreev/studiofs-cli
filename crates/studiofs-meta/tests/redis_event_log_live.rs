@@ -1,8 +1,8 @@
-//! Live Valkey 9.2.1 tests for the SFS-1043 event-log engine.
+//! Live Valkey 9.2.1 tests for the event-log engine.
 //!
 //! Covers fail-closed layout and loaded-library checksum validation, concurrent
 //! multi-client publication, bounded paged replay with oversize rejection,
-//! SFS-1014 fencing and co-committed trash/ACL/reachability/settings effects,
+//! publication fencing and co-committed trash/ACL/reachability/settings effects,
 //! prune-floor replay errors, fault injection at each write stage, unresolved
 //! slot-sequence payload binding, and diagnostics.
 //!
@@ -249,7 +249,7 @@ impl DisposableRedisServer {
                 "--name",
                 &name,
                 "--label",
-                "studiofs.test-server=redis-sfs1043-disposable",
+                "studiofs.test-server=redis-event-disposable",
                 "-p",
                 "127.0.0.1:0:6379",
                 DISPOSABLE_REDIS_IMAGE,
@@ -551,7 +551,7 @@ async fn hexists(pool: &RedisPool, key: &str, field: &str) -> bool {
 }
 
 /// Asserts that no volume init state exists beyond the `fenced:<token>`
-/// fields `sfs_abort_volume_init` leaves in `settings` (SFS-1048): no `meta`,
+/// fields `sfs_abort_volume_init` leaves in `settings`: no `meta`,
 /// no `format_info`, and no staged `settings` payload or token.
 async fn assert_no_init_state_beyond_fences(pool: &RedisPool, keys: &VolumeKeys, why: &str) {
     let mut exists = redis::cmd("EXISTS");
@@ -1307,7 +1307,7 @@ async fn large_backlog_replays_in_bounded_pages_and_rejects_oversized_batches() 
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: SFS-1014 fencing, trash authority, ACL, reachability, settings
+// Test 4: publication fencing, trash authority, ACL, reachability, settings
 // ---------------------------------------------------------------------------
 
 fn retained_entry(state: RetainedEntryState, revision: u64) -> RetainedEntry {
@@ -2039,7 +2039,7 @@ async fn digest_dedup_keeps_slot_sequence_in_sync() {
 }
 
 // ---------------------------------------------------------------------------
-// Upload ledger (SFS-1047 WU3): begin/confirm, reconcile and deletion fences.
+// Upload ledger: begin/confirm, reconcile and deletion fences.
 // The ledger port is synchronous, so these run on the multi-thread runtime.
 // ---------------------------------------------------------------------------
 
@@ -2116,7 +2116,7 @@ async fn upload_ledger_scenario(vol: Arc<LiveVolume>) {
         "confirm completes the object"
     );
 
-    // SFS-1050: a client killed after the PUT was confirmed replays its dirty
+    // A client killed after the PUT was confirmed replays its dirty
     // payload on restart and begins the same fragment again. PostgreSQL keeps
     // the object row (`ON CONFLICT DO NOTHING`); Redis must accept the
     // identical replay as a no-op instead of refusing it forever.
@@ -2256,7 +2256,7 @@ async fn upload_ledger_scenario(vol: Arc<LiveVolume>) {
     )
     .await;
     let v1 = first.last_batch_version;
-    // Deletion claims are fenced by the live janitor lease (SFS-1168).
+    // Deletion claims are fenced by the live janitor lease.
     let janitor = acquire_janitor(&adapter, "upload-ledger-janitor", JANITOR_TTL)
         .await
         .expect("janitor lease");
@@ -2406,7 +2406,7 @@ async fn upload_ledger_scenario(vol: Arc<LiveVolume>) {
     );
     blocking(|| ledger.begin_fragment_upload(&upload_entry(object_id(9, 150), 0)))
         .expect("an upload at or above the watermark begins");
-    // SFS-1050: an exact replay of an uploaded object below the watermark
+    // An exact replay of an uploaded object below the watermark
     // writes nothing, so the fence does not refuse it.
     assert_eq!(
         upload_state(pool, keys, confirmed).await.as_deref(),
@@ -2424,9 +2424,9 @@ async fn upload_ledger_scenario(vol: Arc<LiveVolume>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
-async fn upload_ledger_sfs1047_begin_reconcile_and_deletion_fences_on_live_redis() {
+async fn upload_ledger_begin_reconcile_and_deletion_fences_on_live_redis() {
     let Some(server) = DisposableRedisServer::start(
-        "upload_ledger_sfs1047_begin_reconcile_and_deletion_fences_on_live_redis",
+        "upload_ledger_begin_reconcile_and_deletion_fences_on_live_redis",
     ) else {
         return;
     };
@@ -2526,10 +2526,10 @@ async fn cocommit(vol: Arc<LiveVolume>) {
 
 #[tokio::test]
 #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
-async fn cocommit_sfs1014_fencing_trash_acl_reachability_gc_and_settings() {
-    let Some(server) = DisposableRedisServer::start(
-        "cocommit_sfs1014_fencing_trash_acl_reachability_gc_and_settings",
-    ) else {
+async fn cocommit_fencing_trash_acl_reachability_gc_and_settings() {
+    let Some(server) =
+        DisposableRedisServer::start("cocommit_fencing_trash_acl_reachability_gc_and_settings")
+    else {
         return;
     };
     run_live(server.url(), cocommit).await;
@@ -2984,7 +2984,7 @@ async fn unresolved_unknown_outcome_is_reconciled_before_different_batch_and_ser
         assert_eq!(head(&adapter).await, 1, "req_a committed on server");
 
         // 1) Client-side guard: a DIFFERENT batch req_b never takes seq 1 blindly.
-        // The adapter first reconciles req_a from the server (SFS-1172); req_a
+        // The adapter first reconciles req_a from the server; req_a
         // committed, so req_b is refused without publishing and the caller must
         // replay its own events before it builds the next request.
         let blocked = adapter
@@ -4157,7 +4157,7 @@ async fn delayed_stage_after_empty_slot_recovery_is_fenced_on_live_redis() {
 }
 
 // ---------------------------------------------------------------------------
-// SFS-1044 chunked serving checkpoints, leases, pins, reaping, and pruning
+// chunked serving checkpoints, leases, pins, reaping, and pruning
 // ---------------------------------------------------------------------------
 
 /// Baseline encoding published by `sfs_commit_checkpoint` (format 4, schema 1).
@@ -5556,7 +5556,7 @@ async fn active_only_interrupted_commit_is_retired_and_index_is_capped() {
 }
 
 // ---------------------------------------------------------------------------
-// SFS-1045 WU1: fenced file-lock leases
+// fenced file-lock leases
 // ---------------------------------------------------------------------------
 
 const LOCK_LONG_TTL: Duration = Duration::from_secs(60);
@@ -6034,7 +6034,7 @@ async fn file_lock_prune_is_bounded_and_generation_stays_monotonic() {
 }
 
 // ---------------------------------------------------------------------------
-// SFS-1045 WU2: fenced Janitor lock over gc:lock
+// fenced Janitor lock over gc:lock
 // ---------------------------------------------------------------------------
 
 const JANITOR_TTL: Duration = Duration::from_secs(60);
@@ -6222,7 +6222,7 @@ async fn janitor_lease_does_not_block_event_replay_on_live_redis() {
 }
 
 // ---------------------------------------------------------------------------
-// SFS-1045 WU4: maintenance-activity probe
+// maintenance-activity probe
 // ---------------------------------------------------------------------------
 
 async fn maintenance(adapter: &RedisEventLogAdapter) -> Option<RedisMaintenanceActivity> {
@@ -6317,7 +6317,7 @@ async fn maintenance_probe_reports_janitor_and_index_reasons_on_live_redis() {
 }
 
 // ---------------------------------------------------------------------------
-// SharedSessionPort (SFS-1045 WU3): leases, listing, bounded pruning
+// SharedSessionPort: leases, listing, bounded pruning
 // ---------------------------------------------------------------------------
 
 fn session_request(owner: &str, ttl: Duration) -> SessionRegistrationRequest {
@@ -6760,7 +6760,7 @@ async fn file_lock_malformed_live_record_fails_closed() {
 }
 
 // ---------------------------------------------------------------------------
-// SFS-1046 WU-C: Redis Pub/Sub change notifications
+// Redis Pub/Sub change notifications
 // ---------------------------------------------------------------------------
 
 /// Upper bound for a notification that must arrive.
@@ -7030,7 +7030,7 @@ async fn pubsub_dropping_subscription_leaves_no_pubsub_client() {
 }
 
 // ---------------------------------------------------------------------------
-// SFS-1047 WU2: retained trash seed, receipt and orphan pruners
+// retained trash seed, receipt and orphan pruners
 // ---------------------------------------------------------------------------
 
 /// Deletion time of records old enough to pass the orphan age floor.
@@ -7170,7 +7170,7 @@ async fn retained_authority_seed_is_idempotent_and_refuses_conflicts() {
 }
 
 // ---------------------------------------------------------------------------
-// SFS-1047 WU4: Redis JanitorRemoteBackend
+// Redis JanitorRemoteBackend
 // ---------------------------------------------------------------------------
 
 const JANITOR_OWNER: &str = "janitor-backend-deleter";
@@ -7603,7 +7603,7 @@ async fn janitor_backend_sweep_checkpoint_round_trips_and_rejects_unsafe_keys() 
 }
 
 // ---------------------------------------------------------------------------
-// SFS-1047 WU5: Snapshot v2 catalog and creation jobs
+// Snapshot v2 catalog and creation jobs
 // ---------------------------------------------------------------------------
 
 /// Publishes a baseline checkpoint so a Snapshot v2 capture has a source to cut.
@@ -7822,7 +7822,7 @@ async fn snapshot_v2_redis_expired_lease_is_taken_over_and_fences_stale_holder()
 }
 
 // ---------------------------------------------------------------------------
-// SFS-1047 WU5: reconstruct, source-floor pruning and crash resume
+// reconstruct, source-floor pruning and crash resume
 // ---------------------------------------------------------------------------
 
 /// Local redb writer that produces real serving-checkpoint bytes and the event
@@ -8098,7 +8098,7 @@ async fn snapshot_v2_redis_crash_resume_publishes_ready_exactly_once() {
 }
 
 // ---------------------------------------------------------------------------
-// SFS-1047 WU6: snapshot cleanup, mount leases, and automatic policies
+// snapshot cleanup, mount leases, and automatic policies
 // ---------------------------------------------------------------------------
 
 /// WU6 scenarios. Trait methods that share names across ports (`claim_next`,
@@ -8389,7 +8389,7 @@ mod wu6 {
         run_live(server.url(), lease_exp_scenario).await;
     }
 
-    /// A caller without a required maintenance capability is refused by the SFS-1016
+    /// A caller without a required maintenance capability is refused by the maintenance
     /// fence before the delete; nothing is written (no deleting, no cleanup queue row).
     async fn delete_fenced_scenario(vol: Arc<LiveVolume>) {
         let (adapter, _session, _lease) = snapshot_source(&vol).await;
@@ -8525,7 +8525,7 @@ mod wu6 {
         .expect("deleting snapshot is claimable");
 
         // A maintenance epoch advance: the epoch recorded at claim no longer matches.
-        // This simulates the SFS-1016 transition by writing the meta field directly.
+        // This simulates the maintenance transition by writing the meta field directly.
         let mut bump = redis::cmd("HINCRBY");
         bump.arg(vol.keys.meta.as_str())
             .arg("publication_epoch")

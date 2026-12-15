@@ -49,7 +49,7 @@ pub enum Commands {
     /// Capture best-effort diagnostics for a process before forced termination.
     #[command(hide = true)]
     ProcessDump(ProcessDumpArgs),
-    /// Run the SFS-405 Local First baseline gate for mounted scenarios 1-8.
+    /// Run the Local First baseline gate for mounted scenarios 1-8.
     LocalFirstBaselineGate(BaselineGateArgs),
     /// Run one scenario selection once per metadata backend (PostgreSQL and
     /// Valkey 9.2.1) and write `<prefix>-backend-matrix.json`.

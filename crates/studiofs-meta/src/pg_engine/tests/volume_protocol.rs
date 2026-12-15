@@ -1,4 +1,4 @@
-//! SFS-1007: per-volume protocol policy and write requirement on a live database.
+//! per-volume protocol policy and write requirement on a live database.
 
 use super::*;
 use crate::compat::ClientCapabilities;
@@ -37,7 +37,7 @@ pub(super) async fn update(
         expected,
         proposed,
         &ClientCapabilities::current(),
-        "sfs1007-test",
+        "protocol-test",
     )
     .await?;
     tx.commit()
@@ -149,8 +149,8 @@ fn volume_protocol_policy_and_write_requirement_on_live_postgres() {
     let schema = IsolatedPgSchema::new(&dsn);
     // The fixture volumes lose their policy below, like volumes provisioned
     // before the policy existed.
-    let existing = PgTestVolume::new(schema.dsn(), "sfs1007-existing");
-    let legacy = PgTestVolume::new(schema.dsn(), "sfs1007-legacy");
+    let existing = PgTestVolume::new(schema.dsn(), "protocol-existing");
+    let legacy = PgTestVolume::new(schema.dsn(), "protocol-legacy");
     let dsn = schema.dsn().to_owned();
     let (existing, legacy) = (existing.volume_id, legacy.volume_id);
     run_async(async move {
@@ -173,7 +173,7 @@ fn volume_protocol_policy_and_write_requirement_on_live_postgres() {
             ));
             assert_eq!(scalar(client, HISTORY, volume).await, 0);
         }
-        let fresh_name = "sfs1007-fresh";
+        let fresh_name = "protocol-fresh";
         let fresh_uuid = Uuid::new_v4().to_string();
         let tx = client.transaction().await.map_err(|e| MetaError::Storage(pg_err(e)))?;
         let fresh = tx
@@ -351,7 +351,7 @@ fn volume_protocol_policy_and_write_requirement_on_live_postgres() {
             )
             .await
             .map_err(|e| MetaError::Storage(pg_err(e)))?;
-        let refused = set_shared_trash_days(client, existing, None, 3, "sfs1007-test", 1).await;
+        let refused = set_shared_trash_days(client, existing, None, 3, "protocol-test", 1).await;
         assert!(
             matches!(
                 refused,
@@ -379,7 +379,7 @@ fn volume_protocol_policy_and_write_requirement_on_live_postgres() {
             .await
             .map_err(|e| MetaError::Storage(pg_err(e)))?;
         assert!(
-            set_shared_trash_days(client, existing, None, 3, "sfs1007-test", 1)
+            set_shared_trash_days(client, existing, None, 3, "protocol-test", 1)
                 .await?
                 .is_some()
         );
@@ -398,7 +398,7 @@ fn volume_protocol_waiting_update_rechecks_policy_epoch_on_live_postgres() {
 
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required for this explicit test");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1007-race");
+    let volume = PgTestVolume::new(schema.dsn(), "protocol-race");
     run_async(async {
         let pg_error = |error| MetaError::Storage(pg_err(error));
         let (mut winner_client, winner_connection) =
@@ -537,7 +537,7 @@ fn compatible_epoch_change_during_publication_keeps_local_writer() {
 
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1015-publication-epoch");
+    let volume = PgTestVolume::new(schema.dsn(), "epoch-publication-epoch");
     let vol = volume.volume_id;
     let dir = studiofs_test_support::workspace_target_tempdir("test-");
     let path = dir.path().join("meta.redb");
@@ -653,7 +653,7 @@ fn deferred_mount_admission_checks_policy_before_local_writes() {
         "maintenance",
     ] {
         let schema = IsolatedPgSchema::new(&dsn);
-        let volume = PgTestVolume::new(schema.dsn(), "sfs983-mount");
+        let volume = PgTestVolume::new(schema.dsn(), "admission-mount");
         let vol = volume.volume_id;
         let dir = studiofs_test_support::workspace_target_tempdir("admission-");
         let path = dir.path().join("meta.redb");
@@ -836,7 +836,7 @@ fn deferred_mount_admission_checks_policy_before_local_writes() {
 fn mount_policy_change_freezes_local_writer() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1015-policy");
+    let volume = PgTestVolume::new(schema.dsn(), "epoch-policy");
     let vol = volume.volume_id;
     let dir = studiofs_test_support::workspace_target_tempdir("test-");
     let path = dir.path().join("meta.redb");
@@ -928,14 +928,14 @@ fn pending_events_stay_unpublished_while_the_policy_cannot_represent_them() {
 
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required for this explicit test");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1010-pending");
+    let volume = PgTestVolume::new(schema.dsn(), "codec-pending");
     let vol = volume.volume_id;
     run_async(async {
         let (client, connection) = tokio_postgres::connect(schema.dsn(), tokio_postgres::NoTls)
             .await
             .map_err(|e| MetaError::Storage(pg_err(e)))?;
         let connection = tokio::spawn(connection);
-        insert_initial_volume_protocol(&client, vol, "sfs1010-test").await?;
+        insert_initial_volume_protocol(&client, vol, "codec-test").await?;
         connection.abort();
         Ok(())
     })
@@ -1060,7 +1060,7 @@ fn pending_events_stay_unpublished_while_the_policy_cannot_represent_them() {
                 .await
                 .map_err(|e| MetaError::Storage(pg_err(e)))?;
             let connection = tokio::spawn(connection);
-            let result = set_shared_trash_days(&mut client, vol, None, 3, "sfs1010-test", 1).await;
+            let result = set_shared_trash_days(&mut client, vol, None, 3, "codec-test", 1).await;
             connection.abort();
             Ok(result)
         }
@@ -1107,7 +1107,7 @@ fn cutover_dry_run_blocks_active_and_expired_unsupported_sessions_on_live_postgr
 
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1017-dry-run");
+    let volume = PgTestVolume::new(schema.dsn(), "upgrade-dry-run");
     run_async(async {
         let (mut client, connection) =
             tokio_postgres::connect(schema.dsn(), tokio_postgres::NoTls)
@@ -1133,7 +1133,7 @@ fn cutover_dry_run_blocks_active_and_expired_unsupported_sessions_on_live_postgr
             Some(1),
             &expand_req,
             &actor,
-            "sfs1017-test",
+            "upgrade-test",
             &CutoverLocalState::default(),
         )
         .await?;
@@ -1147,7 +1147,7 @@ fn cutover_dry_run_blocks_active_and_expired_unsupported_sessions_on_live_postgr
             Some(2),
             &migrate_req,
             &actor,
-            "sfs1017-test",
+            "upgrade-test",
             &CutoverLocalState::default(),
         )
         .await?;
@@ -1229,9 +1229,9 @@ fn cutover_dry_run_blocks_active_and_expired_unsupported_sessions_on_live_postgr
         client
             .batch_execute(&format!(
                 "INSERT INTO snapshot_catalog (vol, id, origin, cut_version, captured_at, lifecycle)
-                 VALUES ({vol}, 'sfs1017-job', 'manual', 0, now(), 'creating');
+                 VALUES ({vol}, 'upgrade-job', 'manual', 0, now(), 'creating');
                  INSERT INTO snapshot_creation_jobs (vol, snapshot_id, state)
-                 VALUES ({vol}, 'sfs1017-job', 'queued');"
+                 VALUES ({vol}, 'upgrade-job', 'queued');"
             ))
             .await
             .map_err(|e| MetaError::Storage(pg_err(e)))?;
@@ -1273,7 +1273,7 @@ fn cutover_dry_run_blocks_active_and_expired_unsupported_sessions_on_live_postgr
             Some(3),
             &accepted_req,
             &actor,
-            "sfs1017-test",
+            "upgrade-test",
             &CutoverLocalState::default(),
         )
         .await?;
@@ -1304,7 +1304,7 @@ fn cutover_activate_and_publication_race_fences_stale_writer() {
 
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1017-race");
+    let volume = PgTestVolume::new(schema.dsn(), "upgrade-race");
     run_async(async {
         let (mut activator, activator_conn) =
             tokio_postgres::connect(schema.dsn(), tokio_postgres::NoTls)
@@ -1334,7 +1334,7 @@ fn cutover_activate_and_publication_race_fences_stale_writer() {
             Some(1),
             &base_req,
             &actor,
-            "sfs1017-race",
+            "upgrade-race",
             &CutoverLocalState::default(),
         )
         .await?;
@@ -1347,7 +1347,7 @@ fn cutover_activate_and_publication_race_fences_stale_writer() {
                 ..base_req.clone()
             },
             &actor,
-            "sfs1017-race",
+            "upgrade-race",
             &CutoverLocalState::default(),
         )
         .await?;
@@ -1409,7 +1409,7 @@ fn cutover_activate_and_publication_race_fences_stale_writer() {
                 Some(3),
                 &activate_req,
                 &actor,
-                "sfs1017-race",
+                "upgrade-race",
                 &CutoverLocalState::default(),
             )
             .await?;
@@ -1493,8 +1493,8 @@ fn two_volumes_retire_feature_in_turn_then_contract_ddl_passes() {
 
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let vol_a = PgTestVolume::new(schema.dsn(), "sfs1017-vol-a");
-    let vol_b = PgTestVolume::new(schema.dsn(), "sfs1017-vol-b");
+    let vol_a = PgTestVolume::new(schema.dsn(), "upgrade-vol-a");
+    let vol_b = PgTestVolume::new(schema.dsn(), "upgrade-vol-b");
     run_async(async {
         let (mut client, connection) = tokio_postgres::connect(schema.dsn(), tokio_postgres::NoTls)
             .await
@@ -1517,7 +1517,7 @@ fn two_volumes_retire_feature_in_turn_then_contract_ddl_passes() {
                 Some(epoch),
                 &request,
                 &actor,
-                "sfs1017-test",
+                "upgrade-test",
                 &CutoverLocalState::default(),
             )
             .await
@@ -1589,8 +1589,8 @@ fn contract_ddl_step_refused_while_any_volume_needs_feature_and_allowed_once_ret
 
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let vol_a = PgTestVolume::new(schema.dsn(), "sfs1017-ddl-a");
-    let vol_b = PgTestVolume::new(schema.dsn(), "sfs1017-ddl-b");
+    let vol_a = PgTestVolume::new(schema.dsn(), "upgrade-ddl-a");
+    let vol_b = PgTestVolume::new(schema.dsn(), "upgrade-ddl-b");
     run_async(async {
         let (mut client, connection) = tokio_postgres::connect(schema.dsn(), tokio_postgres::NoTls)
             .await
@@ -1632,7 +1632,7 @@ fn contract_ddl_step_refused_while_any_volume_needs_feature_and_allowed_once_ret
                 Some(1),
                 &expand,
                 &actor,
-                "sfs1017-ddl-test",
+                "upgrade-ddl-test",
                 &CutoverLocalState::default(),
             )
             .await?;
@@ -1644,7 +1644,7 @@ fn contract_ddl_step_refused_while_any_volume_needs_feature_and_allowed_once_ret
             Some(2),
             &migrate,
             &actor,
-            "sfs1017-ddl-test",
+            "upgrade-ddl-test",
             &CutoverLocalState::default(),
         )
         .await?;
@@ -1674,7 +1674,7 @@ fn contract_ddl_step_refused_while_any_volume_needs_feature_and_allowed_once_ret
                 &err,
                 MetaError::VolumeProtocolRejected(
                     crate::volume_protocol::ProtocolRejection::CutoverRefused(msg)
-                ) if msg.contains("sfs1017-ddl-a")
+                ) if msg.contains("upgrade-ddl-a")
             ),
             "{err}"
         );
@@ -1686,14 +1686,14 @@ fn contract_ddl_step_refused_while_any_volume_needs_feature_and_allowed_once_ret
             Some(3),
             &activate,
             &actor,
-            "sfs1017-ddl-test",
+            "upgrade-ddl-test",
             &CutoverLocalState::default(),
         )
         .await?;
         let err = migrate_with(&mut client, &registry, false)
             .await
             .expect_err("contract DDL must be refused while vol_a is Required");
-        assert!(err.to_string().contains("sfs1017-ddl-a"), "{err}");
+        assert!(err.to_string().contains("upgrade-ddl-a"), "{err}");
 
         // Move vol_a Required -> Compatible -> Available -> Retired; vol_b remains Available.
         for epoch in [4, 5] {
@@ -1703,7 +1703,7 @@ fn contract_ddl_step_refused_while_any_volume_needs_feature_and_allowed_once_ret
                 Some(epoch),
                 &deactivate,
                 &actor,
-                "sfs1017-ddl-test",
+                "upgrade-ddl-test",
                 &CutoverLocalState::default(),
             )
             .await?;
@@ -1714,7 +1714,7 @@ fn contract_ddl_step_refused_while_any_volume_needs_feature_and_allowed_once_ret
             Some(6),
             &contract,
             &actor,
-            "sfs1017-ddl-test",
+            "upgrade-ddl-test",
             &CutoverLocalState::default(),
         )
         .await?;

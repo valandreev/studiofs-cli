@@ -1,11 +1,10 @@
-//! Per-volume protocol policy (ADR 0018 "Per-volume policy and policy epoch",
-//! SFS-1007).
+//! Per-volume protocol policy (ADR 0018 "Per-volume policy and policy epoch").
 //!
 //! Each volume has one policy record: the three required capability sets, the
 //! activation state of every feature, a policy epoch that increases on every
 //! change, and the write requirement that publication checks atomically with
 //! the version bump. The types are plain data with no PostgreSQL concepts, so
-//! the 0.2.7 backend-neutral interface (SFS-1036) reuses them. The PostgreSQL
+//! the 0.2.7 backend-neutral interface reuses them. The PostgreSQL
 //! adapter lives in `pg_engine::volume_protocol`.
 //!
 //! Provisioning writes [`VolumeProtocol::baseline`](crate::volume_protocol::VolumeProtocol::baseline) and never activates a
@@ -151,7 +150,7 @@ pub enum ProtocolRejection {
         rule: &'static str,
     },
     /// Publication would emit an event encoding that some reader admitted by
-    /// the policy may not decode (SFS-1010). The event stays unpublished
+    /// the policy may not decode. The event stays unpublished
     /// local work until the capability is required for readers.
     #[error(
         "event `{kind}` needs reader capability `{capability}`, which the volume protocol does not require; it stays unpublished"
@@ -162,14 +161,14 @@ pub enum ProtocolRejection {
         /// Read capability its oldest faithful encoding needs.
         capability: &'static str,
     },
-    /// An explicit feature cutover (SFS-1017) or Contract DDL step was refused.
+    /// An explicit feature cutover or Contract DDL step was refused.
     #[error("feature cutover refused: {0}")]
     CutoverRefused(String),
 }
 
 impl VolumeProtocol {
     /// The 0.2.5 baseline policy: `init`, `load` and the format 5/6 adoption
-    /// (SFS-1132) all write exactly this. Every baseline capability is
+    /// all write exactly this. Every baseline capability is
     /// `required`; nothing else is known or active.
     #[must_use]
     pub fn baseline() -> Self {
@@ -511,7 +510,7 @@ pub fn check_update(
     Ok(found != current.write_requirement || new != old)
 }
 
-/// Phase of an explicit Expand–Migrate–Activate–Contract feature cutover (SFS-1017).
+/// Phase of an explicit Expand–Migrate–Activate–Contract feature cutover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CutoverPhase {

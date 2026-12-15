@@ -1,4 +1,4 @@
-//! Backend-neutral compatible serving checkpoint selection (SFS-1011).
+//! Backend-neutral compatible serving checkpoint selection.
 //!
 //! The baseline slot (byte format 4, schema 1) is always present once a
 //! checkpoint is published and is the event-log prune anchor. Newer encodings

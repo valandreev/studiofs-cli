@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the SFS-1019 supported-release forward-compatibility mounted E2E matrix.
+"""Run the supported-release forward-compatibility mounted E2E matrix.
 
 1. Builds and verifies the 0.2.5 baseline and compiled `test-successor` binaries
    via `tools/test_successor/build.py --require-complete`.
@@ -375,7 +375,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--run-id", default="sfs-1019-compat-matrix")
+    parser.add_argument("--run-id", default="release-compat-matrix")
     parser.add_argument("--root", default="target/e2e-runs")
     parser.add_argument("--platform", default="auto")
     parser.add_argument("--retain", default="always")
@@ -393,7 +393,7 @@ def main() -> int:
     parser.add_argument("--skip-v024", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument(
-        "--crash-rollback", action="store_true", help="enable SFS-1020 fault injection"
+        "--crash-rollback", action="store_true", help="enable crash and rollback fault injection"
     )
     parser.add_argument(
         "--mixed-baseline-workspace", "--mixed-025-026", action="store_true",

@@ -1,16 +1,15 @@
-# StudioFS JuiceFS-Equivalent IO Contract
+# StudioFS Local-First I/O Contract
 
 ## Status
 
 This document is the canonical mounted-IO contract for StudioFS.
 
-The reference implementation for data-plane economics is the local JuiceFS
-repository at `<juicefs-checkout>`, commit
+For data-plane comparisons, use the external reference checkout at commit
 `668828b61b216ccd289a1e0e10515a41c5f4f4ee`.
 
 StudioFS implements one production mount model:
 
-- mounted reads and writes use a JuiceFS-equivalent chunk/slice writer,
+- mounted reads and writes use a local chunk/slice writer,
   data-reader, and cached-store pipeline;
 - PostgreSQL is used for bootstrap, ordered metadata replication, client
   discovery, allocator-namespace registration, and shared file-lock coordination;
@@ -20,7 +19,7 @@ StudioFS implements one production mount model:
   storage upload, except where shared lock coordination explicitly requires
   PostgreSQL.
 
-The goal is IO parity with JuiceFS writeback mode at the filesystem data-plane
+The goal is IO parity with the reference implementation’s writeback mode at the filesystem data-plane
 level, while retaining StudioFS shared metadata replication and lock semantics.
 
 The PostgreSQL lifecycle contract is defined separately in
@@ -66,7 +65,7 @@ kernel/userspace boundary and the focused check.
 
 ## 2. Non-Negotiable Data-Plane Shape
 
-StudioFS foreground file data IO follows the JuiceFS writer/cache structure:
+StudioFS foreground file data IO follows the reference implementation writer/cache structure:
 
 ```text
 write callback
@@ -263,7 +262,7 @@ Local slice metadata API:
 
 ## 7. Publication And Peer Visibility
 
-StudioFS keeps JuiceFS-like writeback IO economics and StudioFS peer-visible
+StudioFS keeps the same writeback IO economics and StudioFS peer-visible
 version safety.
 
 Rules:
@@ -348,7 +347,7 @@ Rules:
 
 ## 11. Runtime Observability
 
-The mounted runtime must expose enough counters to compare against JuiceFS
+The mounted runtime must expose enough counters to compare against the reference implementation
 without screenshots:
 
 - write callback latency and bytes;
@@ -374,7 +373,7 @@ Benchmark reports must identify:
 ## 12. Implementation Guardrails
 
 Use Rust-native ownership and error handling, but keep the IO shape equivalent
-to the JuiceFS reference:
+to the external reference:
 
 - prefer per-file/per-chunk/per-slice owners over broad shared mutable state;
 - keep blocking local file IO out of async executor worker threads unless it is
@@ -398,11 +397,11 @@ and reference-performance surfaces:
 - local-cache exhaustion behavior;
 - peer-visible publish ordering with PostgreSQL and object storage;
 - mounted Windows and FUSE callback smoke tests;
-- mounted sequential write/read throughput against the local JuiceFS reference;
+- mounted sequential write/read throughput against the local reference;
 - mounted cache-warm and cache-cold read behavior;
 - mounted memory and CPU budget comparison.
 
 For throughput work, use the same mounted workload shape on StudioFS and
-JuiceFS. StudioFS should be treated as failing the data-plane parity gate when
+the reference implementation. StudioFS should be treated as failing the data-plane parity gate when
 its mounted sequential write/read throughput or peak memory differs materially
-from the comparable JuiceFS run without an explicit documented reason.
+from the comparable reference run without an explicit documented reason.

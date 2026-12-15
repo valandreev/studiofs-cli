@@ -318,7 +318,7 @@ pub(in crate::scenario) fn run_open_handle_operations(
         Ok(()),
     ));
 
-    // Same-client rename over a file this client still holds open (SFS-856).
+    // Same-client rename over a file this client still holds open.
     let local_target = open_handle_isolated_path(isolation, OPEN_HANDLE_LOCAL_RENAME_TARGET);
     let local_source = open_handle_isolated_path(isolation, OPEN_HANDLE_LOCAL_RENAME_SOURCE);
     let displaced_payload = isolation.payload(

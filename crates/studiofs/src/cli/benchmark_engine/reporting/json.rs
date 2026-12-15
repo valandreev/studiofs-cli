@@ -406,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn save_benchmark_report_includes_sfs299_mounted_observability_surface() {
+    fn save_benchmark_report_includes_mounted_observability_surface() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let report = sample_report();
         let now = "2026-03-19T15:12:55Z".parse::<Timestamp>().unwrap();
@@ -800,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn save_benchmark_report_includes_sfs306_writeback_timeline_surface() {
+    fn save_benchmark_report_includes_writeback_timeline_surface() {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
         let mut report = sample_report();
         report.mode = "e2e".to_string();

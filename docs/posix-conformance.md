@@ -1,6 +1,6 @@
 # POSIX Conformance Baseline (Linux FUSE)
 
-## xfstests generic/001–805 on the Linux VM (SFS-940 rerun 2, 2026-11-03)
+## xfstests generic/001–805 on the Linux VM (full-suite rerun 2, 2026-11-03)
 
 This is the current Linux FUSE result. All **805** IDs from the pinned
 `tests/generic/group.list` are accounted for, each with a matching xunit verdict
@@ -14,15 +14,15 @@ and no manual exclusions.
   `STUDIOFS_FUSE_DIRECT_IO_MMAP=0`.
 - Budgets: 60 s for /001–013 and 300 s for /014–805.
 - Volumes: fresh dedicated pair `sfs940r2-20261103-*`. The scratch volume
-  became unmountable at /525 ([SFS-958](https://linear.app/valandreev/issue/SFS-958)),
+  became unmountable at /525 ([evidence](https://linear.app/valandreev/issue/SFS-958)),
   so /526–805 ran on a second fresh pair, `sfs940r2b-20261103-*`.
 - Raw evidence stays local under `target/xfstests/20261103T081428Z-sfs940r2/`.
 
 | Run | Pass | Fail | Notrun | Timeout |
 |---|---:|---:|---:|---:|
-| SFS-907 reference, /001–403 | 58 | 40 | 303 | 2 |
-| SFS-940 run 1 (`e9c85bf5`), /001–805 | 111 | 48 | 632 | 14 |
-| **SFS-940 rerun 2 (`1e9a89ac`), /001–805** | **116** | **53** | **629** | **7** |
+| first-pass reference, /001–403 | 58 | 40 | 303 | 2 |
+| full-suite run 1 (`e9c85bf5`), /001–805 | 111 | 48 | 632 | 14 |
+| **full-suite rerun 2 (`1e9a89ac`), /001–805** | **116** | **53** | **629** | **7** |
 
 Of the 53 failures, **12 are StudioFS defects**: ten regressed from a run-1
 pass, and two (/241, /795) were not passes before. The other **41 are
@@ -39,27 +39,27 @@ notrun to a measured verdict.
 |---|---|---|
 | `generic/001`, `/007` | timeout at 60 s | now within 60 s (36 s, 41 s) |
 | `generic/113`, `/464`, `/615`, `/650`, `/707` | timeout | pass (168, 104, 130, 96 and 293 s) |
-| `generic/426`, `/467`, `/477`, `/756`, `/777` | fail, ESTALE on export handles | [SFS-949](https://linear.app/valandreev/issue/SFS-949) |
-| `generic/431` | fail, ENOENT on an empty copy_range destination | [SFS-950](https://linear.app/valandreev/issue/SFS-950) |
-| `generic/728` | fail, removexattr left ctime unchanged | [SFS-952](https://linear.app/valandreev/issue/SFS-952) |
-| `generic/754` | fail, ENOTEMPTY on cleanup | [SFS-953](https://linear.app/valandreev/issue/SFS-953) |
+| `generic/426`, `/467`, `/477`, `/756`, `/777` | fail, ESTALE on export handles | [evidence](https://linear.app/valandreev/issue/SFS-949) |
+| `generic/431` | fail, ENOENT on an empty copy_range destination | [evidence](https://linear.app/valandreev/issue/SFS-950) |
+| `generic/728` | fail, removexattr left ctime unchanged | [evidence](https://linear.app/valandreev/issue/SFS-952) |
+| `generic/754` | fail, ENOTEMPTY on cleanup | [evidence](https://linear.app/valandreev/issue/SFS-953) |
 
-The run-1 /241 FLUSH hang ([SFS-954](https://linear.app/valandreev/issue/SFS-954))
+The run-1 /241 FLUSH hang ([evidence](https://linear.app/valandreev/issue/SFS-954))
 no longer occurs, but /241 still fails (see below).
 
 ### Fail: StudioFS defects (plus the /013 timeout)
 
 | Test | Why it fails | Issue |
 |---|---|---|
-| `generic/037`, `/093`, `/097`, `/337`, `/377`, `/403`, `/486`, `/611`, `/618` | **Regression** (all passed in run 1). `setxattr`/`fsetxattr` on a just-created file returns ENOENT. The SFS-952 ctime touch looks the inode up in redb before the deferred create has committed. Fixed: a targeted rerun on 2026-11-04 passes all nine and `/728`. | [SFS-957](https://linear.app/valandreev/issue/SFS-957) |
-| `generic/525` | **Regression in observed result**: the startup code did not change. A remount with a pending upload for a byte at offset 2^63−2 hangs, because startup replay walks every chunk up to the file size. The killed start leaves redb needing repair, and the scratch volume stays unmountable. | [SFS-958](https://linear.app/valandreev/issue/SFS-958) |
-| `generic/795` | Same startup-replay hang after fsstress, with 214 pending uploads on large sparse files. The remount is not ready within 120 s, then `cmp` gets EIO. | [SFS-958](https://linear.app/valandreev/issue/SFS-958) |
-| `generic/013` (timeout) | Times out at 60 s. At 300 s it fails: a deferred namespace batch is abandoned with `inode not found`, and `rm -rf` of the fsstress tree gets EIO. The same abandonment appears in run 1's logs. | [SFS-959](https://linear.app/valandreev/issue/SFS-959) |
-| `generic/241` | dbench: `unlink` returns ENOENT immediately after a successful `stat`, in a rename-away/recreate cycle (same loadfile line as run 1). | [SFS-960](https://linear.app/valandreev/issue/SFS-960) |
+| `generic/037`, `/093`, `/097`, `/337`, `/377`, `/403`, `/486`, `/611`, `/618` | **Regression** (all passed in run 1). `setxattr`/`fsetxattr` on a just-created file returns ENOENT. The ctime touch looks the inode up in redb before the deferred create has committed. Fixed: a targeted rerun on 2026-11-04 passes all nine and `/728`. | [evidence](https://linear.app/valandreev/issue/SFS-957) |
+| `generic/525` | **Regression in observed result**: the startup code did not change. A remount with a pending upload for a byte at offset 2^63−2 hangs, because startup replay walks every chunk up to the file size. The killed start leaves redb needing repair, and the scratch volume stays unmountable. | [evidence](https://linear.app/valandreev/issue/SFS-958) |
+| `generic/795` | Same startup-replay hang after fsstress, with 214 pending uploads on large sparse files. The remount is not ready within 120 s, then `cmp` gets EIO. | [evidence](https://linear.app/valandreev/issue/SFS-958) |
+| `generic/013` (timeout) | Times out at 60 s. At 300 s it fails: a deferred namespace batch is abandoned with `inode not found`, and `rm -rf` of the fsstress tree gets EIO. The same abandonment appears in run 1's logs. | [evidence](https://linear.app/valandreev/issue/SFS-959) |
+| `generic/241` | dbench: `unlink` returns ENOENT immediately after a successful `stat`, in a rename-away/recreate cycle (same loadfile line as run 1). | [evidence](https://linear.app/valandreev/issue/SFS-960) |
 
 Not tied to a single testcase: an unmount after an aborted background task
 panicked in a tokio timer three times. Each time the next start needed redb
-auto-repair ([SFS-961](https://linear.app/valandreev/issue/SFS-961)).
+auto-repair ([shutdown budget](https://linear.app/valandreev/issue/SFS-961)).
 
 ### Fail: expected, not supposed to pass
 
@@ -67,7 +67,7 @@ auto-repair ([SFS-961](https://linear.app/valandreev/issue/SFS-961)).
 |---|---|
 | `generic/010`, `/029`, `/030`, `/074`, `/075`, `/080`, `/091`, `/112`, `/141`, `/198`, `/215`, `/246`, `/247`, `/248`, `/263`, `/340`, `/344`, `/345`, `/346`, `/354`, `/363`, `/428`, `/437`, `/438`, `/521`, `/522`, `/616`, `/617`, `/638`, `/759`, `/800` | Shared mmap returns ENODEV. Write-capable adaptive handles use direct I/O, and the direct-I/O mmap opt-in is off in this profile (`STUDIOFS_FUSE_DIRECT_IO_MMAP=0`). /010 is gdbm `dbm_open`; /800 fails at mmap before its pread. |
 | `generic/798` | cachestat expects buffered dirty pages, but direct-I/O handles never populate the page cache, so all counts are 0. |
-| `generic/192` | Reads do not update atime by design ([access-time contract](platform-bridges.md#linux-access-time), SFS-937). |
+| `generic/192` | Reads do not update atime by design ([access-time contract](platform-bridges.md#linux-access-time)). |
 | `generic/258` | The Linux bridge clamps pre-epoch timestamps to 0 by design. |
 | `generic/314` | Setgid-directory group inheritance is not offered. |
 | `generic/631` | overlayfs refuses StudioFS as an upper layer: no tmpfile and no `RENAME_WHITEOUT`. |
@@ -80,8 +80,8 @@ auto-repair ([SFS-961](https://linear.app/valandreev/issue/SFS-961)).
 ### Timeout: budget outcomes, not hangs
 
 `generic/089`, `/127`, `/476`, `/538`, `/551` and `/750` hit the 300-second
-budget in both SFS-940 runs; /013 hit the 60-second one (see above).
-[SFS-962](https://linear.app/valandreev/issue/SFS-962) reran the six
+budget in both full-suite runs; /013 hit the 60-second one (see above).
+A [follow-up run](https://linear.app/valandreev/issue/SFS-962) repeated the six
 300-second cases alone with an 1800-second budget. None is a proven hang. These
 are supplemental measurements on `f4c77120` on the same VM and profile, not a
 gate rerun. They used one fresh volume pair, reused across the cases. Raw
@@ -105,7 +105,7 @@ opt-in off. The `-f -R -W` leg fails too, despite its "nommap" label, because
 and the `-R -W` leg without `-f` passes 100,000 operations in 187 s. The legs
 share one `$tmp.output`, so `out.bad` can pair a header with another leg's
 output. With the opt-in on, parallel legs report `READ BAD DATA`:
-[SFS-1021](https://linear.app/valandreev/issue/SFS-1021).
+[mounted compatibility](https://linear.app/valandreev/issue/SFS-1021).
 
 **`generic/551`.** Without `STATX_DIOALIGN` or a block device,
 `min_dio_alignment` falls back to the 4096-byte page size, against 512 on ext4.
@@ -139,7 +139,7 @@ passing test.
 | 20 | No exchangerange/swapext/startupdate |
 | 17 | `_scratch_mkfs_sized` not possible on FUSE |
 | 17 | Dedupe not supported |
-| 15 | POSIX ACLs explicitly unsupported (SFS-934); includes run-1 pass→notrun /053 /105 /237 /318 |
+| 15 | POSIX ACLs explicitly unsupported; includes run-1 pass→notrun /053 /105 /237 /318 |
 | 13 | No swapfiles |
 | 12 | No mknod/mkfifo |
 | 11 | No fs-verity |
@@ -168,11 +168,11 @@ passing test.
 - The 22 harness self-tests pass. After the run there are zero StudioFS mounts
   and zero task processes. Both volume pairs and their client state are kept.
 
-## xfstests VM baseline (SFS-907, generic/001–403)
+## xfstests VM baseline (first-pass, generic/001–403)
 
 The user capped this VM measurement at generic/403 inclusive. All 403 IDs are
 accounted for; generic/404–805 (402 IDs) were not attempted. No product code was
-changed. WSL2 coverage is separate in [SFS-935](https://linear.app/valandreev/issue/SFS-935).
+changed. WSL2 coverage is separate in [WSL validation](https://linear.app/valandreev/issue/SFS-935).
 
 | Canonical records | Budget per check | Pass | Fail | Notrun | Timeout | IDs |
 |---|---:|---:|---:|---:|---:|---:|
@@ -187,7 +187,7 @@ are classified as environment/harness budget limits. No case is assigned to
 the kernel-cache/TTL-only bucket without a controlled TTL comparison. A native
 notrun is a skipped feature/device/tool probe, not a successful data-path test.
 There are **zero manual test-ID exclusions**: expected limitations stayed
-selected and are classified below. These counts include the SFS-937 contract
+selected and are classified below. These counts include the contract
 clarification for automatic access-time updates; the recorded verdicts are unchanged.
 
 The measured window was **22:20:31–23:42:40 UTC on 2026-10-30**, wall time
@@ -235,7 +235,7 @@ formatting and real-device requirements generally self-skip. The local patch
 only normalizes `fuse.studiofs` to `fuse` for upstream filesystem-type checks.
 Earlier preflight failures produced zero testcases and are not counted above.
 The corrected `/srv` smoke ran /001, /002 and /005: two pass, /001 fails
-([SFS-927](https://linear.app/valandreev/issue/SFS-927)); the all-pass smoke
+([evidence](https://linear.app/valandreev/issue/SFS-927)); the all-pass smoke
 criterion is therefore not claimed.
 
 The initial /013 fsstress workload was active when its 60-second check budget
@@ -243,7 +243,7 @@ expired. Recovery required root `umount -l` after fusermount3 failed to detach
 the stale connection. The old TEST volume then remounted `degraded` and root
 creates returned EACCES; /014–016 setup timeouts on it are supplemental, not
 executed testcase results. This retained state is investigated in
-[SFS-929](https://linear.app/valandreev/issue/SFS-929), without asserting a
+[journal recovery](https://linear.app/valandreev/issue/SFS-929), without asserting a
 deadlock or its cause. Fresh volumes reached `live` and allowed continuation.
 The /127 FSX timeout used the later 300-second budget and recovery continued.
 
@@ -271,7 +271,7 @@ git diff --check
 
 ### Failure classification
 
-The original SFS-906 expected-unsupported table is retained in Git commit
+The original expected-unsupported table is retained in Git commit
 `7c1aed04`: special files, POSIX/NFSv4 ACLs, file flags, setgid-directory
 inheritance and rename flags were not offered; hard links and ordinary xattrs
 were supported. Linux's pre-epoch timestamp clamp is explicit in
@@ -282,7 +282,7 @@ Unavailable helper options are rejected, not silently discarded.
 
 Every fail and timeout has one of the four classification buckets below.
 ACL conformance remains unsupported. In the recorded run ACL xattrs were
-accepted but not applied; since SFS-934 the Linux bridge rejects
+accepted but not applied; the Linux bridge now rejects
 `system.posix_acl_access`/`system.posix_acl_default` with `EOPNOTSUPP` and hides
 them from `listxattr`, as on a filesystem mounted without ACL support. In /193, host uutils 0.10.0
 also changes EPERM wording, reproduced on ext4; the privilege-bit mismatch was
@@ -293,28 +293,28 @@ TTL causes remain unassigned unless established by the specific evidence.
 
 | Test | Bucket | Observed limit / failure | Follow-up |
 |---|---|---|---|
-| generic/001 | bug | copy-chain source names remain visible after rename/unlink; ext4 replay passes | [SFS-927](https://linear.app/valandreev/issue/SFS-927) |
-| generic/003 | environment/harness | nodiratime/strictatime are unavailable through helper (`noatime` is accepted as a no-op since SFS-937; not rerun); a helper change alone would not pass, because SFS-937 defines [automatic strictatime/relatime updates as unsupported](platform-bridges.md#linux-access-time) | [SFS-937](https://linear.app/valandreev/issue/SFS-937) |
-| generic/011 | bug | final dirstress cleanup leaves nonempty directories; ext4 replay passes | [SFS-928](https://linear.app/valandreev/issue/SFS-928) |
+| generic/001 | bug | copy-chain source names remain visible after rename/unlink; ext4 replay passes | [evidence](https://linear.app/valandreev/issue/SFS-927) |
+| generic/003 | environment/harness | nodiratime/strictatime are unavailable through helper (`noatime` is accepted as a no-op under the current access-time policy; not rerun); a helper change alone would not pass, because the access-time policy defines [automatic strictatime/relatime updates as unsupported](platform-bridges.md#linux-access-time) | [access-time policy](https://linear.app/valandreev/issue/SFS-937) |
+| generic/011 | bug | final dirstress cleanup leaves nonempty directories; ext4 replay passes | [evidence](https://linear.app/valandreev/issue/SFS-928) |
 | generic/013 | environment/harness | fsstress exceeded initial 60-second budget; no deadlock inferred | — |
-| generic/020 | bug | xattrs remain listed after successful removals | [SFS-931](https://linear.app/valandreev/issue/SFS-931) |
+| generic/020 | bug | xattrs remain listed after successful removals | [evidence](https://linear.app/valandreev/issue/SFS-931) |
 | generic/029 | unsupported by design | selected profile disables direct-I/O mmap; mmap returns ENODEV | — |
 | generic/030 | unsupported by design | selected profile disables direct-I/O mmap; mmap returns ENODEV | — |
-| generic/035 | bug | fstat on open displaced directory returns ENOENT after replacement rename; ext4 helper control passes | [SFS-930](https://linear.app/valandreev/issue/SFS-930) |
+| generic/035 | bug | fstat on open displaced directory returns ENOENT after replacement rename; ext4 helper control passes | [evidence](https://linear.app/valandreev/issue/SFS-930) |
 | generic/074 | unsupported by design | selected profile disables direct-I/O mmap; mmap returns ENODEV | — |
 | generic/075 | unsupported by design | selected profile disables direct-I/O mmap; mmap returns ENODEV | — |
 | generic/080 | unsupported by design | selected profile disables direct-I/O mmap; mmap returns ENODEV | — |
-| generic/089 | bug | concurrent rename and lock-file namespace operations fail; ext4 replay passes | [SFS-932](https://linear.app/valandreev/issue/SFS-932) |
+| generic/089 | bug | concurrent rename and lock-file namespace operations fail; ext4 replay passes | [evidence](https://linear.app/valandreev/issue/SFS-932) |
 | generic/091 | unsupported by design | selected profile disables direct-I/O mmap; mmap returns ENODEV | — |
-| generic/093 | bug | security.capability remains after append; ext4 control clears it | [SFS-933](https://linear.app/valandreev/issue/SFS-933) |
-| generic/099 | unsupported by design | POSIX ACL policy is not offered; accepted ACL xattrs are not applied to permissions | [SFS-934](https://linear.app/valandreev/issue/SFS-934) |
+| generic/093 | bug | security.capability remains after append; ext4 control clears it | [evidence](https://linear.app/valandreev/issue/SFS-933) |
+| generic/099 | unsupported by design | POSIX ACL policy is not offered; accepted ACL xattrs are not applied to permissions | [ACL rejection](https://linear.app/valandreev/issue/SFS-934) |
 | generic/112 | unsupported by design | selected profile disables direct-I/O mmap; mmap returns ENODEV | — |
-| generic/120 | environment/harness | nodiratime/noatime/strictatime were unavailable through helper; `noatime` is now accepted as a no-op (SFS-937), not rerun | [SFS-937](https://linear.app/valandreev/issue/SFS-937) |
+| generic/120 | environment/harness | nodiratime/noatime/strictatime were unavailable through helper; `noatime` is now accepted as a no-op, not rerun | [access-time policy](https://linear.app/valandreev/issue/SFS-937) |
 | generic/127 | environment/harness | fsx workload exceeded 300-second limit; timeout-truncated output does not establish a product bug | — |
 | generic/128 | environment/harness | test adds -o nosuid, which helper rejects before scratch mount | — |
 | generic/141 | unsupported by design | selected profile disables direct-I/O mmap; mmap returns ENODEV | — |
-| generic/192 | unsupported by design | atime unchanged after five-second delay and read; ext4 control advances by five seconds; SFS-937 defines [automatic read-time atime updates as unsupported](platform-bridges.md#linux-access-time), without a mounted rerun | [SFS-937](https://linear.app/valandreev/issue/SFS-937) |
-| generic/193 | bug | generic/193 owner truncation leaves setuid/setgid bits set; ext4 control changes mode 06770 to 0770; uutils error wording also appears on ext4 | [SFS-936](https://linear.app/valandreev/issue/SFS-936) |
+| generic/192 | unsupported by design | atime unchanged after five-second delay and read; ext4 control advances by five seconds; the access-time policy defines [automatic read-time atime updates as unsupported](platform-bridges.md#linux-access-time), without a mounted rerun | [access-time policy](https://linear.app/valandreev/issue/SFS-937) |
+| generic/193 | bug | generic/193 owner truncation leaves setuid/setgid bits set; ext4 control changes mode 06770 to 0770; uutils error wording also appears on ext4 | [evidence](https://linear.app/valandreev/issue/SFS-936) |
 | generic/198 | unsupported by design | selected profile disables direct-I/O mmap; mmap returns ENODEV | — |
 | generic/215 | unsupported by design | mapped write did not run because mmap returned ENODEV under selected profile | — |
 | generic/246 | unsupported by design | mmap returns ENODEV; mmap-created output is absent under selected profile | — |
@@ -322,19 +322,19 @@ TTL causes remain unassigned unless established by the specific evidence.
 | generic/248 | unsupported by design | selected profile disables direct-I/O mmap; mmap returns ENODEV | — |
 | generic/258 | unsupported by design | Linux FUSE system_time_parts explicitly clamps pre-epoch timestamps to zero | — |
 | generic/263 | unsupported by design | fsx MAPWRITE fails with mmap ENODEV under selected profile; no data-integrity verdict | — |
-| generic/307 | unsupported by design | setfacl/ACL semantics are not offered; only ctime after setfacl is checked | [SFS-934](https://linear.app/valandreev/issue/SFS-934) |
-| generic/309 | bug | destination directory mtime/ctime stay unchanged after cross-parent replacement rename; exact ext4 control advances both | [SFS-938](https://linear.app/valandreev/issue/SFS-938) |
-| generic/313 | bug | mtime unchanged after all four actual-size pathname/handle truncate operations; ctime advances; exact ext4 helper passes | [SFS-939](https://linear.app/valandreev/issue/SFS-939) |
-| generic/314 | unsupported by design | setgid directory inheritance is listed as unsupported in the SFS-906 expected-unsupported table | — |
-| generic/319 | unsupported by design | POSIX ACL default/inheritance semantics are not offered; accepted ACL xattrs are not applied | [SFS-934](https://linear.app/valandreev/issue/SFS-934) |
+| generic/307 | unsupported by design | setfacl/ACL semantics are not offered; only ctime after setfacl is checked | [ACL rejection](https://linear.app/valandreev/issue/SFS-934) |
+| generic/309 | bug | destination directory mtime/ctime stay unchanged after cross-parent replacement rename; exact ext4 control advances both | [replacement rename](https://linear.app/valandreev/issue/SFS-938) |
+| generic/313 | bug | mtime unchanged after all four actual-size pathname/handle truncate operations; ctime advances; exact ext4 helper passes | [evidence](https://linear.app/valandreev/issue/SFS-939) |
+| generic/314 | unsupported by design | setgid directory inheritance is listed as unsupported in the expected-unsupported table | — |
+| generic/319 | unsupported by design | POSIX ACL default/inheritance semantics are not offered; accepted ACL xattrs are not applied | [ACL rejection](https://linear.app/valandreev/issue/SFS-934) |
 | generic/340 | unsupported by design | mmap zero-fill workload stops at mmap ENODEV under selected profile | — |
 | generic/344 | unsupported by design | mmap zero-fill workload stops at mmap ENODEV under selected profile | — |
 | generic/345 | unsupported by design | mmap zero-fill workload stops at mmap ENODEV under selected profile | — |
 | generic/346 | unsupported by design | mmap zero-fill workload stops at mmap ENODEV under selected profile | — |
 | generic/354 | unsupported by design | mmap zero-fill workload stops at mmap ENODEV under selected profile | — |
-| generic/355 | bug | four successful direct-I/O writes leave setuid/setgid bits set; ext4 control clears suid and conditionally sgid | [SFS-936](https://linear.app/valandreev/issue/SFS-936) |
+| generic/355 | bug | four successful direct-I/O writes leave setuid/setgid bits set; ext4 control clears suid and conditionally sgid | [evidence](https://linear.app/valandreev/issue/SFS-936) |
 | generic/363 | unsupported by design | fsx mmap EOF pollution and MAPWRITE operations return ENODEV under selected profile | — |
-| generic/375 | unsupported by design | test requires POSIX ACL behavior not offered; setfacl/chmod SGID expectations depend on ACL application | [SFS-934](https://linear.app/valandreev/issue/SFS-934) |
+| generic/375 | unsupported by design | test requires POSIX ACL behavior not offered; setfacl/chmod SGID expectations depend on ACL application | [ACL rejection](https://linear.app/valandreev/issue/SFS-934) |
 
 ### Artifacts and stop state
 
@@ -347,11 +347,11 @@ and harness hashes, supplemental attempts and post-loop error are preserved
 under the same ignored run root. No raw client state or credentials are committed.
 
 This is a bounded baseline, not the original full-generic acceptance gate.
-The user explicitly deferred /404–805 and WSL2 is owned by SFS-935. No CI,
+The user explicitly deferred /404–805 and WSL2 is owned by WSL validation. No CI,
 registered mounted E2E gate, workspace Rust suite or other platform was run.
 
 
-## SFS-938 focused replacement-rename rerun
+## Focused replacement-rename rerun
 
 On 2026-11-01, `generic/309` passed on `devbench` with kernel
 `7.0.0-42-generic`, using product commit
@@ -383,7 +383,7 @@ mount logs, configuration and `cleanup.json`) and
 Both xfstests mounts were detached and their recorded daemons exited; E2E
 cleanup passed. Test volumes and diagnostics are retained. This focused rerun
 does not change the historical 403-case baseline totals or establish the full
-SFS-940 suite gate.
+full-suite gate.
 
 ## Latest pjdfstest run
 
@@ -470,16 +470,16 @@ including the environment and command manifests, build log, case list, suite
 logs, per-group and per-case results, classifications, mode comparison, and
 daemon log.
 
-## Non-WSL Linux mmap/fsx validation (SFS-924)
+## Non-WSL Linux mmap/fsx validation
 
 Run `20261030T202500Z-4c2ebc82b` on `devbench` uses product SHA
 `4c2ebc82b423d5a4bc436f3d995fa4d8ead7f17e`. The unmodified product was rebuilt
 with `cargo build -p studiofs --release -j 2` (11 min 40 s). Binary SHA-256:
 `da687dde988fb98b43e3437ebfe3f7854204429a464a11933218f1f456c4620b`.
-Compared with the SFS-917 WSL product SHA
-`76a9fc05923673b86c7d049119345abed58d821f`, this includes the SFS-923
-inode-ctime fix plus documentation and executable-mode updates. SFS-915,
-SFS-916, SFS-921 and SFS-922 fixes are present in both measurements.
+Compared with the WSL product SHA
+`76a9fc05923673b86c7d049119345abed58d821f`, this includes the Linux
+inode-ctime fix plus documentation and executable-mode updates. Truncate handling,
+writeback and EOF fixes are present in both measurements.
 
 | Item | Non-WSL environment |
 |---|---|
@@ -542,11 +542,11 @@ namespace degradation. Cleanup logged 1,091 orphan-dirty-object warnings
 (674 after adaptive, 417 after kernel); all checked data survived. One tray
 D-Bus `NameLost` warning appeared after final shutdown. There were no daemon
 ERROR lines. All task mounts and their processes were gone after cleanup;
-the isolated volume/client state is retained for the SFS-926 follow-up.
+the isolated volume/client state is retained for the follow-up.
 
 ### Comparison with WSL
 
-The [SFS-917 WSL run](https://linear.app/valandreev/issue/SFS-917) used kernel
+The [WSL run](https://linear.app/valandreev/issue/SFS-917) used kernel
 `6.6.114.1-microsoft-standard-WSL2`, libfuse 3.14.0 and the older product SHA
 above. Both hosts reject shared writable mmap with adaptive opt-in off, and
 both pass mmap with the opt-in enabled. WSL exercised the libfuse 3.13–3.16
@@ -556,13 +556,13 @@ negotiation. On the VM, the adaptive enabled feature mask changes from
 
 WSL passed ten consecutive small profiles under each enabled mmap policy;
 this VM passed one under adaptive + opt-in and one under kernel, as required
-by SFS-924. The VM adaptive/kernel durations (302/348 s) exceed the WSL
+by VM validation. The VM adaptive/kernel durations (302/348 s) exceed the WSL
 adaptive small profile's 159 s, but these hosts and toolchains differ and
 this is not a controlled performance comparison. No WSL-only data or mmap
 failure was observed in this scope. The VM's slow-remount launcher failure
 below is separately tracked; it does not invalidate the observed data checks.
 pjdfstest, large profiles, crash recovery, multi-client convergence and the
-full registered E2E scenario gate were not rerun for SFS-924. These single
+full registered E2E scenario gate were not rerun for VM validation. These single
 successful profiles do not prove the absence of rarer data races.
 
 ### Remount startup finding
@@ -577,7 +577,7 @@ launch, then passed all five file comparisons. The retained launcher errors
 are not counted as successful mount commands. Continuation waited on actual
 FUSE attachment and the `live` record with a 120-second deadline, without
 repeating the counted adaptive fsx run. This separate lifecycle defect is
-[SFS-926](https://linear.app/valandreev/issue/SFS-926).
+[VM](https://linear.app/valandreev/issue/SFS-926).
 
 Raw evidence and temporary validation helpers remain under
 `target/posix-conformance/20261030T202500Z-4c2ebc82b/`: `environment.txt`,

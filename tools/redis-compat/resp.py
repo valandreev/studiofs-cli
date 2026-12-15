@@ -1,4 +1,4 @@
-"""Minimal binary-safe RESP2 client (stdlib only) for the SFS-1040 harness.
+"""Minimal binary-safe RESP2 client (stdlib only) for the harness.
 
 The harness deliberately avoids third-party Redis clients so that every byte
 sent to and received from the server is visible and reproducible. Replies are

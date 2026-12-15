@@ -165,7 +165,7 @@ The repository and its GitHub Releases are public, but the issue tracker is
 private. Release notes describe what changed and what was verified in terms a
 user can check, and contain none of the following:
 
-- issue-tracker identifiers such as `SFS-1234`, or links to the tracker;
+- issue-tracker identifiers such as `TEAM-1234`, or links to the tracker;
 - names of exec plans, agent plans or other working notes, or links to them;
 - local run ids, `target/` artifact paths or other machine-local evidence;
 - relative links. GitHub does not resolve them in a release body, so link

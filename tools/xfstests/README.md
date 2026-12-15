@@ -211,7 +211,7 @@ The helper accepts `noatime` as a no-op because StudioFS
 [does not automatically update file access time on reads](../../docs/platform-bridges.md#linux-access-time).
 It rejects `relatime` and `strictatime`, which StudioFS does not implement.
 Consequently `generic/192` is an expected unsupported result under the current
-contract (SFS-937), not evidence that a TTL change is needed. Keep the measured
+contract, not evidence that a TTL change is needed. Keep the measured
 failure in retained results; this classification is not a passing rerun.
 
 ## Cleanup and evidence

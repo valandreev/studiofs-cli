@@ -1,11 +1,11 @@
-//! Redis fenced file-lock leases (SFS-1045 WU1).
+//! Redis fenced file-lock leases.
 //!
 //! [`SharedFileLockPort`](crate::shared_metadata::ports::SharedFileLockPort) over the `studiofs_meta_v1` file-lock functions. Every
 //! expiry decision is made by the server clock inside Lua. An `Acquired` or
 //! `Renewed` grant is returned only after `WAITAOF` confirms it. An
 //! unknown-outcome transport error is reconciled by re-reading the lease and
 //! never by resending the write. After `WAITAOF` confirms a grant, renewal or
-//! release, the client publishes a `ch:lock` change hint (SFS-1046); a failed
+//! release, the client publishes a `ch:lock` change hint; a failed
 //! or unconfirmed write publishes nothing.
 
 #![forbid(unsafe_code)]

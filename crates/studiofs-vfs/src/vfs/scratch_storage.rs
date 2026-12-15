@@ -464,7 +464,7 @@ mod tests {
                 b"second savedle data!".as_slice()
             );
         });
-        // The size only grows; SFS-1077 owns truncation.
+        // The size only grows; truncation is handled separately.
         assert_eq!(
             meta.get_scratch_attr(attr.ino).unwrap().size,
             DATA.len() as u64
@@ -661,7 +661,7 @@ mod tests {
         let _guard = rt.enter();
         let mut status = vfs.subscribe_scratch_auto_promote_status();
         vfs.start().unwrap();
-        // With no rule files the empty set loads successfully and SFS-1128 runs one startup
+        // With no rule files the empty set loads successfully and the watcher runs one startup
         // auto-promote pass; let it finish on the empty volume so it cannot promote scratch
         // entries the test seeds afterwards.
         rt.block_on(tokio::time::timeout(

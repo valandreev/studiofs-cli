@@ -1,5 +1,5 @@
 //! `studiofs dump` / `studiofs load` — portable shared-metadata backup and
-//! restore between PostgreSQL and Redis-compatible servers (SFS-1165).
+//! restore between PostgreSQL and Redis-compatible servers.
 
 use clap::Args;
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,7 +60,7 @@ struct DumpEvent {
 /// byte fields as integer arrays. Older dumps are refused.
 const DUMP_V5: u16 = 5;
 /// Dump version this binary writes: adds `manifest.source_backend` and writes
-/// byte fields as base64 strings (SFS-1165).
+/// byte fields as base64 strings.
 const DUMP_VERSION: u16 = 6;
 
 /// Byte fields of a dump. Version 6 writes standard base64 strings; version 5
@@ -1156,7 +1156,7 @@ mod tests {
 
     #[test]
     fn dump_output_replaces_previous_backup_with_valid_dump() {
-        let directory = studiofs_test_support::workspace_target_tempdir("sfs-870-");
+        let directory = studiofs_test_support::workspace_target_tempdir("dump-");
         let output = directory.path().join("dump.json");
         let mut previous = test_dump();
         previous.volume.name = "previous".to_string();
@@ -1180,7 +1180,7 @@ mod tests {
                 Err(serde::ser::Error::custom("injected serialization failure"))
             }
         }
-        let directory = studiofs_test_support::workspace_target_tempdir("sfs-870-");
+        let directory = studiofs_test_support::workspace_target_tempdir("dump-");
         let output = directory.path().join("dump.json");
         let previous = serde_json::to_vec_pretty(&test_dump()).unwrap();
         std::fs::write(&output, &previous).unwrap();
@@ -1203,7 +1203,7 @@ mod tests {
 
     #[test]
     fn dump_output_replace_failure_preserves_destination_and_reports_path() {
-        let directory = studiofs_test_support::workspace_target_tempdir("sfs-870-");
+        let directory = studiofs_test_support::workspace_target_tempdir("dump-");
         // A non-empty directory at the destination makes the final rename fail
         // after the temporary file was fully written and synced.
         let output = directory.path().join("dump.json");
@@ -1945,12 +1945,12 @@ mod tests {
 
         let id = uuid::Uuid::new_v4().to_string();
         let mut dump = test_dump();
-        dump.volume.name = format!("sfs-723-{id}");
+        dump.volume.name = format!("counter-{id}");
         dump.volume.uuid = id;
         dump.metadata_state_checkpoint_version = 100;
         dump.metadata_state_version = 101;
         dump.counters.push(DumpCounter {
-            name: "sfs723-test-counter".to_string(),
+            name: "test-counter".to_string(),
             value: 11,
         });
         dump.event_log = vec![test_event(99), test_event(101)];
@@ -2132,7 +2132,7 @@ mod tests {
 
         let id = uuid::Uuid::new_v4().to_string();
         let mut dump = test_dump();
-        dump.volume.name = format!("sfs-1054-load-{id}");
+        dump.volume.name = format!("trash-load-{id}");
         dump.volume.uuid = id;
         let mut format_info = decode_format_info(&dump.metadata_state_format_info).unwrap();
         format_info.uuid.clone_from(&dump.volume.uuid);
@@ -2224,7 +2224,7 @@ mod tests {
             .unwrap();
         let disable_event = studiofs_meta::MetaEvent::SetVolumeSettings { settings: disabled };
         let id = uuid::Uuid::new_v4().to_string();
-        dump.volume.name = format!("sfs-1054-load-{id}");
+        dump.volume.name = format!("trash-load-{id}");
         dump.volume.uuid = id;
         dump.metadata_state_version = 3;
         dump.event_log.push(DumpEvent {

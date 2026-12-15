@@ -1,4 +1,4 @@
-# SFS-849 reviewed these terms for GPL-3.0-only distribution.
+# We reviewed these terms for GPL-3.0-only distribution.
 # Empty targets includes platform-specific dependencies on every platform.
 [graph]
 targets = []
@@ -28,7 +28,7 @@ allow = [
 exceptions = [
     { crate = "winfsp@=0.13.2+winfsp-2.1", allow = ["GPL-3.0"] },
     { crate = "winfsp-sys@=0.12.1+winfsp-2.1", allow = ["GPL-3.0"] },
-    # SFS-884 reviewed the packaged public-domain dedication and disclaimer.
+    # We reviewed the packaged public-domain dedication and disclaimer.
     { crate = "ksni@=0.3.7", allow = ["Unlicense"] },
 ]
 

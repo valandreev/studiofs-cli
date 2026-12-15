@@ -25,9 +25,9 @@ juicefs_target=""
 
 usage() {
   cat <<USAGE
-Usage: linux-juicefs-parity-gate.sh --local-target <path> --studiofs-new-target <path> --studiofs-old-target <path> --studiofs-adaptive-target <path> --juicefs-target <path> [options]
+Usage: linux-reference-parity-gate.sh --local-target <path> --studiofs-new-target <path> --studiofs-old-target <path> --studiofs-adaptive-target <path> --juicefs-target <path> [options]
 
-Runs the SFS-598 Linux parity gate against already-mounted targets and writes
+Runs the Linux parity gate against already-mounted targets and writes
 artifacts under target/perf by default.
 
 Options:
@@ -36,7 +36,7 @@ Options:
   --workload-bytes <n>           Large sequential workload size. Defaults to 1 GiB.
   --small-workload-bytes <n>     Small-file workload size. Defaults to 256 MiB.
   --source-repo <path>           Repository copied by the repo-copy workload. Defaults to this repo.
-  --juicefs-repo <path>          Local JuiceFS checkout used as behavior reference. Defaults to ../juicefs next to this repo.
+  --juicefs-repo <path>          Local checkout for behavioral comparisons. Defaults to ../juicefs next to this repo.
   --studiofs-old-target <path>   Mounted current-main/direct target.
   --studiofs-new-target <path>   Mounted feature/direct target.
   --studiofs-adaptive-target <path>
@@ -46,10 +46,10 @@ Options:
   --dry-run                      Write the artifact skeleton without running heavy I/O.
   -h, --help                     Show this help.
 
-JuiceFS reference checked during planning:
-  <juicefs-checkout>/cmd/bench.go
-  <juicefs-checkout>/cmd/mdtest.go
-  <juicefs-checkout>/.github/scripts/fio.sh
+Reference sources checked during planning:
+  <reference-checkout>/cmd/bench.go
+  <reference-checkout>/cmd/mdtest.go
+  <reference-checkout>/.github/scripts/fio.sh
 USAGE
 }
 
@@ -103,7 +103,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$report_only_dir" && "$(uname -s)" != "Linux" ]]; then
-  echo "Error: SFS-598 parity gate is Linux-only." >&2
+  echo "Error: the parity gate is Linux-only." >&2
   exit 2
 fi
 
@@ -167,10 +167,10 @@ if [[ -n "$report_only_dir" ]]; then
 else
   mkdir -p "$output_root"
   timestamp="$(date -u +%Y%m%d-%H%M%S)"
-  artifact_dir="$output_root/sfs-598-linux-juicefs-parity-$timestamp"
+  artifact_dir="$output_root/linux-reference-parity-$timestamp"
   suffix=2
   while ! mkdir "$artifact_dir" 2>/dev/null; do
-    artifact_dir="$output_root/sfs-598-linux-juicefs-parity-$timestamp-$suffix"
+    artifact_dir="$output_root/linux-reference-parity-$timestamp-$suffix"
     suffix=$((suffix + 1))
   done
 
@@ -254,7 +254,7 @@ run_workload() {
 import json, os, pathlib, sys, time
 root = pathlib.Path(sys.argv[1])
 size = int(sys.argv[2])
-path = root / 'sfs-598-cold-sequential.bin'
+path = root / 'parity-cold-sequential.bin'
 chunk = b'c' * (8 * 1024 * 1024)
 with path.open('wb', buffering=0) as f:
     remaining = size
@@ -285,7 +285,7 @@ PY"
 import json, os, pathlib, sys, time
 root = pathlib.Path(sys.argv[1])
 size = int(sys.argv[2])
-path = root / 'sfs-598-warm-read.bin'
+path = root / 'parity-warm-read.bin'
 chunk = b'w' * (8 * 1024 * 1024)
 with path.open('wb') as f:
     remaining = size
@@ -314,7 +314,7 @@ PY"
 import json, os, pathlib, random, sys, time
 root = pathlib.Path(sys.argv[1])
 size = int(sys.argv[2])
-path = root / 'sfs-598-random-read.bin'
+path = root / 'parity-random-read.bin'
 chunk = b'r' * (8 * 1024 * 1024)
 with path.open('wb', buffering=0) as f:
     remaining = size
@@ -351,7 +351,7 @@ import json, os, pathlib, sys, time
 root = pathlib.Path(sys.argv[1])
 logical_size = int(sys.argv[2])
 available = int(sys.argv[3])
-path = root / 'sfs-598-over-ram.bin'
+path = root / 'parity-over-ram.bin'
 chunk = b'o' * (8 * 1024 * 1024)
 with path.open('wb', buffering=0) as f:
     remaining = logical_size
@@ -387,8 +387,8 @@ PY"
       command_text="python3 - $(printf '%q' "$target_path") <<'PY'
 import json, os, pathlib, threading, sys, time
 root = pathlib.Path(sys.argv[1])
-busy_path = root / 'sfs-598-busy-inode.bin'
-barrier_path = root / 'sfs-598-barrier-inode.bin'
+busy_path = root / 'parity-busy-inode.bin'
+barrier_path = root / 'parity-barrier-inode.bin'
 busy_path.write_bytes(b'\0' * (16 * 1024 * 1024))
 barrier_path.write_bytes(b'\0' * (64 * 4096))
 stop = threading.Event()
@@ -510,7 +510,7 @@ PY"
     metadata-heavy-scan)
       command_text="python3 - $(printf '%q' "$target_path") <<'PY'
 import json, pathlib, time, sys
-root = pathlib.Path(sys.argv[1]) / 'sfs-598-metadata-scan'
+root = pathlib.Path(sys.argv[1]) / 'parity-metadata-scan'
 root.mkdir(exist_ok=True)
 for d in range(32):
     sub = root / f'd-{d:03d}'
@@ -526,12 +526,12 @@ print(json.dumps({'workload': 'metadata-heavy-scan', 'stats': stats, 'wall_ms': 
 PY"
       ;;
     source-repo-copy)
-      command_text="mkdir -p $(printf '%q' "$target_path/sfs-598-repo-copy") && tar -C $(printf '%q' "$source_repo") --exclude=./target --exclude=./.git -cf - . | tar -C $(printf '%q' "$target_path/sfs-598-repo-copy") -xf -"
+      command_text="mkdir -p $(printf '%q' "$target_path/parity-repo-copy") && tar -C $(printf '%q' "$source_repo") --exclude=./target --exclude=./.git -cf - . | tar -C $(printf '%q' "$target_path/parity-repo-copy") -xf -"
       ;;
     truncate-rewrite)
       command_text="python3 - $(printf '%q' "$target_path") <<'PY'
 import pathlib, sys
-p = pathlib.Path(sys.argv[1]) / 'sfs-598-truncate-rewrite.bin'
+p = pathlib.Path(sys.argv[1]) / 'parity-truncate-rewrite.bin'
 with p.open('wb') as f:
     f.write(b'a' * (64 * 1024 * 1024))
     f.truncate(8 * 1024 * 1024)
@@ -544,7 +544,7 @@ PY"
     fsync-heavy)
       command_text="python3 - $(printf '%q' "$target_path") <<'PY'
 import os, pathlib, sys
-root = pathlib.Path(sys.argv[1]) / 'sfs-598-fsync-heavy'
+root = pathlib.Path(sys.argv[1]) / 'parity-fsync-heavy'
 root.mkdir(exist_ok=True)
 for i in range(256):
     with (root / f'f-{i:04d}.bin').open('wb') as f:
@@ -640,7 +640,7 @@ fi
 
 summary_path="$artifact_dir/summary.md"
 {
-  echo "# SFS-598 Linux JuiceFS Parity Gate"
+  echo "# Linux Reference Parity Gate"
   echo
   echo "| Workload | local | feature/direct | current-main/direct | feature/adaptive | JuiceFS |"
   echo "|---|---:|---:|---:|---:|---:|"
@@ -834,7 +834,7 @@ lines.extend(["", f"Gate status: **{gate['status']}**.", ""])
 PY
 
 cat > "$artifact_dir/decision.md" <<'MD'
-# SFS-598 Rollout Decision
+# Rollout Decision
 
 Choose one after reviewing the side-by-side artifacts:
 
@@ -845,7 +845,7 @@ Choose one after reviewing the side-by-side artifacts:
 Notes:
 
 - Source repository copy must complete without unsupported-ioctl log spam or severe throughput collapse.
-- Warm reads must use safe cache behavior and approach local OS-cache/JuiceFS repeated-read behavior.
+- Warm reads must use safe cache behavior and approach repeated-read performance of the local OS cache and external reference.
 - `gate.json` must pass, and runtime stats must separately prove that the
   second clean warm pass adds zero VFS read bytes.
 - Do not count microbenchmarks alone as success.

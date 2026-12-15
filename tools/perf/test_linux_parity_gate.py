@@ -8,11 +8,11 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = REPO_ROOT / "tools" / "perf" / "linux-juicefs-parity-gate.sh"
+SCRIPT = REPO_ROOT / "tools" / "perf" / "linux-reference-parity-gate.sh"
 
 
-class Sfs598LinuxParityGateTest(unittest.TestCase):
-    def test_help_lists_required_targets_and_juicefs_reference(self) -> None:
+class LinuxParityGateTest(unittest.TestCase):
+    def test_help_lists_required_targets_and_reference_checkout(self) -> None:
         result = subprocess.run(
             ["bash", str(SCRIPT), "--help"],
             cwd=REPO_ROOT,
@@ -47,7 +47,7 @@ class Sfs598LinuxParityGateTest(unittest.TestCase):
                     "--studiofs-adaptive-target",
                     str(temp_path / "adaptive"),
                     "--juicefs-target",
-                    str(temp_path / "juicefs"),
+                    str(temp_path / "reference"),
                     "--output-root",
                     str(temp_path / "artifacts"),
                 ],
@@ -91,7 +91,7 @@ class Sfs598LinuxParityGateTest(unittest.TestCase):
                     "--studiofs-adaptive-target",
                     str(temp_path / "adaptive"),
                     "--juicefs-target",
-                    str(temp_path / "juicefs"),
+                    str(temp_path / "reference"),
                     "--output-root",
                     str(temp_path / "artifacts"),
                 ],

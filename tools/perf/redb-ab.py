@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""SFS-1143: same-machine redb 4.4 (0.2.5 line) vs redb 5.x A/B runner.
+"""Same-machine redb 4.4 (0.2.5 line) vs redb 5.x A/B runner.
 
 Subcommands:
 
   prepare    Create the baseline worktree at the last redb 4.4 `main` commit
-             under target/sfs-1143/, copy the same-source probes into it and
+             under target/redb-comparison/, copy the same-source probes into it and
              wire them in. The worktree is disposable; nothing is committed.
   build      Build the release-profile test binaries of studiofs-meta and
              studiofs-cache for both sides and record their SHA-256 values.
@@ -16,7 +16,7 @@ Subcommands:
              apply the thresholds declared in
              docs/perf/sfs-1143-redb5-performance.md.
 
-Outputs go under target/sfs-1143/ and are not committed.
+Outputs go under target/redb-comparison/ and are not committed.
 """
 
 from __future__ import annotations
@@ -35,8 +35,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT = ROOT / "target" / "sfs-1143"
-BASELINE_COMMIT = "d5c0660f3f7c382ff6dfa7fcd7a74b1f436dd7df"  # parent of the SFS-1138 merge
+OUT = ROOT / "target" / "redb-comparison"
+BASELINE_COMMIT = "d5c0660f3f7c382ff6dfa7fcd7a74b1f436dd7df"  # parent of the redb upgrade merge
 BASELINE_SRC = OUT / "baseline-src"
 SIDES = {
     "redb44": {"src": BASELINE_SRC, "target": OUT / "target-redb44"},

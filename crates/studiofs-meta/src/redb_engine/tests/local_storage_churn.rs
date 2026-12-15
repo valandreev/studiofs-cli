@@ -289,8 +289,8 @@ fn local_metadata_churn_redb_growth_workload() {
                 )
                 .expect("create churn file");
 
-            let xattr_name = b"user.sfs733-churn";
-            let acl_principal = "sfs733-user";
+            let xattr_name = b"user.storage-churn";
+            let acl_principal = "storage-user";
             let published_rows = [
                 MetaEvent::SetAttr { attr: file.clone() },
                 MetaEvent::AddEntry {
@@ -456,7 +456,7 @@ fn local_metadata_churn_redb_growth_workload() {
 
     // Foreground metadata latency on the churned database: lookup+getattr
     // reads and set_attr writes against the fixed survivor files. Runs after
-    // compaction so the SFS-733 churn/compaction workload stays unchanged.
+    // compaction so the churn/compaction workload stays unchanged.
     let survivors: Vec<Ino> = (0..LOCAL_CHURN_LIVE_FILES)
         .map(|slot| {
             engine

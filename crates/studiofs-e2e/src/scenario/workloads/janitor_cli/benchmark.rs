@@ -1,4 +1,4 @@
-//! SFS-979 live benchmark: the janitor CLI binary against the run's RustFS bucket and a
+//! Live benchmark: the janitor CLI binary against the run's RustFS bucket and a
 //! CPU/memory-limited PostgreSQL container reached through a latency-injecting proxy.
 //!
 //! Knobs are `STUDIOFS_JANITOR_BENCH_*` variables; see

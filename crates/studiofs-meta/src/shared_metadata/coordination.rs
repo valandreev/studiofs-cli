@@ -1,5 +1,5 @@
 //! Backend-neutral distributed lock leases, notification lifecycle, and
-//! background worker management (SFS-1037).
+//! background worker management.
 //!
 //! This module contains the transport-agnostic coordination primitives shared
 //! across metadata backends:

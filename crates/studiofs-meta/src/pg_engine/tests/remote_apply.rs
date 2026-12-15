@@ -1291,7 +1291,7 @@ fn project_local_batch_hides_brand_new_empty_regular_file_namespace() {
 
 #[test]
 fn project_local_batch_exposes_empty_file_published_after_rewrite_in_draft_window() {
-    // AJA restart: create, write, truncate to 0, then publish the empty epoch in one window.
+    // Sequential benchmark restart: create, write, truncate to 0, then publish the empty epoch in one window.
     let draft = InodeAttr::new_file(ROOT_INO + 12, ROOT_INO, 0, 0, 0o644);
     let mut rewriting = draft.clone();
     rewriting.content_epoch = 2;
@@ -1301,7 +1301,7 @@ fn project_local_batch_exposes_empty_file_published_after_rewrite_in_draft_windo
     published.upload_state = UploadState::Ready;
     let add_entry = MetaEvent::AddEntry {
         parent: ROOT_INO,
-        name: b"ajadisktest.dat".to_vec(),
+        name: b"disk-test.dat".to_vec(),
         entry: DirEntryValue {
             ino: draft.ino,
             kind: FileType::RegularFile,
@@ -12137,7 +12137,7 @@ fn self_ack_of_local_create_preserves_later_recreated_name() {
 #[test]
 fn self_replay_of_unlinked_empty_draft_keeps_remaining_hardlink() {
     // xfstests generic/089 lock dance: create an empty file, hard-link the
-    // lock name to it, then unlink the original name (SFS-932).
+    // lock name to it, then unlink the original name.
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.local.get_counter(NEXT_EVENT_SEQ).expect("event start");
     pg.local_journal()

@@ -387,7 +387,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 
 /// Map WinFSP granted access to StudioFS open flags.
 ///
-/// As part of SFS-122, StudioFS removed the Windows direct-I/O product surface,
+/// StudioFS removed the Windows direct-I/O product surface,
 /// so `FILE_NO_INTERMEDIATE_BUFFERING` and `FILE_WRITE_THROUGH` no longer
 /// select an alternate read/write data plane. What still matters here is the
 /// actual access mask: treating every Windows handle as RDWR confuses VFS
@@ -1863,7 +1863,7 @@ impl FileSystemContext for StudioFsContext {
         let disable_os_cache =
             self.should_disable_os_cache_for_handle(handle.handle(), trunc, raw_create_options, 0);
         handle.handle_mut().set_disable_os_cache(disable_os_cache);
-        // Uncached readers (FILE_FLAG_NO_BUFFERING, e.g. AJA System Test) get no
+        // Uncached readers (FILE_FLAG_NO_BUFFERING) get no
         // cache-manager read-ahead; overlap their disk reads in the VFS instead.
         if disable_os_cache && !handle.handle().is_dir && !open_flags.allows_write() {
             self.vfs.enable_sequential_ram_readahead(handle.handle().fh);
@@ -2639,7 +2639,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1207_unreturned_release_counts_until_task_drops() {
+    fn unreturned_release_counts_until_task_drops() {
         let (_tmp, _vfs, mut ctx, _queue) = make_test_context("release-tracking");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -2843,8 +2843,8 @@ mod tests {
     }
 
     #[test]
-    fn sfs815_rename_without_replace_rejects_existing_file_and_directory() {
-        let (_tmp, vfs, ctx, _queue) = make_test_context("sfs815-rename-collision");
+    fn rename_without_replace_rejects_existing_file_and_directory() {
+        let (_tmp, vfs, ctx, _queue) = make_test_context("rename-collision");
         let source_file = vfs.create(ROOT_INO, b"source-file", 0, 0, 0o644).unwrap();
         let target_file = vfs.create(ROOT_INO, b"target-file", 0, 0, 0o644).unwrap();
         let source_dir = vfs.mkdir(ROOT_INO, b"source-dir", 0, 0, 0o755).unwrap();
@@ -2879,8 +2879,8 @@ mod tests {
     }
 
     #[test]
-    fn sfs815_rename_with_replace_keeps_nonempty_directory_target_unchanged() {
-        let (_tmp, vfs, ctx, _queue) = make_test_context("sfs815-rename-nonempty-dir");
+    fn rename_with_replace_keeps_nonempty_directory_target_unchanged() {
+        let (_tmp, vfs, ctx, _queue) = make_test_context("rename-nonempty-dir");
         let source = vfs.mkdir(ROOT_INO, b"source", 0, 0, 0o755).unwrap();
         let target = vfs.mkdir(ROOT_INO, b"target", 0, 0, 0o755).unwrap();
         let child = vfs.create(target.ino, b"child", 0, 0, 0o644).unwrap();
@@ -5098,17 +5098,17 @@ mod tests {
     fn set_delete_heals_dangling_children_in_legacy_directory_precheck() {
         let (_tmp, vfs, ctx, _queue) = make_test_context("legacy_dir_set_delete");
         let dir = vfs
-            .mkdir(ROOT_INO, b"ajadisktest.dat", 0, 0, 0o755)
+            .mkdir(ROOT_INO, b"disk-test.dat", 0, 0, 0o755)
             .expect("mkdir legacy dir");
         let child = vfs
-            .create(dir.ino, b"ajadisktest.dat", 0, 0, 0o644)
+            .create(dir.ino, b"disk-test.dat", 0, 0, 0o644)
             .expect("create dangling child");
         vfs.meta()
             .remove_attr(child.ino)
             .expect("remove child attr to simulate legacy ghost entry");
 
         let handle = StudioFileHandle::new(dir.ino, true, 0, OpenFlags::RDWR);
-        let file_name = U16CString::from_str(r"\ajadisktest.dat").expect("u16 path");
+        let file_name = U16CString::from_str(r"\disk-test.dat").expect("u16 path");
 
         let result = <StudioFsContext as FileSystemContext>::set_delete(
             &ctx,
@@ -5260,17 +5260,17 @@ mod tests {
     fn cleanup_delete_removes_legacy_directory_after_healing_dangling_children() {
         let (_tmp, vfs, ctx, _queue) = make_test_context("legacy_dir_cleanup_delete");
         let dir = vfs
-            .mkdir(ROOT_INO, b"ajadisktest.dat", 0, 0, 0o755)
+            .mkdir(ROOT_INO, b"disk-test.dat", 0, 0, 0o755)
             .expect("mkdir legacy dir");
         let child = vfs
-            .create(dir.ino, b"ajadisktest.dat", 0, 0, 0o644)
+            .create(dir.ino, b"disk-test.dat", 0, 0, 0o644)
             .expect("create dangling child");
         vfs.meta()
             .remove_attr(child.ino)
             .expect("remove child attr to simulate legacy ghost entry");
 
         let handle = StudioFileHandle::new(dir.ino, true, 0, OpenFlags::RDWR);
-        let file_name = U16CString::from_str(r"\ajadisktest.dat").expect("u16 path");
+        let file_name = U16CString::from_str(r"\disk-test.dat").expect("u16 path");
 
         <StudioFsContext as FileSystemContext>::set_delete(
             &ctx,
@@ -5287,7 +5287,7 @@ mod tests {
         );
 
         assert!(
-            vfs.meta().lookup(ROOT_INO, b"ajadisktest.dat").is_err(),
+            vfs.meta().lookup(ROOT_INO, b"disk-test.dat").is_err(),
             "cleanup delete should remove the legacy ghost directory entry"
         );
         assert!(
@@ -5300,19 +5300,19 @@ mod tests {
     fn cleanup_delete_removes_legacy_directory_with_stale_file_dentry_kind() {
         let (_tmp, vfs, ctx, _queue) = make_test_context("legacy_dir_kind_mismatch_delete");
         let dir = vfs
-            .mkdir(ROOT_INO, b"ajadisktest.dat", 0, 0, 0o755)
+            .mkdir(ROOT_INO, b"disk-test.dat", 0, 0, 0o755)
             .expect("mkdir legacy dir");
 
         let removed = vfs
             .meta()
-            .remove_entry(ROOT_INO, b"ajadisktest.dat")
+            .remove_entry(ROOT_INO, b"disk-test.dat")
             .expect("remove original dentry");
         assert_eq!(removed.ino, dir.ino);
         assert_eq!(removed.kind, FileType::Directory);
         vfs.meta()
             .add_entry(
                 ROOT_INO,
-                b"ajadisktest.dat",
+                b"disk-test.dat",
                 &DirEntryValue {
                     ino: dir.ino,
                     kind: FileType::RegularFile,
@@ -5321,7 +5321,7 @@ mod tests {
             .expect("reinsert stale file-kind dentry");
 
         let handle = StudioFileHandle::new(dir.ino, true, 0, OpenFlags::RDWR);
-        let file_name = U16CString::from_str(r"\ajadisktest.dat").expect("u16 path");
+        let file_name = U16CString::from_str(r"\disk-test.dat").expect("u16 path");
 
         <StudioFsContext as FileSystemContext>::set_delete(
             &ctx,
@@ -5338,7 +5338,7 @@ mod tests {
         );
 
         assert!(
-            vfs.meta().lookup(ROOT_INO, b"ajadisktest.dat").is_err(),
+            vfs.meta().lookup(ROOT_INO, b"disk-test.dat").is_err(),
             "cleanup delete should remove the legacy kind-mismatched directory entry"
         );
         assert!(
@@ -5724,9 +5724,9 @@ mod tests {
 
     #[test]
     fn buffered_write_cleanup_stays_observational_until_volatile_flush() {
-        let (_tmp, vfs, ctx, _queue) = make_test_context("sfs-285-buffered-cleanup-flush");
+        let (_tmp, vfs, ctx, _queue) = make_test_context("buffered-cleanup-flush");
         let attr = vfs
-            .create(ROOT_INO, b"sfs-285-buffered-cleanup-flush.txt", 0, 0, 0o644)
+            .create(ROOT_INO, b"buffered-cleanup-flush.txt", 0, 0, 0o644)
             .expect("create");
         let fh = vfs
             .open_file(attr.ino, OpenFlags::RDWR, false)
@@ -5823,9 +5823,9 @@ mod tests {
 
     #[test]
     fn buffered_write_last_handle_close_owns_fallback_barrier_after_cleanup() {
-        let (_tmp, vfs, ctx, _queue) = make_test_context("sfs-285-buffered-cleanup-close");
+        let (_tmp, vfs, ctx, _queue) = make_test_context("buffered-cleanup-close");
         let attr = vfs
-            .create(ROOT_INO, b"sfs-285-buffered-cleanup-close.txt", 0, 0, 0o644)
+            .create(ROOT_INO, b"buffered-cleanup-close.txt", 0, 0, 0o644)
             .expect("create");
         let fh = vfs
             .open_file(attr.ino, OpenFlags::RDWR, false)

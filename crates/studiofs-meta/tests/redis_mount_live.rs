@@ -1,4 +1,4 @@
-//! Live two-client Redis mount/open/replication integration test (SFS-1168).
+//! Live two-client Redis mount/open/replication integration test.
 //!
 //! Connects to `STUDIOFS_TEST_REDIS_URL` (loaded from env or `.env` without
 //! printing credentials), initializes a fresh volume under an isolated key
@@ -533,7 +533,7 @@ fn redis_deferred_open_revalidates_layout_before_remote_use() {
     let mut tamper = redis::cmd("HSET");
     tamper
         .arg(&live.globals.layout)
-        .arg("sfs-1168-foreign-component")
+        .arg("foreign-component")
         .arg("1");
     live.rt
         .block_on(live.pool.query::<i64>(&tamper, &CancellationToken::new()))
@@ -550,9 +550,7 @@ fn redis_deferred_open_revalidates_layout_before_remote_use() {
         .expect_err("publication must refuse a mismatched Redis layout");
 
     let mut restore = redis::cmd("HDEL");
-    restore
-        .arg(&live.globals.layout)
-        .arg("sfs-1168-foreign-component");
+    restore.arg(&live.globals.layout).arg("foreign-component");
     live.rt
         .block_on(live.pool.query::<i64>(&restore, &CancellationToken::new()))
         .expect("restore layout");
@@ -580,7 +578,7 @@ fn redis_deferred_janitor_refuses_a_mismatched_layout() {
     let mut tamper = redis::cmd("HSET");
     tamper
         .arg(&live.globals.layout)
-        .arg("sfs-1168-foreign-component")
+        .arg("foreign-component")
         .arg("1");
     live.rt
         .block_on(live.pool.query::<i64>(&tamper, &CancellationToken::new()))

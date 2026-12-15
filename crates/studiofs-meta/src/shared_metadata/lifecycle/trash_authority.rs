@@ -1,4 +1,4 @@
-//! Backend-neutral recoverable trash authority policy (SFS-1038).
+//! Backend-neutral recoverable trash authority policy.
 //!
 //! Encapsulates the single-winner CAS rules for `trash_entry_authority`,
 //! expiry settings-revision validation, receipt removal rejection, and `seed_retained_authority`

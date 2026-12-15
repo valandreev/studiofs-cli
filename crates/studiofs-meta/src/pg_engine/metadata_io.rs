@@ -1080,7 +1080,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn sfs1211_closed_checkpoint_query_is_remote_unavailable() {
+    async fn closed_checkpoint_query_is_remote_unavailable() {
         use tokio::io::AsyncWriteExt;
         let (socket, mut peer) = tokio::io::duplex(1024);
         // AuthenticationOk and ReadyForQuery complete startup without a real server.

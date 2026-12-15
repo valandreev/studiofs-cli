@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use studiofs_test_support::workspace_target_tempdir;
 
-struct Sfs720CheckpointFixture {
+struct CheckpointFixture {
     source: RedbMetaEngine,
     checkpoint_bytes: Vec<u8>,
     _dir: tempfile::TempDir,
@@ -78,13 +78,13 @@ impl Drop for RssSampler {
     }
 }
 
-fn build_sfs720_checkpoint_fixture(namespace_entries: usize) -> Sfs720CheckpointFixture {
-    let dir = workspace_target_tempdir("sfs720-checkpoint-");
+fn build_checkpoint_fixture(namespace_entries: usize) -> CheckpointFixture {
+    let dir = workspace_target_tempdir("scale-checkpoint-");
     let source = RedbMetaEngine::open(dir.path().join("meta.redb")).expect("open source redb");
     source
         .set_format_info(&format_info(
-            "sfs720-source",
-            "sfs720-source-uuid",
+            "scale-source",
+            "scale-source-uuid",
             "test-postgres-dsn",
             1,
         ))
@@ -114,7 +114,7 @@ fn build_sfs720_checkpoint_fixture(namespace_entries: usize) -> Sfs720Checkpoint
             mutations.push(NamespaceMutation::CreateFile {
                 ino,
                 parent: ROOT_INO,
-                name: format!("sfs720-{index:08}.bin").into_bytes(),
+                name: format!("scale-{index:08}.bin").into_bytes(),
                 uid: 1000,
                 gid: 1000,
                 mode: 0o644,
@@ -140,14 +140,14 @@ fn build_sfs720_checkpoint_fixture(namespace_entries: usize) -> Sfs720Checkpoint
         .export_serving_checkpoint_bytes()
         .expect("export serving checkpoint");
 
-    Sfs720CheckpointFixture {
+    CheckpointFixture {
         _dir: dir,
         source,
         checkpoint_bytes,
     }
 }
 
-fn parse_sfs720_namespace_sizes(raw: &str) -> Vec<usize> {
+fn parse_namespace_sizes(raw: &str) -> Vec<usize> {
     let sizes = raw
         .split(',')
         .map(str::trim)
@@ -165,17 +165,17 @@ fn parse_sfs720_namespace_sizes(raw: &str) -> Vec<usize> {
     sizes
 }
 
-fn sfs720_namespace_sizes() -> Vec<usize> {
+fn namespace_sizes() -> Vec<usize> {
     #[cfg(debug_assertions)]
     const DEFAULT_SIZES: &str = "1000,10000";
     #[cfg(not(debug_assertions))]
     const DEFAULT_SIZES: &str = "1000,10000,50000,100000";
 
     let raw = std::env::var("SFS720_NAMESPACE_SIZES").unwrap_or_else(|_| DEFAULT_SIZES.to_string());
-    parse_sfs720_namespace_sizes(&raw)
+    parse_namespace_sizes(&raw)
 }
 
-fn sfs720_samples() -> usize {
+fn samples() -> usize {
     let samples = std::env::var("SFS720_SAMPLES")
         .unwrap_or_else(|_| "3".to_string())
         .parse::<usize>()
@@ -184,12 +184,7 @@ fn sfs720_samples() -> usize {
     samples
 }
 
-fn publish_sfs720_checkpoint(
-    dsn: &str,
-    volume_id: i64,
-    checkpoint_version: i64,
-    checkpoint_bytes: &[u8],
-) {
+fn publish_checkpoint(dsn: &str, volume_id: i64, checkpoint_version: i64, checkpoint_bytes: &[u8]) {
     let checkpoint_sha256 = Sha256::digest(checkpoint_bytes);
     run_async(async {
         let (client, connection) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
@@ -222,7 +217,7 @@ fn publish_sfs720_checkpoint(
         }
         Ok::<(), MetaError>(())
     })
-    .expect("publish SFS-720 checkpoint");
+    .expect("publish scalability checkpoint");
 }
 
 fn summarize_millis(samples: &[f64]) -> serde_json::Value {
@@ -251,8 +246,8 @@ fn summarize_millis(samples: &[f64]) -> serde_json::Value {
 }
 
 #[test]
-fn sfs720_checkpoint_fixture_contains_requested_live_namespace() {
-    let fixture = build_sfs720_checkpoint_fixture(32);
+fn checkpoint_fixture_contains_requested_live_namespace() {
+    let fixture = build_checkpoint_fixture(32);
     let checkpoint: crate::snapshot::ServingCheckpoint =
         postcard::from_bytes(&fixture.checkpoint_bytes).expect("decode fixture checkpoint");
 
@@ -263,21 +258,18 @@ fn sfs720_checkpoint_fixture_contains_requested_live_namespace() {
 }
 
 #[test]
-fn sfs720_namespace_sizes_ignore_empty_tokens() {
-    assert_eq!(
-        parse_sfs720_namespace_sizes("1000, 10000, "),
-        vec![1000, 10000]
-    );
+fn namespace_sizes_ignore_empty_tokens() {
+    assert_eq!(parse_namespace_sizes("1000, 10000, "), vec![1000, 10000]);
 }
 
 #[cfg(debug_assertions)]
 #[test]
-fn sfs720_debug_default_namespace_sizes_are_bounded() {
-    assert_eq!(sfs720_namespace_sizes(), vec![1000, 10000]);
+fn debug_default_namespace_sizes_are_bounded() {
+    assert_eq!(namespace_sizes(), vec![1000, 10000]);
 }
 
 #[test]
-fn sfs720_summarize_millis_handles_even_and_empty_samples() {
+fn summarize_millis_handles_even_and_empty_samples() {
     let summary = summarize_millis(&[9.0, 1.0, 3.0, 7.0]);
     assert_eq!(summary["median_ms"], serde_json::json!(5.0));
 
@@ -289,10 +281,10 @@ fn sfs720_summarize_millis_handles_even_and_empty_samples() {
 
 #[test]
 #[ignore = "requires PostgreSQL and intentionally exercises progressively larger namespaces"]
-fn sfs720_checkpoint_scalability() {
-    let dsn = pg_dsn().expect("SFS-720 benchmark requires STUDIOFS_TEST_PG_DSN");
-    let sizes = sfs720_namespace_sizes();
-    let samples = sfs720_samples();
+fn checkpoint_scalability() {
+    let dsn = pg_dsn().expect("Scalability benchmark requires STUDIOFS_TEST_PG_DSN");
+    let sizes = namespace_sizes();
+    let samples = samples();
     let target_dir = std::env::var_os("CARGO_TARGET_DIR")
         .map(std::path::PathBuf::from)
         .map(|path| {
@@ -305,22 +297,22 @@ fn sfs720_checkpoint_scalability() {
         .unwrap_or_else(|| studiofs_test_support::workspace_root().join("target"));
     let output_path = target_dir.join("perf/sfs-720/checkpoint-scalability.jsonl");
     if let Some(parent) = output_path.parent() {
-        std::fs::create_dir_all(parent).expect("create SFS-720 output directory");
+        std::fs::create_dir_all(parent).expect("create scalability output directory");
     }
-    let mut output = File::create(&output_path).expect("create SFS-720 output file");
+    let mut output = File::create(&output_path).expect("create scalability output file");
 
     for namespace_entries in sizes {
-        eprintln!("SFS-720: preparing {namespace_entries} namespace entries");
-        let fixture = build_sfs720_checkpoint_fixture(namespace_entries);
-        let volume = PgTestVolume::new(&dsn, &format!("sfs720-{namespace_entries}"));
-        publish_sfs720_checkpoint(
+        eprintln!("Preparing {namespace_entries} namespace entries");
+        let fixture = build_checkpoint_fixture(namespace_entries);
+        let volume = PgTestVolume::new(&dsn, &format!("scale-{namespace_entries}"));
+        publish_checkpoint(
             &dsn,
             volume.volume_id,
             i64::try_from(namespace_entries).expect("namespace size fits in checkpoint version"),
             &fixture.checkpoint_bytes,
         );
         let snapshot = PgSnapshotBackend::open(&dsn, volume.volume_id)
-            .expect("open SFS-720 PostgreSQL snapshot backend");
+            .expect("open PostgreSQL snapshot backend");
         let rss_before = RssSampler::start();
         let mut export_millis = Vec::with_capacity(samples);
         let mut postgres_millis = Vec::with_capacity(samples);
@@ -331,7 +323,7 @@ fn sfs720_checkpoint_scalability() {
             let checkpoint_bytes = fixture
                 .source
                 .export_serving_checkpoint_bytes()
-                .expect("export SFS-720 serving checkpoint");
+                .expect("export serving checkpoint");
             export_millis.push(started.elapsed().as_secs_f64() * 1_000.0);
             assert!(
                 checkpoint_bytes.as_slice() == fixture.checkpoint_bytes.as_slice(),
@@ -343,7 +335,7 @@ fn sfs720_checkpoint_scalability() {
             let started = Instant::now();
             let descriptor = snapshot
                 .read_bootstrap_checkpoint()
-                .expect("read SFS-720 PostgreSQL bootstrap checkpoint");
+                .expect("read PostgreSQL bootstrap checkpoint");
             postgres_millis.push(started.elapsed().as_secs_f64() * 1_000.0);
             assert!(
                 descriptor.checkpoint_bytes.as_slice() == fixture.checkpoint_bytes.as_slice(),
@@ -352,13 +344,13 @@ fn sfs720_checkpoint_scalability() {
                 descriptor.checkpoint_bytes.len()
             );
 
-            let import_dir = workspace_target_tempdir("sfs720-import-");
+            let import_dir = workspace_target_tempdir("scale-import-");
             let target = RedbMetaEngine::open(import_dir.path().join("meta.redb"))
-                .expect("open SFS-720 import redb");
+                .expect("open import redb");
             let started = Instant::now();
             target
                 .import_serving_checkpoint_bytes(&descriptor.checkpoint_bytes)
-                .expect("import SFS-720 serving checkpoint");
+                .expect("import serving checkpoint");
             import_millis.push(started.elapsed().as_secs_f64() * 1_000.0);
             assert_eq!(
                 target
@@ -384,7 +376,7 @@ fn sfs720_checkpoint_scalability() {
             "rss_delta_bytes": rss_measurement
                 .map(|(baseline, peak)| peak.saturating_sub(baseline)),
         });
-        writeln!(output, "{record}").expect("write SFS-720 result");
+        writeln!(output, "{record}").expect("write scalability result");
         eprintln!("{record}");
     }
 }

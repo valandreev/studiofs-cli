@@ -1,4 +1,4 @@
-//! Backend-neutral shared metadata protocol and capability contracts (SFS-1034).
+//! Backend-neutral shared metadata protocol and capability contracts.
 //!
 //! This module defines the domain-granularity port traits, typed errors,
 //! backend primitive profile, and diagnostic aliases that decouple replicated
@@ -12,7 +12,7 @@
 //!   bootstrap/discover, and CLI admin or maintenance commands. The existing
 //!   foreground exception is cross-client hard file locks: `flock` acquire and
 //!   release wait for the shared backend within the remote lock command deadline.
-//!   SFS-1037 owns extraction of that path.
+
 //! - **Coarse-grained atomic ports:** Multi-record invariants (such as fenced
 //!   event-batch publication with retained-trash authority, ACL projection, and
 //!   payload reachability fencing) are expressed as single atomic port calls
@@ -28,23 +28,23 @@
 //!   [`crate::janitor::JanitorMetadataSession`] and share the same
 //!   [`MaintenanceFence`](crate::shared_metadata::MaintenanceFence) contract.
 
-/// Backend-neutral administration port for the CLI admin commands (SFS-1039).
+/// Backend-neutral administration port for the CLI admin commands.
 pub mod admin;
 /// Backend-primitive capability descriptor (`SharedBackendProfile`).
 pub mod capabilities;
-/// Backend-neutral checkpoints, bootstrap selection, pruning, and volume policy (SFS-1036).
+/// Backend-neutral checkpoints, bootstrap selection, pruning, and volume policy.
 pub mod checkpoints;
-/// Backend-neutral distributed lock leases, notification lifecycle, and worker management (SFS-1037).
+/// Backend-neutral distributed lock leases, notification lifecycle, and worker management.
 pub mod coordination;
 /// Backend-neutral aliases for synchronization lifecycle and diagnostics.
 pub mod diagnostics;
 /// Typed, redacted error surface (`SharedMetadataError`).
 pub mod error;
-/// Backend-neutral Snapshot v2, Janitor/GC, trash authority, volume settings, ACL, and crypto policies (SFS-1038).
+/// Backend-neutral Snapshot v2, Janitor/GC, trash authority, volume settings, ACL, and crypto policies.
 pub mod lifecycle;
 /// Object-safe asynchronous shared metadata port traits (no default bodies).
 pub mod ports;
-/// Backend-neutral replication coordinator, event projection, and bounded replay (SFS-1035).
+/// Backend-neutral replication coordinator, event projection, and bounded replay.
 pub mod replication;
 /// Request, response, fence, and call-context domain types.
 pub mod types;

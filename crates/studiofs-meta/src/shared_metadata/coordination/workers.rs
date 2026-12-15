@@ -1,4 +1,4 @@
-//! Backend-neutral owned background worker lifecycle registry (SFS-1037).
+//! Backend-neutral owned background worker lifecycle registry.
 //!
 //! Manages cancellation signals, wakeup condvars, idempotent thread handle
 //! installation, bounded shutdown joining, and `Drop` reaping for shared

@@ -1,4 +1,4 @@
-//! Capability-scoped PostgreSQL schema validation at mount startup (SFS-1006).
+//! Capability-scoped PostgreSQL schema validation at mount startup.
 //!
 //! A mount checks only the schema components it uses, through their
 //! `studiofs_schema_components` rows, plus the tables, columns and triggers its

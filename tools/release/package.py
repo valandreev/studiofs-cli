@@ -33,7 +33,7 @@ ASSETS = (
     ("docs/legal/platform-distribution.md", "PLATFORM-DISTRIBUTION.md"),
 )
 PACKAGED_MARKDOWN = {"INSTALL.md", "PLATFORM-DISTRIBUTION.md"}
-# Embedded only by the test-only `test-successor` feature (SFS-1131).
+# Embedded only by the test-only `test-successor` feature.
 TEST_SUCCESSOR_MARKER = b"STUDIOFS-TEST-SUCCESSOR-BUILD"
 MARKDOWN_LINK = re.compile(r"(?<!!)\[([^\]]*)\]\(([^)\s]+)([^)]*)\)")
 

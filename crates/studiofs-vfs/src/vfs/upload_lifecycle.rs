@@ -17,8 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::utils::now_unix_millis;
 
-/// Hard limit for shutdown to keep owning metadata work that still holds redb
-/// (SFS-961). Exceeding it is a defect: shutdown fails and redb is left for
+/// Hard limit for shutdown to keep owning metadata work that still holds redb.
+/// Exceeding it is a defect: shutdown fails and redb is left for
 /// startup repair instead of blocking unmount forever.
 const SHUTDOWN_METADATA_OWNER_LIMIT: Duration = if cfg!(test) {
     Duration::from_secs(5)
@@ -599,7 +599,7 @@ impl StudioVfs {
     ///
     /// They still own the metadata engine. If they outlive shutdown, runtime
     /// teardown panics on their timers and redb is dropped while unwinding,
-    /// which skips its clean-close header (SFS-961).
+    /// which skips its clean-close header.
     async fn wait_for_orphaned_metadata_calls(&self, grace: Duration) -> Option<VfsError> {
         let mut idle = std::pin::pin!(self.meta.wait_for_idle());
         if tokio::time::timeout(grace, idle.as_mut()).await.is_ok() {
@@ -627,7 +627,7 @@ impl StudioVfs {
     }
 
     /// Keep owning a final local metadata sync that missed its deadline, up to
-    /// the hard owner limit, so it does not run into runtime teardown (SFS-961).
+    /// the hard owner limit, so it does not run into runtime teardown.
     async fn join_timed_out_metadata_sync(&self, flush_timeout: Duration) {
         let remaining = SHUTDOWN_METADATA_OWNER_LIMIT.saturating_sub(flush_timeout);
         let join = super::join_pending_metadata_sync_task(&self.state.shutdown.metadata_sync_task);

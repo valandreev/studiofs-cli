@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Build the compiled test successor (SFS-1131) and write its manifest.
+"""Build the compiled test successor and write its manifest.
 
 Builds the baseline `studiofs` and the `test-successor` feature build, diffs
 their `studiofs internal version-identities` reports, and fails unless every
 identity difference is a declared change. Writes
 `target/test-successor/manifest.json` with the source commit, binary SHA-256
-and every declared change. `--require-complete` (used by SFS-1019 before the
+and every declared change. `--require-complete` (used by the compatibility matrix before the
 matrix) also requires one change of each kind and both rollback classes.
 """
 

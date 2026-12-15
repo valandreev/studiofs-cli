@@ -941,7 +941,7 @@ fn setup_pg_volume(dsn: &str, name: &str, uuid: &str, block_size: u32) -> MetaRe
 }
 
 /// Turns a fixture volume back into a pre-policy one. Format 5/6 volumes have no
-/// policy row, and the SFS-1132 fence refuses a downgrade while one exists.
+/// policy row, and the fence refuses a downgrade while one exists.
 async fn drop_volume_protocol(client: &tokio_postgres::Client, volume: i64) -> MetaResult<()> {
     client
         .batch_execute(&format!(

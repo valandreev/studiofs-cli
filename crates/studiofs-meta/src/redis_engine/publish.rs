@@ -1,4 +1,4 @@
-//! Atomic event-batch publication for the Redis engine (SFS-1043).
+//! Atomic event-batch publication for the Redis engine.
 //!
 //! [`build_lua_publish_request`](crate::redis_engine::publish::build_lua_publish_request) projects a [`PublishEventBatchRequest`](crate::shared_metadata::types::PublishEventBatchRequest) onto the
 //! `sfs_publish_event_batch` `FCALL`: per batch, the events, the trash-authority

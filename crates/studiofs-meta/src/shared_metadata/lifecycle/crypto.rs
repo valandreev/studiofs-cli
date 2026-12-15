@@ -1,4 +1,4 @@
-//! Backend-neutral volume identity and active encryption key policy (SFS-1038).
+//! Backend-neutral volume identity and active encryption key policy.
 //!
 //! Separates volume provisioning identity validation and active crypto key
 //! representation from PostgreSQL `volumes` / `volume_crypto_keys` DDL and SQL.

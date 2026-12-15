@@ -802,7 +802,7 @@ pub(crate) const REMOTE_OBJECT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_JANITOR_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const DEFAULT_JANITOR_SKIP_NEWER_THAN: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_JANITOR_MAX_DELETES_PER_RUN: u64 = 500;
-// JuiceFS-like high-level read/write buffering defaults:
+// High-level read/write buffering defaults:
 // - buffer-size: 300M
 const DEFAULT_READ_BUFFER_MB: u64 = 300;
 // Block-level derived defaults (used as fallback if conversion is unavailable).
@@ -6085,7 +6085,7 @@ impl StudioVfs {
         } else if let Some(pending) = state.pending_incarnation.as_mut() {
             // A pending-slice commit can rebase metadata past the recorded
             // pending epoch; adopting the older epoch would make the write look
-            // stale and get clipped to the metadata EOF (SFS-921).
+            // stale and get clipped to the metadata EOF.
             pending.content_epoch = pending.content_epoch.max(attr.content_epoch);
             attr.content_epoch = pending.content_epoch;
         }
@@ -6421,7 +6421,7 @@ impl StudioVfs {
     /// `check` finds newer local state, or when writer bytes are still
     /// unsettled; a later refresh retries. Queued deferred namespace metadata
     /// is newer local state too: an unwritten create's admitted attributes look
-    /// published but have no metadata row until the batch commits (SFS-950).
+    /// published but have no metadata row until the batch commits.
     fn try_supersede_local_regular_file_state(
         &self,
         ino: Ino,
@@ -10757,7 +10757,7 @@ impl StudioVfs {
     ///
     /// Create already checked mutation authority for the parent and returned a
     /// fresh inode that cannot yet have a foreign lock, so this mirrors the
-    /// JuiceFS create fast path by allocating the handle directly from the
+    /// local create fast path by allocating the handle directly from the
     /// returned attr.
     pub fn open_created_file_with_known_attr(
         &self,

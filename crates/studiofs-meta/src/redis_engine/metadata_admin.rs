@@ -1,9 +1,9 @@
 //! Redis implementation of the backend-neutral CLI administration port
-//! [`SharedMetadataAdminBackend`](crate::shared_metadata::admin::SharedMetadataAdminBackend) (SFS-1048).
+//! [`SharedMetadataAdminBackend`](crate::shared_metadata::admin::SharedMetadataAdminBackend).
 //!
 //! Each method delegates to an existing Redis engine helper. Operations with no
 //! helper yet fail closed with a typed [`MetaError::Storage`](crate::engine::MetaError::Storage)
-//! that names the gap instead of inventing protocol. Dump and load (SFS-1165)
+//! that names the gap instead of inventing protocol. Dump and load
 //! read and write the backend-neutral dump content; see `export_volume` and
 //! `restore_volume` below.
 //!
@@ -108,9 +108,9 @@ pub struct RedisMetadataAdminBackend {
     /// Endpoint this session is connected to; a seeded binding must name it.
     /// May carry credentials: never printed.
     url: String,
-    /// The volume created by this session and not yet seeded (SFS-1048).
+    /// The volume created by this session and not yet seeded.
     pending: Option<PendingVolumeInit>,
-    /// The full destroy this session fenced (SFS-1169).
+    /// The full destroy this session fenced.
     destroy: Option<ActiveDestroy>,
 }
 
@@ -775,7 +775,7 @@ async fn missing_format_error(
 const RECLAIM_MIN_AGE: Duration = Duration::from_secs(300);
 
 /// Removes the registration of `name` when an interrupted `init` left it
-/// unfinished, and reports whether it did (SFS-1048).
+/// unfinished, and reports whether it did.
 ///
 /// Every decision that a concurrent init could invalidate is made atomically by
 /// the server:
@@ -901,7 +901,7 @@ const UNRESUMABLE_HINT: &str = "Re-run `studiofs init` with the same name after 
 /// Refusals before any Redis write: the ID must match the pending init, and
 /// `format_info` must name the same volume, UUID, and Redis binding.
 ///
-/// Resumable within this admin session (SFS-1048): an already active volume is
+/// Resumable within this admin session: an already active volume is
 /// reused only when its stored format names this same pending identity, and then
 /// only the head-0 checkpoint is published again.
 async fn seed_initial_state(

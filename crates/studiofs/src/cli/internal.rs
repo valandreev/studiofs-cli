@@ -955,9 +955,9 @@ mod tests {
             "--lease-id",
             "lease-1",
             "--title",
-            "AJA copy slowdown",
+            "Benchmark copy slowdown",
             "--workload-identity",
-            "aja",
+            "benchmark",
         ])
         .unwrap();
         assert!(matches!(

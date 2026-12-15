@@ -1,4 +1,4 @@
-//! Unknown-outcome reconciliation for event-batch publication (SFS-1043).
+//! Unknown-outcome reconciliation for event-batch publication.
 //!
 //! A publication whose reply was lost may or may not have committed. The client
 //! slot's `client:ack` record decides it: the script advances the acknowledgement

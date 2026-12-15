@@ -45,7 +45,7 @@ pub trait VfsCommitMeta: Send + Sync {
     ) -> MetaResult<Vec<Option<InodeAttr>>>;
 }
 
-/// Optional SFS-1054 retained-trash capability exposed through the runtime facade.
+/// Optional retained-trash capability exposed through the runtime facade.
 pub trait VfsRetainedStoreProvider: Send + Sync {
     /// Local retained-store capability, absent for engines without it.
     fn retained_store(&self) -> Option<&dyn MetaRetainedStore>;
@@ -1256,7 +1256,7 @@ mod tests {
         }
     }
 
-    // SFS-961: aborting the awaiting task does not cancel spawn_blocking work,
+    // Aborting the awaiting task does not cancel spawn_blocking work,
     // so shutdown must keep waiting for the orphaned call that still owns redb.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn meta_executor_wait_for_idle_covers_call_orphaned_by_task_abort() {

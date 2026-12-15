@@ -89,14 +89,14 @@ fn pg_session_port_returns_persisted_lease_expiry() {
 fn client_session_leases_fence_expired_generations_on_live_postgres() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1008-fencing");
+    let volume = PgTestVolume::new(schema.dsn(), "session-fencing");
     run_async(async {
         let (mut client, connection) = tokio_postgres::connect(schema.dsn(), tokio_postgres::NoTls)
             .await
             .expect("connect");
         let _connection = tokio::spawn(connection);
         let vol = volume.volume_id;
-        insert_initial_volume_protocol(&client, vol, "sfs1008-test").await?;
+        insert_initial_volume_protocol(&client, vol, "session-test").await?;
 
         let owner = SessionOwner::new();
         let (original_lease, policy_error) = owner
@@ -276,14 +276,14 @@ fn client_session_leases_fence_expired_generations_on_live_postgres() {
 fn client_session_leases_validate_policy_epoch_and_role_capabilities() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1008-policy");
+    let volume = PgTestVolume::new(schema.dsn(), "session-policy");
     run_async(async {
         let (mut client, connection) = tokio_postgres::connect(schema.dsn(), tokio_postgres::NoTls)
             .await
             .expect("connect");
         let _connection = tokio::spawn(connection);
         let vol = volume.volume_id;
-        insert_initial_volume_protocol(&client, vol, "sfs1008-policy").await?;
+        insert_initial_volume_protocol(&client, vol, "session-policy").await?;
 
         let mount = SessionOwner::new();
         let janitor = SessionOwner::new();
@@ -442,7 +442,7 @@ fn client_session_leases_validate_policy_epoch_and_role_capabilities() {
 fn client_session_leases_register_and_close_janitor() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1008-janitor");
+    let volume = PgTestVolume::new(schema.dsn(), "session-janitor");
     let sessions = || {
         run_async(async {
             let (client, connection) = tokio_postgres::connect(schema.dsn(), tokio_postgres::NoTls)
@@ -505,8 +505,8 @@ fn client_session_leases_register_and_close_janitor() {
 fn client_session_leases_register_renew_and_close_pg_engines() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1008-mounts");
-    let dir = studiofs_test_support::workspace_target_tempdir("sfs1008-mounts-");
+    let volume = PgTestVolume::new(schema.dsn(), "session-mounts");
+    let dir = studiofs_test_support::workspace_target_tempdir("session-mounts-");
     let first_path = dir.path().join("first");
     let second_path = dir.path().join("second");
     seed_local(&first_path, &volume.format_info());
@@ -628,8 +628,8 @@ fn client_session_leases_register_renew_and_close_pg_engines() {
 fn client_session_leases_failed_heartbeat_preserves_local_reads_and_recovers() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1008-outage");
-    let dir = studiofs_test_support::workspace_target_tempdir("sfs1008-outage-");
+    let volume = PgTestVolume::new(schema.dsn(), "session-outage");
+    let dir = studiofs_test_support::workspace_target_tempdir("session-outage-");
     let path = dir.path().join("local");
     seed_local(&path, &volume.format_info());
 
@@ -707,7 +707,7 @@ fn client_session_leases_failed_heartbeat_preserves_local_reads_and_recovers() {
 fn client_session_leases_stamp_shared_format5_upgrade_without_policy() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1008-fmt5-upgrade");
+    let volume = PgTestVolume::new(schema.dsn(), "session-fmt5-upgrade");
     run_async(async {
         let (mut client, connection) = tokio_postgres::connect(schema.dsn(), tokio_postgres::NoTls)
             .await
@@ -764,8 +764,8 @@ fn published_format_adoption_retries_and_fences_legacy_publication() {
 
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume5 = PgTestVolume::new(schema.dsn(), "sfs1132-format5");
-    let volume6 = PgTestVolume::new(schema.dsn(), "sfs1132-format6");
+    let volume5 = PgTestVolume::new(schema.dsn(), "downgrade-format5");
+    let volume6 = PgTestVolume::new(schema.dsn(), "downgrade-format6");
     run_async(async {
         let (mut client, connection) = tokio_postgres::connect(schema.dsn(), tokio_postgres::NoTls)
             .await
@@ -877,8 +877,8 @@ fn published_format_adoption_retries_and_fences_legacy_publication() {
 fn client_session_leases_concurrent_refreshes_converge_on_one_live_owner() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1008-refresh-race");
-    let dir = studiofs_test_support::workspace_target_tempdir("sfs1008-refresh-race-");
+    let volume = PgTestVolume::new(schema.dsn(), "session-refresh-race");
+    let dir = studiofs_test_support::workspace_target_tempdir("session-refresh-race-");
     let path = dir.path().join("mount");
     seed_local(&path, &volume.format_info());
     let engine = PgMetaEngine::open_with_options(
@@ -967,7 +967,7 @@ fn client_session_leases_concurrent_refreshes_converge_on_one_live_owner() {
 fn client_session_leases_prune_skips_row_renewed_concurrently() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1008-prune-race");
+    let volume = PgTestVolume::new(schema.dsn(), "session-prune-race");
     run_async(async {
         let connect = || async {
             let (client, connection) = tokio_postgres::connect(schema.dsn(), tokio_postgres::NoTls)
@@ -1054,10 +1054,10 @@ fn client_session_leases_prune_skips_row_renewed_concurrently() {
 fn event_publication_fence_requires_current_stamp_per_volume() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1014-stamp");
-    let legacy5 = PgTestVolume::new(schema.dsn(), "sfs1014-legacy5");
-    let legacy6 = PgTestVolume::new(schema.dsn(), "sfs1014-legacy6");
-    let format7 = PgTestVolume::new(schema.dsn(), "sfs1014-format7");
+    let volume = PgTestVolume::new(schema.dsn(), "fence-stamp");
+    let legacy5 = PgTestVolume::new(schema.dsn(), "fence-legacy5");
+    let legacy6 = PgTestVolume::new(schema.dsn(), "fence-legacy6");
+    let format7 = PgTestVolume::new(schema.dsn(), "fence-format7");
     run_async(async {
         let (mut client, connection) = tokio_postgres::connect(schema.dsn(), tokio_postgres::NoTls)
             .await
@@ -1204,7 +1204,7 @@ fn event_publication_fence_rechecks_epoch_after_waiting_for_activation() {
     const FENCED: &str = "event publication requires a current session and policy epoch";
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
-    let volume = PgTestVolume::new(schema.dsn(), "sfs1014-race");
+    let volume = PgTestVolume::new(schema.dsn(), "fence-race");
     run_async(async {
         let (mut writer, writer_conn) =
             tokio_postgres::connect(schema.dsn(), tokio_postgres::NoTls)

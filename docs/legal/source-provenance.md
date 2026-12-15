@@ -116,7 +116,7 @@ verified and do not supersede separate upstream-notice or release checks.
 ## JuiceFS: reference material versus implementation
 
 README's Credits identify JuiceFS Community Edition as an architectural
-inspiration. The [mounted-IO contract](../juicefs-local-first-rust-contract.md)
+inspiration. The [mounted-IO contract](../local-first-rust-contract.md)
 pins the reference to `668828b61b216ccd289a1e0e10515a41c5f4f4ee`.
 Its StudioFS introduction (`504278ed`, SFS-243) describes a JuiceFS-inspired
 rewrite. The SFS-595 design/plan explicitly names `pkg/vfs/vfs.go`,

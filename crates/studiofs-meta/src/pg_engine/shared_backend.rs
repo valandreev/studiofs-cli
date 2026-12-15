@@ -1,5 +1,5 @@
 //! Backend-neutral handle uniting PostgreSQL and Redis-compatible shared
-//! metadata adapters behind the SFS-1034 port traits (SFS-1168).
+//! metadata adapters behind the port traits.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,7 +34,7 @@ pub(super) enum SharedJanitorLock {
     Redis(super::janitor::HeldJanitorLease),
 }
 
-/// Every SFS-1034 port `PgMetaEngine`'s mount, replication, checkpoint,
+/// Every port `PgMetaEngine`'s mount, replication, checkpoint,
 /// session, file-lock, and notification paths use, on one adapter.
 pub(super) trait MountPorts:
     SharedVolumeBootstrapPort

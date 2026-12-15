@@ -579,7 +579,7 @@ fn compose_service_config_derives_unique_volume_and_docker_endpoints() {
     .unwrap();
 
     assert_eq!(config.volume_name, "sfs-e2e-run-1-20260502-321");
-    // TLS with chain and hostname verification against the per-run CA (SFS-1174).
+    // TLS with chain and hostname verification against the per-run CA.
     assert_eq!(
         config.meta_dsn,
         "postgres://studiofs:studiofs@127.0.0.1:35432?sslmode=require"

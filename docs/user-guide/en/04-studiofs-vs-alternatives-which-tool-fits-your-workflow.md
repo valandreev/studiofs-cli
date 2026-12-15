@@ -23,9 +23,9 @@ In fact, **StudioFS has the same goal as LucidLink: to give a post-production te
 
 The difference is in the approach. LucidLink is a ready-made commercial product: you pay for the service and get client applications and vendor support. StudioFS is an open project that you can deploy on your own infrastructure and use with your own S3 storage. That gives you more freedom and control, but also more responsibility for setup and maintenance.
 
-**JuiceFS** is StudioFS’s closest architectural relative and inspired much of our development. Both systems use S3, a separate metadata database, and a local cache.
+Another open-source filesystem helped shape the architecture of StudioFS. Both systems use S3, a separate metadata database, and a local cache.
 
-But there is a fundamental difference: **local-first design**. In JuiceFS, a round-trip time (RTT) to the metadata server above 10 ms can make the system practically unsuitable for post-production work, especially when writing. Metadata caching helps with reads, but does not solve the write problem.
+But there is a fundamental difference: **local-first design**. In that system, metadata-heavy work, especially writing, slows down as the round-trip time (RTT) to the metadata server grows. Metadata caching helps with reads, but does not solve the write problem.
 
 In StudioFS, file operations happen locally, and changes synchronize through PostgreSQL in the background. So even with a 100 ms RTT, regular file work does not depend on every network request.
 

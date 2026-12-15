@@ -1,4 +1,4 @@
-# SFS-1040 harness run 20261206T013205Z-06857d-atomicity+durability+limits+oom+pubsub_streams+script_isolation+server_semantics+smoke
+# Server qualification harness run 20261206T013205Z-06857d-atomicity+durability+limits+oom+pubsub_streams+script_isolation+server_semantics+smoke
 
 Docker: 29.8.2 linux/arm64
 

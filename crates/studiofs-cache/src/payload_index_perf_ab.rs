@@ -1,4 +1,4 @@
-// SFS-1143: same-source redb 4.4 vs 5.x payload-index probe, included into
+// same-source redb 4.4 vs 5.x payload-index probe, included into
 // `payload_index::tests`. It must compile unchanged against the redb 4.4
 // baseline tree and the redb 5 tree, so it uses only `CacheIndex` APIs and
 // never calls redb directly. Timings are reported, never asserted.

@@ -1,4 +1,4 @@
-// SFS-1143: same-source redb 4.4 vs 5.x metadata probe.
+// same-source redb 4.4 vs 5.x metadata probe.
 //
 // This file must compile unchanged against the redb 4.4 baseline tree and the
 // redb 5 tree, so it uses only StudioFS engine APIs and never calls redb
@@ -79,7 +79,7 @@ struct QuiescedCompaction {
 /// The untimed syncs keep durability work out of `elapsed`.
 ///
 /// Defined here, not in `tests.rs`, because this file must also compile
-/// against the redb 4.4 baseline tree of the SFS-1143 A/B runner.
+/// against the redb 4.4 baseline tree of the A/B runner.
 fn compact_local_storage_quiesced(engine: &RedbMetaEngine) -> QuiescedCompaction {
     let attempt = || {
         engine

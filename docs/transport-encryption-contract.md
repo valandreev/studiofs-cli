@@ -2,8 +2,8 @@
 
 ## Status
 
-This document defines the StudioFS transport encryption contract for SFS-448.
-It is the policy vocabulary for SFS-449, SFS-450, and SFS-452.
+This document defines the StudioFS transport encryption contract for transport encryption.
+It is the policy vocabulary for PostgreSQL TLS, S3 endpoint policy, and final transport acceptance gate.
 
 This is transport-only work. It must not reopen at-rest SFEC implementation
 decisions, `EncryptionConfig`, key IDs, `DataStoreCryptoConfig`, plaintext
@@ -158,23 +158,23 @@ silent fallback. Redis-compatible endpoints take their CA from the URL
 
 ## Follow-Up Boundary
 
-SFS-449 implements the PostgreSQL connection layer and replaces production
+The PostgreSQL adapter implements the PostgreSQL connection layer and replaces production
 `tokio_postgres::NoTls` call sites with TLS-aware behavior that follows this
 contract.
 Production PostgreSQL call sites use `connect_studiofs_postgres` instead of
 `tokio_postgres::NoTls`; remaining `tokio_postgres::NoTls` call sites are local
 fixture setup.
 
-SFS-450 enforces S3 endpoint transport policy in `DataStore`, `init`, and mount
+The S3 adapter enforces S3 endpoint transport policy in `DataStore`, `init`, and mount
 endpoint overrides.
 
-SFS-452 can reference this contract for operator-facing diagnostics and
+The acceptance gate can reference this contract for operator-facing diagnostics and
 documentation, but must keep the remaining work transport-only and must not
 reopen at-rest SFEC implementation decisions.
 
-## SFS-452 Final Acceptance Gate
+## Final Acceptance Gate
 
-SFS-452 is the final transport encryption acceptance gate. It freezes the
+This is the final transport encryption acceptance gate. It freezes the
 operator-facing relationship between S3 transport, PostgreSQL transport, and
 SFEC at-rest protection:
 

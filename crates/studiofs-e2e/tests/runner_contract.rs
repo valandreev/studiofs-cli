@@ -63,7 +63,7 @@ fn cli_parses_local_first_baseline_gate() {
         "--studiofs-bin",
         "target/debug/studiofs.exe",
         "--run-id-prefix",
-        "sfs405-baseline",
+        "mounted-baseline",
         "--iterations",
         "2",
         "--seed",
@@ -84,7 +84,7 @@ fn cli_parses_local_first_baseline_gate() {
             ..
         }) => {
             assert_eq!(studiofs_bin, PathBuf::from("target/debug/studiofs.exe"));
-            assert_eq!(run_id_prefix, "sfs405-baseline");
+            assert_eq!(run_id_prefix, "mounted-baseline");
             assert_eq!(iterations, 2);
             assert_eq!(seed, 405);
             assert_eq!(platform, PlatformSelection::WindowsWinfsp);
@@ -138,7 +138,7 @@ fn run_scenario_selection_expands_release_gate() {
 
 /// Registered scenarios deliberately left out of the full mounted gate.
 /// The gate runs on Linux, while `mounted-macos-mmap-exec` covers macFUSE page-ins;
-/// `published-volume-fixture-capture` needs a published release binary (SFS-1002).
+/// `published-volume-fixture-capture` needs a published release binary.
 const FULL_E2E_OPT_IN_SCENARIOS: &[&str] = &[
     "mounted-macos-mmap-exec",
     "janitor-live-benchmark",
@@ -496,7 +496,7 @@ fn runner_process_lifecycle_has_dedicated_module_boundary() {
 }
 
 #[test]
-fn runner_contract_documents_sfs438_operator_smoke() {
+fn runner_contract_documents_operator_smoke() {
     let tests_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join("docs/tests.md");
@@ -504,13 +504,13 @@ fn runner_contract_documents_sfs438_operator_smoke() {
     let normalized = tests.split_whitespace().collect::<Vec<_>>().join(" ");
 
     for expected in [
-        "SFS-438 mounted runner lifecycle smoke",
+        "mounted runner lifecycle smoke",
         "cargo run -p studiofs-e2e -- run basic-multi-client-smoke --studiofs-bin target\\debug\\studiofs.exe",
         "Do not use the full mounted scenario sweep for this local operator check",
     ] {
         assert!(
             normalized.contains(expected),
-            "tests guide must document SFS-438 operator smoke phrase: {expected}"
+            "tests guide must document operator smoke phrase: {expected}"
         );
     }
 }

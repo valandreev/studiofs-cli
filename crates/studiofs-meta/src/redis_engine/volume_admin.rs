@@ -1,5 +1,5 @@
 //! Redis `SharedVolumeAdminBackend` for the `quota`, `trash-days`,
-//! `compression` and `umeta` CLI commands (SFS-1048).
+//! `compression` and `umeta` CLI commands.
 //!
 //! Mirrors `PgVolumeAdminBackend`: name lookup verifies the stored format
 //! identity, reads verify the volume UUID, and a revision conflict yields
@@ -55,7 +55,7 @@ impl RedisVolumeAdminBackend {
         })
     }
 
-    /// Wraps a shared adapter so the metadata admin backend reuses the settings CAS (SFS-1048).
+    /// Wraps a shared adapter so the metadata admin backend reuses the settings CAS.
     pub(super) fn over(adapter: Arc<RedisEventLogAdapter>) -> Self {
         Self { adapter }
     }

@@ -1,4 +1,4 @@
-//! Transport abstraction and deadline/error mapping for the Redis engine (SFS-1043).
+//! Transport abstraction and deadline/error mapping for the Redis engine.
 //!
 //! Wraps [`RedisPool`](crate::redis_transport::RedisPool) behind an object-safe [`RedisCommandTransport`] trait so
 //! production callers talk directly to the admitted pool while fault-injection

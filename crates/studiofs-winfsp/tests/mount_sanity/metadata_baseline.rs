@@ -421,7 +421,7 @@ fn winfsp_metadata_baseline() {
         .expect("clock")
         .as_millis();
     let path = directory.join(format!(
-        "sfs-693-metadata-{timestamp}-{}.csv",
+        "mounted-metadata-{timestamp}-{}.csv",
         std::process::id()
     ));
     std::fs::write(&path, &report).expect("retain raw baseline report");

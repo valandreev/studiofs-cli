@@ -36,7 +36,7 @@ fn run_cli(root: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
-fn sfs1140_cli_probes_leave_cache_unchanged_and_surface_busy() {
+fn redb_access_cli_probes_leave_cache_unchanged_and_surface_busy() {
     let dir = studiofs_test_support::workspace_target_tempdir("studiofs-redb-probe-");
     let root = dir.path();
     let meta_dir = root.join("meta").join("locking");
@@ -122,7 +122,7 @@ fn sfs1140_cli_probes_leave_cache_unchanged_and_surface_busy() {
 }
 
 #[test]
-fn sfs1140_verbose_status_does_not_report_damage_as_busy() {
+fn redb_access_verbose_status_does_not_report_damage_as_busy() {
     let dir = studiofs_test_support::workspace_target_tempdir("studiofs-redb-damage-");
     let metadata = dir.path().join("meta").join("locking");
     std::fs::create_dir_all(&metadata).unwrap();

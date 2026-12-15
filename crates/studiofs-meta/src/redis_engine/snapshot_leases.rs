@@ -1,4 +1,4 @@
-//! Redis Snapshot v2 cleanup and mount-lease ports (SFS-1047 WU6).
+//! Redis Snapshot v2 cleanup and mount-lease ports.
 //!
 //! Each method is one `studiofs_meta_v1` function. The script validates before it
 //! writes, so a refusal leaves no partial state, and it reads time from the server
@@ -6,7 +6,7 @@
 //!
 //! Cleanup is volume-wide single-flight: one fenced lease (`snap:cleanup`) names the
 //! snapshot being deleted, and `snap:cleanup:lease_exp` indexes it while the lease
-//! is live. The SFS-1016 publication epoch observed at claim is stored with the
+//! is live. The publication epoch observed at claim is stored with the
 //! lease, so a later epoch change refuses renew and finalize.
 //!
 //! Policies and evaluator leases live in `snapshot_policy.rs`.
@@ -227,7 +227,7 @@ pub(super) fn lease_ttl_ms(
     .map_err(|e| port_error(operation, e))
 }
 
-/// Capability names this binary declares for maintenance, in the order the SFS-1016
+/// Capability names this binary declares for maintenance, in the order the maintenance
 /// fence expects.
 pub(super) fn maintain_caps() -> Vec<String> {
     ClientCapabilities::current()

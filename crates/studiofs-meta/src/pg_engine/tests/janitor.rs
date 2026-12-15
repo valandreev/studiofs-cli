@@ -1214,7 +1214,7 @@ fn pg_janitor_sweep_checkpoint_restart_scope_dry_run_and_version() {
     assert!(session.save_sweep_checkpoint(scope, &saved).is_err());
 }
 
-/// SFS-980: the payload GC schema deploys atomically and repeatably, and the CLI
+/// The payload GC schema deploys atomically and repeatably, and the CLI
 /// Janitor refuses any missing, interrupted, drifted or unsupported schema.
 /// Runs in a private PostgreSQL schema so dropping guards cannot affect other tests.
 #[test]
@@ -1321,7 +1321,7 @@ fn janitor_refuses_missing_interrupted_drifted_or_unsupported_gc_schema() {
             .expect("registered checkpoint encodings prerequisite");
         sql(format!(
             "{} {} {EVENT_PUBLICATION_FENCE_SQL} {MAINTENANCE_FENCE_SQL}
-             INSERT INTO volumes (vol, name, uuid, block_size) VALUES ({volume_id}, 'sfs980', 'sfs980', 8192);
+             INSERT INTO volumes (vol, name, uuid, block_size) VALUES ({volume_id}, 'legacy', 'legacy', 8192);
              INSERT INTO metadata_state (vol, metadata_format_version, version, snapshot,
                  checkpoint_sha256, checkpoint_publication_state, checkpoint_generation)
              VALUES ({volume_id}, 7, 0, ''::bytea, decode(repeat('00', 32), 'hex'), 'pending', 0);",
@@ -1343,7 +1343,7 @@ fn janitor_refuses_missing_interrupted_drifted_or_unsupported_gc_schema() {
         sql(format!(
             "INSERT INTO snapshot_payload_gc_candidates (vol, object_id) VALUES ({volume_id}, 7); \
              INSERT INTO snapshot_payload_sweep_checkpoints (vol, schema_version, volume_uuid, endpoint, bucket, data_prefix, listing_strategy, after_key) \
-                 VALUES ({volume_id}, 1, 'sfs980', 'e', 'b', 'p/', 's', 'p/0007/0000000000000007')"
+                 VALUES ({volume_id}, 1, 'legacy', 'e', 'b', 'p/', 's', 'p/0007/0000000000000007')"
         ))
         .expect("populate GC state");
         sql(studiofs_pg_schema_sql().to_owned()).expect("second application");

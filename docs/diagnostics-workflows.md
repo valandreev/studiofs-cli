@@ -4,7 +4,7 @@
 
 `aja_hybrid_v1` is the first built-in hybrid investigation workflow for live
 StudioFS attach sessions. It is designed for workloads that combine bounded
-automation with a manual operator-driven phase, such as AJA setup and execution.
+automation with a manual operator-driven phase, such as benchmark setup and execution.
 
 ### What the workflow does
 
@@ -12,7 +12,7 @@ The workflow currently advances through these phases:
 
 1. Capture a bounded attach snapshot artifact.
 2. Start a balanced wall-blocking profiling window.
-3. Pause for the manual AJA/operator phase.
+3. Pause for the manual operator phase.
 4. Resume after explicit operator acknowledgement.
 5. Stop the active profiling window.
 6. Materialize a single-run investigation report.
@@ -57,7 +57,7 @@ studiofs internal diagnostics-complete-workflow <mount-point> --lease-id <lease>
 3. Start `aja_hybrid_v1`.
 4. Advance the automation steps until the workflow enters the manual operator
    phase.
-5. Perform the AJA-controlled workload.
+5. Perform the operator-controlled workload.
 6. Acknowledge the manual step when the operator phase completes.
 7. Advance the remaining profiling/report steps.
 8. Review the generated report and workflow artifacts before deciding on
@@ -80,8 +80,8 @@ The read surface records two mounted phases:
 - `post-upload-read`, recorded after upload idle is observed. If idle is not
   observed before timeout, the phase is marked invalid and includes the reason.
 
-Archive the JSON file next to any AJA or JuiceFS baseline notes. For StudioFS
-vs. JuiceFS comparisons, line up `mounted_runtime.workload_shape` first, then
+Archive the JSON file next to any external benchmark baseline notes. For StudioFS
+vs. external comparisons, line up `mounted_runtime.workload_shape` first, then
 compare write/read throughput, latency histograms, RSS peak/steady state, upload
 backlog, barrier latency, `known_local_write_amplification`, portable heap peak
 vs. process RSS, dirty/cache pressure, pending upload bytes, and any `blockers` listed in

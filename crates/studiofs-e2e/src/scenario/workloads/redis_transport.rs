@@ -1,5 +1,5 @@
 //! Redis transport durability and failure handling against the run's own
-//! Compose Valkey (SFS-1167).
+//! Compose Valkey.
 //!
 //! A managed Redis database has no AOF, restricts `CLIENT`/`CONFIG` and cannot
 //! be crashed, so these checks need the server the runner owns. The scenario

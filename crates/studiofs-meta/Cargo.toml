@@ -11,9 +11,9 @@ workspace = true
 [features]
 default = ["postgres"]
 postgres = ["dep:futures", "dep:tokio-postgres", "dep:rustls", "dep:tokio-rustls", "dep:webpki-roots", "dep:url"]
-# Test-only successor build (SFS-1131); refused by release profiles.
+# Test-only successor build; refused by release profiles.
 test-successor = []
-# Redis-compatible transport (SFS-1042). Off by default until the Redis engine lands.
+# Redis-compatible transport. Off by default until the Redis engine lands.
 redis = ["dep:redis", "dep:base64", "dep:futures", "dep:rustls", "dep:tokio-rustls", "dep:webpki-roots", "dep:url"]
 
 [dependencies]

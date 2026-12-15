@@ -91,7 +91,7 @@ pub(crate) struct DevbenchArgs {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum DevbenchProfile {
-    /// SFS-549 one-large-file Linux write-path evidence gate.
+    /// one-large-file Linux write-path evidence gate.
     WritePathGate,
 }
 

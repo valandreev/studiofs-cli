@@ -718,7 +718,7 @@ mod tests {
     use studiofs_meta::MetaError;
 
     #[test]
-    fn sfs1207_shutdown_joins_epoch_publication_after_caller_leaves() {
+    fn shutdown_joins_epoch_publication_after_caller_leaves() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let (_rt, vfs, meta) = super::super::tests::make_unstarted_test_vfs(&tmp, "epoch-close");
         let publisher = Arc::new(EpochPublicationBatcher::default());
@@ -744,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1207_epoch_drain_is_owned_before_first_poll_and_recovers_on_abort() {
+    fn epoch_drain_is_owned_before_first_poll_and_recovers_on_abort() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let (rt, vfs, _meta) = super::super::tests::make_unstarted_test_vfs(&tmp, "epoch-abort");
         let publisher = Arc::new(EpochPublicationBatcher::default());

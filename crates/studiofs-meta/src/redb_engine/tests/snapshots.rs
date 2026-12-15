@@ -1045,8 +1045,8 @@ fn unix_now_secs() -> i64 {
 }
 
 #[test]
-fn sfs316_reachability_reports_active_base_and_overlay() {
-    let fixture = ContractCoreFixture::new("sfs316-reachability").expect("create contract fixture");
+fn payload_lifetime_reachability_reports_active_base_and_overlay() {
+    let fixture = ContractCoreFixture::new("gc-reachability").expect("create contract fixture");
     let engine = fixture.meta();
 
     let file = engine
@@ -1078,7 +1078,7 @@ fn sfs316_reachability_reports_active_base_and_overlay() {
         .unwrap();
 
     let diagnostics = fixture
-        .assert_invariants("sfs316 active graph")
+        .assert_invariants("active graph")
         .expect("contract invariants");
     let referenced: std::collections::BTreeSet<_> =
         diagnostics.referenced_object_ids.iter().copied().collect();
@@ -1099,9 +1099,9 @@ fn sfs316_reachability_reports_active_base_and_overlay() {
 }
 
 #[test]
-fn sfs316_publish_queues_displaced_objects_and_reachability_scan_is_idempotent() {
+fn payload_lifetime_publish_queues_displaced_objects_and_reachability_scan_is_idempotent() {
     let fixture =
-        ContractCoreFixture::new("sfs316-pending-deletion").expect("create contract fixture");
+        ContractCoreFixture::new("gc-pending-deletion").expect("create contract fixture");
     let engine = fixture.meta();
 
     let file = engine
@@ -1181,7 +1181,7 @@ fn sfs316_publish_queues_displaced_objects_and_reachability_scan_is_idempotent()
     );
 
     let diagnostics = fixture
-        .assert_invariants("sfs316 displaced object pending deletion")
+        .assert_invariants("displaced object pending deletion")
         .expect("contract invariants");
     assert!(
         diagnostics
@@ -1193,9 +1193,9 @@ fn sfs316_publish_queues_displaced_objects_and_reachability_scan_is_idempotent()
 }
 
 #[test]
-fn sfs316_delete_before_publish_tombstone_does_not_publish_deleted_content() {
+fn payload_lifetime_delete_before_publish_tombstone_does_not_publish_deleted_content() {
     let fixture =
-        ContractCoreFixture::new("sfs316-delete-before-publish").expect("create contract fixture");
+        ContractCoreFixture::new("gc-delete-before-publish").expect("create contract fixture");
     let engine = fixture.meta();
 
     let file = engine

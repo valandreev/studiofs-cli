@@ -1,4 +1,4 @@
-//! Mounted acceptance for the metadata controller access gate (SFS-1221).
+//! Mounted acceptance for the metadata controller access gate.
 //!
 //! The controller (PostgreSQL or Valkey) is an access fuse. One scenario per
 //! backend proves, against the run's own Compose services:

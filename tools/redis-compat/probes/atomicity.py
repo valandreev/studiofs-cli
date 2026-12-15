@@ -1,4 +1,4 @@
-"""SFS-1040 atomicity probes: transactions, Lua semantics, fenced publication, script limits.
+"""atomicity probes: transactions, Lua semantics, fenced publication, script limits.
 
 Requirements R1.1-R1.8 from the feasibility brief. Each server gets its own
 containers (durable profile). Unsupported commands are recorded as

@@ -3,7 +3,7 @@
   Capture persisted bytes of a volume formatted by a published StudioFS release.
 
 .DESCRIPTION
-  SFS-1002. For each release tag this script:
+  For each release tag this script:
 
     1. downloads the published Windows binary with `gh release download` and
        verifies the zip against its published SHA-256;
@@ -89,7 +89,7 @@ Push-Location $repoRoot
 try {
     foreach ($tag in $Tags) {
         $exe = Get-ReleaseBinary $tag
-        $runId = "sfs-1002-capture-$($tag.Replace('.', '-'))"
+        $runId = "fixture-capture-$($tag.Replace('.', '-'))"
         $runDir = Join-Path $repoRoot "target/e2e-runs/$runId"
         if (Test-Path $runDir) { Remove-Item -Recurse -Force $runDir }
         Invoke-Native "$tag capture scenario" {

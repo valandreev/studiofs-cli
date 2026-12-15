@@ -49,21 +49,21 @@ pub mod pg_transport;
 pub mod read_only;
 /// redb-backed metadata engine implementation.
 pub mod redb_engine;
-/// Redis-compatible shared metadata engine implementation (SFS-1043).
+/// Redis-compatible shared metadata engine implementation.
 #[cfg(feature = "redis")]
 pub mod redis_engine;
-/// Redis-compatible shared metadata transport (SFS-1042).
+/// Redis-compatible shared metadata transport.
 #[cfg(feature = "redis")]
 pub mod redis_transport;
 /// Internal on-disk metadata schema and replication model types.
 pub mod schema;
-/// Backend-neutral shared metadata protocol ports (SFS-1034).
+/// Backend-neutral shared metadata protocol ports.
 pub mod shared_metadata;
 /// PostgreSQL-authoritative Snapshot v2 domain contracts.
 pub mod snapshot;
 /// Backend-agnostic Snapshot v2 application ports.
 pub mod snapshot_ports;
-/// One-shot sync-to-async bridge for PostgreSQL and Redis entry points (SFS-1048).
+/// One-shot sync-to-async bridge for PostgreSQL and Redis entry points.
 #[cfg(any(feature = "postgres", feature = "redis"))]
 pub(crate) mod sync_bridge;
 /// Shared recoverable-trash retention policy.
@@ -72,10 +72,10 @@ pub mod trash;
 pub mod types;
 /// Typed version identities of the persisted boundaries.
 pub mod version;
-/// Per-volume protocol policy and feature activation state (SFS-1007).
+/// Per-volume protocol policy and feature activation state.
 pub mod volume_protocol;
 
-/// Test-only successor change registry (SFS-1131).
+/// Test-only successor change registry.
 #[cfg(feature = "test-successor")]
 pub mod test_successor;
 
@@ -316,7 +316,7 @@ pub async fn prepare_shared_metadata_dsn(server_dsn: &str) -> MetaResult<String>
     }
 }
 
-/// Whether `url` selects the Redis-compatible shared metadata backend (SFS-1048).
+/// Whether `url` selects the Redis-compatible shared metadata backend.
 fn is_redis_url(url: &str) -> bool {
     url.split_once("://").is_some_and(|(scheme, _)| {
         scheme.eq_ignore_ascii_case("redis") || scheme.eq_ignore_ascii_case("rediss")

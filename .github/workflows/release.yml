@@ -114,9 +114,9 @@ jobs:
       - name: Verify local redb ownership and probes
         shell: bash
         run: |
-          cargo test --locked --target ${{ matrix.target }} -p studiofs-meta --lib sfs1140_
-          cargo test --locked --target ${{ matrix.target }} -p studiofs-cache --lib sfs1140_
-          cargo test --locked --target ${{ matrix.target }} -p studiofs --test redb_ownership sfs1140_
+          cargo test --locked --target ${{ matrix.target }} -p studiofs-meta --lib redb_access_
+          cargo test --locked --target ${{ matrix.target }} -p studiofs-cache --lib redb_access_
+          cargo test --locked --target ${{ matrix.target }} -p studiofs --test redb_ownership redb_access_
           cargo test --locked --target ${{ matrix.target }} -p studiofs-vfs --lib shutdown_owns_epoch_retry_before_reopening_local_stores
       - name: Build the CLI with default features
         run: cargo build -p studiofs --release --locked --target ${{ matrix.target }}

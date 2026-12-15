@@ -1,9 +1,9 @@
 # Cache System
 
 This page describes the cache subsystem under the canonical mounted-IO contract
-in [juicefs-local-first-rust-contract.md](./juicefs-local-first-rust-contract.md).
+in [local-first-rust-contract.md](./local-first-rust-contract.md).
 
-The cache subsystem (`studiofs-cache`) provides the single JuiceFS-equivalent
+The cache subsystem (`studiofs-cache`) provides the single local
 cache/object pipeline centered on `CachedStore` plus the local cache backend.
 
 ## Runtime Scope
@@ -359,4 +359,4 @@ mount must not create a second foreground payload pipeline.
 - Upload workers read committed payloads through `CachedStore` local payload
   sources: hot upload buffer, upload helpers, or local backend fallback.
 - `studiofs status` reports local cache layout/index/payload health and the
-  dirty/staged/upload counters needed for JuiceFS comparison.
+  dirty/staged/upload counters needed for external comparison.

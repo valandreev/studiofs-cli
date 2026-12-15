@@ -3153,7 +3153,7 @@ mod tests {
 
     #[test]
     fn late_removal_record_does_not_hide_a_newer_link() {
-        // generic/089 lock handoff (SFS-932): the releasing unlink commits,
+        // generic/089 lock handoff: the releasing unlink commits,
         // the next holder links the name and records it, and only then the
         // releasing unlink records its removal.
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");

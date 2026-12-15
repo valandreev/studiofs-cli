@@ -1,4 +1,4 @@
-//! Maintenance-activity probe for the Redis feature cutover (SFS-1045 WU4).
+//! Maintenance-activity probe for the Redis feature cutover.
 //!
 //! Mirrors the PostgreSQL gate in `pg_engine/volume_protocol.rs`
 //! (`apply_locked_volume_protocol_update`). A volume is under maintenance while
@@ -7,7 +7,7 @@
 //!
 //! The probe reads only the Janitor lease and two expiry indexes, each with one
 //! `ZRANGEBYSCORE ... LIMIT 0 1`. It never scans `snap:cleanup` or `gc:uploads`.
-//! The SFS-1048 cutover calls the same Lua helper inside its own script, so the
+//! The cutover calls the same Lua helper inside its own script, so the
 //! answer and the policy write are atomic.
 
 use redis::Cmd;
@@ -109,7 +109,7 @@ pub async fn read_maintenance_activity(
 }
 
 /// Maps an active maintenance reason to [`ProtocolRejection::MaintenanceInProgress`],
-/// the rejection SFS-1048 returns for a policy change that must wait for
+/// the rejection the CLI returns for a policy change that must wait for
 /// maintenance to drain.
 ///
 /// # Errors

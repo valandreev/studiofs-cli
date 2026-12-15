@@ -9,14 +9,14 @@ fn live_health_omits_inode_details_while_explicit_runtime_retains_them() {
     use studiofs_meta::schema::ROOT_INO;
     use studiofs_vfs::contract_harness::ContractVfsFixture;
 
-    let fixture = ContractVfsFixture::new("sfs-891-health").expect("local VFS fixture");
+    let fixture = ContractVfsFixture::new("cache-stats-health").expect("local VFS fixture");
     let file = fixture
         .vfs()
         .create(ROOT_INO, b"unpublished.txt", 0, 0, 0o644)
         .expect("create local-only lifecycle");
     let source = LiveMountDiagnosticsSource::new(
         fixture.core().format_info(),
-        "/sfs-891",
+        "/cache-stats",
         fixture.cache_dir(),
         std::process::id(),
         false,
@@ -334,9 +334,9 @@ fn sample_scoped_recent_event(
 fn test_case_and_run(store: &InvestigationStore) -> (InvestigationCase, InvestigationRun) {
     let case = store
         .create_case(NewInvestigationCase {
-            title: "AJA slowdown".to_string(),
+            title: "Benchmark slowdown".to_string(),
             problem_statement: Some("Copy stalls after warmup".to_string()),
-            workload_identity: Some("aja".to_string()),
+            workload_identity: Some("benchmark".to_string()),
             target_environment: Some("artist workstation".to_string()),
         })
         .expect("create case");
@@ -403,14 +403,14 @@ fn mounts_dir_temp() -> TempDir {
 }
 
 #[test]
-fn sfs1206_discovery_debug_hides_token() {
+fn discovery_debug_hides_token() {
     let mut discovery = sample_discovery(1);
     discovery.auth_token = "marker-token".into();
     assert!(!format!("{discovery:?}{discovery:#?}").contains("marker"));
 }
 
 #[test]
-fn sfs1206_record_debug_hides_nested_secrets() {
+fn record_debug_hides_nested_secrets() {
     let mut discovery = sample_discovery(1);
     discovery.auth_token = "marker-token".into();
     let mut record = MountRecord {
@@ -599,9 +599,9 @@ fn mutating_requests_require_current_controller_lease() {
 
     let response = service.create_case(
         "lease-1",
-        "AJA slowdown".to_string(),
+        "Benchmark slowdown".to_string(),
         None,
-        Some("aja".to_string()),
+        Some("benchmark".to_string()),
         None,
     );
 
@@ -1609,9 +1609,9 @@ fn silent_log_verbosity_action_returns_updated_level_without_timeline_entry() {
         DiagnosticsRequest::CreateCase {
             auth_token: "secret".to_string(),
             lease_id: lease.lease_id.clone(),
-            title: "AJA slowdown".to_string(),
+            title: "Benchmark slowdown".to_string(),
             problem_statement: Some("Copy stalls after warmup".to_string()),
-            workload_identity: Some("aja".to_string()),
+            workload_identity: Some("benchmark".to_string()),
             target_environment: Some("artist workstation".to_string()),
         },
         "secret",
@@ -1701,9 +1701,9 @@ fn loud_safe_action_appends_audited_timeline_entry() {
         DiagnosticsRequest::CreateCase {
             auth_token: "secret".to_string(),
             lease_id: lease.lease_id.clone(),
-            title: "AJA slowdown".to_string(),
+            title: "Benchmark slowdown".to_string(),
             problem_statement: Some("Copy stalls after warmup".to_string()),
-            workload_identity: Some("aja".to_string()),
+            workload_identity: Some("benchmark".to_string()),
             target_environment: Some("artist workstation".to_string()),
         },
         "secret",
@@ -1804,9 +1804,9 @@ fn loud_safe_action_failures_remain_audited_and_fail_open() {
         DiagnosticsRequest::CreateCase {
             auth_token: "secret".to_string(),
             lease_id: lease.lease_id.clone(),
-            title: "AJA slowdown".to_string(),
+            title: "Benchmark slowdown".to_string(),
             problem_statement: Some("Copy stalls after warmup".to_string()),
-            workload_identity: Some("aja".to_string()),
+            workload_identity: Some("benchmark".to_string()),
             target_environment: Some("artist workstation".to_string()),
         },
         "secret",
@@ -1897,9 +1897,9 @@ fn reset_counters_action_calls_data_source_and_is_audited() {
         DiagnosticsRequest::CreateCase {
             auth_token: "secret".to_string(),
             lease_id: lease.lease_id.clone(),
-            title: "AJA slowdown".to_string(),
+            title: "Benchmark slowdown".to_string(),
             problem_statement: Some("Copy stalls after warmup".to_string()),
-            workload_identity: Some("aja".to_string()),
+            workload_identity: Some("benchmark".to_string()),
             target_environment: Some("artist workstation".to_string()),
         },
         "secret",
@@ -1996,9 +1996,9 @@ fn loud_safe_action_audit_failures_are_reported_in_outcome() {
         DiagnosticsRequest::CreateCase {
             auth_token: "secret".to_string(),
             lease_id: lease.lease_id.clone(),
-            title: "AJA slowdown".to_string(),
+            title: "Benchmark slowdown".to_string(),
             problem_statement: Some("Copy stalls after warmup".to_string()),
-            workload_identity: Some("aja".to_string()),
+            workload_identity: Some("benchmark".to_string()),
             target_environment: Some("artist workstation".to_string()),
         },
         "secret",
@@ -2124,7 +2124,7 @@ fn recent_events_request_is_bounded_and_keeps_newest_entries() {
 }
 
 #[test]
-fn list_workflows_includes_aja_hybrid_preset() {
+fn list_workflows_includes_hybrid_preset() {
     let source = static_source();
     let lease_manager = ControllerLeaseManager::default();
     let service = test_session_service(&source, &lease_manager, None, None);
@@ -2148,9 +2148,9 @@ fn mutating_requests_persist_run_fingerprint_and_timeline() {
     let case = service
         .create_case(
             &lease.lease_id,
-            "AJA slowdown".to_string(),
+            "Benchmark slowdown".to_string(),
             Some("Copy stalls after warmup".to_string()),
-            Some("aja".to_string()),
+            Some("benchmark".to_string()),
             Some("artist workstation".to_string()),
         )
         .expect("create case");
@@ -2202,7 +2202,7 @@ fn mutating_requests_persist_run_fingerprint_and_timeline() {
             .workload_identity
             .case_workload
             .as_deref(),
-        Some("aja")
+        Some("benchmark")
     );
     assert_eq!(
         persisted_run
@@ -2241,14 +2241,18 @@ fn workflow_requests_execute_hybrid_preset_and_persist_progress() {
     let case = service
         .create_case(
             &lease.lease_id,
-            "AJA workflow".to_string(),
+            "Benchmark workflow".to_string(),
             None,
-            Some("aja".to_string()),
+            Some("benchmark".to_string()),
             None,
         )
         .expect("create case");
     let run = service
-        .create_run(&lease.lease_id, case.id, Some("aja-pass-1".to_string()))
+        .create_run(
+            &lease.lease_id,
+            case.id,
+            Some("sequential-pass-1".to_string()),
+        )
         .expect("create run");
 
     let mut workflow = service
@@ -2310,7 +2314,7 @@ fn workflow_requests_execute_hybrid_preset_and_persist_progress() {
             &workflow.id,
             "run_manual_aja_phase",
             Some("operator".to_string()),
-            Some("AJA phase complete".to_string()),
+            Some("Benchmark phase complete".to_string()),
         )
         .expect("acknowledge manual step");
     assert_eq!(
@@ -2471,9 +2475,9 @@ fn profiling_requests_start_stop_and_persist_window() {
     let case = service
         .create_case(
             &lease.lease_id,
-            "AJA slowdown".to_string(),
+            "Benchmark slowdown".to_string(),
             Some("Copy stalls after warmup".to_string()),
-            Some("aja".to_string()),
+            Some("benchmark".to_string()),
             Some("artist workstation".to_string()),
         )
         .expect("create case");
@@ -3296,7 +3300,7 @@ fn scratch_promote_ipc_enforces_auth_read_only_and_promotes_scratch_path() {
     use studiofs_meta::schema::ROOT_INO;
     use studiofs_vfs::contract_harness::ContractVfsFixture;
 
-    let fixture = ContractVfsFixture::new("sfs-1127-promote-ipc").expect("local VFS fixture");
+    let fixture = ContractVfsFixture::new("promotion-promote-ipc").expect("local VFS fixture");
     let vfs = fixture.vfs();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -3322,7 +3326,7 @@ fn scratch_promote_ipc_enforces_auth_read_only_and_promotes_scratch_path() {
 
         let source: Arc<dyn DiagnosticsDataSource> = Arc::new(LiveMountDiagnosticsSource::new(
             fixture.core().format_info(),
-            "/sfs-1127",
+            "/promotion",
             fixture.cache_dir(),
             std::process::id(),
             false,
@@ -3413,7 +3417,7 @@ fn scratch_promote_ipc_enforces_auth_read_only_and_promotes_scratch_path() {
         // Read-only mount rejects scratch promotion.
         let ro_source: Arc<dyn DiagnosticsDataSource> = Arc::new(LiveMountDiagnosticsSource::new(
             fixture.core().format_info(),
-            "/sfs-1127-ro",
+            "/promotion-ro",
             fixture.cache_dir(),
             std::process::id(),
             true,

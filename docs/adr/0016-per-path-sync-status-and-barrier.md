@@ -1,8 +1,8 @@
 # Per-Path Sync Status Comes From The Mounted Process And Backs A Snapshot Barrier
 
-Status: proposed (SFS-1069). Implementation is tracked in the Linear project
+Status: proposed. Implementation is tracked in the Linear project
 "[0.3.0] Per-path sync & cache status". The state vocabulary is aligned with
-the SFS-986 sync and health model before this decision is accepted (SFS-1096).
+the sync and health model before this decision is accepted.
 
 ## Context
 
@@ -50,7 +50,7 @@ Every path has one of four states:
 
 JSON output adds an optional `detail` with the phase, such as `uploading`,
 `publishing`, `metadata-pending`, `unflushed`, or `local-only`. Detail names
-follow the SFS-986 vocabulary and add no synonyms.
+follow the vocabulary and add no synonyms.
 
 `synced` means uploaded to S3 and published to PostgreSQL by this client. It
 does not mean that peers already see the data, and it is not a replacement for

@@ -1,7 +1,7 @@
 # The Mounted Process Scrubs The Local Payload Cache And Refetches Corrupt Objects
 
-Status: proposed (SFS-1071). Implementation is tracked in the Linear project
-"[0.2.4]" as SFS-1117, SFS-1118, SFS-1119, and SFS-1120.
+Status: proposed. Implementation is tracked in the Linear project
+"[0.2.4]" as checksums, eviction, scrub worker, and status reporting.
 
 ## Context
 

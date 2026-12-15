@@ -1,4 +1,4 @@
-//! Typed version identities of the persisted boundaries (ADR 0018, SFS-1003).
+//! Typed version identities of the persisted boundaries (ADR 0018).
 //!
 //! Each persisted boundary has its own identity, so a change bumps only the
 //! identity it touches. The values here are plain data with no PostgreSQL or
@@ -83,7 +83,7 @@ pub const POSTGRES_PAYLOAD_GC_SCHEMA: VersionIdentity = VersionIdentity {
 
 /// Database-wide PostgreSQL `core` schema component: the 0.2.5 baseline is
 /// version 1 and each later migration in
-/// `pg_engine::migrations::MIGRATIONS` raises it by one (SFS-1005).
+/// `pg_engine::migrations::MIGRATIONS` raises it by one.
 pub const POSTGRES_CORE_SCHEMA: VersionIdentity = VersionIdentity {
     name: "PostgreSQL core schema",
     current: if cfg!(feature = "test-successor") {
@@ -94,28 +94,28 @@ pub const POSTGRES_CORE_SCHEMA: VersionIdentity = VersionIdentity {
     min_supported: 1,
 };
 
-/// Database-wide PostgreSQL `client_sessions` schema component (SFS-1008).
+/// Database-wide PostgreSQL `client_sessions` schema component.
 pub const POSTGRES_CLIENT_SESSIONS_SCHEMA: VersionIdentity = VersionIdentity {
     name: "PostgreSQL client sessions schema",
     current: 1,
     min_supported: 1,
 };
 
-/// Database-wide PostgreSQL `checkpoint_encodings` schema component (SFS-1011).
+/// Database-wide PostgreSQL `checkpoint_encodings` schema component.
 pub const POSTGRES_CHECKPOINT_ENCODINGS_SCHEMA: VersionIdentity = VersionIdentity {
     name: "PostgreSQL checkpoint encodings schema",
     current: 1,
     min_supported: 1,
 };
 
-/// Database-wide PostgreSQL event publication fence (SFS-1014).
+/// Database-wide PostgreSQL event publication fence.
 pub(crate) const POSTGRES_EVENT_PUBLICATION_FENCE_SCHEMA: VersionIdentity = VersionIdentity {
     name: "PostgreSQL event publication fence",
     current: 1,
     min_supported: 1,
 };
 
-/// Per-volume write requirement (`metadata_state.write_requirement`, SFS-1007).
+/// Per-volume write requirement (`metadata_state.write_requirement`).
 /// Publication succeeds only while the volume's value is at most `current`, in
 /// the same UPDATE that bumps the volume version; Activate of a write
 /// capability raises the volume's value to fence older writers without
@@ -190,7 +190,7 @@ pub const IDENTITIES: &[VersionIdentity] = &[
 
 /// Machine-readable report of this binary's identities, printed by
 /// `studiofs internal version-identities` and diffed by
-/// `tools/test_successor/build.py` (SFS-1131).
+/// `tools/test_successor/build.py`.
 #[must_use]
 pub fn identity_report() -> serde_json::Value {
     let report = serde_json::json!({

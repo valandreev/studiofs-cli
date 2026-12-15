@@ -64,7 +64,7 @@ impl PgMetaEngine {
     }
 
     /// Replays to a freshly read remote head before a publication that
-    /// follows a failed one (SFS-1172). The caller holds `replication_lock`.
+    /// follows a failed one. The caller holds `replication_lock`.
     fn catch_up_to_remote_head_locked(&self) -> MetaResult<()> {
         const MAX_PAGES_PER_FLUSH: usize = 64;
         let target = self.read_remote_metadata_head_version_unrecorded()?;

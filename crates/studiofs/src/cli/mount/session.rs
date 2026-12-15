@@ -4440,7 +4440,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1206_mount_record_publication_preserves_both_writers() {
+    fn mount_record_publication_preserves_both_writers() {
         use studiofs_vfs::contract_harness::ContractVfsFixture;
 
         let fixture = ContractVfsFixture::new("record-publication").unwrap();
@@ -4976,9 +4976,9 @@ mod tests {
                 .runtime_handle
                 .block_on(competing_client.create_case(
                     &renewed.lease_id,
-                    "AJA copy slowdown",
+                    "Benchmark copy slowdown",
                     Some("Copy stalls after warmup".to_string()),
-                    Some("aja".to_string()),
+                    Some("benchmark".to_string()),
                     Some("artist workstation".to_string()),
                 ))
                 .expect("create investigation case");

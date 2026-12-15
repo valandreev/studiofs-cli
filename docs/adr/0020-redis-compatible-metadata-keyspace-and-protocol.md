@@ -1,12 +1,12 @@
 # Redis-Compatible Durable Metadata Keyspace and Transaction Protocol
 
-Status: Proposed for Review (SFS-1041). Builds on
+Status: Proposed for Review. Builds on
 [ADR 0018](0018-version-identities-and-capability-model.md),
 [ADR 0019](0019-backend-neutral-shared-metadata-protocol.md),
 [shared-metadata-protocol.md](../architecture/shared-metadata-protocol.md)
-(SFS-1034), and the feasibility evidence in
+(shared metadata ports), and the feasibility evidence in
 [redis-compatible-backend-feasibility.md](../architecture/redis-compatible-backend-feasibility.md)
-(SFS-1040). Detailed key schemas, binary/JSON encodings, server-side Lua
+(server qualification). Detailed key schemas, binary/JSON encodings, server-side Lua
 function contracts, crash-recovery state machines, garbage-collection bounds,
 and sample workload sizing live in
 [redis-metadata-keyspace-protocol.md](../architecture/redis-metadata-keyspace-protocol.md).
@@ -20,7 +20,7 @@ locks, and fenced maintenance (ADR 0019). The 0.2.7 release introduces a
 Redis-compatible shared metadata backend alongside PostgreSQL.
 
 A common RESP wire protocol does not guarantee the atomicity, isolation,
-durability, or clock semantics StudioFS requires. The SFS-1040 feasibility
+durability, or clock semantics StudioFS requires. The feasibility
 spike (`run 20261206T013205Z-06857d`, 310 probe records) proved:
 
 - **Redis OSS >= 8.0.3 and Valkey >= 8.1.3** satisfy atomic, isolated,
@@ -41,8 +41,7 @@ spike (`run 20261206T013205Z-06857d`, 310 probe records) proved:
   with pipeline depth 8 stay within 4.3–6.4 ms max PING stall and 356–357.4
   MiB container RSS in a 700 MiB cgroup (`R8.4`).
 
-Before SFS-1043 (event publication/replay) or SFS-1042 (production transport)
-writes production metadata, the logical keyspace, atomic transaction protocol,
+Before the transport or event publisher writes production metadata, the logical keyspace, atomic transaction protocol,
 versioning rules, and memory bounds must be specified and reviewed.
 
 ## Decision
@@ -53,13 +52,13 @@ The Redis-compatible metadata protocol targets standalone **Redis OSS >= 8.0.3**
 and **Valkey >= 8.1.3** for v1, using only standard Redis OSS / Valkey
 primitives (`STRING`, `HASH`, `SET`, `ZSET`, `STREAM`, `FUNCTION LOAD`/
 `FCALL`, `PUBLISH`, `TIME`, `UNLINK`, `INFO`, `CONFIG GET`, and `WAITAOF`;
-core atomicity/durability/stream/lease primitives were validated in SFS-1040,
+core atomicity/durability/stream/lease primitives were validated in server qualification,
 and remaining standard commands such as `UNLINK`, `XREVRANGE`, and `ZSCORE`
-will be exercised in SFS-1042/SFS-1043 integration tests).
+will be exercised in transport admission/event publication integration tests).
 
 - No Kvrocks-only commands or extensions are permitted.
 - `SharedBackendProfile::require(ServerSidePublicationFencing)` will fail
-  closed on Kvrocks (detected in SFS-1042 via `INFO server` reporting
+  closed on Kvrocks (detected in transport admission via `INFO server` reporting
   `kvrocks_version`). Reopening Kvrocks requires a separate
   `WATCH`/`MULTI`/`EXEC` crash-atomicity spike (feasibility §5.3).
 - Redis Cloud / Flex deployments fail closed unless both `noeviction`
@@ -115,7 +114,7 @@ PostgreSQL's `studiofs_schema_components` under ADR 0018.
 
 Coarse-grained atomic domain operations from ADR 0019 execute as server-side
 Lua functions in library `studiofs_meta_v1` via `FCALL` (persisted in AOF/RDB,
-avoiding `EVALSHA` `NOSCRIPT` churn after restarts; SFS-1040 `R1.7d`):
+avoiding `EVALSHA` `NOSCRIPT` churn after restarts; server qualification `R1.7d`):
 
 - **Declare every accessed key in `KEYS`.** High-fan-out entities (sessions,
   trash authority, receipts, ACL projection, inode references, reachability
@@ -124,12 +123,12 @@ avoiding `EVALSHA` `NOSCRIPT` churn after restarts; SFS-1040 `R1.7d`):
   (`<= 20` keys; 19 fixed keys for `sfs_publish_event_batch`).
 - **Validate all fences and read all required state before the first write.**
   Because Redis/Valkey Lua does not roll back partial writes on runtime error
-  (`R1.4`), every function checks volume `state == "active"`, all SFS-1014
+  (`R1.4`), every function checks volume `state == "active"`, all publication fence
   publication fences (format version, `write_requirement`, `publication_epoch`,
   live server-`TIME` session lease + fencing token, idempotency receipt,
   `PAYLOAD_PUBLICATION_FENCED` upload state, settings expiry revision, trash
   CAS, receipt-removal guard, stream top ID, and reachability preconditions)
-  or SFS-1016 maintenance fences before issuing any mutating command. No error
+  or maintenance fences before issuing any mutating command. No error
   path is permitted after the first write.
 - **Same-connection `WAITAOF 1 0` durability gate.** Every durable mutating
   call is pipelined with `WAITAOF 1 0 <timeout_ms>` on the same connection
@@ -194,7 +193,7 @@ avoiding `EVALSHA` `NOSCRIPT` churn after restarts; SFS-1040 `R1.7d`):
   most **1 MiB** (`P:{v:<vol_id>}:chk:blob:<gen>:<idx>`) written via fenced
   `FCALL sfs_put_checkpoint_chunk` (pipelined at depth 8), tracked per-index
   in `chk:parts` and `chk:staging`, and switched atomically via `chk:index`
-  and `chk:active` under SFS-1014 publication fencing and `chk:lease`. Readers
+  and `chk:active` under publication fencing and `chk:lease`. Readers
   pin active generations via server-`TIME` leases in `chk:readers` (with retry
   on missing chunk); retired generations move atomically to `chk:reap` and are
   reclaimed in bounded `UNLINK` batches (`<= 64` chunks per step).
@@ -207,9 +206,9 @@ avoiding `EVALSHA` `NOSCRIPT` churn after restarts; SFS-1040 `R1.7d`):
 
 ## Consequences
 
-- **Implementation gate unlocked after review:** SFS-1042 (transport/probing)
-  and SFS-1043 (publication/replay) have an exact, unambiguous keyspace,
-  encoding, and script contract grounded in SFS-1040 evidence.
+- **Implementation gate unlocked after review:** transport probing, event publication,
+  and replay have an exact, unambiguous keyspace,
+  encoding, and script contract grounded in server qualification evidence.
 - **No silent data loss or eviction:** `noeviction` verification on every
   connection and poll cycle combined with per-publication `WAITAOF 1 0`
   closes the runtime-reconfiguration gap found in `R4.10`
@@ -219,10 +218,10 @@ avoiding `EVALSHA` `NOSCRIPT` churn after restarts; SFS-1040 `R1.7d`):
   memory bounded on 1 GiB VPS deployments (`700 MiB` cgroup, `maxmemory`
   sized with process, overshoot, and AOF rewrite headroom), while explicitly
   marking 512 MiB cgroups and `BGREWRITEAOF` COW spikes as requiring
-  measurement in SFS-1042/SFS-1050.
+  measurement in the backend matrix.
 - **Kvrocks deferred cleanly:** Because Kvrocks is rejected fail-closed at
   connect time rather than partially supported, the protocol avoids
   compromising atomic fencing or inventing unverified workarounds.
 - **Cross-backend migration path defined:** Every 0.2.3–0.2.6 durable entity
   has an explicit Redis keyspace mapping aligned with the Dump v6 bump and
-  legacy Dump v5 read path planned in SFS-1165.
+  legacy Dump v5 read path planned in volume import.

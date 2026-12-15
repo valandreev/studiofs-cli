@@ -1,16 +1,16 @@
-# Microsoft Garnet 2.2.14, EloqKV 1.3.8 and EloqData Lavik 0.3.2: feasibility evidence (SFS-1166)
+# Microsoft Garnet 2.2.14, EloqKV 1.3.8 and EloqData Lavik 0.3.2: feasibility evidence
 
 Status: spike result, 2026-12-06. Companion to
-`redis-compatible-backend-feasibility.md` (SFS-1040), which holds the Redis OSS
+`redis-compatible-backend-feasibility.md`, which holds the Redis OSS
 and Valkey baseline and the shared-metadata primitives this report is scored
-against. Input to SFS-1041 and SFS-1042 scope.
+against. Input to Redis protocol and transport admission scope.
 
 ## 1. Verdict
 
 **NO-GO for Microsoft Garnet 2.2.14. NO-GO for EloqKV 1.3.8. NO-GO for EloqData
 Lavik 0.3.2.** None of the three may back StudioFS shared metadata, and none
-should be admitted by the SFS-1042 transport (section 4.4). These results do not
-change any SFS-1040 verdict.
+should be admitted by the transport (section 4.4). These results do not
+change any server qualification verdict.
 
 - **Microsoft Garnet 2.2.14** (unsupported for StudioFS shared metadata):
   - Fails crash atomicity under a mid-script `SIGKILL`, even with
@@ -71,7 +71,7 @@ change any SFS-1040 verdict.
        (`ERR Unknown Redis command called from script`). Server-clock leases
        and fencing tokens cannot be enforced inside atomic publication scripts.
        The harness passes the client clock in `ARGV` instead (`R1.5a-time`
-       INFO), which the SFS-1040 design does not accept.
+       INFO), which the design does not accept.
     2. **An expired key read through `EVAL` hangs the connection.** `R4.3`
        FAIL: `EVAL "return redis.call('GET', KEYS[1])"` on an expired key ran
        until the client's `TimeoutError`, and the connection stayed blocked.
@@ -242,7 +242,7 @@ Reproducibility notes:
   `tools/redis-compat/docker/` and pin both the `ubuntu:24.04` base digest and
   the upstream GitHub release tarball SHA-256 (`ensure_image` builds them
   automatically when absent).
-- The SFS-1040 host was Docker 29.8.2 on linux/arm64 (Docker Desktop, 10 CPU,
+- The host was Docker 29.8.2 on linux/arm64 (Docker Desktop, 10 CPU,
   8 GiB). These runs used Docker 29.9.3 on linux/amd64. The PING stalls and
   memory figures are measurements on a shared VM. They are not limits.
 
@@ -361,7 +361,7 @@ Notes on the matrix:
 
 ## 4. Required flags and fail-closed admission rules
 
-### 4.1 Garnet 2.2.14: why it does not meet SFS-1040 and SFS-1042
+### 4.1 Garnet 2.2.14: why it does not meet the server and transport requirements
 
 The required profile is `aof-wait-tx`. It is the most favourable configuration
 the harness runs, and it still fails the publication contract:
@@ -370,10 +370,10 @@ the harness runs, and it still fails the publication contract:
   `--lua-transaction-mode` does not change that.
 - Durability per acknowledged write is not proven by `fsync` (R2.2). The
   commit barrier is `COMMITAOF`, not a per-publication `WAITAOF` (R4.7). The
-  SFS-1040 rule of a same-connection `WAITAOF 1 0` after every publication
+  server qualification rule of a same-connection `WAITAOF 1 0` after every publication
   cannot be satisfied.
 - `noeviction` cannot be read (R8.6, R4.9-garnet-verify). The fail-closed
-  check for the first condition of SFS-1040 section 5.1 has no source.
+  check for the first condition of server qualification section 5.1 has no source.
 - Restricted ACL users cannot read `CONFIG` or `INFO persistence` or
   `INFO memory` (R4.6), so connect-time proof is impossible for them.
 
@@ -386,18 +386,18 @@ Required flags, as the harness runs them:
 `--recover` is passed on every start by the harness. Behaviour without it was
 not tested.
 
-### 4.2 EloqKV 1.3.8: why it does not meet SFS-1040 and SFS-1042
+### 4.2 EloqKV 1.3.8: why it does not meet the server and transport requirements
 
 The required profile is `wal`. It is the strongest EloqKV configuration in the
 evidence, and it still fails:
 
 - Server-clock leases and fencing tokens cannot run inside a script (R4.1 to
-  R4.8). SFS-1040 section 4 rule 6 is not satisfiable.
+  R4.8). Server qualification section 4 rule 6 is not satisfiable.
 - Expired-key handling through `EVAL` hangs (R4.3).
 - Native transactions do not abort on intermediate failures (R1.1-acid,
   R1.3-acid), so the publication cannot rely on `MULTI`/`BEGIN` semantics.
 - Neither `WAITAOF` (R4.7) nor `ACL` (R4.6) exists, and the eviction policy is
-  not visible (R8.6, R4.9-eloqkv-verify). SFS-1040 conditions 1 and 2 both
+  not visible (R8.6, R4.9-eloqkv-verify). Server qualification conditions 1 and 2 both
   fail.
 - The WAL default is a deployment hazard: the harness passes `enable_wal=true`
   explicitly, and an operator who relies on the shipped default would lose
@@ -409,14 +409,14 @@ Required flags, as the harness runs them:
 --enable_wal=true --enable_io_uring=false --core_number=2 --node_memory_limit_mb=512
 ```
 
-### 4.3 EloqData Lavik 0.3.2: why it does not meet SFS-1040 and SFS-1042
+### 4.3 EloqData Lavik 0.3.2: why it does not meet the server and transport requirements
 
 The required profile is `direct`. It is the strongest Lavik profile in the
 evidence, and it still fails:
 
-- No server clock inside a script (R4.1 to R4.8). SFS-1040 section 4 rule 6 is
+- No server clock inside a script (R4.1 to R4.8). Server qualification section 4 rule 6 is
   not satisfiable. The publication probes pass the client clock in `ARGV`
-  instead, which SFS-1040 does not accept.
+  instead, which server qualification does not accept.
 - No synchronous fsync per acknowledged write (R2.2). Zero fsync-family calls
   over 300 ACKed writes. Acknowledged-write loss is zero in the `SIGKILL` runs
   (R2.1), but that test shows process-crash behaviour only, not power loss
@@ -440,7 +440,7 @@ Required flags, as the harness runs them, with `--security-opt seccomp=unconfine
 The crate has no `garnet_version`, `eloqkv_version` or `lavik_version` field,
 and no other Garnet-, EloqKV- or Lavik-specific gate. A grep of `crates/` for
 `garnet`, `eloqkv` and `lavik` returns nothing. The protection is the generic
-identification rule of the SFS-1042 transport:
+identification rule of the transport:
 
 - `identify` in `crates/studiofs-meta/src/redis_transport/probe.rs:307` accepts
   a server as Valkey only through `valkey_version` or `server_name:valkey`,
@@ -578,7 +578,7 @@ The harness also needs the declared-key fix in section 7.2 before a rerun.
   the GitHub v0.3.2 release. This review did not verify that claim. The harness
   builds from the release tarball, so it does not depend on the Docker Hub tag.
 
-## 8. Lavik and the rest of the SFS-1166 candidates
+## 8. Lavik and the rest of the candidates
 
 Lavik passes the crash-atomicity rows that Garnet fails, and it matches EloqKV
 on them and on acknowledged-write loss (R2.1). It is still NO-GO, because it has

@@ -4379,7 +4379,7 @@ mod tests {
     }
 
     #[test]
-    fn sfs1211_object_keys_do_not_split_utf8() {
+    fn object_keys_do_not_split_utf8() {
         let mut config = encrypted_test_config();
         config.data_prefix = "tenant/demo/".into();
         let store =

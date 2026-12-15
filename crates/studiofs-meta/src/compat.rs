@@ -1,15 +1,15 @@
-//! Central capability evaluator (ADR 0018, SFS-1004).
+//! Central capability evaluator (ADR 0018).
 //!
 //! [`evaluate`](crate::compat::evaluate) is a pure function of the binary's
 //! declared [`ClientCapabilities`](crate::compat::ClientCapabilities), the
 //! volume's [`VolumeRequirements`](crate::compat::VolumeRequirements) and the
 //! identities found in the local stores. It performs no I/O, so callers can
 //! run it on a cached policy without a backend round trip. The inputs hold no
-//! PostgreSQL types; the 0.2.7 Redis-compatible backend (SFS-1034) reuses them.
+//! PostgreSQL types; the 0.2.7 Redis-compatible backend reuses them.
 //!
 //! The evaluator is not wired into mount, replay or publication yet: those
 //! paths keep their existing exact-format checks (fail closed) until policy
-//! enforcement (SFS-1015) lands. The volume policy (SFS-1007) feeds it through
+//! enforcement lands. The volume policy feeds it through
 //! [`VolumeProtocol::apply_to`](crate::volume_protocol::VolumeProtocol::apply_to).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,8 +21,8 @@ use crate::version::{
     SERVING_CHECKPOINT_SCHEMA, SHARED_VOLUME_FORMAT, VersionIdentity,
 };
 
-/// Shared volume format of the 0.2.5 baseline, written by `studiofs mupdate`
-/// (SFS-1132). From this format on the number stays fixed; later changes move
+/// Shared volume format of the 0.2.5 baseline, written by `studiofs mupdate`.
+/// From this format on the number stays fixed; later changes move
 /// capabilities and identities instead.
 pub const BASELINE_VOLUME_FORMAT: u16 = SHARED_VOLUME_FORMAT.current;
 
@@ -31,7 +31,7 @@ pub const MIGRATABLE_VOLUME_FORMATS: RangeInclusive<u16> = 5..=6;
 
 /// Event wire envelope `SFS-EVT` version 1 with the baseline tag set.
 pub const CAP_EVENT_CODEC_V1: &str = "event.codec.v1";
-/// Tag 23 `replace_regular_file_base_slices` (SFS-1175). Optional: publication
+/// Tag 23 `replace_regular_file_base_slices`. Optional: publication
 /// emits the tag only after a cutover adds it to the volume's read set.
 pub const CAP_EVENT_REPLACE_BASE_SLICES_V1: &str = "event.replace_regular_file_base_slices.v1";
 /// STFS payload object version 2 (`studiofs_data::object::VERSION`).
@@ -899,7 +899,7 @@ mod tests {
 
     #[test]
     fn compat_missing_pg_column_maps_to_outdated_schema_component() {
-        // SFS-1006 schema validation reports a component whose required
+        // Schema validation reports a component whose required
         // column is missing as below `min_supported`; the evaluator sees only
         // that version, never the column.
         let mut volume = VolumeRequirements::baseline();
