@@ -1,9 +1,9 @@
 # Backend-Neutral Shared Metadata Protocol
 
-> **Status:** Canonical protocol contract for SFS-1034. Records the
+> **Status:** Canonical protocol contract for shared metadata ports. Records the
 > per-operation invariants for `crates/studiofs-meta/src/shared_metadata/`,
 > maps every port method to the current PostgreSQL implementation, answers all
-> open questions from [pg-metadata-inventory.md §5.3](./pg-metadata-inventory.md#53-open-questions-for-sfs-1034),
+> open questions from [pg-metadata-inventory.md §5.3](./pg-metadata-inventory.md#53-open-questions-for-shared-metadata-ports),
 > and defines the primitive requirements for non-SQL backends. See
 > [ADR 0019](../adr/0019-backend-neutral-shared-metadata-protocol.md) for the
 > design rationale, and
@@ -26,7 +26,7 @@ ports are invoked from:
 
 Cross-client hard file locks are the existing foreground exception. When
 enabled, `flock` acquire and release synchronously wait for the shared backend
-within the remote lock command deadline. SFS-1037 owns extraction of that path.
+within the remote lock command deadline.
 
 ## 2. Per-Operation Invariants
 
@@ -55,7 +55,7 @@ method body**, and redacts all backend diagnostics through
 | `SharedSessionPort::close_session` | Atomic lease invalidation. | Matches `(session_id, owner)`. | Increments `fencing_token` and expires lease immediately on server clock. | Server-side commit. | Bounded by `ctx`. | Idempotent. | Fences any in-flight publications carrying the old token. |
 | `SharedSessionPort::list_sessions` | Consistent read of volume sessions. | Evaluates `active` on server clock. | N/A. | Remote read. | Bounded by `ctx`. | Pure read. | Used by cutover/Activate to report sessions that will be fenced. |
 | `SharedSessionPort::prune_expired_sessions` | Bounded delete rechecking expiry on latest row. | Preserves concurrently renewed sessions. | Oldest expired first, capped by `max_sessions`. | Server-side commit. | Bounded by `ctx`. | Idempotent. | Best-effort background hygiene. |
-| `SharedFileLockPort::{read,acquire,renew,release}_file_lock` | Single-inode atomic lease check/update + post-commit lock notification hint. | Shared vs exclusive compatibility; `renew` requires `owner` + `expected_generation`. | `generation` increments monotonically on ownership/mode transitions. | Server-side commit; notification only after commit. | Bounded by `ctx`. | `release` returns `NotHeld` if absent. | Extraction owned by SFS-1037; reconnect triggers lock cache safety refresh. |
+| `SharedFileLockPort::{read,acquire,renew,release}_file_lock` | Single-inode atomic lease check/update + post-commit lock notification hint. | Shared vs exclusive compatibility; `renew` requires `owner` + `expected_generation`. | `generation` increments monotonically on ownership/mode transitions. | Server-side commit; notification only after commit. | Bounded by `ctx`. | `release` returns `NotHeld` if absent. | Extraction owned by lock ports; reconnect triggers lock cache safety refresh. |
 | `SharedChangeNotificationPort::subscribe` / `next_notification` | Best-effort push stream. | None (hints only; never authoritative). | At-least-once, coalescable; no ordering guarantee. | Non-durable hint. | Bounded by `ctx`. | Coalescable. | On disconnect/reconnect, MUST emit `ChangeNotificationKind::Reconnected` so caller runs a safety poll refresh. |
 | `SharedAllocatorPort::reserve_client_slot` | Atomic counter increment. | Volume-scoped. | Strictly monotonic, never reused. | Server-side commit before local `redb` persistence. | Bounded by `ctx`. | Non-idempotent (minting a fresh slot is safe if unpersisted). | Unavailability keeps fresh client read-only (`degraded`). |
 | `SharedAllocatorPort::reserve_allocator_namespaces` | Atomic pair reservation (`+2`). | Distinct 24-bit namespaces (`1..=0x00ff_ffff`). | Strictly monotonic, never reused. | Server-side commit before local `redb` persistence. | Bounded by `ctx`. | Non-idempotent (unused namespace gap is safe). | Unavailability leaves client `allocator-pending`. |
@@ -64,7 +64,7 @@ method body**, and redacts all backend diagnostics through
 | `SharedVolumeSettingsPort::compare_and_set_volume_settings` | Atomic revision CAS + `volume_settings` update + head bump + `MetaEvent::SetVolumeSettings` append + post-commit notify. | `PublicationFence` + `expected_revision` CAS + `ensure_publishable` check. | `revision = expected_revision + 1`; assigns monotonic `batch_version`. | Server-side commit; notify after commit. | Bounded by `ctx`. | Stale retry returns `RevisionConflict { current }`. | Caller re-reads and retries on `RevisionConflict`. |
 | `SharedVolumeSettingsPort::update_shared_s3_settings` | Atomic `format_info` update (and optional `VolumeSettings` CAS + event + notify when `trash_days` is `Some`). | `PublicationFence` + `expected_uuid` verification. | S3-only emits **no** event/notify; `trash_days` advances `revision` and `head_version`. | Server-side commit. | Bounded by `ctx`. | Idempotent for S3-only fields. | Mounted clients pick up S3 changes via poll refresh (see §4). |
 
-### Checkpoint, Bootstrap, and Pruning State Machine (SFS-1036)
+### Checkpoint, Bootstrap, and Pruning State Machine
 
 The decisions around checkpoints live in
 `crates/studiofs-meta/src/shared_metadata/checkpoints/` and reach storage only
@@ -139,7 +139,7 @@ from its validated maintenance authority.
 | `JanitorMetadataSession::claim_deletions` and `UploadedFragmentLedger::claim_uploaded_object_deletion` | Verify maintenance epoch and capabilities in the same commit as reachability checks and deletion claims. | `janitor.rs` and `snapshot_reachability.rs` use `fence_maintenance`; claim triggers enforce the fence in `schema.rs`. |
 | `SnapshotCleanupStore::{claim_next, renew_lease, finalize_deleted}` | Verify maintenance epoch and capabilities atomically with lease admission, renewal, or destructive finalization. Renewal and finalization also verify the current cleanup lease. | `snapshot_cleanup.rs` uses `fence_maintenance`; cleanup lease and Deleting-to-Deleted triggers enforce it in `schema.rs`. |
 
-### Shared Lifecycle Policies, Remote Snapshot Factory, and Janitor Backend (SFS-1038)
+### Shared Lifecycle Policies, Remote Snapshot Factory, and Janitor Backend
 
 The helpers and contracts in `crates/studiofs-meta/src/shared_metadata/lifecycle/` have no SQL or PostgreSQL driver dependencies.
 
@@ -228,7 +228,7 @@ serialized representations of `PgSyncLifecycle`, `PgSyncStatus`,
 backend-neutral type aliases (`SharedSyncLifecycle`, `SharedSyncStatus`,
 `SharedSyncFailure`, `SharedSyncDiagnostics`, `SharedSyncPageDiagnostics`,
 `SharedSyncWriteAuthorityReason`) pointing at those types. New replication
-coordinator code (SFS-1035+) and future adapters use the `SharedSync*` aliases
+coordinator code (session ports+) and future adapters use the `SharedSync*` aliases
 while keeping wire serialization, IPC status output, and vocabulary tests 100%
 backward compatible.
 
@@ -277,14 +277,14 @@ backward compatible.
    allocator/slot counters) implemented via a future `SharedMetadataAdminPort`
    so a volume dumped from PostgreSQL can be inspected or restored without
    exposing SQL table layouts to `crates/studiofs/src/cli/dump_load.rs`.
-   SFS-1039 implemented this port as `SharedMetadataAdminBackend`
+   The CLI adapter implemented this port as `SharedMetadataAdminBackend`
    (`shared_metadata/admin.rs`): `export_volume` and `restore_volume` carry
    typed records, and `crates/studiofs/src/cli/dump_load.rs` no longer contains
-   SQL. Dump version 6 (SFS-1165) names the source backend and records that
+   SQL. Dump version 6 names the source backend and records that
    backend's schema revisions, so a dump moves between PostgreSQL and Redis.
 
 4. **Encryption key table (`volume_crypto_keys`):**
-   `SharedMetadataAdminPort::init_volume` (implemented in SFS-1039 as
+   `SharedMetadataAdminPort::init_volume` (implemented in adapter separation as
    `SharedMetadataAdminBackend::create_volume`) carries active volume key-material
    persistence explicitly as part of volume provisioning, while runtime
    continues to read active encryption metadata from `FormatInfo`. Non-SQL
@@ -310,8 +310,8 @@ backward compatible.
    `tools/test_successor/check_publication_statements.py`.
 
 7. **Layout gate updates:**
-   SFS-1034 moves no `pg_engine/` files, so `pg_engine_test_layout.rs` stays
-   untouched in this issue. When SFS-1035 and SFS-1037 extract backend-neutral
+   The port extraction moves no `pg_engine/` files, so `pg_engine_test_layout.rs` stays
+   untouched in this issue. When session ports and lock ports extract backend-neutral
    modules (`checkpoint_freshness.rs`, `local_state.rs`, `remote_apply.rs`,
    replication flush/sync, lock workers) out of `pg_engine/`, they will update
    `crates/studiofs-meta/tests/pg_engine_test_layout.rs` in lockstep.
@@ -355,6 +355,6 @@ primitives (declared via `SharedBackendProfile`):
    `SharedBackendProfile::require(ChangeNotification, ...)` fails closed and
    callers fall back explicitly to bounded polling.
 
-SFS-1040 measured these primitives against pinned Kvrocks, Redis OSS and
+The qualification harness measured these primitives against pinned Kvrocks, Redis OSS and
 Valkey servers. The verdict, the matrix and the resulting design rules are in
 `docs/architecture/redis-compatible-backend-feasibility.md`.

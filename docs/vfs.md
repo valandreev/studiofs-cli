@@ -5,7 +5,7 @@ mounted-IO contract in
 [local-first-rust-contract.md](./local-first-rust-contract.md).
 
 The VFS (`studiofs-vfs`) is the platform-agnostic core of StudioFS. It
-orchestrates metadata operations, the JuiceFS-equivalent cached-store data
+orchestrates metadata operations, the local cached-store data
 plane, background tasks, and the local-first visibility rules consumed by the
 FUSE and WinFSP bridges.
 
@@ -81,7 +81,7 @@ inode toward root; no match defaults to `rw`.
 | `block_size` | 4 MiB | Logical object/block size for cloud transfer |
 | `max_concurrent_uploads` | 4 | Upload worker concurrency |
 | `readahead_width` | 64 | Base prefetch depth |
-| `max_dirty_bytes` | 300 MiB | JuiceFS-sized writer/cache dirty-byte limit before backpressure |
+| `max_dirty_bytes` | 300 MiB | Writer/cache dirty-byte limit before backpressure |
 | `upload_stats_interval_secs` | 1 | Upload control-loop tick interval |
 | `upload_fg_read_latency_target_ms` | 35 | Foreground-read P90 target for upload throttling |
 | `upload_fg_read_latency_window_ms` | 1500 | Foreground-read speedometer sliding window |

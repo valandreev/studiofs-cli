@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Fetch and build the POSIX conformance suites used by docs/posix-conformance.md
-#: pjdfstest (Rust rewrite) and fsx from xfstests.
+# Fetch and build the POSIX conformance suites used by docs/posix-conformance.md:
+# pjdfstest (Rust rewrite) and fsx from xfstests.
 #
 # Everything lands under $POSIX_ROOT (default <repo>/target/posix-conformance/tools).
 # Pass the recorded commits to rebuild the exact baseline versions.

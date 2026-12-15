@@ -1,7 +1,7 @@
-# Redis-compatible shared metadata backend: feasibility evidence (SFS-1040)
+# Redis-compatible shared metadata backend: feasibility evidence
 
-Status: spike result, 2026-12-06. Input to SFS-1041 (keyspace and transaction
-protocol) and SFS-1042 (connection, probing and safe configuration).
+Status: spike result, 2026-12-06. Input to Redis protocol (keyspace and transaction
+protocol) and transport admission (connection, probing and safe configuration).
 
 ## 1. Verdict
 
@@ -33,7 +33,7 @@ script-based publication design.**
   noted for later work only (section 5.3).
 - A safe append/commit mechanism exists, so the spike does not fail as a
   whole. The Redis implementation path continues for Redis/Valkey only.
-- **SFS-1166 follow-up (Microsoft Garnet 2.2.14, EloqKV 1.3.8, EloqData Lavik
+- **server evaluation follow-up (Microsoft Garnet 2.2.14, EloqKV 1.3.8, EloqData Lavik
   0.3.2)**: all three are NO-GO for shared metadata. Lavik is Apache-2.0. Their
   evidence and admission analysis are in `garnet-eloqkv-backend-feasibility.md`.
   That report does not change the verdicts above (section 5.5).
@@ -171,7 +171,7 @@ them as indicative, not as a ranking.
 
 ## 4. Selected primitives (Redis OSS / Valkey)
 
-The following design rules come from the evidence. SFS-1041 must adopt them.
+The following design rules come from the evidence. Redis protocol must adopt them.
 
 1. **Publication is one server-side function call with every key declared.**
    Use `FUNCTION LOAD` + `FCALL` (persisted, R1.7d), or `EVAL` that falls back
@@ -242,7 +242,7 @@ The following design rules come from the evidence. SFS-1041 must adopt them.
 
 ### 5.1 Self-hosted Valkey 9.2.1: certified; Redis OSS ≥ 8.0.3 and Valkey ≥ 8.1.3: compatible
 
-SFS-1052 certifies Valkey 9.2.1 (`valkey/valkey:9.2.1`, pinned by digest).
+The server matrix certifies Valkey 9.2.1 (`valkey/valkey:9.2.1`, pinned by digest).
 Every Redis test gate runs on that image (section 8). Redis OSS ≥ 8.0.3 and
 other Valkey releases ≥ 8.1.3 pass the same admission checks and stay
 admitted as compatible, but the 0.2.7 tests do not run against them. The
@@ -271,7 +271,7 @@ Required configuration:
 - A database index of 0, or a dedicated database. `SELECT` isolates on these
   servers (R4.5).
 
-Runtime verification (SFS-1042), failing closed. Two independent conditions
+Runtime verification, failing closed. Two independent conditions
 must both hold before a read-write mount. Neither one substitutes for the
 other.
 
@@ -342,7 +342,7 @@ results are recorded for any future reassessment:
 
 ### 5.3 Possible Kvrocks route (not part of this decision)
 
-A JuiceFS-style `WATCH` + `MULTI/EXEC` compare-and-set could avoid Lua on
+A `WATCH` + `MULTI/EXEC` compare-and-set could avoid Lua on
 Kvrocks. `WATCH` aborts conflicting transactions correctly (R1.3). Before this
 route is considered, a follow-up must prove three things: `EXEC` is atomic
 under SIGKILL (R3.4 could not land a kill inside `EXEC`), `EXEC` writes are
@@ -374,7 +374,7 @@ apply:
   semantics probes against a real account, with credentials supplied outside
   the repository. That was not possible in this spike.
 
-### 5.5 Garnet 2.2.14, EloqKV 1.3.8 and EloqData Lavik 0.3.2 (SFS-1166): unsupported
+### 5.5 Garnet 2.2.14, EloqKV 1.3.8 and EloqData Lavik 0.3.2: unsupported
 
 All three servers were evaluated with the same harness and requirements as
 Redis OSS and Valkey, in `garnet-eloqkv-backend-feasibility.md`. None may back
@@ -401,10 +401,10 @@ shared metadata:
 The `studiofs-meta` transport refuses all three by its identification rules
 (`redis_transport/probe.rs`). It has no Garnet-, EloqKV- or Lavik-specific gate.
 
-## 6. Upstream comparison: JuiceFS Redis engine (clean room)
+## 6. Upstream comparison: external Redis engine (clean room)
 
 Reference: juicedata/juicefs `v1.4.2` (commit `46af7afa9f81`), read only. No
-JuiceFS code was copied into this repository. These are prose notes, checked
+upstream code was copied into this repository. These are prose notes, checked
 against the source at that tag.
 
 - **Mutations** run as `WATCH`/`MULTI/EXEC` transactions through one
@@ -428,22 +428,22 @@ against the source at that tag.
   cache uses RESP3 invalidation pushes plus a TTL.
 - **Low-RAM Kvrocks**: no guidance in the docs.
 
-Contrast: JuiceFS makes every foreground metadata operation a shared-store
+Contrast: the reference implementation makes every foreground metadata operation a shared-store
 transaction, with advisory safety checks and client clocks. StudioFS serves
 foreground operations from local redb. The shared store only needs one fenced,
 idempotent, crash-atomic publication per batch, plus server-clock leases and
 fencing tokens, so the backend's clock and atomicity become hard requirements.
-JuiceFS's WATCH/MULTI design does not depend on Lua crash atomicity, which is
+The reference implementation’s WATCH/MULTI design does not depend on Lua crash atomicity, which is
 why the section 5.3 route stays open for Kvrocks. That route would still need
 StudioFS's fences and dense versions on top.
 
 ## 7. Consequences for follow-up issues
 
-- **SFS-1041**: specify the keyspace and the publication function following
+- **Redis protocol**: specify the keyspace and the publication function following
   section 4. Hash-tag every volume's keys, declare all keys, use dense head
   plus explicit stream ids, a receipt hash and chunked checkpoints with an
   atomic manifest switch. The target is Redis OSS and Valkey only.
-- **SFS-1042**: implement both fail-closed conditions in section 5.1:
+- **transport admission**: implement both fail-closed conditions in section 5.1:
   `noeviction` re-proven on every connection and poll cycle, and a
   same-connection `WAITAOF 1 0` pipelined after every publication. Use the
   `CONFIG` values (including `no-appendfsync-on-rewrite no`) only as a startup
@@ -455,7 +455,7 @@ StudioFS's fences and dense versions on top.
 - **Kvrocks**: open a separate spike only if Kvrocks support is still wanted.
   Scope it to section 5.3.
 
-### 7.1 SFS-1042 transport as implemented
+### 7.1 Transport admission as implemented
 
 The `redis` feature of `studiofs-meta` (off by default) adds the
 `redis_transport` module. It implements the rules above:
@@ -514,7 +514,7 @@ are measurements on a shared Docker VM, not limits. To reproduce:
 
     python3 tools/redis-compat/harness.py run
 
-### 8.1 Valkey 9.2.1 certification run (SFS-1052)
+### 8.1 Valkey 9.2.1 certification run
 
 `tools/redis-compat/servers.py` now pins Valkey to the image that the E2E
 matrix and the live contract tests use:

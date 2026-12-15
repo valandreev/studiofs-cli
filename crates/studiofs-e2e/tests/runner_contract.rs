@@ -504,13 +504,13 @@ fn runner_contract_documents_operator_smoke() {
     let normalized = tests.split_whitespace().collect::<Vec<_>>().join(" ");
 
     for expected in [
-        "SFS-438 mounted runner lifecycle smoke",
+        "mounted runner lifecycle smoke",
         "cargo run -p studiofs-e2e -- run basic-multi-client-smoke --studiofs-bin target\\debug\\studiofs.exe",
         "Do not use the full mounted scenario sweep for this local operator check",
     ] {
         assert!(
             normalized.contains(expected),
-            "tests guide must document SFS-438 operator smoke phrase: {expected}"
+            "tests guide must document operator smoke phrase: {expected}"
         );
     }
 }

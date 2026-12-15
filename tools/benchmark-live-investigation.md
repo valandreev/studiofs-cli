@@ -1,6 +1,6 @@
-# AJA Live Investigation
+# Live Benchmark Investigation
 
-This helper drives a marker-based StudioFS live investigation for a manual AJA run.
+This helper drives a marker-based StudioFS live investigation for a manual benchmark run.
 
 ## One-time setup
 
@@ -24,21 +24,21 @@ When `prepare` completes, the helper has already:
 
 At that point the script prints the `run_id` and `state file`.
 
-## Manual AJA phase
+## Manual benchmark phase
 
-1. Start AJA System Test against `Z:`.
+1. Start the reference benchmark tool against `Z:`.
 2. Let the write pass finish and allow the read pass to run.
-3. Do not stop AJA as soon as the read phase starts.
+3. Do not stop the benchmark as soon as the read phase starts.
 4. Once the read phase is clearly active and uploads have had time to overlap with it, mark the read window and start profiling:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\benchmark-live-investigation.ps1 -Action begin-read -MountPoint Z:
 ```
 
-5. Keep AJA reading for at least 30 seconds after `begin-read`.
+5. Keep the benchmark reading for at least 30 seconds after `begin-read`.
 6. Do not unmount yet.
 
-If the AJA run lasts a long time and you want to refresh the controller lease before finishing, run:
+If the benchmark run lasts a long time and you want to refresh the controller lease before finishing, run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\benchmark-live-investigation.ps1 -Action renew -MountPoint Z:
@@ -46,7 +46,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\benchmark-live-investigation.ps
 
 ## Finish and read the report
 
-When you are ready to stop AJA:
+When you are ready to stop the benchmark:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\benchmark-live-investigation.ps1 -Action finish -MountPoint Z: -PrintReport

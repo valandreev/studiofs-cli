@@ -1,4 +1,4 @@
-"""Unit tests for compaction rollback compaction log parsing, runtime-stats thresholds, and streaming hashes."""
+"""Unit tests for compaction log parsing, runtime-stats thresholds, and streaming hashes."""
 
 from __future__ import annotations
 

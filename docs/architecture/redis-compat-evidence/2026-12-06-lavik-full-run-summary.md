@@ -1,4 +1,4 @@
-# SFS-1166 EloqData Lavik v0.3.2 evidence summary
+# EloqData Lavik v0.3.2 evidence summary
 
 Base full run: `20261206T130201Z-87e5f4-atomicity+durability+limits+oom+pubsub_streams+script_isolation+server_semantics+smoke` (limits, oom, pubsub_streams, server_semantics, smoke).
 Updated `durability` + `script_isolation` + `atomicity` rerun (declared-key durability scripts and direct in-flight observation without Lua PUBLISH beacon): `20261206T131216Z-7309f6-durability+script_isolation+atomicity`.

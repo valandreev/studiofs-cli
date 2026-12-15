@@ -195,7 +195,7 @@ Repair mode currently:
 
 ## 8. Benchmarks
 
-Run a configurable JuiceFS-style mounted filesystem benchmark against an
+Run a configurable mounted filesystem benchmark against an
 already mounted StudioFS path:
 
 ```bash

@@ -1,7 +1,7 @@
 # Shared Metadata Backend Adapter Guide
 
-> **Status:** SFS-1039. This page describes the module boundary after the
-> PostgreSQL adapter separation (SFS-1034 to SFS-1039). It lists what a
+> **Status:** adapter separation. This page describes the module boundary after the
+> PostgreSQL adapter separation (ports through CLI integration). It lists what a
 > future non-PostgreSQL shared metadata backend must implement. PostgreSQL is
 > still the default and only production backend; no Redis/Kvrocks code exists.
 
@@ -177,11 +177,11 @@ available. Connection failures carry a fixed diagnostic. The CLI retains typed
 metadata errors such as `UpgradeRequired`. Existing backend diagnostics that
 cross the port are subject to ADR 0019 §7 redaction.
 
-## 4. Parity measurements (SFS-1039)
+## 4. Parity measurements
 
 Measured on branch `feature/sfs-1039-finish-postgresql-adapter-separation-and`.
 
-| Measure | Before SFS-1039 (`3911558b`) | After SFS-1039 |
+| Measure | Before adapter separation (`3911558b`) | After adapter separation |
 | --- | --- | --- |
 | PostgreSQL references in CLI production code (the terms the CLI scan rejects) | 48 in 8 files | 0 |
 | Inline SQL statements in CLI production code | 26 | 0 |
@@ -198,7 +198,7 @@ each matching term on a production line after stripping `#[cfg(test)]` items.
 The same scanner and file exclusions produce the before and after counts.
 
 ```bash
-baseline=$(mktemp -d "$PWD/target/sfs1039-baseline.XXXXXX")
+baseline=$(mktemp -d "$PWD/target/pg-baseline.XXXXXX")
 git archive 3911558b | tar -x -C "$baseline"
 cp crates/studiofs/tests/architecture_vocabulary_test.rs "$baseline/crates/studiofs/tests/"
 cargo test --manifest-path "$baseline/Cargo.toml" -p studiofs --test architecture_vocabulary_test \
@@ -211,7 +211,7 @@ awk -F: '/^crates\/studiofs\/src\/.*: found / { hits++; files[$1]++ }
 Behavioral parity evidence for this change is recorded in
 `.agent/execplans/sfs-1039-finish-pg-adapter-separation.md` (Outcomes): the
 live PostgreSQL CLI, destroy, dump/load, snapshot, and Janitor suites pass. No
-publication, replication, or schema SQL changed. The SFS-1019 forward matrix
+publication, replication, or schema SQL changed. The forward matrix
 passed 8 of 8 cells on macOS (run `sfs1039-forward`, commit `3b0826dd`).
 `check_publication_statements.py` on its Compose log measured 14 statements
 per file-payload publication batch. The checker classified two batches under

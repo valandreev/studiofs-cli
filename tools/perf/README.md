@@ -11,7 +11,7 @@ studiofs bench <mountpoint> --report <path>
 machines, and exposes only the mount point plus optional `--report`. Use
 `studiofs devbench` when an investigation needs developer workload flags such
 as `--block-size`, `--big-file-size`, `--small-file-count`, or `--threads`.
-For SFS-549 Linux write-path evidence, use
+For Linux write-path evidence, use
 `studiofs devbench --profile write-path-gate`; the validation scripts pass the
 same profile through with `--profile write-path-gate`.
 First-read output from the public benchmark is not a guaranteed fully cold
@@ -25,7 +25,7 @@ The older PowerShell harnesses in this directory are repeatable loops for:
 Those harnesses use `studiofs devbench` with a fixed single-size mounted
 workload. They are not the public mounted benchmark contract.
 
-For cross-platform `studiofs devbench` evidence capture, use the SFS-557/SFS-567
+For cross-platform `studiofs devbench` evidence capture, use the cross-platform
 validation scripts:
 
 - Windows: `validate-bench-windows.ps1`
@@ -39,7 +39,7 @@ Those scripts write non-overwriting run directories under `target/perf` by
 calling `studiofs devbench --json-output`; see
 [`docs/perf/benchmark-validation.md`](../../docs/perf/benchmark-validation.md).
 
-Linux SFS-549 example:
+Linux write-path gate example:
 
 ```bash
 bash ./tools/perf/validate-bench-linux.sh --mount-point /mnt/studio/myvolume --profile write-path-gate --big-file-size 8GB --block-size 4MB --threads 1
@@ -53,15 +53,15 @@ StudioFS side`.
 
 For Linux adaptive-cache rollout evidence, use
 `linux-reference-parity-gate.sh` against already-mounted local,
-current-main/direct, feature/direct, feature/adaptive, and JuiceFS paths. It
+current-main/direct, feature/direct, feature/adaptive, and external reference paths. It
 defaults to five repetitions, computes median/p95/p99 wall time, applies the
 release thresholds, and writes all artifacts under `target/perf`.
 
-For SFS-718 PostgreSQL catch-up and checkpoint threshold evidence, use
+For PostgreSQL catch-up and checkpoint threshold evidence, use
 `pg-sync.ps1` with freshly built release binaries. It runs the
 retained mounted large-history scenario, samples the client process tree and
 labeled PostgreSQL container, and writes per-cell page/checkpoint telemetry
-under a non-overwriting `target/perf/sfs-718-pg-sync-*` directory.
+under a non-overwriting `target/perf/pg-sync-*` directory.
 
 Example low-resource matrix run:
 
@@ -71,7 +71,7 @@ Use `-SelectedCase page-batches-32,page-batches-64,page-bytes-2m` for a
 comma-separated subset, and `-PreviewOnly` to inspect the matrix without
 starting services. See
 [`docs/perf/sfs-718-pg-sync-thresholds.md`](../../docs/perf/sfs-718-pg-sync-thresholds.md)
-for the SFS-718 decision and retained evidence.
+for the decision and retained evidence.
 
 For per-thread CPU attribution of Linux mounted metadata operations
 (`pg-meta-poll`, FUSE threads, tokio workers), use
@@ -82,9 +82,9 @@ chosen output directory. See
 [`docs/perf/linux-perf-profiling.md`](../../docs/perf/linux-perf-profiling.md)
 for the `perf` build and
 [`docs/perf/sfs-905-linux-metadata-profile.md`](../../docs/perf/sfs-905-linux-metadata-profile.md)
-for the SFS-905 results.
+for the results.
 
-For SFS-893 Linux sustained sequential write attribution, use
+For Linux sustained sequential write attribution, use
 `linux-sustained-write.sh` against an already-mounted volume or a raw directory
 on the cache disk. It runs back-to-back fio sequential writes with
 `end_fsync=1` and splits each run into foreground write and `end_fsync` time.
@@ -214,7 +214,7 @@ In later investigations and PR notes, reference this document and include:
 This harness is not meant to replace:
 
 - full product validation
-- long-running AJA manual investigations
+- long-running manual benchmark investigations
 - platform-specific sanity suites
 
 It is the fast repeatable loop we use while iterating on the current write-jitter and read-speed issues.

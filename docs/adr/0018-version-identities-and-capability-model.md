@@ -1,6 +1,6 @@
 # Persisted Formats Use Separate Version Identities And A Per-Volume Capability Policy
 
-Status: Accepted (SFS-1001), extended for rolling upgrades (SFS-982).
+Status: Accepted, extended for rolling upgrades.
 See the [production identities](../persisted-format-compatibility.md#025-baseline-identities)
 and [support matrix](../persisted-format-compatibility.md#030-rolling-upgrade).
 
@@ -70,19 +70,19 @@ identity it touches.
 
 | Identity | At the original decision | Owner of the split |
 |---|---|---|
-| Client release | binary version, not persisted | SFS-1003 |
-| Shared metadata schema (backend schema components) | `studiofs_schema_components`, only `payload_gc` | SFS-1005 |
-| Volume protocol (what writers must speak) | `volume_protocol` policy record plus `metadata_state.write_requirement` (SFS-1007) | SFS-1003, SFS-1007 |
-| Local metadata (redb layout) | shared format number | SFS-1003, SFS-1012 |
-| Event codec | wire version 1 plus append-only tags | SFS-1009 |
-| Checkpoint | serving checkpoint format 4, schema 1 | SFS-1011 |
-| Remote payload object | STFS v2/v3, SFEC v1, codec byte | SFS-1009 |
-| Local payload index | index format 2, entry encoding 3 | SFS-1012 |
-| Dump | `dump_version` 4 | SFS-1013 |
-| Snapshot artifact | format 1, schema 1 | SFS-1013 |
+| Client release | binary version, not persisted | version identities |
+| Shared metadata schema (backend schema components) | `studiofs_schema_components`, only `payload_gc` | migration registry |
+| Volume protocol (what writers must speak) | `volume_protocol` policy record plus `metadata_state.write_requirement` | version identities, volume policy |
+| Local metadata (redb layout) | shared format number | version identities, local formats |
+| Event codec | wire version 1 plus append-only tags | event codec |
+| Checkpoint | serving checkpoint format 4, schema 1 | checkpoint format |
+| Remote payload object | STFS v2/v3, SFEC v1, codec byte | event codec |
+| Local payload index | index format 2, entry encoding 3 | local formats |
+| Dump | `dump_version` 4 | dump compatibility |
+| Snapshot artifact | format 1, schema 1 | dump compatibility |
 
 Format 7 is the shared format number that `studiofs mupdate` writes when it
-adopts a 0.2.x volume (SFS-1132). From format 7 on, the format number names
+adopts a 0.2.x volume. From format 7 on, the format number names
 the baseline layout only; later changes move the identities above, not the
 format number.
 
@@ -108,7 +108,7 @@ to an older binary as optional.
 
 ### Evaluator
 
-One evaluator (SFS-1004, `crates/studiofs-meta/src/compat.rs`) decides every
+One evaluator (`crates/studiofs-meta/src/compat.rs`) decides every
 operation. Its inputs are the binary's declared capability sets
 (`ClientCapabilities`), the volume requirements (`VolumeRequirements`: shared
 format, the three required sets, optional capabilities in use, the schema
@@ -153,9 +153,9 @@ Each volume has one policy record in the shared backend holding the three
 required sets, the serving checkpoint format and state schema, the activation
 state of every feature (`available`, `compatible`, `required`, `retired`),
 and a policy epoch that increases on every change
-(SFS-1007, `crates/studiofs-meta/src/volume_protocol.rs`).
+(`crates/studiofs-meta/src/volume_protocol.rs`).
 `init` and `load` write the baseline policy when provisioning a volume.
-The PostgreSQL schema baseline creates the policy tables. SFS-1132 writes the
+The PostgreSQL schema baseline creates the policy tables. The downgrade fence writes the
 baseline policy for a selected format 5 or 6 volume during explicit adoption.
 A policy change moves a feature one lifecycle step. A `required` feature
 returns only to `compatible`, and `retired` is terminal. The acting binary
@@ -165,14 +165,14 @@ requirement. Lowering it requires the actor to declare all remaining write
 capabilities. Returning to the baseline write requirement also requires
 baseline writers to support those capabilities. Every change records the
 new policy in the same transaction as its audit row. Changing the record
-is the Activate step of an Expand–Migrate–Activate–Contract cutover (SFS-1017):
+is the Activate step of an Expand–Migrate–Activate–Contract cutover:
 
 1. Expand adds optional schema objects and capabilities. Older binaries keep
    working.
 2. Migrate rewrites or backfills data while both formats are readable.
 3. Activate adds the new capability to a required set and bumps the epoch in
    the same transaction that raises the per-volume write-requirement field
-   (SFS-1007). Publication checks that field in the same UPDATE as
+  . Publication checks that field in the same UPDATE as
    `BUMP_METADATA_VERSION`. Activate never raises `metadata_format_version`:
    readers check it by exact equality, so raising it would lock out 0.2.5
    readers too. From format 7 on that field stays fixed.
@@ -183,7 +183,7 @@ is the Activate step of an Expand–Migrate–Activate–Contract cutover (SFS-1
 
 Each mounted client and each maintenance actor registers a session with its
 client release, declared capabilities, the policy epoch it validated, and a
-lease that expires on the server clock (SFS-1008). This extends the existing
+lease that expires on the server clock. This extends the existing
 lease pattern of `bootstrap_checkpoint_leases`. Activate reports sessions that
 lack the new capability and refuses unless the operator accepts that they will
 be fenced.
@@ -196,13 +196,13 @@ Fencing is enforced by the backend, not by trusting the client.
   write-requirement field in the same atomic step that advances the volume
   version. In PostgreSQL this is the `BUMP_METADATA_VERSION` predicate, extended
   with the write-requirement field, plus a
-  transaction GUC read by a trigger (SFS-1014), following the existing
+  transaction GUC read by a trigger, following the existing
   `studiofs.deletion_format` pattern.
 - Every destructive maintenance step first declares its maintenance capability
   in the same transaction; a backend guard rejects deletion without it
-  (SFS-1016).
+ .
 - After any reconnect the client revalidates the policy epoch before its first
-  publication or replay batch (SFS-1015).
+  publication or replay batch.
 
 The 0.2.7 adapter must provide the same guarantees with its own primitives:
 an atomic conditional version advance and a per-operation capability stamp

@@ -1,7 +1,7 @@
 # Backend-Neutral Shared Metadata Protocol And Capability Contracts
 
-Status: Accepted (SFS-1034). Builds on the PostgreSQL metadata inventory in
-[pg-metadata-inventory.md](../architecture/pg-metadata-inventory.md) (SFS-1033)
+Status: Accepted. Builds on the PostgreSQL metadata inventory in
+[pg-metadata-inventory.md](../architecture/pg-metadata-inventory.md)
 and the version/capability model in
 [ADR 0018](0018-version-identities-and-capability-model.md). Detailed
 per-operation invariants, PostgreSQL adapter mappings, and answers to the
@@ -47,8 +47,8 @@ domain <- ports <- application <- adapters
   [`snapshot_ports.rs`](../../crates/studiofs-meta/src/snapshot_ports.rs) and
   [`janitor.rs`](../../crates/studiofs-meta/src/janitor.rs) maintenance seams):
   typed, backend-neutral traits, errors, and backend primitive descriptors.
-- **Application** (future `ReplicatedMetaEngine` in SFS-1035 and lock/notify
-  workers in SFS-1037): owns local `RedbMetaEngine`, local replay cursor,
+- **Application** (future `ReplicatedMetaEngine` in session ports and lock/notify
+  workers in lock ports): owns local `RedbMetaEngine`, local replay cursor,
   overlay conflict resolution, flush backlog, checkpoint freshness policy, and
   background worker lifecycle; talks to remote state only through ports.
 - **Adapters** (`pg_engine` today; future Redis/Kvrocks adapter): implement
@@ -149,7 +149,7 @@ view for those operations. Shared metadata ports are called from:
 
 Cross-client hard file locks are the existing foreground exception. When
 enabled, `flock` acquire and release synchronously wait for the shared backend
-within the remote lock command deadline. SFS-1037 owns extraction of that path.
+within the remote lock command deadline.
 
 ### 7. Typed, redacted errors and backend-neutral diagnostic aliases
 
@@ -178,7 +178,7 @@ backend-neutral type aliases (`SharedSyncLifecycle`, `SharedSyncStatus`,
 renaming them, preserving existing IPC, CLI status, and
 `architecture_vocabulary_test.rs` contracts.
 
-### 8. Checkpoints, bootstrap, pruning and volume policy (SFS-1036)
+### 8. Checkpoints, bootstrap, pruning and volume policy
 
 `shared_metadata::checkpoints` owns the checkpoint decisions: freshness,
 lease-fenced generation, compatible checkpoint selection, startup bootstrap
@@ -203,7 +203,7 @@ become a mandatory full replay: a local view within the replayable window keeps
 replaying events. The `studiofs mupdate` CLI reaches the cutover functions
 through `SharedMetadataAdminBackend` (section 11).
 
-### 9. Distributed lock leases, fencing, and notification lifecycle (SFS-1037)
+### 9. Distributed lock leases, fencing, and notification lifecycle
 
 `crates/studiofs-meta/src/shared_metadata/coordination/` owns the backend-neutral
 distributed lease policies, file-lock state machine, notification-as-hint
@@ -217,25 +217,25 @@ server-enforced expiry and monotonic fencing so an expired owner can never
 mutate shared state or release a successor's lease:
 
 1. **`client_sessions`** (multi-holder, 15s heartbeat, 60s TTL, 24h inactive
-   retention, monotonic `fencing_token`): extracted in SFS-1035
+   retention, monotonic `fencing_token`): extracted in session ports
    (`shared_metadata::replication::sessions`, `SharedSessionPort`).
 2. **`file_lock_leases`** (shared/exclusive per-inode, `shared_owners`,
-   `exclusive_owner`, strictly monotonic `generation`): extracted in SFS-1037
+   `exclusive_owner`, strictly monotonic `generation`): extracted in lock ports
    (`shared_metadata::coordination::file_locks`, `SharedFileLockPort`).
    PostgreSQL retains `file_lock_leases` `FOR UPDATE` row locks and
    `SELECT pg_notify(...)` in `pg_engine/shared_adapter/lock_and_notify_port.rs`.
 3. **`bootstrap_checkpoint_leases`** (single-flight per-volume): extracted in
-   SFS-1036 (`shared_metadata::checkpoints::generation`, `SharedCheckpointPort`).
+   checkpoint ports (`shared_metadata::checkpoints::generation`, `SharedCheckpointPort`).
 4. **`snapshot_creation_leases`, `snapshot_cleanup_leases`,
    `snapshot_policy_evaluator_leases`** (single-flight renewable fenced leases):
    cataloged in `coordination::leases::LeaseKind`; physical extraction behind
-   `snapshot_ports.rs` is deferred to SFS-1038/SFS-1039.
+   `snapshot_ports.rs` is deferred to the lifecycle and administration adapters.
 5. **`snapshot_mount_leases`** (multi-holder read-mount leases): cataloged in
    `coordination::leases::LeaseKind`; physical extraction from
-   `pg_engine/snapshot_mount_leases.rs` is deferred to SFS-1038/SFS-1039.
+   `pg_engine/snapshot_mount_leases.rs` is deferred to the lifecycle and administration adapters.
 6. **Per-object payload deletion claims** (`reconcile_owner` / `reconcile_fence`):
    cataloged in `coordination::leases::LeaseKind`; physical extraction from
-   `pg_engine/janitor.rs` is deferred to SFS-1038/SFS-1039.
+   `pg_engine/janitor.rs` is deferred to the lifecycle and administration adapters.
 7. **Global per-volume Janitor lock**: `SharedJanitorLockPort` and its pure
    single-flight fenced lease policy (`coordination::leases`) define the
    renewable fenced lease contract required by non-SQL backends. PostgreSQL
@@ -288,7 +288,7 @@ mutate shared state or release a successor's lease:
 - PostgreSQL acquire/renew/release read the clock after `SELECT ... FOR UPDATE`,
   and `LISTEN` is bounded by the subscribe deadline.
 
-### 10. Shared snapshot, janitor, GC, trash, settings, ACL, and crypto lifecycle policies (SFS-1038)
+### 10. Shared snapshot, janitor, GC, trash, settings, ACL, and crypto lifecycle policies
 
 `crates/studiofs-meta/src/shared_metadata/lifecycle/` provides backend-neutral
 helpers and contracts for Snapshot v2, Janitor/GC, recoverable trash authority,
@@ -335,9 +335,9 @@ Any new backend must implement equivalent atomic guarantees under the port
 contract: payload watermark monotonicity, deletion-fence and GC-queue pruning,
 snapshot pins, and snapshot retention, reachability, and cleanup selection.
 
-SFS-1039 completed the adapter separation (section 11).
+The CLI refactor completed the adapter separation (section 11).
 
-### 11. CLI administration port and adapter isolation (SFS-1039)
+### 11. CLI administration port and adapter isolation
 
 `crates/studiofs-meta/src/shared_metadata/admin.rs` defines
 `SharedMetadataAdminBackend`, an object-safe trait with boxed futures and no
@@ -386,8 +386,8 @@ traits and files a new backend must implement.
 ## Consequences
 
 - **No foreground regression:** Local `redb` serving and offline write
-  authority are untouched; PostgreSQL implements the new ports in SFS-1035 and
-  SFS-1037 without adding remote round trips or exceeding the 14-statement
+  authority are untouched; PostgreSQL implements the new ports in session ports and
+  lock ports without adding remote round trips or exceeding the 14-statement
   publication budget.
 - **No consistency weakening for non-SQL backends:** A Redis/Kvrocks adapter
   cannot weaken publication fencing, maintenance fencing, idempotent trash
@@ -396,7 +396,7 @@ traits and files a new backend must implement.
   (`FormatInfo`, `MetaEvent`, `VolumeProtocol`, `VolumeSettings`,
   `ClientSession`, `BootstrapCheckpointDescriptor`, `FileLockLease`) and
   `tokio_util::sync::CancellationToken`.
-- **Phased extraction:** SFS-1034 establishes the contracts and backend
-  parameterization; SFS-1035 extracts the replication coordinator; SFS-1037
+- **Phased extraction:** the shared metadata contract establishes the contracts and backend
+  parameterization; the session adapter extracts the replication coordinator; lock ports
   extracts file locks, leases, and change notifications; CLI admin ports
   follow without breaking existing 0.2.5 clients.

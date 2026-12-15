@@ -63,6 +63,10 @@ tests, and native mounted acceptance; `running 0 tests` is not evidence.
 
 ## Naming conventions
 
+Use behavior-based names in active documentation and tests. Archived plans,
+performance reports, legal records and published releases retain their original
+terminology so historical evidence and attribution remain traceable.
+
 - Crates: `studiofs-*`
 - Modules: snake_case (`cli/mount.rs`)
 - Types: PascalCase (`StudioVfs`, `VfsConfig`)
@@ -214,4 +218,4 @@ them merely to increase the instrumented-lock count.
 - `release` (FUSE) and `close`/`release_fh` (WinFSP) admit remaining local
   writer state without moving remote publication or redb durability to the
   foreground; strict callers use `fsync` or shutdown.
-- Treat repeated/non-delete cleanup foreground barriers in sequential-write Windows validation (`cleanup_skipped_clean`, `cleanup_flush_fh`) as signs of avoidable callback work (SFS-192 follow-up signal).
+- Treat repeated/non-delete cleanup foreground barriers in sequential-write Windows validation (`cleanup_skipped_clean`, `cleanup_flush_fh`) as signs of avoidable callback work (cleanup regression follow-up signal).

@@ -151,7 +151,7 @@ This contract protects against object storage and bucket compromise. It protects
 remote payload object confidentiality and integrity for encrypted payload
 fragments, and it detects payload tampering or object-key/object-fragment swaps
 before plaintext reaches the STFS decoder.
-Transport encryption is a separate SFS-452 contract: SFEC protects remote
+Transport encryption is a separate contract: SFEC protects remote
 payload confidentiality and integrity at rest, while TLS protects credentials,
 metadata/key-material links, and network transport. TLS does not replace SFEC
 and SFEC does not replace TLS.

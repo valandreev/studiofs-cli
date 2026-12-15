@@ -567,7 +567,7 @@ fn pg_sync_contract_contains_required_invariants() {
     let normalized_contract = normalize_doc_whitespace(&contract);
     let required_terms = [
         "# PostgreSQL Sync Contract",
-        "SFS-695",
+        "PostgreSQL sync contract",
         "breaking on-disk/protocol change",
         "Migration compatibility is not required for existing test disks",
         "Serving-First Mount Lifecycle",
@@ -613,22 +613,33 @@ fn pg_sync_contract_contains_required_invariants() {
 
     assert!(
         missing.is_empty(),
-        "SFS-695 PostgreSQL sync contract is missing required invariants:\n{}",
+        "PostgreSQL sync contract PostgreSQL sync contract is missing required invariants:\n{}",
         missing.join("\n")
     );
 
-    let implemented_issues = [
-        "SFS-696", "SFS-697", "SFS-698", "SFS-699", "SFS-700", "SFS-701", "SFS-703", "SFS-704",
-        "SFS-705", "SFS-706", "SFS-709", "SFS-711", "SFS-712", "SFS-721", "SFS-729",
+    let implemented_behaviors = [
+        "Format boundary",
+        "Sync lifecycle",
+        "Local-first open",
+        "Batch paging",
+        "Durable cursor",
+        "Background catch-up",
+        "Checkpoint freshness",
+        "Publication lease",
+        "Bootstrap descriptor",
+        "Initial write authority",
+        "History pruning",
+        "Replay gaps",
+        "Checkpoint recovery",
+        "Local-only destroy",
+        "Cancellation",
     ];
-    let missing_statuses: Vec<_> = implemented_issues
+    let missing_statuses: Vec<_> = implemented_behaviors
         .into_iter()
-        .filter(|issue| {
+        .filter(|behavior| {
             !contract.lines().any(|line| {
                 let mut cells = line.trim().trim_matches('|').split('|').map(str::trim);
-                cells
-                    .next()
-                    .is_some_and(|issue_cell| issue_cell.contains(*issue))
+                cells.next().is_some_and(|cell| cell == *behavior)
                     && cells.next() == Some("Implemented")
             })
         })
@@ -636,7 +647,7 @@ fn pg_sync_contract_contains_required_invariants() {
 
     assert!(
         missing_statuses.is_empty(),
-        "SFS-695 PostgreSQL sync contract is missing implemented issue statuses:\n{}",
+        "PostgreSQL sync contract PostgreSQL sync contract is missing implemented behavior statuses:\n{}",
         missing_statuses.join("\n")
     );
 
@@ -651,7 +662,7 @@ fn pg_sync_contract_contains_required_invariants() {
 
     assert!(
         stale_hits.is_empty(),
-        "SFS-695 PostgreSQL sync contract contains obsolete catch-up status:\n{}",
+        "PostgreSQL sync contract PostgreSQL sync contract contains obsolete catch-up status:\n{}",
         stale_hits.join("\n")
     );
 }
@@ -680,7 +691,7 @@ fn related_docs_link_to_canonical_pg_sync_contract() {
 
     assert!(
         missing_links.is_empty(),
-        "SFS-695 canonical PostgreSQL sync contract links are missing from:\n{}",
+        "canonical PostgreSQL sync contract links are missing from:\n{}",
         missing_links.join("\n")
     );
 }
@@ -690,7 +701,7 @@ fn configuration_docs_describe_pg_sync_checkpoint_bootstrap() {
     let configuration = read_workspace_file("docs/configuration.md");
     let normalized_configuration = normalize_doc_whitespace(&configuration);
     let required_terms = [
-        "Current behavior (SFS-695 through SFS-705)",
+        "Current behavior (checkpoint bootstrap)",
         "reads one consistent latest remote-visible checkpoint and frozen startup target from PostgreSQL",
         "keeps the fresh client read-only until the startup target and write authority are both available",
         "installs the completed local redb database atomically after a durability barrier",
@@ -703,7 +714,7 @@ fn configuration_docs_describe_pg_sync_checkpoint_bootstrap() {
 
     assert!(
         missing.is_empty(),
-        "configuration docs must describe the implemented SFS-695 checkpoint bootstrap:\n{}",
+        "configuration docs must describe the implemented PostgreSQL sync contract checkpoint bootstrap:\n{}",
         missing.join("\n")
     );
 }
@@ -726,8 +737,8 @@ fn active_docs_drop_superseded_pg_startup_wording() {
         "Before starting the filesystem, the client connects to the remote PostgreSQL database and compares the local UUID with the remote one.",
         "The operation is blocked because the identity of the disk cannot be verified.",
         "startup catch-up did not reach the current remote head",
-        "read-only until checkpoint import/rebase recovery owned by SFS-712 is available.",
-        "belong to SFS-696 through SFS-698.",
+        "read-only until checkpoint import/rebase recovery owned by Checkpoint recovery is available.",
+        "belong to initial sync.",
     ];
     let legacy_hits: Vec<String> = active_docs
         .iter()
@@ -893,7 +904,7 @@ fn e2e_runner_contract_covers_required_surfaces() {
 
     assert!(
         missing.is_empty(),
-        "SFS-341 E2E runner contract is missing required surfaces:\n{}",
+        "runner contract E2E runner contract is missing required surfaces:\n{}",
         missing.join("\n")
     );
 }
@@ -938,7 +949,7 @@ fn encryption_at_rest_contract_covers_required_boundaries() {
 
     assert!(
         missing.is_empty(),
-        "SFS-346 encryption-at-rest contract is missing required boundaries:\n{}",
+        "encryption-at-rest contract is missing required boundaries:\n{}",
         missing.join("\n")
     );
 }
@@ -948,7 +959,7 @@ fn transport_encryption_contract_covers_required_boundaries() {
     let contract = read_workspace_file("docs/transport-encryption-contract.md");
     let normalized_contract = normalize_doc_whitespace(&contract);
     let required_terms = [
-        "SFS-448",
+        "transport encryption",
         "Transport Encryption Contract",
         "transport-only",
         "must not reopen at-rest SFEC implementation decisions",
@@ -980,9 +991,9 @@ fn transport_encryption_contract_covers_required_boundaries() {
         "Existing local development and CI setups",
         "loopback RustFS/PostgreSQL",
         "remain supported",
-        "SFS-449",
-        "SFS-450",
-        "SFS-452",
+        "PostgreSQL TLS",
+        "S3 endpoint policy",
+        "final transport acceptance gate",
     ];
 
     let missing: Vec<_> = required_terms
@@ -992,7 +1003,7 @@ fn transport_encryption_contract_covers_required_boundaries() {
 
     assert!(
         missing.is_empty(),
-        "SFS-448 transport encryption contract is missing required boundaries:\n{}",
+        "transport encryption contract is missing required boundaries:\n{}",
         missing.join("\n")
     );
 }
@@ -1002,7 +1013,7 @@ fn tests_guide_covers_transport_tls_fixtures() {
     let doc = read_workspace_file("docs/tests.md");
     let normalized_doc = normalize_doc_whitespace(&doc);
     let required_terms = [
-        "SFS-451",
+        "Transport TLS Fixtures",
         "STUDIOFS_TEST_PG_TLS_DSN",
         "STUDIOFS_S3_HTTPS_ENDPOINT",
         "optional external TLS fixtures",
@@ -1019,7 +1030,7 @@ fn tests_guide_covers_transport_tls_fixtures() {
 
     assert!(
         missing.is_empty(),
-        "SFS-451 transport TLS fixture docs are missing required surfaces:\n{}",
+        "transport TLS fixture docs are missing required surfaces:\n{}",
         missing.join("\n")
     );
 }
@@ -1044,7 +1055,7 @@ fn docs_cover_final_transport_acceptance_gate() {
         })
         .collect();
     let required_terms = [
-        "SFS-452",
+        "final transport acceptance gate",
         "final transport encryption acceptance gate",
         "S3-compatible endpoints honor the operator-selected https:// or http:// scheme",
         "Plain HTTP S3 is accepted when the endpoint explicitly uses http://",
@@ -1078,7 +1089,7 @@ fn docs_cover_final_transport_acceptance_gate() {
 
     assert!(
         missing.is_empty(),
-        "SFS-452 final transport acceptance docs are missing required terms:\n{}",
+        "final transport acceptance docs are missing required terms:\n{}",
         missing.join("\n")
     );
 }
@@ -1088,7 +1099,7 @@ fn local_first_validation_matrix_covers_encrypted_regression_gates() {
     let doc = read_workspace_file("docs/local-first-validation-matrix.md");
     let normalized_doc = normalize_doc_whitespace(&doc);
     let required_terms = [
-        "SFS-356",
+        "Encrypted remote object regression gate",
         "Encrypted remote object regression gate",
         "encrypted_remote_object_storage_keeps_remote_ciphertext_and_local_plaintext_cache",
         "cache_hit_read_does_not_touch_encrypted_remote_object",
@@ -1117,7 +1128,7 @@ fn local_first_validation_matrix_covers_encrypted_regression_gates() {
 
     assert!(
         missing.is_empty(),
-        "SFS-356 encrypted remote regression matrix is missing required gates:\n{}",
+        "encrypted remote regression matrix is missing required gates:\n{}",
         missing.join("\n")
     );
 }
@@ -1133,7 +1144,7 @@ fn local_first_validation_matrix_covers_linux_release_gate() {
     let normalized_bridge = normalize_doc_whitespace(&bridge);
 
     let matrix_terms = [
-        "SFS-610",
+        "Linux platform release gate",
         "Ubuntu 24.04+",
         "Rocky Linux 9.4+",
         "Rocky Linux 8.6+",
@@ -1157,7 +1168,7 @@ fn local_first_validation_matrix_covers_linux_release_gate() {
     ];
     let tests_terms = [
         "Hosted Linux real mounted E2E is operator-run",
-        "local-first-validation-matrix.md#sfs-610-linux-platform-release-gate",
+        "local-first-validation-matrix.md#linux-platform-release-gate",
     ];
     let bridge_terms = ["First validated target: Ubuntu 24.04+"];
 
@@ -1181,7 +1192,7 @@ fn local_first_validation_matrix_covers_linux_release_gate() {
 
     assert!(
         missing.is_empty(),
-        "SFS-610 Linux platform gate docs are missing required surfaces:\n{}",
+        "Linux platform gate docs are missing required surfaces:\n{}",
         missing.join("\n")
     );
 }
@@ -1196,7 +1207,7 @@ fn docs_cover_final_encryption_acceptance_gate() {
     let combined_clean = combined.replace('`', "");
     let normalized_doc = normalize_doc_whitespace(&combined_clean);
     let required_terms = [
-        "SFS-357",
+        "final encrypted-at-rest acceptance gate",
         "Final encrypted-at-rest acceptance gate",
         "encrypts remote payload objects before object-storage upload",
         "users do not configure encryption",
@@ -1230,7 +1241,7 @@ fn docs_cover_final_encryption_acceptance_gate() {
 
     assert!(
         missing.is_empty(),
-        "SFS-357 final encrypted-at-rest acceptance docs are missing required terms:\n{}",
+        "final encrypted-at-rest acceptance docs are missing required terms:\n{}",
         missing.join("\n")
     );
 }
@@ -1241,8 +1252,8 @@ fn local_first_e2e_baseline_audit_covers_surfaces() {
     let required_terms = [
         "# Local First E2E Baseline Audit",
         "f4e5e831252f265b16bba569dc7b8f274645d26e",
-        "SFS-309 through SFS-316",
-        "SFS-317 through SFS-329",
+        "Core validation",
+        "Mounted validation",
         "Local First contract conflicts",
         "Product bugs",
         "Harness bugs",
@@ -1266,7 +1277,7 @@ fn local_first_e2e_baseline_audit_covers_surfaces() {
 
     assert!(
         missing.is_empty(),
-        "SFS-402 baseline audit is missing required surfaces:\n{}",
+        "baseline audit is missing required surfaces:\n{}",
         missing.join("\n")
     );
 }
@@ -1450,7 +1461,7 @@ fn linux_async_fuse_benchmark_report_covers_decision() {
 
     assert!(
         missing.is_empty(),
-        "SFS-473 Linux async FUSE benchmark report is missing required evidence:\n{}",
+        "Linux async FUSE benchmark report is missing required evidence:\n{}",
         missing.join("\n")
     );
 }
@@ -1496,7 +1507,7 @@ fn benchmark_methodology_covers_operator_contract() {
 
     assert!(
         missing.is_empty(),
-        "SFS-558 benchmark methodology doc is missing required operator contract terms:\n{}",
+        "benchmark methodology doc is missing required operator contract terms:\n{}",
         missing.join("\n")
     );
 }
@@ -1542,7 +1553,7 @@ fn benchmark_docs_cover_split_terms() {
 
     assert!(
         missing.is_empty(),
-        "SFS-567 benchmark docs are missing bench/devbench split terms:\n{}",
+        "benchmark docs are missing bench/devbench split terms:\n{}",
         missing.join("\n")
     );
 }
@@ -1567,7 +1578,7 @@ fn benchmark_docs_do_not_show_devbench_flags_on_public_bench_examples() {
 
     assert!(
         leaked.is_empty(),
-        "SFS-567 docs must not show developer flags on public studiofs bench examples:\n{}",
+        "docs must not show developer flags on public studiofs bench examples:\n{}",
         leaked.join("\n")
     );
 }
@@ -1577,8 +1588,8 @@ fn macos_native_bridge_split_note_covers_boundary() {
     let doc = read_workspace_file("docs/macos-native-bridge-split.md");
     let normalized_doc = normalize_doc_whitespace(&doc);
     let required_terms = [
-        "Tracking issue: SFS-475",
-        "SFS-474 Evidence",
+        "Scope: native bridge split",
+        "Baseline Evidence",
         "fuser::Notifier::store",
         "EINVAL",
         "did not produce macOS kernel-cache hits",
@@ -1604,7 +1615,7 @@ fn macos_native_bridge_split_note_covers_boundary() {
 
     assert!(
         missing.is_empty(),
-        "SFS-475 macOS native bridge split note is missing required surfaces:\n{}",
+        "native bridge split macOS native bridge split note is missing required surfaces:\n{}",
         missing.join("\n")
     );
 }
@@ -1789,7 +1800,7 @@ fn configuration_contracts_match_executable_defaults() {
 
     assert!(
         missing.is_empty(),
-        "SFS-648 executable/default documentation contracts are missing:\n{}",
+        "configuration defaults executable/default documentation contracts are missing:\n{}",
         missing.join("\n")
     );
 }
@@ -1826,7 +1837,7 @@ fn removed_configuration_knobs_have_no_active_surface() {
 
     assert!(
         leaked.is_empty(),
-        "SFS-648 removed configuration knobs still have active references:\n{}",
+        "configuration defaults removed configuration knobs still have active references:\n{}",
         leaked.join("\n")
     );
 }
@@ -1868,7 +1879,7 @@ fn macos_native_bridge_readiness_report_covers_decision_gate() {
 
     assert!(
         missing.is_empty(),
-        "SFS-485 macOS native bridge readiness report is missing required decision-gate surfaces:\n{}",
+        "readiness macOS native bridge readiness report is missing required decision-gate surfaces:\n{}",
         missing.join("\n")
     );
 }
@@ -1920,7 +1931,7 @@ fn benchmark_validation_files_exist() {
         .collect();
     assert!(
         missing_files.is_empty(),
-        "SFS-557 benchmark validation is missing files:\n{}",
+        "benchmark validation is missing files:\n{}",
         missing_files.join("\n")
     );
 }
@@ -1955,7 +1966,7 @@ fn benchmark_docs_cover_write_path_gate() {
 
     assert!(
         missing_terms.is_empty(),
-        "SFS-549 write-path gate docs are missing terms:\n{}",
+        "write-path gate docs are missing terms:\n{}",
         missing_terms.join("\n")
     );
 }
@@ -2011,7 +2022,7 @@ fn benchmark_validation_required_terms_cover_cross_platform_contract() {
 
     assert!(
         missing_terms.is_empty(),
-        "SFS-557 benchmark validation contract is missing terms:\n{}",
+        "benchmark validation contract is missing terms:\n{}",
         missing_terms.join("\n")
     );
 }
@@ -2048,7 +2059,7 @@ fn benchmark_validation_scripts_avoid_review_blocked_terms() {
 
     assert!(
         forbidden_hits.is_empty(),
-        "SFS-557 benchmark validation scripts still contain review-blocked terms:\n{}",
+        "cross-platform validation benchmark validation scripts still contain review-blocked terms:\n{}",
         forbidden_hits.join("\n")
     );
 }
@@ -2091,7 +2102,7 @@ fn fuse3_macos_candidate_report_covers_proof_gate() {
 
     assert!(
         missing.is_empty(),
-        "SFS-487 fuse3 macOS candidate report is missing required proof-gate surfaces:\n{}",
+        "FUSE proof fuse3 macOS candidate report is missing required proof-gate surfaces:\n{}",
         missing.join("\n")
     );
 }
@@ -2172,7 +2183,7 @@ fn macfuse_fskit_contract_and_legacy_baseline_covers_gate() {
 
     assert!(
         missing.is_empty(),
-        "SFS-668 macFUSE FSKit contract and baseline is missing required decision-gate surfaces:\n{}",
+        "FSKit baseline macFUSE FSKit contract and baseline is missing required decision-gate surfaces:\n{}",
         missing.join("\n")
     );
 }
@@ -2215,12 +2226,12 @@ fn deterministic_simulation_architecture_covers_required_surfaces() {
         "operation log",
         "replay",
         "## Initial Module Plan",
-        "SFS-331",
-        "SFS-332",
-        "SFS-333",
-        "SFS-334",
-        "SFS-335",
-        "SFS-336",
+        "operation model",
+        "invariant validation",
+        "metadata bus",
+        "object store",
+        "virtual time",
+        "logical clients",
     ];
 
     let missing: Vec<_> = required_terms
@@ -2231,7 +2242,7 @@ fn deterministic_simulation_architecture_covers_required_surfaces() {
 
     assert!(
         missing.is_empty(),
-        "SFS-330 deterministic simulation architecture is missing required surfaces:\n{}",
+        "deterministic simulation architecture is missing required surfaces:\n{}",
         missing.join("\n")
     );
 }
@@ -2241,10 +2252,10 @@ fn deterministic_simulation_architecture_covers_replan() {
     let doc = read_workspace_file("docs/deterministic-simulation-architecture.md");
     let normalized_doc = normalize_doc_whitespace(&doc);
     let required_terms = [
-        "SFS-407 Replan From Accepted Local First Contracts",
-        "SFS-330",
-        "SFS-402",
-        "SFS-405",
+        "Replan From Accepted Local First Contracts",
+        "simulation architecture",
+        "baseline audit",
+        "mounted baseline",
         "accepted E2E baseline",
         "corrected Local First contracts",
         "Scenario 4",
@@ -2254,7 +2265,7 @@ fn deterministic_simulation_architecture_covers_replan() {
         "OS cache behavior",
         "WinFSP callback timing",
         "kernel notification delivery",
-        "SFS-395 through SFS-400",
+        "Simulation extensions",
         "clear product invariant",
     ];
 
@@ -2266,7 +2277,7 @@ fn deterministic_simulation_architecture_covers_replan() {
 
     assert!(
         missing.is_empty(),
-        "SFS-407 deterministic simulation replan is missing required surfaces:\n{}",
+        "deterministic simulation replan is missing required surfaces:\n{}",
         missing.join("\n")
     );
 }
@@ -2278,7 +2289,7 @@ fn deterministic_simulation_architecture_covers_baseline_rebase() {
     let combined = format!("{doc}\n{overview}");
     let normalized_combined = normalize_doc_whitespace(&combined);
     let required_terms = [
-        "SFS-395 Rebase On Accepted Windows E2E 1-16 Baseline",
+        "Rebase On Accepted Windows E2E 1-16 Baseline",
         "accepted mounted Windows E2E 1-16 baseline",
         "deterministic backstop",
         "no longer a blocker for accepting scenarios 1-16",
@@ -2286,15 +2297,15 @@ fn deterministic_simulation_architecture_covers_baseline_rebase() {
         "OS cache behavior",
         "actual kernel notification delivery",
         "real process teardown",
-        "SFS-396",
+        "sparse ranges",
         "sparse-file truncate/write/read-range",
-        "SFS-397",
+        "cold observer",
         "cold-observer long-history convergence",
-        "SFS-398",
+        "invalidation dropout",
         "invalidation dropout and fallback sync",
-        "SFS-399",
+        "auxiliary metadata",
         "symlink and metadata-attribute convergence",
-        "SFS-400",
+        "runner cleanup",
         "adversarial runner cleanup",
     ];
 
@@ -2306,12 +2317,12 @@ fn deterministic_simulation_architecture_covers_baseline_rebase() {
 
     assert!(
         missing.is_empty(),
-        "SFS-395 deterministic simulation baseline rebase is missing required surfaces:\n{}",
+        "deterministic simulation baseline rebase is missing required surfaces:\n{}",
         missing.join("\n")
     );
     assert!(
-        !doc.contains("SFS-395 through SFS-400 must not be resurrected unchanged"),
-        "SFS-395 baseline rebase should replace stale canceled-chain wording"
+        !doc.contains("Simulation extensions must not be resurrected unchanged"),
+        "baseline rebase should replace stale canceled-chain wording"
     );
 }
 
@@ -2763,7 +2774,7 @@ fn studiofs_binary_keeps_postgres_driver_out_of_production_dependencies() {
         .expect("studiofs has production dependencies");
     assert!(
         !production.contains_key("tokio-postgres"),
-        "tokio-postgres must stay a dev-dependency of the studiofs binary (SFS-1039)"
+        "tokio-postgres must stay a dev-dependency of the studiofs binary"
     );
     let targets = parsed.get("target").and_then(toml::Value::as_table);
     for (target, table) in targets.into_iter().flatten() {

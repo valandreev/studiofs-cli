@@ -12,7 +12,7 @@ memory and its content is either a stable generation, which reopens with
 unmaterialized overlay) with no open writer, which opens with
 `keep_cache=false`. A first or changed generation is read through VFS with
 direct I/O until it is stable. Write-capable, actively written, unknown, and
-larger-than-memory files use direct I/O (see the SFS-901 amendment below). `direct` remains a documented
+larger-than-memory files use direct I/O (see the dirty-read amendment below). `direct` remains a documented
 remount-required rollback, while `kernel` explicitly enables kernel caching
 and writeback capability.
 
@@ -61,11 +61,11 @@ the negotiated values in runtime stats.
 Warm reopen reads can be served without additional VFS read bytes, while
 unsafe transitions continue to bypass kernel caching. Correctness and release
 gates must compare five identical runs of current-main/direct,
-feature/direct, feature/adaptive, and the optional JuiceFS reference. Direct
+feature/direct, feature/adaptive, and the optional external reference. Direct
 must remain within the documented regression limits; adaptive must not regress
 mandatory workloads and must improve at least one warm/reopen-read workload.
 
-## Amendment (SFS-901): Locally Dirty Reads Use The Page Cache
+## Amendment: Locally Dirty Reads Use The Page Cache
 
 Every read-only open of a file with local dirty state, pending uploads, or an
 unmaterialized overlay used direct I/O, so each `read()` right after a local

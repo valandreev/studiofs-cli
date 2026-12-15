@@ -6,15 +6,15 @@ The target scope is core distributed state-machine behavior. It is not a
 replacement for Contract/Core tests or real mounted E2E tests.
 
 The initial design covered Phase 3 planning for the Deterministic Simulation
-Testing milestone. SFS-395 rebases that plan onto the accepted mounted Windows
+Testing milestone. The revised plan builds onto the accepted mounted Windows
 E2E 1-16 baseline and keeps future simulation work as regression backstops, not
 as prerequisites for accepting that baseline.
 
-## SFS-407 Replan From Accepted Local First Contracts
+## Replan From Accepted Local First Contracts
 
-SFS-407 keeps SFS-330 as the accepted deterministic simulation starting point.
-The reset is intentionally based on the accepted E2E baseline from SFS-402 and
-the corrected Local First contracts guarded by SFS-405, not on the canceled
+The replan keeps the simulation architecture as the accepted deterministic simulation starting point.
+The reset is intentionally based on the accepted E2E baseline from the baseline audit and
+the corrected Local First contracts guarded by the mounted baseline, not on the canceled
 post-baseline Simulation v2 chain.
 
 The replan keeps only deterministic slices that still expose product
@@ -49,14 +49,14 @@ delivery stay out of deterministic simulation unless a later contract reduces
 them to an abstract hint or modeled failure that is also validated by mounted
 E2E or bridge tests.
 
-SFS-395 through SFS-400 must therefore be evaluated against the accepted
+Simulation extensions must therefore be evaluated against the accepted
 baseline before implementation. A follow-up simulation issue is valid only when
 it names a clear product invariant, states which accepted Local First contract
 or mounted baseline gap it models, and explains why that invariant is better
 explored deterministically than by another focused Contract/Core or real mounted
 E2E check.
 
-## SFS-395 Rebase On Accepted Windows E2E 1-16 Baseline
+## Rebase On Accepted Windows E2E 1-16 Baseline
 
 The v2 simulation rule is: deterministic simulation should catch logical
 metadata, payload, publication, replay, and convergence regressions cheaply
@@ -83,13 +83,13 @@ reduces them to a deterministic logical contract.
 
 Updated checklist for the next simulation slices:
 
-| Issue | Baseline gap it protects | Simulation or deterministic-test slice |
+| Scenario | Baseline gap it protects | Simulation or deterministic-test slice |
 |---|---|---|
-| SFS-396 | The accepted 1-18 baseline has no dedicated sparse-file truncate/write/read-range scenario, and final tree equality can miss hole or byte-range regressions. | Add bounded sparse-file truncate/write/read-range coverage for holes, zero-fill, chunk boundaries, stale dirty slice replacement, committed size, logical size, and range diagnostics. |
-| SFS-397 | Scenario 16 includes a cold observer, but there is no isolated long-history model for tombstones, base mirrors, stale object references, or checksum/range divergence. | Add cold-observer long-history convergence coverage with namespace, content, tombstone, object-reference, and canonical-path invariants. |
-| SFS-398 | Real E2E exercises PostgreSQL and convergence, but it does not isolate the logical rule that invalidation hints are lossy and fallback sync remains authoritative. | Add invalidation dropout and fallback sync coverage with missed or delayed hints, modeled fallback intervals, bounded stale windows, and replayable hint/drop diagnostics. |
-| SFS-399 | The accepted baseline validates regular-file trees, LWW reconnect, and open handles, but not dedicated symlink target state or supported metadata-attribute convergence. | Add symlink and metadata-attribute convergence coverage with explicit capability gates and auxiliary-state invariants. |
-| SFS-400 | The accepted baseline depends on trustworthy runner artifacts and cleanup, but adversarial partial-failure cleanup is mostly harness behavior. | Add deterministic simulation or infra-disabled runner self-tests for adversarial runner cleanup, including partial launch failure, hung helper timeout, primary-error preservation, and runner-owned cleanup boundaries. |
+| sparse ranges | The accepted 1-18 baseline has no dedicated sparse-file truncate/write/read-range scenario, and final tree equality can miss hole or byte-range regressions. | Add bounded sparse-file truncate/write/read-range coverage for holes, zero-fill, chunk boundaries, stale dirty slice replacement, committed size, logical size, and range diagnostics. |
+| cold observer | Scenario 16 includes a cold observer, but there is no isolated long-history model for tombstones, base mirrors, stale object references, or checksum/range divergence. | Add cold-observer long-history convergence coverage with namespace, content, tombstone, object-reference, and canonical-path invariants. |
+| invalidation dropout | Real E2E exercises PostgreSQL and convergence, but it does not isolate the logical rule that invalidation hints are lossy and fallback sync remains authoritative. | Add invalidation dropout and fallback sync coverage with missed or delayed hints, modeled fallback intervals, bounded stale windows, and replayable hint/drop diagnostics. |
+| auxiliary metadata | The accepted baseline validates regular-file trees, LWW reconnect, and open handles, but not dedicated symlink target state or supported metadata-attribute convergence. | Add symlink and metadata-attribute convergence coverage with explicit capability gates and auxiliary-state invariants. |
+| runner cleanup | The accepted baseline depends on trustworthy runner artifacts and cleanup, but adversarial partial-failure cleanup is mostly harness behavior. | Add deterministic simulation or infra-disabled runner self-tests for adversarial runner cleanup, including partial launch failure, hung helper timeout, primary-error preservation, and runner-owned cleanup boundaries. |
 
 These issues are independently implementable regression backstops. They must not
 be presented as prerequisites for the already-green mounted Windows E2E 1-16
@@ -154,14 +154,14 @@ instead of one monolithic simulator.
 
 | Abstraction | Responsibility | Follow-up |
 |---|---|---|
-| operation model | Serializable logical operations shared by Real E2E and simulation: create, mkdir, write, append, truncate, rename, unlink, rmdir, read, stat, readdir, flush, fsync, close/release, crash, restart, outage, recovery, wait, and barrier | SFS-331 |
-| logical state snapshot | A stable view of paths, inodes or logical node IDs, file versions, payload references, pending uploads, pending publications, and client-local visibility | SFS-332 |
-| invariant validation | Product-specific checks for convergence, no lost durable writes, no unexpected resurrection, valid tree structure, canonical path ownership, object reachability, and idempotent replay | SFS-332 |
-| simulated metadata bus | Scheduler-driven metadata replication with ordered delivery, outage, reconnect, delayed delivery, duplicate delivery, and traceable batch/version behavior | SFS-333 |
-| simulated object store | Scheduler-driven object presence, local-only payloads, delayed upload completion, failed uploads, retries, outage/recovery, remote read failure, and reachability export | SFS-334 |
-| virtual time | Logical ticks and deadlines that replace wall-clock sleeps and make outage, retry, upload, and publication timing reproducible | SFS-335 |
-| deterministic scheduler | Seeded event selection, run-until-idle, step-by-step execution, invariant stop points, and trace emission for each selected interleaving | SFS-335 |
-| logical clients | Per-client local state and operation execution against the metadata bus, object store, scheduler, operation model, and invariant validator | SFS-336 |
+| operation model | Serializable logical operations shared by Real E2E and simulation: create, mkdir, write, append, truncate, rename, unlink, rmdir, read, stat, readdir, flush, fsync, close/release, crash, restart, outage, recovery, wait, and barrier | operation model |
+| logical state snapshot | A stable view of paths, inodes or logical node IDs, file versions, payload references, pending uploads, pending publications, and client-local visibility | invariant validation |
+| invariant validation | Product-specific checks for convergence, no lost durable writes, no unexpected resurrection, valid tree structure, canonical path ownership, object reachability, and idempotent replay | invariant validation |
+| simulated metadata bus | Scheduler-driven metadata replication with ordered delivery, outage, reconnect, delayed delivery, duplicate delivery, and traceable batch/version behavior | metadata bus |
+| simulated object store | Scheduler-driven object presence, local-only payloads, delayed upload completion, failed uploads, retries, outage/recovery, remote read failure, and reachability export | object store |
+| virtual time | Logical ticks and deadlines that replace wall-clock sleeps and make outage, retry, upload, and publication timing reproducible | virtual time |
+| deterministic scheduler | Seeded event selection, run-until-idle, step-by-step execution, invariant stop points, and trace emission for each selected interleaving | virtual time |
+| logical clients | Per-client local state and operation execution against the metadata bus, object store, scheduler, operation model, and invariant validator | logical clients |
 
 Each abstraction should own one deterministic input/output contract. Shared data
 formats should use append-only JSON-compatible schemas so failing simulation
@@ -255,12 +255,12 @@ runner.
 
 The design intentionally sequences implementation in small slices:
 
-1. SFS-331 extracts the shared operation model and stable operation log schema.
-2. SFS-332 extracts logical snapshots and invariant validation.
-3. SFS-333 adds the simulated metadata bus.
-4. SFS-334 adds the simulated object store and upload model.
-5. SFS-335 adds virtual time and the deterministic scheduler.
-6. SFS-336 combines those pieces into logical clients and the first simulated
+1. Extract the shared operation model and stable operation log schema.
+2. Extract logical snapshots and invariant validation.
+3. Add the simulated metadata bus.
+4. Add the simulated object store and upload model.
+5. Add virtual time and the deterministic scheduler.
+6. Combine those pieces into logical clients and the first simulated
    multi-client runtime.
 
 Candidate crate layout:

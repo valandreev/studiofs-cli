@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run every pjdfstest case alone on a StudioFS mount (original, docs/posix-conformance.md).
+# Run every pjdfstest case alone on a StudioFS mount (see docs/posix-conformance.md).
 #
 # Usage (as root):
 #   run-pjdfstest-per-case.sh <run-dir> <case-list> <mount-log>

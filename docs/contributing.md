@@ -67,14 +67,14 @@ the full dependency graph, including platform-specific crates such as
 advisory on a `windows-sys` crate) are surfaced in the same audit run.
 Accepted exceptions live in `.cargo/audit.toml`, each with its rationale and
 removal issue. The 0.2.6 OpenDAL and Wayland scanner upgrades remove the
-`quick-xml` exceptions for RUSTSEC-2026-0194 and RUSTSEC-2026-0195 (SFS-883).
+`quick-xml` exceptions for RUSTSEC-2026-0194 and RUSTSEC-2026-0195.
 Unmaintained, unsound and yanked warnings are printed but do not fail the gate.
 
 **Compile/unit/smoke distinctions:**
 
 - **Portable compile + clippy** — `cargo clippy` runs automatically in the Ubuntu quality gate. Hosted macOS and Windows clippy runs are available as manual GitHub Actions. Linux compile coverage comes from Ubuntu and Rocky workspace `cargo test` runs.
 - **Portable unit tests** — the workspace `cargo test` run on each platform. Covers all crates except the platform-specific backend crate, which has a dedicated step.
-- **PostgreSQL metadata and CLI regressions** — the Ubuntu gate starts an ephemeral PostgreSQL 18 service and runs the ignored metadata `pg_engine` and CLI binary tests serially, excluding the SFS-720 scalability benchmark. It prints the selected count and Cargo's pass/failure totals; a missing service or zero-test selection fails the gate.
+- **PostgreSQL metadata and CLI regressions** — the Ubuntu gate starts an ephemeral PostgreSQL 18 service and runs the ignored metadata `pg_engine` and CLI binary tests serially, excluding the scalability benchmark. It prints the selected count and Cargo's pass/failure totals; a missing service or zero-test selection fails the gate.
 - **Platform unit tests** — the named backend step in each platform lane (`studiofs-macfuse` on manual macOS, `studiofs-winfsp` on manual Windows). This is the primary signal for platform-specific code paths.
 - **Platform smoke tests** — `mount_sanity` integration tests marked `#[ignore]`. These include both minimal lifecycle tests (session create/drop) and full I/O tests (mount → write → read → readdir → delete → unmount). Run via the `smoke.yml` workflow or manually on self-hosted runners with the full kernel driver available. Not a PR gate.
 - **Other infra integration tests** — S3-backed, mounted, and multi-process tests still need their respective services or platform support and remain outside this gate.

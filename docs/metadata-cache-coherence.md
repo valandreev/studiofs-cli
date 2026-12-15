@@ -1,7 +1,7 @@
 # Shared metadata-cache coherence contract
 
-SFS-675 defines semantics for subsequent SFS-676 (invalidation delivery),
-SFS-677 (health), and SFS-678 (Windows policy). The implementation status below
+This contract defines the semantics of invalidation delivery,
+health reporting, and Windows policy. The implementation status below
 distinguishes the shared contract, delivered health code, and the Windows-only
 adaptive policy. Windows is the first validation target. macOS and Linux must be
 able to consume these semantics without changing them; this policy does not
@@ -74,7 +74,7 @@ failure during catch-up aborts recovery. Shutdown from any state enters Stopped.
 An idle replication stream needs an affirmative progress/freshness signal;
 absence of events is not proof of health.
 
-SFS-677 must specify and expose finite lag/delivery budgets and the source of
+Health reporting must specify and expose finite lag/delivery budgets and the source of
 the progress signal before enabling eligibility. This contract does not invent
 production thresholds from an unmeasured baseline. Diagnostics must expose
 state, reason, applied boundary, covered boundary, pending delivery age and
@@ -148,7 +148,7 @@ Each test must distinguish remote publication, local apply, invalidation coverag
 and observed OS behavior using bounded condition waits rather than fixed sleeps.
 Windows evidence does not establish macOS/Linux acceptance.
 
-## SFS-676 implementation status
+## invalidation delivery implementation status
 
 `studiofs-meta::coherence` defines mount-local, ordered invalidation batches.
 Redb write transactions publish retained intents only after successful commit,
@@ -156,7 +156,7 @@ before releasing write serialization. The PostgreSQL adapter exposes that local
 journal through `MetaReplication`; VFS consumes it before and after remote sync,
 including partial-sync failure and unchanged remote-token cases.
 
-Per-change reconciliation (SFS-889) follows the drained batches: it re-reads
+Per-change reconciliation follows the drained batches: it re-reads
 only the inodes their intents name and evicts payload objects those inodes no
 longer reference. Cache and kernel scopes were already retired when the batch
 was applied. A whole-volume snapshot comparison remains as a conservative
@@ -282,10 +282,10 @@ that no writer can start after asynchronous native submission.
 Reset has no proven native whole-mount implementation and reports Unsupported.
 Unresolvable/oversized paths, incomplete bounded alias traversal and queue loss
 remain explicit failures. No adaptive/aggressive admission or timeout policy is
-enabled by SFS-677; that promotion remains SFS-678 work. Focused unit tests do
+enabled by health reporting; that promotion remains Windows policy work. Focused unit tests do
 not replace the full integration and mounted gates above.
 
-## SFS-677 implementation status
+## health reporting implementation status
 
 `studiofs-vfs::coherence` now owns a mount-local health tracker with the
 `Unknown`, `CatchingUp`, `Healthy`, `Degraded`, and `Stopped` states. It records
@@ -315,7 +315,7 @@ Native WinFSP completion is still unobservable, so retained queue admission and
 bounded delivery age are the strongest health evidence available. Full
 integration and the ten-run mounted promotion gate remain operator validation.
 
-## SFS-678 Windows policy implementation status
+## Windows policy implementation status
 
 The Windows adapter selects `adaptive` by default and accepts
 `STUDIOFS_WINFSP_METADATA_CACHE_POLICY=conservative` as a benchmark and
@@ -332,7 +332,7 @@ directory invalidation intents retain the old/new names and parent scopes so a
 cached miss is not trusted after a peer create, rename, or unlink.
 
 In conservative mode, all six metadata timeouts default to zero and every new
-handle bypasses OS cache admission. In adaptive mode, SFS-677 health gates
+handle bypasses OS cache admission. In adaptive mode, health gates
 read-only file-cache admission: only healthy mounts return
 `Create.Opened.DisableCache=0`; startup, reconnect, lag, delivery failure,
 unsupported coverage, and shutdown disable admission for later opens. This

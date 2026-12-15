@@ -92,7 +92,7 @@ mode 600, Valkey refuses to start (`Error loading ACLs ... Permission denied`).
 Disable the `default` user and give StudioFS clients a dedicated user. This
 grant was tested with `init`, `compatibility`, two mounts, publication,
 Pub/Sub, snapshots, `trash-days`, a Janitor dry run, `dump`, full `destroy`
-and `load` on Valkey 9.2.1 (2026-12-09, SFS-1053):
+and `load` on Valkey 9.2.1 (2026-12-09):
 
 ```text
 user default off
@@ -194,7 +194,7 @@ server says.
 
 A self-hosted Valkey keeps the whole metadata dataset in RAM, so RAM caps the
 volume size. These are example starting points, not a certified minimum or
-limit. The [SFS-1051 pilot](./perf/sfs-1051-valkey-vps-sizing.md) did not run
+limit. The [Valkey benchmark pilot](./perf/sfs-1051-valkey-vps-sizing.md) did not run
 either one to its ceiling, or on a host with that much RAM.
 
 | Host RAM (example) | Valkey container or cgroup limit | OS, Docker and other processes | `maxmemory` |

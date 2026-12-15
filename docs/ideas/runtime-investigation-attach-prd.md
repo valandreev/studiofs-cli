@@ -21,7 +21,7 @@ system is actually doing. For many important problems, especially performance
 regressions, queue buildup, synchronization stalls, upload pipeline issues, and
 cache inefficiencies, user-provided descriptions are not enough. The real
 signals only appear while the mounted filesystem is handling a live workload
-such as AJA System Test, large file copies, open/read workflows, or repeated
+such as the reference benchmark tool, large file copies, open/read workflows, or repeated
 editor/media access patterns.
 
 The project needs a durable feature that lets an external AI agent attach to a
@@ -51,7 +51,7 @@ provide causal context, and profiling captures will reveal where wall time,
 blocking time, and CPU time are actually spent under real workloads.
 
 The attach flow will allow the agent to guide the user through workloads such
-as AJA System Test, file copies, or GUI open/read scenarios while observing the
+as the reference benchmark tool, file copies, or GUI open/read scenarios while observing the
 live system, identifying anomalies, and generating investigation reports. Those
 reports will support structured hypotheses, compare runs before and after code
 changes, and provide the evidence required to create or update Linear issues

@@ -17,12 +17,12 @@ automatically, and the compile/unit/smoke distinctions — lives in
 
 For the final 2026-04-19 canonical contract validation surface, start with
 [docs/local-first-validation-matrix.md](local-first-validation-matrix.md).
-That document is the focused `SFS-270` entrypoint and splits fast/local,
+That document is the focused `local validation` entrypoint and splits fast/local,
 offline/replay, infra-backed, and bridge checks before you jump to the broader
 workspace commands below.
 
 For final encryption-at-rest acceptance, use the
-[SFS-357 final encrypted-at-rest acceptance gate](local-first-validation-matrix.md#sfs-357-final-encrypted-at-rest-acceptance-gate).
+[final encrypted-at-rest acceptance gate final encrypted-at-rest acceptance gate](local-first-validation-matrix.md#final-encrypted-at-rest-acceptance-gate).
 It collects the encrypted-object unit, integration, E2E, platform smoke, and
 performance checks that should be recorded before closing the feature.
 
@@ -32,7 +32,7 @@ reproduction steps), see [docs/posix-conformance.md](posix-conformance.md).
 The runners live in `tools/posix-conformance/` and are manual, root-gated
 measurements, not CI gates.
 
-### SFS-695 PostgreSQL sync contract
+### PostgreSQL sync contract
 
 The PostgreSQL lifecycle contract is documented in
 [pg-sync-contract.md](pg-sync-contract.md). It is a documentation-level gate
@@ -41,8 +41,7 @@ catch-up, frozen startup targets, read/write authority, checkpoint lag,
 finite-history recovery, and local-only destruction. It does not claim live
 PostgreSQL or mounted runtime behavior. The canonical contract's Validation
 Boundary summarizes focused runtime coverage and lists the remaining benchmark
-and environment-gated checks. The local-only destruction boundary shipped in
-SFS-721 and should retain its focused coverage.
+and environment-gated checks. Keep focused coverage for local-only destruction.
 
 Run the four focused contract checks:
 
@@ -96,7 +95,7 @@ Linux full gate also selects it; focused helper/runner tests do not establish
 mounted acceptance. See [the execution plan](plans/sfs-1094-mounted-compression.md)
 for focused checks and evidence requirements.
 
-### SFS-864 upload deletion dispatch
+### Upload deletion dispatch
 
 Run the focused uploader tests and the release-mode bounded-work checks:
 
@@ -143,9 +142,9 @@ and the manual macOS/Windows jobs do not run this doctest command.
 
 The automatic Linux gate in `.github/workflows/linux.yml` starts an ephemeral `postgres:18-alpine`
 service and runs the ignored tests in `studiofs-meta`'s `pg_engine` module and
-the `studiofs` CLI binary, serially. It skips the SFS-720 scalability benchmark,
+the `studiofs` CLI binary, serially. It skips the scalability benchmark,
 which remains a separate [performance measurement](plans/sfs-720-validate-monolithic-bootstrap-checkpoint-scalability.md).
-It also runs the SFS-772 selections below in the same task, where RustFS and
+It also runs the selections below in the same task, where RustFS and
 PostgreSQL are both available. The gate lists each selection before running it,
 prints the selected count and Cargo's pass/failure totals, and fails if a
 service is unhealthy or a selection matches zero tests. PostgreSQL uses
@@ -160,7 +159,7 @@ cargo test -p studiofs-meta pg_engine::tests:: --lib -- --ignored --test-threads
 cargo test -p studiofs --bin studiofs cli:: -- --ignored --test-threads=1 --nocapture
 ```
 
-The `cli::dump_load::tests` PostgreSQL cases cover the SFS-1013 dump/load
+The `cli::dump_load::tests` PostgreSQL cases cover the dump/load
 contract: a 0.2.5+ dump round-trips through a different volume ID, `dump`
 refuses a volume whose baseline checkpoint is not published, and a failed load
 rolls back every row. Unit cases refuse a version 4 (0.2.4) dump with the
@@ -176,7 +175,7 @@ The two `redis` cases in that module also need `STUDIOFS_TEST_REDIS_URL`
 (see the Redis-compatible transport live tests below). The PostgreSQL CI job
 runs the CLI suite with `--skip redis`.
 
-### SFS-772 Live S3 and Combined S3/PostgreSQL CI Gate
+### Live S3 and Combined S3/PostgreSQL CI Gate
 
 The automatic Linux gate in `.github/workflows/linux.yml` starts the
 `rustfs/rustfs:latest` image on a loopback-only dynamic port, then checks
@@ -242,7 +241,7 @@ The optional HTTPS S3 fixture is excluded because the disposable RustFS service
 is plain HTTP. Mounted FUSE/WinFSP smoke gates and the remaining ignored S3 tests
 stay separate.
 
-### SFS-858 Local Ownership During Full Destroy
+### Local Ownership During Full Destroy
 
 The process regression waits for the destroy confirmation prompt, opens the same
 local database in the test process, then confirms full destroy. It checks that
@@ -258,7 +257,7 @@ cargo test -p studiofs --test destroy_test destroy_local_only_refuses_active_loc
 This proves exclusion against another process using the same local database;
 it does not prove that remote peers are quiescent.
 
-### SFS-638 Shutdown and Upload-Idle Regressions
+### Shutdown and Upload-Idle Regressions
 
 Run these focused regressions when changing shutdown ownership, shutdown error
 replay, or the upload-idle notification protocol:
@@ -271,7 +270,7 @@ cargo test -p studiofs-vfs shutdown_result_reports_local_payload_sync_failure --
 cargo test -p studiofs-vfs shutdown_replay_preserves_typed_error_for_owner_and_waiter -- --nocapture
 ```
 
-### SFS-978 adversarial CLI Janitor safety
+### Adversarial CLI Janitor safety
 
 Run the deterministic writer/claim and server-applied DELETE response-loss
 regressions without external services:
@@ -303,14 +302,14 @@ remains separately selectable with
 Scenarios that control the services themselves run in `studiofs-e2e` with Compose
 infrastructure. `janitor-postgres-restart-recovery` stops PostgreSQL around a CLI
 deletion and is part of the full E2E target. `janitor-live-benchmark` is the
-opt-in SFS-979 benchmark described in
+opt-in synthetic listing benchmark described in
 [the benchmark notes](perf/sfs-979-janitor-benchmark.md):
 
 ```sh
 cargo run -p studiofs-e2e -- run janitor-postgres-restart-recovery --studiofs-bin target/debug/studiofs --infra compose --retain always
 ```
 
-`published-volume-fixture-capture` is the opt-in SFS-1002 capture of the bytes a
+`published-volume-fixture-capture` is the opt-in fixture capture of the bytes a
 published release writes at `init`. Pass the published binary; the scenario
 requires Compose infrastructure so only the runner's test-only credentials reach
 the artifacts under
@@ -320,7 +319,7 @@ v0.2.2 and v0.2.4, runs the scenario, and copies the artifacts into
 `crates/studiofs-meta/tests/fixtures/published-<tag>/`:
 
 ```sh
-cargo run -p studiofs-e2e -- run published-volume-fixture-capture --studiofs-bin <published studiofs> --infra compose --run-id sfs-1002-capture-v0-2-4 --retain always
+cargo run -p studiofs-e2e -- run published-volume-fixture-capture --studiofs-bin <published studiofs> --infra compose --run-id fixture-capture-v0-2-4 --retain always
 ```
 
 ### Release E2E Gate
@@ -367,8 +366,8 @@ Then it runs three steps, each with its own run id `<prefix>-<step>`:
 |---|---|---|
 | `scenarios` | `studiofs-e2e run --scenario release-gate` with the release binary | Every registered scenario except the opt-in `published-volume-fixture-capture` and `janitor-live-benchmark` and the forward-compat matrix. Scenarios for another OS, such as `mounted-macos-mmap-exec` off macOS, are reported as `skipped`. |
 | `valkey` | `studiofs-e2e run --scenario mounted-metadata-access-revocation-valkey --meta-backend valkey` | The Valkey-only release scenarios (`VALKEY_SCENARIOS` in the gate), which the PostgreSQL `release-gate` run would only skip. Part of `--scenarios-only`. |
-| `forward` | `tools/test_successor/run_compat_matrix.py` | The SFS-1019 matrix gets its own sandbox because the successor migrates the shared PostgreSQL irreversibly. The published `v0.2.4` binary for the host is downloaded and SHA-256-verified, so its fenced-client cell must run. |
-| `crash` | the same matrix with `--crash-rollback` | The SFS-1020 fault-injection matrix, including the `v0.2.2` format-5 adoption pair. |
+| `forward` | `tools/test_successor/run_compat_matrix.py` | The matrix gets its own sandbox because the successor migrates the shared PostgreSQL irreversibly. The published `v0.2.4` binary for the host is downloaded and SHA-256-verified, so its fenced-client cell must run. |
+| `crash` | the same matrix with `--crash-rollback` | The crash and rollback fault-injection matrix, including the `v0.2.2` format-5 adoption pair. |
 
 Before it builds, the gate checks that `cargo`, `docker` and `gh` are on `PATH`
 and that `docker info` reaches a running engine. On macOS that engine is
@@ -413,11 +412,11 @@ On macOS, set `STUDIOFS_E2E_MOUNT_ROOT` in the repository `.env` first; the
 runner reads it for every mounted client. `--timeout` is the per-scenario child
 timeout (default five minutes) and is passed to every step.
 
-### SFS-1019 Supported-Release Forward-Compatibility Matrix
+### Supported-Release Forward-Compatibility Matrix
 
 `mounted-forward-compat-matrix` (alias `forward-compat-matrix`) is the opt-in
-SFS-1019 mounted E2E matrix. It runs the 0.2.5 baseline binary, the compiled
-`test-successor` binary (SFS-1131, verified via
+mounted compatibility matrix. It runs the 0.2.5 baseline binary, the compiled
+`test-successor` binary (successor build, verified via
 `python3 tools/test_successor/build.py --require-complete`), and the published
 `v0.2.4` binary against isolated Docker Compose PostgreSQL and RustFS services
 with a separate local `redb` per client. It writes
@@ -425,10 +424,10 @@ with a separate local `redb` per client. It writes
 recording binary SHA-256 digests, format/PostgreSQL schema versions,
 event/checkpoint protocol versions, declared successor changes, and per-cell
 pass/fail/skipped outcomes. Future released pairs (such as `0.2.5/0.2.7`,
-SFS-1053) append to the `pairs` array in that report.
+cross-backend runs) append to the `pairs` array in that report.
 
 ```sh
-python3 tools/test_successor/run_compat_matrix.py --run-id sfs-1019-matrix --retain always
+python3 tools/test_successor/run_compat_matrix.py --run-id release-matrix --retain always
 ```
 
 The wrapper downloads and SHA-256-verifies the host's published `v0.2.4`
@@ -447,14 +446,14 @@ platform-gated (`skipped`), while the xattr capability cutover and refusal
 runs alongside the baseline and compiled successor pair wherever the wrapper
 has a published binary for the host.
 
-For SFS-1020, run the same registered scenario with the crash and rollback
+For crash recovery, run the same registered scenario with the crash and rollback
 checks enabled. Verify the native v0.2.2 and v0.2.4 binaries against their
 published release checksums. The v0.2.2 binary provides the format-5 adoption
 case. Use a fresh run ID and keep the report and CLI logs.
 
 ```sh
-python3 tools/test_successor/run_compat_matrix.py --crash-rollback --run-id sfs1020-crash --retain always --v022-bin <verified-native-v0.2.2-binary> --v024-bin <verified-native-v0.2.4-binary>
-cargo run -p studiofs-e2e --locked -- run janitor-postgres-restart-recovery --scenario snapshot-materializer-takeover --studiofs-bin target/debug/studiofs --infra compose --retain always --run-id sfs1020-maintenance
+python3 tools/test_successor/run_compat_matrix.py --crash-rollback --run-id compat-crash --retain always --v022-bin <verified-native-v0.2.2-binary> --v024-bin <verified-native-v0.2.4-binary>
+cargo run -p studiofs-e2e --locked -- run janitor-postgres-restart-recovery --scenario snapshot-materializer-takeover --studiofs-bin target/debug/studiofs --infra compose --retain always --run-id compat-maintenance
 ```
 
 The crash run records cancellation and recovery operations in the matrix
@@ -466,14 +465,14 @@ waits behind an `event_log` lock. Every crash and restart step records an
 operation showing that the policy and publication epochs did not decrease.
 Each platform uses its native
 `studiofs` executable name. See
-[the SFS-1020 ExecPlan](exec-plans/SFS-1020-crash-rollback-validation.md)
+[the ExecPlan](exec-plans/SFS-1020-crash-rollback-validation.md)
 for the exact evidence commands and remaining failures.
 
 To count SQL statements in a file-payload publication batch, run
 `python3 tools/test_successor/check_publication_statements.py <compose.log>`
 with the instrumented PostgreSQL log described in the ExecPlan.
 
-For SFS-1066, select
+For backend recovery, select
 `live_cli_disposable_retires_abandoned_upload_but_protects_delayed_publication`
 to verify actual S3 removal of a retired upload and protection through delayed
 metadata publication. Its focused metadata counterpart is
@@ -487,16 +486,16 @@ the same prerequisites.
 The deterministic writer interleaving uses test metadata, and process acceptance
 seeds PostgreSQL ownership rows. Neither substitutes for a live mounted writer
 or Windows signal-delivery acceptance. See the living
-[SFS-978 plan](exec-plans/SFS-978-adversarial-janitor.md) for exact verified
+[Janitor safety plan](exec-plans/SFS-978-adversarial-janitor.md) for exact verified
 coverage and outstanding platform gates.
 
-### SFS-985 Rolling upgrade and encrypted payloads
+### Rolling upgrade and encrypted payloads
 
 The native Linux FUSE and macOS macFUSE smoke commands below have not yet run.
 
 ```sh
-python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --platform linux-fuse --run-id sfs985-linux --retain always
-python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --platform macos-fuse --run-id sfs985-macos --retain always
+python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --platform linux-fuse --run-id mixed-linux --retain always
+python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --platform macos-fuse --run-id mixed-macos --retain always
 ```
 
 For workspace 0.3.x the same mixed command also runs published 0.2.8 on
@@ -535,13 +534,13 @@ and one candidate SHA-256 `aa55838251aa8bac52df6a34ac833a489108571dfac01aa1366be
 All trees converged. Refusal checks cover mounted access and raw bucket
 contents. They do not fingerprint every metadata relation or session.
 
-### SFS-1142 Published 0.2.5 and Workspace Release Matrix
+### Published 0.2.5 and Workspace Release Matrix
 
 Run the same registered scenario in its released-client mode with Python 3.11+
 and a native host with Docker Compose and a supported mount driver.
 
 ```sh
-python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --run-id sfs-1142-matrix --retain always
+python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --run-id mixed-release-matrix --retain always
 ```
 
 The wrapper verifies the host's published v0.2.5 archive by SHA-256 and
@@ -551,7 +550,7 @@ builds the current workspace debug client (`target/debug/studiofs`) with
 newer than 0.2.5 or a 0.3.x release. The provenance records the expected release. The report
 rejects dirty and synthetic builds. All non-dev `redb` dependencies of the
 workspace must resolve to one 5.x version. `--mixed-025-026` remains an
-alias. SFS-1144, SFS-1145 and SFS-1146 cover release profiles and packaged
+alias. Windows, Linux and macOS checks cover release profiles and packaged
 artifacts. The 0.2.5 client creates and populates the shared volume before
 the workspace client joins. Each mount uses its own cache and metadata database.
 Both clients must pass
@@ -581,8 +580,8 @@ Both releases support it, but this matrix never writes v3 objects. The
 
 The 0.2.5 pair runs side by side, each client with its own cache. In this
 pair a client switches releases only on a fresh cache. Same-cache rollback is
-covered by the SFS-1139 evidence in
-[persisted-format-compatibility.md](persisted-format-compatibility.md#sfs-1139-rollback-evidence).
+covered by the evidence in
+[persisted-format-compatibility.md](persisted-format-compatibility.md#rollback-evidence).
 
 The report records:
 
@@ -597,11 +596,11 @@ Its `observed_protocol` lists the checkpoint formats and the event types
 captured in each warm-replay gap, before pruning removes those events. The
 final tree comparison includes payload checksums.
 
-### SFS-1155 Snapshot-Policy Handoff Release Check (Required for 0.3.0)
+### Snapshot-Policy Handoff Release Check (Required for 0.3.0)
 
 Status: required, not yet run. The mixed-release matrix above never transfers
 the snapshot evaluator lease, and the single-version timestamp fixtures cannot
-show a skipped or duplicate slot across an upgrade. SFS-999 must record this
+show a skipped or duplicate slot across an upgrade. Snapshot scheduling must record this
 check for the final 0.3.0 release candidate, and that candidate must pass it.
 
 If the Jiff candidate fails, the replacement is not an automatic release
@@ -626,7 +625,7 @@ client can run at that date. Slots are daily and evaluation uses controller
 time, so use disposable runner-owned services with a controlled clock. Never
 change the clock of shared services. Record both binary SHA-256 digests.
 
-### SFS-1144 Windows/WinFSP Release Verification for redb 5
+### Windows/WinFSP Release Verification for redb 5
 
 Run on 2026-12-01 on the Windows reference host. Artifacts stay under
 `target/` and are not committed.
@@ -674,7 +673,7 @@ target\sfs-1144\bin\studiofs-e2e.exe run --scenario basic-multi-client-smoke,mou
 py -3 tools\test_successor\run_compat_matrix.py --mixed-025-026 --run-id sfs1144-mixed-matrix --retain always
 ```
 
-The SFS-1142 matrix builds its own debug candidate, as described above. Here it
+The mixed-release matrix builds its own debug candidate, as described above. Here it
 was `b5ec268dd02732ac7fa2ae44f850bca0343b3ee0aa4e5ba149a799a6542a0d34` at
 `521221f7`, a clean tree. The report records `platform: windows-winfsp`.
 
@@ -682,7 +681,7 @@ was `b5ec268dd02732ac7fa2ae44f850bca0343b3ee0aa4e5ba149a799a6542a0d34` at
 `tools/release/windows_cache_upgrade.py` mounts one client root and
 `--cache-dir` with the published v0.2.5 binary and the candidate in turn. The
 volume uses the `.env` RustFS bucket and PostgreSQL, isolated in a disposable
-`sfs1144_<run>` schema. The script gets v0.2.5 the same way as the SFS-1142
+`sfs1144_<run>` schema. The script gets v0.2.5 the same way as the mixed-release
 wrapper (`gh release download` plus a SHA-256 check). Its docstring lists the
 steps.
 
@@ -720,8 +719,8 @@ busy-database check under a 0.2.5 holder, NTFS file IDs and stricter checks.
 | Sequential rollback: 0.2.5 reopens the cache after a clean 0.2.6 stop, reads, writes and deletes | pass | same |
 | No residual handles: after every clean stop, the mount process exits 0, the drive letter disappears, and every file under the client root and cache directory opens with share mode 0 (r6; r5 only renamed the directories, which still succeeds past handles opened with `FILE_SHARE_DELETE`) | pass (10 checks) | `target/sfs-1144/upgrade/r6/results.json` |
 | No silent cache reset. Primary evidence: 0.2.6 reads every file while the stopped cache still reports unpublished events (34 after the 0.2.5 stop), and those events later drain to 0 with a fresh 0.2.6 client reading every file. Supporting evidence: the metadata redb and `index/cache.redb` keep their NTFS file ID and creation time through the whole run (creation time alone is not proof, because NTFS tunneling can carry it over to a recreated file) | pass | same |
-| Mixed 0.2.5/0.2.6 clients (SFS-1142 matrix): `existing_volume_preflight`, `two_way_read_write`, `checkpoint_and_warm_replay`, `dirty_restart_and_convergence` | pass (4/4) | `target/e2e-runs/sfs1144-mixed-matrix/artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json` |
-| redb 4.4 vs 5 A/B workloads (SFS-1143) | pass, with one accepted candidate | [SFS-1143 report, Windows section](perf/sfs-1143-redb5-performance.md#results-windows-2026-12-01) |
+| Mixed 0.2.5/0.2.6 clients (mixed-release matrix): `existing_volume_preflight`, `two_way_read_write`, `checkpoint_and_warm_replay`, `dirty_restart_and_convergence` | pass (4/4) | `target/e2e-runs/sfs1144-mixed-matrix/artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json` |
+| redb 4.4 vs 5 A/B workloads | pass, with one accepted candidate | [redb comparison report, Windows section](perf/sfs-1143-redb5-performance.md#results-windows-2026-12-01) |
 
 Run `r5` had 160 checks and 4 non-fatal failures, and `destroy` exited 0. All
 four failures are the expected 0.2.5 `status` rewrite of a stopped cache, the
@@ -771,7 +770,7 @@ Medians of three trials, in ms:
 
 Only `stat` p95 is slower in every trial, by about 0.05 ms; all other ranges
 overlap. Ranges, p50 values and the procedure are in the
-[SFS-1143 report](perf/sfs-1143-redb5-performance.md#mounted-winfsp-latency-sfs-1144-windows).
+[redb comparison report](perf/sfs-1143-redb5-performance.md#mounted-winfsp-latency-sfs-1144-windows).
 
 **Packaged release archive.** These steps are the same as the
 `x86_64-pc-windows-msvc` job in `.github/workflows/release.yml`. They ran on a
@@ -822,8 +821,8 @@ compiled test successor.
 | Step | Run id | Result |
 |---|---|---|
 | `scenarios` (`release-gate`) | `sfs1144-gate-scenarios` | pass: 50 scenarios, 42 passed, 0 failed, 8 skipped |
-| `forward` (SFS-1019 matrix) | `sfs1144-gate-forward` | pass: 8/8 cells, 0 skipped |
-| `crash` (SFS-1020 crash/rollback) | `sfs1144-gate-crash` | pass: 9/9 cells, 0 skipped |
+| `forward` (compatibility matrix) | `sfs1144-gate-forward` | pass: 8/8 cells, 0 skipped |
+| `crash` (crash/rollback) | `sfs1144-gate-crash` | pass: 9/9 cells, 0 skipped |
 
 All 8 skips need another OS: `mounted-macos-mmap-exec`,
 `mounted-macos-recoverable-trash-two-client` (macOS), and
@@ -849,7 +848,7 @@ explicitly accepted:
   (`crates/studiofs-vfs/src/vfs/workers.rs`). The driver's cache never meets
   those conditions within one run.
 
-### SFS-1145 Linux/FUSE Release Verification for redb 5
+### Linux/FUSE Release Verification for redb 5
 
 Run on 2026-12-01. Artifacts stay under `target/` and are not committed.
 
@@ -886,7 +885,7 @@ Both link the host `libfuse3.so.3`. The runs below used copies in
 |---|---|
 | `cargo test --locked -p studiofs-meta --lib` | 1,178 passed, 241 ignored. Includes `redb_access_` (6), `redb_recovery_` (1), the new `redb_44_and_50_handles_conflict_across_processes`, `baseline_caches_round_trip_through_redb_5_compaction`, `damaged_local_cache_fails_closed_without_reset` and `local_storage_compaction` (6) |
 | `cargo test --locked -p studiofs-meta --test baseline_fixture_manifest` | 2 passed |
-| `cargo test --locked -p studiofs-cache --lib` | 290 passed, 3 ignored (Windows-only tests account for the difference from SFS-1144). Includes `redb_access_` (4), `redb_recovery_` (2), `baseline_payload_index_fixture_round_trips_through_redb_5_compaction`, `damaged_payload_index_fails_closed_without_reset` |
+| `cargo test --locked -p studiofs-cache --lib` | 290 passed, 3 ignored (Windows-only tests account for the difference from Windows validation). Includes `redb_access_` (4), `redb_recovery_` (2), `baseline_payload_index_fixture_round_trips_through_redb_5_compaction`, `damaged_payload_index_fails_closed_without_reset` |
 | `cargo test --locked -p studiofs --test redb_ownership` | 2 passed |
 | `cargo test --locked -p studiofs --bin studiofs redb_access_` | 1 passed |
 | `cargo test --locked -p studiofs-vfs --lib compaction` | 17 passed |
@@ -914,7 +913,7 @@ python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs11
 python3 tools/release/e2e_gate.py --step forward --step crash --retain on-failure --run-id-prefix sfs1145-gate
 ```
 
-The SFS-1142 matrix refuses a dirty candidate, so it ran after the branch
+The mixed-release matrix refuses a dirty candidate, so it ran after the branch
 commits, on a clean tree at `07abb886`. Its debug candidate was
 `5957056f76c7a405a50c0b5623ec40765aa5afc0a81d80d351eac1cf2abd5797`, and the
 report records `platform: linux-fuse`. The gate built
@@ -922,7 +921,7 @@ report records `platform: linux-fuse`. The gate built
 SHA-256 `bfef2f2a3bae3b6762435ef7a906a5493cef5db9828a76e23e8f69ba0fff6158`)
 and reported `source_dirty: false`.
 
-**Stopped 0.2.5 cache upgrade and rollback.** The SFS-1144 driver is now
+**Stopped 0.2.5 cache upgrade and rollback.** The driver is now
 platform-aware. On Linux, the mount points are directories under the run
 directory (`studiofs mount` mounts at `<dir>/<volume>`). Mount state comes
 from `/proc/self/mountinfo`. The residual-handle check scans `/proc/*/fd` for
@@ -947,7 +946,7 @@ directory instead of `<dir>/<volume>`. Run `r2` found that a killed Linux
 mount stays behind as a stale `ENOTCONN` mount point, even with
 `auto_unmount`. The driver now lazily detaches it with `fusermount3 -u -z`,
 as the e2e runner's `lazy_unmount_stale_mount` already does. This is existing
-Linux FUSE behavior (the SFS-1054 trash work records the same) and is outside
+Linux FUSE behavior (the trash work records the same) and is outside
 the redb upgrade. Both were driver errors, not product failures. `r3`
 superseded them.
 
@@ -965,9 +964,9 @@ superseded them.
 | Sequential rollback: 0.2.5 reopens the cache after a clean 0.2.6 stop, reads, writes and deletes | pass | same |
 | No residual handles: after every clean stop, the mount process exits 0, the mount disappears from `mountinfo`, and no process holds a descriptor under the client root or cache directory | pass (10 checks) | same |
 | No silent cache reset: 0.2.6 reads every file while the stopped cache reports unpublished events, which later drain to 0 with a fresh 0.2.6 client reading every file. The metadata redb and `index/cache.redb` keep their device and inode through the whole run | pass | same |
-| Mixed 0.2.5/0.2.6 clients (SFS-1142 matrix): `existing_volume_preflight`, `two_way_read_write`, `checkpoint_and_warm_replay`, `dirty_restart_and_convergence` | pass (4/4, 108 s) | `target/e2e-runs/sfs1145-mixed-matrix/artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json` |
-| Release gate `forward` (SFS-1019 matrix) and `crash` (SFS-1020 crash/rollback) | pass: 8/8 and 9/9 cells, 0 skipped (6.6 min with the build) | `target/e2e-runs/sfs1145-gate-summary.json` (`passed: true`, `complete: true`) |
-| redb 4.4 vs 5 A/B workloads (SFS-1143) | pass, with the same accepted candidate as macOS and Windows | [SFS-1143 report, Linux section](perf/sfs-1143-redb5-performance.md#results-linux-wsl2-2026-12-01) |
+| Mixed 0.2.5/0.2.6 clients (mixed-release matrix): `existing_volume_preflight`, `two_way_read_write`, `checkpoint_and_warm_replay`, `dirty_restart_and_convergence` | pass (4/4, 108 s) | `target/e2e-runs/sfs1145-mixed-matrix/artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json` |
+| Release gate `forward` (compatibility matrix) and `crash` (crash/rollback) | pass: 8/8 and 9/9 cells, 0 skipped (6.6 min with the build) | `target/e2e-runs/sfs1145-gate-summary.json` (`passed: true`, `complete: true`) |
+| redb 4.4 vs 5 A/B workloads | pass, with the same accepted candidate as macOS and Windows | [redb comparison report, Linux section](perf/sfs-1143-redb5-performance.md#results-linux-wsl2-2026-12-01) |
 
 Run `r3` had 160 checks and 4 non-fatal failures, and `destroy` exited 0. All
 four are the expected 0.2.5 `status` rewrite of a stopped cache (see
@@ -1007,7 +1006,7 @@ medium files 59.4–67.5 ms against 45.6–52.6 ms. The second round did not
 reproduce this (49.3–57.6 against 52.2–55.9, and 48.8–66.2 against
 53.4–81.2), so it is recorded as WSL2 noise to watch, not a regression.
 Ranges and file sizes are in the
-[SFS-1143 report](perf/sfs-1143-redb5-performance.md#mounted-fuse-latency-sfs-1145-linux).
+[redb comparison report](perf/sfs-1143-redb5-performance.md#mounted-fuse-latency-sfs-1145-linux).
 
 Not covered by this run, so these block the release until they run or are
 explicitly accepted:
@@ -1022,9 +1021,9 @@ explicitly accepted:
   the packaged Linux release archive. The repository rules exclude full
   suites without an explicit request.
 - A 0.2.5 rollback after a 0.2.6 local compaction, for the reason given in
-  the SFS-1144 section above.
+  the section above.
 
-### SFS-1146 macOS/macFUSE Release Verification for redb 5
+### macOS/macFUSE Release Verification for redb 5
 
 Run on 2026-12-01. Artifacts stay under `target/` and are not committed.
 
@@ -1094,7 +1093,7 @@ python3 tools/test_successor/run_compat_matrix.py --mixed-025-026 --run-id sfs11
 python3 tools/release/e2e_gate.py --step forward --step crash --retain on-failure --run-id-prefix sfs1146-gate
 ```
 
-The SFS-1142 matrix and the gate refuse a dirty tree, so they ran after the
+The mixed-release matrix and the gate refuse a dirty tree, so they ran after the
 tools commit, on a clean tree at `386e8e6c`. The matrix's debug candidate was
 `a3688af1ef75fc5d2b28e385b497957fc0c3b0159654de100ee6a795f0049ad0`, and the
 report records `platform: macos-fuse` and the v0.2.5 archive above. The gate
@@ -1103,7 +1102,7 @@ built `target/release/studiofs` at `386e8e6c` (`studiofs 0.2.6-dev.13
 `f626803cb984807c83d1498fe050d635082fcf8c3f5632df47c79c408dc67b2e`) and
 reported `source_dirty: false`.
 
-**Stopped 0.2.5 cache upgrade and rollback.** The SFS-1144 driver now runs on
+**Stopped 0.2.5 cache upgrade and rollback.** The driver now runs on
 macOS too. Mount points are directories under the run directory, as on Linux.
 Mount state comes from the `/sbin/mount` table, which is also what the e2e
 runner probes. The residual-handle check asks `lsof +D` for any open file
@@ -1114,7 +1113,7 @@ macFUSE ([platform bridges](platform-bridges.md)). redb file identity is the
 device and inode number. The `.env` access key is shorter than the driver's
 8-character redaction minimum, so the run used disposable services from
 `docker/compose.e2e.yml` (project `sfs1146-upgrade`, ports 25546/29546), as
-SFS-1145 did. A `psql` shim under `target/sfs-1146/shim/` runs `psql` inside
+Linux validation did. A `psql` shim under `target/sfs-1146/shim/` runs `psql` inside
 that PostgreSQL container to create and drop the schema.
 
 ```bash
@@ -1158,9 +1157,9 @@ passing runs. Neither is a product failure:
 | Sequential rollback: 0.2.5 reopens the cache after a clean 0.2.6 stop, reads, writes and deletes. Every writable mount logs `startup compacted local metadata storage`, so 0.2.5 reopened a metadata redb that redb 5 had just compacted | pass | same, `client/mount*.log` |
 | No residual handles: after every clean stop, the mount process exits 0, the mount leaves the mount table, and `lsof` lists no open file under the client root or cache directory | pass (10 checks) | same |
 | No silent cache reset: 0.2.6 reads every file while the stopped cache reports pending work, which later drains to 0 with a fresh 0.2.6 client reading every file. The metadata redb and `index/cache.redb` keep their device and inode through the whole run | pass | same |
-| Mixed 0.2.5/0.2.6 clients (SFS-1142 matrix): `existing_volume_preflight`, `two_way_read_write`, `checkpoint_and_warm_replay`, `dirty_restart_and_convergence` | pass (4/4, 85 s) | `target/e2e-runs/sfs1146-mixed-matrix/artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json` |
-| Release gate `forward` (SFS-1019 matrix) and `crash` (SFS-1020 crash/rollback) | pass: 8/8 and 9/9 cells, 0 skipped (6.6 min with the build) | `target/e2e-runs/sfs1146-gate-summary.json` (`passed: true`, `complete: true`) |
-| redb 4.4 vs 5 A/B workloads, including the SFS-733/SFS-737 churn and compaction workload (SFS-1143) | pass: six alternating trials, 42 processes, no unexplained regression. Churn sizes match the first macOS run byte for byte; per-file churn time −4% to −7%; the known fragmented-bytes candidate stays accepted | [SFS-1143 report, macOS rerun](perf/sfs-1143-redb5-performance.md#macos-rerun-with-the-release-candidate-sfs-1146-2026-12-01) |
+| Mixed 0.2.5/0.2.6 clients (mixed-release matrix): `existing_volume_preflight`, `two_way_read_write`, `checkpoint_and_warm_replay`, `dirty_restart_and_convergence` | pass (4/4, 85 s) | `target/e2e-runs/sfs1146-mixed-matrix/artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json` |
+| Release gate `forward` (compatibility matrix) and `crash` (crash/rollback) | pass: 8/8 and 9/9 cells, 0 skipped (6.6 min with the build) | `target/e2e-runs/sfs1146-gate-summary.json` (`passed: true`, `complete: true`) |
+| redb 4.4 vs 5 A/B workloads, including the storage churn and compaction workload | pass: six alternating trials, 42 processes, no unexplained regression. Churn sizes match the first macOS run byte for byte; per-file churn time −4% to −7%; the known fragmented-bytes candidate stays accepted | [redb comparison report, macOS rerun](perf/sfs-1143-redb5-performance.md#macos-rerun-with-the-release-candidate-sfs-1146-2026-12-01) |
 
 Run `r7` had 160 checks and 4 non-fatal failures, and `destroy` exited 0. All
 four are the expected 0.2.5 `status` rewrite of a stopped cache (see
@@ -1197,7 +1196,7 @@ each binary, some trials have a p99 near 4 ms and others near 16 ms. The
 hot-read difference only reflects how many trials of each binary fell into
 the slow mode (three of six for 0.2.5, one of six for 0.2.6), so it is not
 an improvement claim. Ranges and payload-index sizes are in the
-[SFS-1143 report](perf/sfs-1143-redb5-performance.md#mounted-macfuse-latency-sfs-1146-macos).
+[redb comparison report](perf/sfs-1143-redb5-performance.md#mounted-macfuse-latency-sfs-1146-macos).
 
 Not covered by this run, so these block the release until they run or are
 explicitly accepted:
@@ -1216,16 +1215,16 @@ explicitly accepted:
 - A 0.2.5 rollback after the idle background compaction worker, or after a
   compaction of the payload index (`index/cache.redb`). Only the startup
   compaction of the metadata redb ran before the rollback; the reason the
-  background worker does not run is given in the SFS-1144 section above.
+  background worker does not run is given in the section above.
 - A live macFUSE rerun of the upgrade driver after the post-review hardening of
   `tools/release/windows_cache_upgrade.py` (fail-closed `lsof` and
   `/sbin/mount` error handling, bounded readiness probe, and cleanup-stop
   termination checks); `r7` ran before those driver hardening edits, which are
   verified by `tools/release/test_lsof.py`.
 
-### SFS-1151 winfsp 0.13.2 bindings verification
+### WinFSP 0.13.2 bindings verification
 
-Run on 2026-12-02 on the SFS-1144 Windows reference host (WinFSP 2.2.26286).
+Run on 2026-12-02 on the Windows reference host (WinFSP 2.2.26286).
 `winfsp` moves from 0.12.4 to 0.13.2; `winfsp-sys` stays 0.12.1, so the
 WinFSP 2.1 ABI, the import library and the driver requirement are unchanged.
 0.13 makes the operation guard a type parameter (`FileSystemHost<T, S>`).
@@ -1259,7 +1258,7 @@ for both versions, so it is not a 0.13 regression.
 `tools/release/mounted_bench.py` compared the two release binaries in
 three alternating trials (run `sfs1151-bench-r3`). The 0.12.4 binary is an
 `origin/main` build at `38a8a010`, not the published 0.2.5 release, so the A/B
-isolates the binding change; the comparison with 0.2.5 belongs to the SFS-1144
+isolates the binding change; the comparison with 0.2.5 belongs to the Windows validation
 release verification. The percentiles are client-side file-operation latency;
 per-callback latency was not measured separately. Medians, in ms and MB/s:
 
@@ -1281,7 +1280,7 @@ metadata persistence, before the host is dropped. That is not WinFSP code. The
 first two attempts aborted at this check, so run `r3` used an uncommitted
 wrapper that records the clean-stop check as a non-fatal failure.
 
-### SFS-1149 Postcard compatibility regressions
+### Postcard compatibility regressions
 
 Run the pinned 0.2.5 event, checkpoint and local cache checks, plus the
 self-replay, ignore-rules and E2E fixture checks:
@@ -1296,10 +1295,10 @@ cargo test --locked -p studiofs-e2e --lib large_history_fixture::
 The baseline filter includes `baseline_serving_checkpoint_reencodes_byte_for_byte`
 and `baseline_local_postcard_values_reencode_byte_for_byte`. The focused checks
 use immutable fixtures and include truncated-input rejection. Run the
-[mixed-release matrix](#sfs-1142-published-025-and-workspace-release-matrix) with
+[mixed-release matrix](#published-025-and-workspace-release-matrix) with
 the candidate build to verify native interoperability.
 
-### SFS-971 CLI Janitor Budget Regressions
+### CLI Janitor Budget Regressions
 
 Run these focused checks when changing CLI janitor admission, the delete cap,
 or scan/time budgets:
@@ -1316,7 +1315,7 @@ They cover `delete_cap_counts_only_confirmed_successes_and_stops_listing`,
 `janitor_budget_flags_reject_zero_and_loop_mode`, and the OpenDAL
 fake-S3 check `janitor_delete_cap_stops_opendal_listing_after_first_page`.
 
-SFS-974's transport regression runs concurrent LIST, HEAD, and DELETE requests
+The transport regression runs concurrent LIST, HEAD, and DELETE requests
 through the real OpenDAL S3 adapter with a loopback server. It checks the
 wire-request peak and request-start pacing, including serial mode:
 
@@ -1324,7 +1323,7 @@ wire-request peak and request-start pacing, including serial mode:
 cargo test -p studiofs --bin studiofs s3_transport_budget_limits_live_http_requests_and_request_rate -- --nocapture
 ```
 
-SFS-975's fault-injection checks script 429/503 (with and without
+The fault-injection checks script 429/503 (with and without
 `Retry-After`), dropped connections, 403 and 404 answers on the same loopback
 server, and drive the pipeline and `--loop` breaker with fake stores and
 PostgreSQL errors. They verify bounded request counts, failure classes, a
@@ -1340,7 +1339,7 @@ cargo test -p studiofs --bin studiofs cli::janitor::tests::transient_object_fail
 cargo test -p studiofs --bin studiofs cli::janitor::tests::terminal_delete_failure_releases_its_claim_and_stops_the_cycle
 ```
 
-The SFS-973 live check runs the resumable janitor sweep against a real S3
+The live check runs the resumable janitor sweep against a real S3
 listing. It verifies `start_after` resume, partial hex prefixes without a trailing `/`,
 and repeated one-entry runs of both the `start_after` and the forced prefix-trie
 strategy. It needs the bucket created by the DataStore tests above:
@@ -1349,7 +1348,7 @@ strategy. It needs the bucket created by the DataStore tests above:
 cargo test -p studiofs --bin studiofs cli::janitor::tests::live_s3_resumable_listing_covers_every_object -- --ignored --exact --nocapture
 ```
 
-### SFS-642 PostgreSQL Lifecycle and Schema Regressions
+### PostgreSQL Lifecycle and Schema Regressions
 
 Run these focused checks when changing PostgreSQL worker ownership, startup
 schema validation, or foreground lock schema behavior:
@@ -1371,7 +1370,7 @@ cargo test -p studiofs init_pg_schema_provisions_volume_encryption_metadata -- -
 cargo test -p studiofs init_repairs_existing_schema_before_volume_guard -- --ignored --nocapture
 ```
 
-### SFS-1007 Volume Protocol Policy
+### Volume Protocol Policy
 
 Run the policy unit tests, then select the two live policy cases with a local
 `STUDIOFS_TEST_PG_DSN`. They cover initial provisioning, the publication fence,
@@ -1382,7 +1381,7 @@ cargo test -p studiofs-meta --lib volume_protocol
 cargo test -p studiofs-meta --lib pg_engine::tests::volume_protocol:: -- --ignored
 ```
 
-### SFS-1034 Shared Metadata Protocol Contracts
+### Shared Metadata Protocol Contracts
 
 The backend-neutral port contracts run without external services. They cover
 the in-memory port implementor, fail-closed backend primitives, the
@@ -1395,7 +1394,7 @@ cargo test -p studiofs-meta --lib shared_metadata
 cargo test -p studiofs-meta --lib compat::
 ```
 
-### SFS-1039 Shared Metadata Adapter Boundaries
+### Shared Metadata Adapter Boundaries
 
 These source and manifest checks run without external services.
 
@@ -1416,7 +1415,7 @@ cargo check -p studiofs-meta --no-default-features --all-targets --locked
 cargo test -p studiofs --test architecture_vocabulary_test
 ```
 
-### SFS-1042 Redis-compatible transport live tests
+### Redis-compatible transport live tests
 
 These tests need a real server and are `#[ignore]`. Each test skips with a
 note when its variable is unset. The workspace `.env` is loaded first. URLs
@@ -1465,7 +1464,7 @@ Each script does the following:
   it yourself or pick another name.
 - It starts `studiofs-test-redis` from the pinned `valkey/valkey:9.2.1` image,
   the same one the disposable live tests and the local test backend use. The
-  historical SFS-1040 harness (`tools/redis-compat`) still runs Redis OSS
+  historical server qualification harness (`tools/redis-compat`) still runs Redis OSS
   8.0.3 and Valkey 8.1.3; its results describe those versions. The server
   listens on `127.0.0.1:6379` (plain) and `localhost:6380` (TLS), and
   `-PlainPort` / `-TlsPort` change the ports.
@@ -1529,7 +1528,7 @@ Managed services restrict admin commands. The reconnect test skips when
 `CLIENT ID` or `CLIENT KILL` is refused. It kills only its own connection, by
 client ID.
 
-### SFS-1050 Shared PostgreSQL/Valkey backend matrix
+### Shared PostgreSQL/Valkey backend matrix
 
 `studiofs-e2e` runs mounted scenarios against either metadata backend.
 `--meta-backend valkey` starts `valkey/valkey:9.2.1` (pinned by digest) from
@@ -1611,17 +1610,17 @@ Results on macOS/macFUSE, Docker 29.8 (2026-12-08):
   (`upload_ledger_begin_reconcile_and_deletion_fences_on_live_redis`
   covers it, red before the fix). The second defect, a client that stops
   publishing after an unknown-outcome publication (`CasConflict` on
-  `client_ack`), is SFS-1172; see below.
+  `client_ack`), is TLS trust; see below.
 
-Not covered yet: cross-backend Dump v6 migration (SFS-1165), Windows 11 WinFSP
+Not covered yet: cross-backend Dump v6 migration, Windows 11 WinFSP
 and Linux FUSE runs of the matrix (the workflow target exists but has not run
 in CI from this change), and mixed-release `(0.2.5, 0.2.7)` /
-`(0.2.6, 0.2.7)` runs on Valkey volumes. SFS-1053 checked the cross-backend
+`(0.2.6, 0.2.7)` runs on Valkey volumes. Cross-backend runs checked the
 migration, a 0.2.6 version-5 dump loaded into Valkey, and the refusal of 0.2.6
 on a Valkey URL by hand on macOS (2026-12-09); see the pre-release evidence in
 [the 0.2.7 release notes](release-notes/v0.2.7.md#pre-release-evidence).
 
-### SFS-1221 Metadata controller access gate (Compose PostgreSQL and Valkey)
+### Metadata controller access gate (Compose PostgreSQL and Valkey)
 
 `mounted-metadata-access-revocation-postgres` (PostgreSQL runs) and
 `mounted-metadata-access-revocation-valkey` (`--meta-backend valkey` runs) mount
@@ -1651,7 +1650,7 @@ target/debug/studiofs-e2e run mounted-metadata-access-revocation-valkey \
   --meta-backend valkey --infra compose --studiofs-bin target/release/studiofs
 ```
 
-### SFS-1167 Redis transport failure handling (Compose Valkey)
+### Redis transport failure handling (Compose Valkey)
 
 `redis-transport-failure-handling` checks how the Redis transport reacts to
 backend failures. A managed database cannot do this: it has no AOF, restricts
@@ -1686,7 +1685,7 @@ Server config is changed through a raw admin connection. Each wait is bounded
 redacted transport errors only, never a URL or password.
 
 For the TLS listener, the runner writes the run's CA and `localhost`/`127.0.0.1`
-server certificate (see SFS-1174 below) to `<sandbox>/valkey-tls/` (`rcgen`)
+server certificate (see TLS migration below) to `<sandbox>/valkey-tls/` (`rcgen`)
 before `compose up`.
 Compose mounts that directory read-only through `STUDIOFS_E2E_VALKEY_TLS_DIR`.
 Valkey listens with TLS on container port 6380 (host
@@ -1696,7 +1695,7 @@ certificate with `tls_ca_file`. No key is committed or reused between runs.
 Results on Windows 11, Docker 29.10 (2026-12-09): 3 of 3 runs passed
 (`sfs1167-transport-1` to `-3`).
 
-### SFS-1174 Compose PostgreSQL over TLS
+### Compose PostgreSQL over TLS
 
 The Compose PostgreSQL (`postgres:18-alpine`) serves TLS for every
 `--infra compose` run. Before `compose up`, the runner writes one fresh CA and
@@ -1745,7 +1744,7 @@ and the Linux E2E workflow excludes the TLS directories and the clients'
 local metadata databases (`client-root/meta/`) from the uploaded artifact, so
 a run that died before teardown leaks no key or DSN either.
 
-### SFS-1197 Legacy Janitor deletion retries
+### Legacy Janitor deletion retries
 
 Before Janitor backfill, publication must reject both mounted and CLI deletion
 retries in `retry_wait` without promoting the upload. A remote proof retry
@@ -1770,7 +1769,7 @@ cargo test -p studiofs-meta --lib publication_rejects_deleted_payload_object -- 
 cargo test -p studiofs-meta --features redis --test redis_event_log_live publication_fences_legacy_janitor_retries -- --ignored
 ```
 
-### SFS-1172 Redis publication after an unresolved unknown outcome
+### Redis publication after an unresolved unknown outcome
 
 A Redis publication whose reply is lost, and whose in-call reconciliation also
 fails, stays pending in `RedisEventLogAdapter`. A later, different request does
@@ -1807,7 +1806,7 @@ target/debug/studiofs-e2e run mounted-metadata-chaos-multi-client \
 Results on macOS/macFUSE, Docker 29.8 (2026-12-08): 13 of 13 runs passed
 (`sfs1172-valkey-chaos-1` to `-13`), with no `client_ack` CAS conflict in any
 client log. In run 6, `client-a` left a publication unresolved
-(`reconcile_unknown_outcome: I/O error`), the exact SFS-1172 trigger; its next
+(`reconcile_unknown_outcome: I/O error`), the exact TLS trust trigger; its next
 flush published and the run converged. Before the fix the scenario failed 1 of
 3 runs. That build replaced the pending request after a reconciliation read.
 
@@ -1833,7 +1832,7 @@ persisted while the local journal survives a restart. With that build,
 (`sfs1172-pg-chaos-4`, `-5`). The scenario kills and remounts a client.
 `basic-multi-client-smoke` passed on both backends.
 
-### SFS-1039 PostgreSQL no-regression gate (macOS)
+### PostgreSQL no-regression gate (macOS)
 
 The tested source was `f7b2e430955caeefcbc7cd597111cb97d934e48f`. The baseline
 was `3911558b7a9269f80633d50c272e0f733c63ff3c`. These December 5–6 runs
@@ -1867,18 +1866,18 @@ STUDIOFS_E2E_MOUNT_ROOT="$PWD/target/sfs1039-final/encrypted-mounts" "$runner" r
 
 | Gate | Result | Run ID |
 |---|---|---|
-| SFS-1019 forward matrix | 8/8. Exactly 14 statements in each comparable publication batch, two in the 0.2.4 marker group and one in the 0.2.5 marker group | `sfs1039-forward-final` |
-| SFS-1142 published 0.2.5 ↔ workspace 0.2.7 | 4/4 | `sfs1039-mixed-final` |
+| compatibility matrix forward matrix | 8/8. Exactly 14 statements in each comparable publication batch, two in the 0.2.4 marker group and one in the 0.2.5 marker group | `sfs1039-forward-final` |
+| mixed-release published 0.2.5 ↔ workspace 0.2.7 | 4/4 | `sfs1039-mixed-final` |
 | Multi-client mount, crash recovery, cold discover, cache scrub and scratch durability | 8/8 | `sfs1039-macos-e2e-final` |
 | PostgreSQL and RustFS outages, janitor restart recovery and snapshot materializer takeover | 4/4 | `sfs1039-outage-final` |
 | Snapshot v2 create, list, mount and recover | 1/1 | `sfs1039-snapshot-final` |
 | macFUSE mapping and execution | 1/1 | `sfs1039-macos-smoke-final` |
 | Janitor CLI | 1/1. Deleted all 500 orphans. Zero referenced or foreground objects missing | `sfs1039-janitor-final` |
 | SFEC mount | 1/1. Authenticated four remote objects and verified cold peer reads | `sfs1039-encrypted-mount-final` |
-| SFS-357 encryption checks | 50 passed across 16 focused commands with local RustFS | `sfs1039-encryption-final` |
+| final encrypted-at-rest acceptance gate encryption checks | 50 passed across 16 focused commands with local RustFS | `sfs1039-encryption-final` |
 
 Mounted reports are under `target/e2e-runs/<run-id>/report.json`. The focused
-[SFS-357 commands](local-first-validation-matrix.md#sfs-357-final-encrypted-at-rest-acceptance-gate)
+[final encrypted-at-rest acceptance gate commands](local-first-validation-matrix.md#final-encrypted-at-rest-acceptance-gate)
 and teardown logs are under `target/sfs1039-final/encryption/`. The fixture
 generator, workspace-wide sweeps, Linux FUSE and Windows WinFSP were outside
 this macOS gate.
@@ -1939,7 +1938,7 @@ Launchers, binary hashes, paired data, and `cleanup.log` are in
 `target/sfs1039-final/`. The final inventory found zero run-owned containers,
 networks, volumes, mounts, and temporary worktrees.
 
-### SFS-36 Snapshot Source Replay Regressions
+### Snapshot Source Replay Regressions
 
 These focused PostgreSQL tests require `STUDIOFS_TEST_PG_DSN` with a local
 PostgreSQL instance:
@@ -1951,7 +1950,7 @@ cargo test -p studiofs-meta captured_checkpoint_bytes_survive_serving_checkpoint
 cargo test -p studiofs-meta many_snapshots_do_not_grow_serving_checkpoint_or_event_payloads -- --ignored --nocapture
 ```
 
-### SFS-651 / SFS-880 Snapshot CLI contract
+### Snapshot CLI contract
 
 Run the parser and CLI-service checks for the canonical eight-form surface:
 
@@ -1970,7 +1969,7 @@ run those through the focused Snapshot v2 integration/E2E commands rather than
 claiming them from parser-only evidence. Do not replace these commands with a
 filter that reports `running 0 tests`.
 
-### SFS-709 Event-log retention
+### Event-log retention
 
 Run the portable floor/SQL/configuration checks and the explicitly ignored
 PostgreSQL retention regressions:
@@ -1993,7 +1992,7 @@ floor/counter progress, retention of event rows required by a retained Snapshot
 v2 source, non-blocking janitor contention, and replay-gap rejection,
 including gaps between batches in one decoded page.
 
-### SFS-647 Secret Redaction and Error Category Regressions
+### Secret Redaction and Error Category Regressions
 
 Run these focused checks when changing persisted-config diagnostics, PostgreSQL
 startup timeout classification, or metadata error mappings:
@@ -2010,7 +2009,7 @@ cargo test -p studiofs-vfs classify_vfs_error_preserves_timeout_category -- --no
 cargo test -p studiofs-bridge explicit_metadata_categories_map_to_distinct_errno_codes -- --nocapture
 ```
 
-### SFS-746 Disk-full Error Regressions
+### Disk-full Error Regressions
 
 These tests simulate local capacity exhaustion and native disk-full error codes
 without filling a real disk. They also check retained I/O sources and unchanged
@@ -2039,7 +2038,7 @@ cargo test -p studiofs-bridge --lib posix::tests:: -- --nocapture
 Windows cannot execute the POSIX module guarded by `cfg(unix)`. These focused
 tests do not establish live mounted disk-full acceptance.
 
-### SFS-900 Packed Random-Write Payloads
+### Packed Random-Write Payloads
 
 Finished writer fragments share block-sized payload objects across an inode's
 chunks. Each overlay slice retains its own file range, object offset and write
@@ -2064,7 +2063,7 @@ For live Linux acceptance, rebuild the product and use the registered runner:
 
 ```sh
 cargo build -p studiofs -p studiofs-e2e
-target/debug/studiofs-e2e run mounted-random-write-packing --studiofs-bin target/debug/studiofs --run-id sfs900-random-packing --retain always --timeout 180s
+target/debug/studiofs-e2e run mounted-random-write-packing --studiofs-bin target/debug/studiofs --run-id random-packing --retain always --timeout 180s
 ```
 
 The scenario performs 15 seconds of random 4 KiB writes over a 256 MiB file and
@@ -2102,7 +2101,7 @@ cargo build -p studiofs -p studiofs-e2e
 target/debug/studiofs-e2e run mounted-macos-mmap-exec --studiofs-bin target/debug/studiofs --run-id macos-mmap-exec --retain always --timeout 300s
 ```
 
-### SFS-915 Truncate, Attribute Updates and Payload Lifetime
+### Truncate, Attribute Updates and Payload Lifetime
 
 A size change advances the inode's content epoch while an upload for the old
 epoch may be in flight. The upload worker reads the attr and scans the overlay in
@@ -2167,7 +2166,7 @@ a strict flush or ctime update.
 cargo test -p studiofs-vfs --lib setattr -- --nocapture
 ```
 
-Before the mounted SFS-915 gate, rebuild the executable with
+Before the mounted truncate handling gate, rebuild the executable with
 `cargo build --release -p studiofs --bin studiofs`. Run the `small` profile in
 `tools/posix-conformance/run-fsx.sh` ten consecutive times on a kernel-policy
 mount, retaining separate output directories and the mount log. Every fsx summary
@@ -2201,7 +2200,7 @@ an open handle still pins the displaced inode.
 cargo test -p studiofs-meta --lib -- replay_preserves_open_inode_after_ foreign_rename_preserves_ replay_rename_page_
 ```
 
-### SFS-1021 Self-Publish Replay Preserves the Local Graph
+### Self-Publish Replay Preserves the Local Graph
 
 The metadata regressions cover truncate tombstones, an older complete publish,
 a later append in the same epoch, and a same-epoch/same-size local rewrite:
@@ -2225,9 +2224,9 @@ with `STUDIOFS_FUSE_DIRECT_IO_MMAP=1`, adaptive policy, and
 `-q -l 262144 -o 65536 -S 191110531 -N 100000`. Retain separate leg logs;
 every leg must finish successfully. Compare buffered and direct reads, then
 verify file contents after a clean remount. A timed-out leg is not a pass.
-Interrupted-startup/redb-repair corruption is tracked separately as SFS-1024.
+Interrupted-startup/redb-repair corruption is tracked separately as startup repair.
 
-### SFS-1024 Redb Repair Preserves Pending File Contents
+### Redb Repair Preserves Pending File Contents
 
 A SIGKILL during startup followed by redb repair could change a pending file.
 Reconciliation read only the serving inode table during repair catch-up, so an
@@ -2245,7 +2244,7 @@ The ignored tests need `STUDIOFS_TEST_PG_DSN`. They do not prove mounted bytes.
 The mounted evidence is short fsx legs with a SIGKILL during startup or shortly
 after it, compared before and after repair through buffered and O_DIRECT reads.
 
-### SFS-892 Linux FUSE Small I/O Regressions
+### Linux FUSE Small I/O Regressions
 
 Linux registered no `readdirplus` callback, so `ls -l` and `find` sent one
 `LOOKUP` per directory entry, and every write-capable 4 KiB write was copied
@@ -2264,9 +2263,9 @@ fixture, not a PostgreSQL/S3 mount. On that fixture (WSL2, release build),
 `scandir` plus `lstat` over 2,000 entries fell from 42-73 to 6-12 µs per entry,
 and single-job fio `psync` 4 KiB sequential writes rose from 12-15k to
 19-21k IOPS (four jobs: 11k to 22-24k). Kernel page-cache reads of locally
-dirty or newly changed files are unchanged by this work; SFS-901 covers them.
+dirty or newly changed files are unchanged by this work; dirty-read policy covers them.
 
-### SFS-921 Writes After a Strict Flush Use the Current Epoch
+### Writes After a Strict Flush Use the Current Epoch
 
 After a strict flush clears the dirty attr, a pending-slice commit can rebase
 local metadata to a newer epoch without refreshing the handle snapshot or the
@@ -2282,9 +2281,9 @@ cargo test -p studiofs-vfs --lib deferred_write_after_epoch_rebase_ignores_stale
 On a PostgreSQL/S3 mount with `STUDIOFS_FUSE_DIRECT_IO_MMAP=1` (WSL2 6.6,
 libfuse 3.14.0), fsx `small -R` passed 3 of 3 runs after this change, against
 2 to 3 failures in 4 runs before it. fsx `small` with mmap still failed 2 of 10
-runs until SFS-922 below.
+runs until writeback ordering below.
 
-### SFS-922 Stale Uploads Already in the Current Overlay Keep the Epoch
+### Stale Uploads Already in the Current Overlay Keep the Epoch
 
 An upload that completes after later size changes still names its older
 content epoch. When its object already backed the current overlay, the upload
@@ -2305,14 +2304,14 @@ On a PostgreSQL/S3 mount with the adaptive policy and
 fsx `small` (`-l 65536 -o 4096 -N 100000 -S 906003`) with mmap passed 10 of 10
 runs and its `-R` variant 3 of 3, with no payload warnings in the mount log.
 
-### SFS-916 Shared Writable mmap Under the Adaptive Policy
+### Shared Writable mmap Under the Adaptive Policy
 
 Adaptive and `direct` open write-capable handles with `direct_io`. By default,
 shared `mmap(MAP_SHARED)` on these handles is refused with `ENODEV`. Set
 `STUDIOFS_FUSE_DIRECT_IO_MMAP=1` to opt in to negotiating
 `FUSE_DIRECT_IO_ALLOW_MMAP` (native with libfuse 3.17+, via an INIT reply patch
 with libfuse 3.13-3.16). The size-loss failures this opt-in exposed under the
-adaptive policy are fixed by SFS-921 and SFS-922 above. The unit tests pin that the 3.13-3.16
+adaptive policy are fixed by the EOF and writeback fixes above. The unit tests pin that the 3.13-3.16
 INIT reply patch only modifies a successful reply whose request offered the
 flag. The mounted test maps a file shared-writable under `adaptive`, then
 checks the bytes after `msync` and reopen, and after a write through a mapping
@@ -2326,7 +2325,7 @@ STUDIOFS_FUSE_DIRECT_IO_MMAP=1 cargo test -p studiofs-linux-fuse --lib mounted_s
 The mounted test uses the VFS contract fixture and needs `/dev/fuse` and
 `fusermount3`. Its mmap client re-executes the test binary in a child process
 while the parent serves FUSE and retains the unmount guard. Separate address
-spaces avoid the in-process `mmap_lock` deadlock tracked in SFS-948. The same
+spaces avoid the in-process `mmap_lock` deadlock observed during mapping. The same
 client and failure propagation can be checked on a local filesystem without FUSE:
 
 ```sh
@@ -2340,11 +2339,11 @@ passed 2 of 2 runs, and `large`, `nommap`, and `large-nommap` passed, but
 after a `MAPWRITE`.
 Its `-R` variant failed 1 of 2 runs; `-W` and `-R -W` passed 2 of 2 each.
 The `kernel` policy passed `small` 2 of 2. That size loss was fixed by
-[SFS-921](https://linear.app/valandreev/issue/SFS-921) and
-[SFS-922](https://linear.app/valandreev/issue/SFS-922); the flag stays opt-in
+[EOF clipping](https://linear.app/valandreev/issue/SFS-921) and
+[writeback ordering](https://linear.app/valandreev/issue/SFS-922); the flag stays opt-in
 until broader mounted validation.
 
-### SFS-934 POSIX ACL Xattrs Rejected on Linux FUSE
+### POSIX ACL Xattrs Rejected on Linux FUSE
 
 POSIX ACLs are not offered, so the Linux bridge returns `EOPNOTSUPP` for
 `system.posix_acl_access` and `system.posix_acl_default` on get, size and set,
@@ -2359,10 +2358,10 @@ reports `set_access_file: ok`, so it exercises the kernel forwarding path:
 ```sh
 cargo test -p studiofs-linux-fuse --lib posix_acl_xattrs_are_rejected_not_silently_stored
 cargo build -p studiofs -p studiofs-e2e
-target/debug/studiofs-e2e run mounted-posix-acl-xattr-rejection --studiofs-bin target/debug/studiofs --run-id sfs934-acl --retain always --timeout 300s
+target/debug/studiofs-e2e run mounted-posix-acl-xattr-rejection --studiofs-bin target/debug/studiofs --run-id acl-rejection --retain always --timeout 300s
 ```
 
-### SFS-957 Xattr Changes Against Pending Deferred Creates
+### Xattr Changes Against Pending Deferred Creates
 
 `setxattr` and `removexattr` settle a pending deferred create before they touch
 the inode row, so they no longer report `ENOENT` on a just-created file, and
@@ -2375,7 +2374,7 @@ ctime as the inode row. Mounted xfstests generic/037,
 cargo test -p studiofs-vfs --lib xattr_
 ```
 
-### SFS-959 Directory Removal Against Pending Deferred Creates
+### Directory Removal Against Pending Deferred Creates
 
 `rmdir` and a rename replacing a directory report `ENOTEMPTY` while an
 acknowledged child create is pending, without waiting for it to commit. A trash
@@ -2392,7 +2391,7 @@ cargo test -p studiofs-vfs --lib deferred_create_after_vfs_rmdir_reports_missing
 cargo test -p studiofs-vfs --lib deferred_create_under_removed_parent_abandons_only_that_create
 ```
 
-### SFS-936 Setuid/Setgid Cleared on Direct Writes and O_TRUNC
+### Setuid/Setgid Cleared on Direct Writes and O_TRUNC
 
 The unit tests cover the conditional setgid rule, empty writes, a uid 0 caller,
 and `open(O_TRUNC)`. The mounted tests run `truncate`, `ftruncate`,
@@ -2405,7 +2404,7 @@ cargo test -p studiofs-linux-fuse --lib direct_write_and_o_trunc_open_kill_privi
 cargo test -p studiofs-linux-fuse --lib mounted_owner_truncate_and_write_clear_privilege_bits -- --ignored
 ```
 
-### SFS-933 File Capabilities Cleared on Data Writes
+### File Capabilities Cleared on Data Writes
 
 The kernel runs `file_remove_privs` only for writes on handles it opened
 without `direct_io`; StudioFS clears `security.capability` itself on
@@ -2423,7 +2422,7 @@ cargo test -p studiofs-linux-fuse --lib mounted_regular_file_io -- --ignored --n
 The mounted tests use the VFS contract fixture and need `/dev/fuse` and
 `fusermount3`.
 
-### SFS-901 Linux Page-Cache Reads After Local Writes
+### Linux Page-Cache Reads After Local Writes
 
 Read-only opens of locally dirty files used direct I/O, so every 4 KiB
 `read()` after a local write was one FUSE request. They now use the page cache
@@ -2444,7 +2443,7 @@ The mounted test uses the VFS contract fixture and needs `/dev/fuse` and
 29-31k to 360-420k IOPS. The PostgreSQL/S3 mounted coherence scenarios are
 the release gate for this change.
 
-### SFS-897 Random-Write fsync and Upload Pipeline Regressions
+### Random-Write fsync and Upload Pipeline Regressions
 
 After random 4 KiB overwrites, `fsync` materialized every superseded write as
 its own payload object, the PostgreSQL pending-state tracker re-decoded the
@@ -2469,7 +2468,7 @@ These focused tests do not establish mounted acceptance. The mounted check is
 mount without the tray, followed by `fsync` of the file and the upload pipeline
 log line.
 
-### SFS-891 Tray Health Polling Without Lifecycle Scans
+### Tray Health Polling Without Lifecycle Scans
 
 Health polling must not enter the full ZeroIO collection path. The live-source
 regression uses existing upload-queue snapshot counters to detect that path,
@@ -2483,7 +2482,7 @@ synchronization status, including stale and legacy telemetry:
 cargo test -p studiofs --bin studiofs diagnostics:: -- --nocapture
 cargo test -p studiofs --bin studiofs tray:: -- --nocapture
 cargo test -p studiofs-cache --lib -- storage_stats_track_pinned_bytes_without_index_lookups local_runtime_pins pending_summary
-STUDIOFS_CLIENT_ROOT="$PWD/target/sfs-891-client-root" cargo test -p studiofs --bin studiofs prepared_mount_launch_publishes_live_diagnostics_and_supports_attach -- --nocapture
+STUDIOFS_CLIENT_ROOT="$PWD/target/stats-client-root" cargo test -p studiofs --bin studiofs prepared_mount_launch_publishes_live_diagnostics_and_supports_attach -- --nocapture
 ```
 
 These focused checks do not establish mounted performance acceptance. Rebuild
@@ -2499,7 +2498,7 @@ Both tests record a later range before an earlier visible mutation. The
 claimed flush must include the entire range and its projected operation
 count whether the later mutation is visible to peers or local only.
 
-### SFS-890 PostgreSQL Replication Flush Cost per Namespace Operation
+### PostgreSQL Replication Flush Cost per Namespace Operation
 
 The `pg-meta-poll` flush and self-acknowledgement path used to cost more CPU
 per local rename than the rename itself, inside the redb writer transaction.
@@ -2521,7 +2520,7 @@ a create/rename/unlink microbenchmark on a Linux mount with 1 and 8 processes
 that attributes `pg-meta-poll` CPU per operation until the thread goes idle;
 that CPU must stay below the operation's own foreground cost.
 
-### SFS-905 Foreground Waits on Background Lingers
+### Foreground Waits on Background Lingers
 
 `open(O_CREAT|O_TRUNC)` and size changes right after a write used to wait out
 background batching lingers: the deferred namespace batch linger (about 10 ms)
@@ -2536,9 +2535,9 @@ cargo test -p studiofs-vfs --lib handle_growth_after_deferred_write_interrupts_m
 
 These tests do not establish mounted acceptance. The mounted measurement is
 [`tools/perf/linux-metadata-profile.sh`](../tools/perf/linux-metadata-profile.sh);
-see [the SFS-905 report](perf/sfs-905-linux-metadata-profile.md).
+see [the report](perf/sfs-905-linux-metadata-profile.md).
 
-### SFS-904 Case-Insensitive Lookup Misses in Large Directories
+### Case-Insensitive Lookup Misses in Large Directories
 
 A rename looks up its not-yet-existing target name twice (FUSE `lookup` and
 `rename_atomic`). That miss used to scan every serving and base entry of the
@@ -2557,7 +2556,7 @@ cargo test -p studiofs-meta --lib without_studiofs_format_migration -- --nocaptu
 These tests do not establish mounted acceptance: rename latency at 8,000 extra
 entries must stay within about 20% of the empty-directory case on a Linux mount.
 
-### SFS-899 Exact Base Dentry Reconciliation
+### Exact Base Dentry Reconciliation
 
 Exact event keys must not trigger a case-insensitive directory scan while
 reconciling base dentries into serving. This regression checks present and
@@ -2581,7 +2580,7 @@ writer-lock wait, self-ack writer hold time, and `pg-meta-poll` CPU per rename.
 The existing metadata `begin_write` timing starts after the engine writer mutex
 is acquired and therefore excludes its wait time.
 
-### SFS-887 Synchronous Namespace Operations on the Mount Runtime
+### Synchronous Namespace Operations on the Mount Runtime
 
 Platform dispatcher threads (libfuse, macFUSE, WinFSP) call `rename`,
 `unlink`, `rmdir`, and `link` outside any Tokio context. These calls used to
@@ -2614,7 +2613,7 @@ This focused test does not establish mounted acceptance. The mounted check is
 Ctrl+C (or `kill -INT <pid>`) on `studiofs mount` with the tray active on Linux,
 which must log `VFS shutdown: complete` and unmount.
 
-### SFS-886 Linux Runtime Stats Surface
+### Linux Runtime Stats Surface
 
 The Linux FUSE bridge used to send reads of `.studiofs-runtime-stats` to the
 VFS data path, which returned `ENOENT`. Open now captures one stats snapshot
@@ -2641,7 +2640,7 @@ reserved slot is available.
 cargo test -p studiofs-vfs --lib -- last_foreground_permit_wakes_all_idle_waiters two_neutral_releases_admit_both_waiting_acquires prefetch_permit_respects_zero_wait_and_original_deadline one_release_wakes_foreground_behind_reserved_prefetch
 ```
 
-### SFS-885 Fragmented Overlay Mutation Regressions
+### Fragmented Overlay Mutation Regressions
 
 Random small writes used to leave one overlay record per write, so the
 per-inode overlay mutation outgrew the 4 MiB shared queue budget and every
@@ -2676,7 +2675,7 @@ report 8 bytes free while the first single put or batch is still in flight.
 Other tests cover refreshing a batch snapshot after another put commits and
 reusing reservations after failed single and batch index writes.
 
-### SFS-752 Upload Queue Pin Ownership
+### Upload Queue Pin Ownership
 
 These focused tests use the real local payload backend without S3 or PostgreSQL.
 They check ignored and updated submissions, repeated batch object IDs, closed
@@ -2706,7 +2705,7 @@ cargo clippy -p studiofs-cache -p studiofs-vfs --all-targets -- -D warnings
 
 This gate does not establish live mounted or remote-service acceptance.
 
-### SFS-753 Single-put Crash Recovery
+### Single-put Crash Recovery
 
 The cache regression stops the real single-put path after payload file commit
 and before index commit, then reopens the backend in default Lightweight mode.
@@ -2750,7 +2749,7 @@ while retaining the underlying I/O source and its operation context.
 Fast-mode coverage demonstrates process interruption recovery with surviving
 OS-cached files; it does not establish power-loss durability.
 
-### SFS-807 macFUSE Memory Sampling and Open Cache Policy
+### macFUSE Memory Sampling and Open Cache Policy
 
 These regressions check the open path and the memory sampler. Opens do not
 wait for the background sample, and the first sample is published before the
@@ -2885,9 +2884,9 @@ keys, `STUDIOFS_S3_HTTPS_ENDPOINT`, `STUDIOFS_TEST_PG_DSN`,
 and PostgreSQL clients trust the local CA. The mounted `studiofs-e2e` scenario
 runner keeps its own `docker/compose.e2e.yml` stack.
 
-### SFS-451 Transport TLS Fixtures
+### Transport TLS Fixtures
 
-SFS-451 adds focused transport validation without replacing the loopback
+This section adds focused transport validation without replacing the loopback
 RustFS/PostgreSQL fixtures. The optional external TLS fixtures skip cleanly when
 unset and are intended for operator-provided services:
 
@@ -2917,9 +2916,9 @@ $env:STUDIOFS_S3_HTTPS_ENDPOINT='https://s3-compatible.example'
 cargo test -p studiofs-data --test integration_test https_endpoint_fixture_put_get_when_configured -- --ignored --nocapture
 ```
 
-### SFS-452 Final Transport Acceptance Gate
+### Final Transport Acceptance Gate
 
-SFS-452 is the final docs and search gate for the transport track. Use focused
+This is the final docs and search gate for the transport track. Use focused
 checks instead of the full workspace suite:
 
 ```powershell
@@ -2949,7 +2948,7 @@ Local loopback examples remain available as development/test examples.
 ## Command Matrix
 
 The isolated Windows metadata workload and its measured callback baseline are
-documented in [SFS-675 Windows metadata baseline](perf/sfs-675-windows-metadata-baseline.md).
+documented in [cache coherency Windows metadata baseline](perf/sfs-675-windows-metadata-baseline.md).
 Run that ignored test by its exact name; it installs a process-wide callback
 subscriber and requires an explicitly selected unused WinFSP drive.
 
@@ -2959,7 +2958,7 @@ subscriber and requires an explicitly selected unused WinFSP drive.
 | Focused lint/check validation | `cargo clippy -p <crate> --all-targets -- -D warnings` and `cargo check -p <crate>` |
 | Full fast suite | `cargo test --workspace --all-targets -- --nocapture` |
 | Full ignored integration suite | `cargo test --workspace --all-targets -- --ignored --nocapture --test-threads=1` |
-| PG metadata regressions (excluding SFS-720 benchmark) | `cargo test -p studiofs-meta pg_engine::tests:: --lib -- --ignored --test-threads=1 --nocapture --skip checkpoint_scalability` |
+| PG metadata regressions (excluding Scalability benchmark) | `cargo test -p studiofs-meta pg_engine::tests:: --lib -- --ignored --test-threads=1 --nocapture --skip checkpoint_scalability` |
 | PG CLI tests | `cargo test -p studiofs --bin studiofs cli:: -- --ignored --test-threads=1 --nocapture` |
 | VFS ignored suite | `cargo test -p studiofs-vfs --test vfs_test -- --ignored --nocapture --test-threads=1` |
 | Local-first VFS fast checks (no S3) | See [Local-first VFS fast checks](#local-first-vfs-fast-checks-no-s3). |
@@ -2969,7 +2968,7 @@ subscriber and requires an explicitly selected unused WinFSP drive.
 | Dump/Load recovery integration suite | `cargo test -p studiofs --test dump_load_test -- --ignored --nocapture --test-threads=1` |
 | Linux libfuse3 mount | `cargo test -p studiofs-linux-fuse mounted_ -- --ignored --nocapture --test-threads=1` |
 | macFUSE read/cache report fields | `cargo test -p studiofs-macfuse repeated_read_report_records_callback_distribution_and_cache_interpretation -- --nocapture` |
-| macFUSE FSKit native mount sanity | `STUDIOFS_FSKIT_MOUNT_ROOT=/Volumes/studiofs/target/sfs-670-validation cargo test -p studiofs-macfuse --features fskit-mount-sanity --test fskit_mount_sanity fskit_ -- --ignored --nocapture --test-threads=1` |
+| macFUSE FSKit native mount sanity | `STUDIOFS_FSKIT_MOUNT_ROOT=/Volumes/studiofs/target/fskit-validation cargo test -p studiofs-macfuse --features fskit-mount-sanity --test fskit_mount_sanity fskit_ -- --ignored --nocapture --test-threads=1` |
 | WinFSP bridge unit + smoke | `cargo test -p studiofs-winfsp -- --nocapture` and `$env:STUDIOFS_RUN_PLATFORM_BRIDGE_MOUNT_TESTS='1'; $env:STUDIOFS_WINFSP_TEST_MOUNT_POINT='Z:'; cargo test -p studiofs-winfsp --test mount_sanity -- --ignored --nocapture --test-threads=1` |
 
 ### Local-first VFS fast checks (no S3)
@@ -2985,7 +2984,7 @@ cargo test -p studiofs-vfs --test vfs_test handle_aware_read_policy_keeps_sequen
 cargo test -p studiofs-vfs --test vfs_test file_session_flush_ordering_is_deterministic -- --exact --nocapture
 ```
 
-### SFS-806 macFUSE Read Buffer and Release Regressions
+### macFUSE Read Buffer and Release Regressions
 
 Run these focused regressions when changing the macFUSE read-reply buffer pool,
 the open cache policy, the prepared-read handoff to local overlays, or the
@@ -3096,7 +3095,7 @@ feature are available. They are marked `#[ignore]` because they require a real
 host mount. Run them explicitly with a mount root on an internal volume:
 
 ```bash
-STUDIOFS_FSKIT_MOUNT_ROOT=/Volumes/studiofs/target/sfs-670-validation \
+STUDIOFS_FSKIT_MOUNT_ROOT=/Volumes/studiofs/target/fskit-validation \
 cargo test -p studiofs-macfuse --features fskit-mount-sanity \
   --test fskit_mount_sanity fskit_ -- \
   --ignored --nocapture --test-threads=1
@@ -3164,7 +3163,7 @@ cargo run -p studiofs-e2e -- run collision-rename-vs-unlink --studiofs-bin targe
 cargo run -p studiofs-e2e -- run mounted-concurrent-mkdir-merge-convergence --studiofs-bin target\debug\studiofs.exe
 cargo run -p studiofs-e2e -- run mounted-scratch-demote-two-client --studiofs-bin target\debug\studiofs.exe
 cargo run -p studiofs-e2e -- run mounted-scratch-auto-promote-two-client --studiofs-bin target\debug\studiofs.exe
-cargo run -p studiofs-e2e -- local-first-baseline-gate --studiofs-bin target\debug\studiofs.exe --run-id-prefix sfs405-baseline --iterations 3 --seed 405 --port-range 29700-29800
+cargo run -p studiofs-e2e -- local-first-baseline-gate --studiofs-bin target\debug\studiofs.exe --run-id-prefix mounted-baseline --iterations 3 --seed 405 --port-range 29700-29800
 cargo run -p studiofs-e2e -- clean
 ```
 
@@ -3276,7 +3275,7 @@ cargo test -p studiofs-meta --lib reopened_offline
 cargo test -p studiofs-meta --lib deferred_mount_reopen
 ```
 
-SFS-438 mounted runner lifecycle smoke for local operator validation:
+mounted runner lifecycle smoke for local operator validation:
 
 ```powershell
 cargo build -p studiofs
@@ -3287,7 +3286,7 @@ Do not use the full mounted scenario sweep for this local operator check. The
 focused smoke is enough to validate the runner lifecycle boundary before a
 broader hosted or manual mounted pass.
 
-SFS-381 adversarial cleanup proof is a focused runner self-test layer, not a
+Adversarial cleanup proof is a focused runner self-test layer, not a
 new mounted scenario number. It validates partial setup failure cleanup, hung
 supervised child timeout reporting, mounted contamination boundaries, and
 primary-error preservation through infra-disabled tests and
@@ -3304,7 +3303,7 @@ cargo test -p studiofs-e2e runner::tests::supervised_child_timeout_records_execu
 `run` uses Docker Compose infrastructure by default. The stack is defined in
 `docker/compose.e2e.yml` and includes PostgreSQL 18, RustFS, Toxiproxy, and
 Valkey 9.2.1 behind the `valkey` profile (`--meta-backend valkey`; see the
-SFS-1050 section). Use `--port-range <start-end>` to allocate deterministic
+backend matrix section). Use `--port-range <start-end>` to allocate deterministic
 project-scoped ports for concurrent local runs, or `--infra disabled` only for
 runner self-tests that must not touch Docker. The basic mounted smoke scenario
 uses three isolated StudioFS clients, mounts each client separately, writes a
@@ -3421,8 +3420,8 @@ Hosted Linux real mounted E2E is operator-run once the target host has
 `mounted-recoverable-trash-two-client` also needs `dbus-run-session` and the
 `gvfs` package (`gvfsd-trash`); without it `gio list trash:///` fails with
 `Operation not supported`.
-See the SFS-610 Linux Platform Release Gate in
-[docs/local-first-validation-matrix.md](local-first-validation-matrix.md#sfs-610-linux-platform-release-gate).
+See the Linux Platform Release Gate in
+[docs/local-first-validation-matrix.md](local-first-validation-matrix.md#linux-platform-release-gate).
 
 The opt-in `mounted-worker-concurrency` scenario writes 128 distinct 256 KiB
 files, waits for their published sizes on a separate observer using metadata
@@ -3635,7 +3634,7 @@ cargo test -p studiofs-vfs --lib -- effective_acl_cache_rejects_ coherence_degra
 
 ## Platform Bridge Smoke Tests
 
-SFS-863 focused Windows capability and independent VFS ACL regressions:
+WinFSP focused Windows capability and independent VFS ACL regressions:
 
 ```powershell
 cargo test -p studiofs-winfsp --lib parse_mount_options -- --nocapture
@@ -3660,7 +3659,7 @@ cargo test -p studiofs-winfsp --test mount_sanity -- --ignored --nocapture --tes
 
 ### WinFSP Invalidation Queue Overflow
 
-SFS-873 has a separate local-only overflow regression. It retains an already-open
+WinFSP has a separate local-only overflow regression. It retains an already-open
 cached read handle, deterministically rejects its inode notification at capacity,
 and verifies that reconciliation submits a purge and the same handle reloads the
 updated bytes. Use an explicitly selected unused drive:
@@ -3677,7 +3676,7 @@ multi-client promotion gate.
 
 ### WinFSP Write-Through Slow-Cache Validation Plan
 
-SFS-307 changes should be validated on a Windows host with WinFSP installed and
+Windows bridge changes should be validated on a Windows host with WinFSP installed and
 a deliberately slow cache directory, such as a USB SSD/HDD or a throttled local
 volume. The validation workload is:
 
@@ -3722,7 +3721,7 @@ gate. The manually dispatched `rust.yml` macOS workspace tests also include it;
 Windows and Linux do not execute this macOS-specific regression. The downstream
 API test checks the public unbuffered-read interface and returned bytes.
 
-### SFS-1022 Retained Payload Handle Regressions
+### Retained Payload Handle Regressions
 
 Run the whole cache crate when changing payload handle retention, because read
 mode and cursor tests also observe the retained writer:
@@ -3798,7 +3797,7 @@ Get-Content .env | Where-Object { $_ -match '^\s*[^#].+=' } | ForEach-Object { $
 - `test_crash_recovery_replays_local_committed_block_before_metadata_flush` and
   `test_crash_recovery_replays_local_committed_block_before_remote_fetch` have shown
   non-deterministic failures during full-suite runs.
-- Current tracking issue: SFS-30
+- Scope: platform support
 - `--test-threads=1` can reduce noise for reproductions, but does not fully
   eliminate this flake pattern.
 

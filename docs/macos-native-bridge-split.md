@@ -2,9 +2,9 @@
 
 Date: 2026-06-02
 
-Tracking issue: SFS-475
+Scope: native bridge split
 
-Historical note: this SFS-475 split predates SFS-600. References below to
+Historical note: this native bridge split predates the current bridge layout. References below to
 `studiofs-fuse` describe the removed legacy Linux raw FUSE path and are kept as
 the original macOS split rationale, not as current Linux mount guidance.
 
@@ -36,9 +36,9 @@ configuration, mount lifecycle, and macOS-specific bridge failures keep their
 domain context before the CLI backend router converts them into user-facing
 diagnostics.
 
-## SFS-474 Evidence
+## Baseline Evidence
 
-SFS-474
+bridge evidence
 tested whether the current `studiofs-fuse` backend could use
 `fuser::Notifier::store` to populate macOS hot file pages after stable local
 bytes were available.
@@ -104,7 +104,7 @@ with existing scripts.
 macOS must not silently fall back to the Linux FUSE backend. A missing or
 disabled native bridge should fail with an explicit diagnostic that points to
 the macOS bridge issue chain and states that the old fuser notifier-store path
-was rejected by SFS-474.
+was rejected by bridge evidence.
 
 Temporary developer escape hatches, if needed, must be opt-in, named as
 experimental, and excluded from the default mount path. They should not change
@@ -116,7 +116,7 @@ The sequence below records the completed pre-rollout implementation and
 validation work. Current mounted and unit checks are post-rollout regression
 validation, not a prerequisite for the default.
 
-1. Kept this SFS-475 design note and focused docs test green.
+1. Kept this native bridge split design note and focused docs test green.
 2. Added the `studiofs-macfuse` crate shell with no default routing change.
 3. Added the public `MacFuseMountRequest` and `pub async fn mount_and_serve`
    entry point with unit-level request validation.
@@ -143,7 +143,7 @@ validation, not a prerequisite for the default.
 
 ## Non-goals
 
-- Do not implement the bridge in SFS-475.
-- Do not change default mount behavior in SFS-475.
+- Do not implement the bridge in native bridge split.
+- Do not change default mount behavior in native bridge split.
 - Do not reuse an old experimental branch as the base.
 - Do not make `fuser::Notifier::store` a macOS production cache strategy.

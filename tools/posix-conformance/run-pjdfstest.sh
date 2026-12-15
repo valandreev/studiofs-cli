@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run pjdfstest one syscall group at a time (original, docs/posix-conformance.md).
+# Run pjdfstest one syscall group at a time (see docs/posix-conformance.md).
 #
 # Usage (as root): run-pjdfstest.sh <label> <test-dir> <run-dir>
 #

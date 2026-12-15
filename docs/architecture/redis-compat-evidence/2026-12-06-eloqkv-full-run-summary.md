@@ -1,4 +1,4 @@
-# SFS-1166 EloqKV 1.3.8 evidence summary
+# EloqKV 1.3.8 evidence summary
 
 Base full run: `20261206T123121Z-cb3667-atomicity+durability+limits+oom+pubsub_streams+script_isolation+server_semantics+smoke` (durability, limits, oom, pubsub_streams, server_semantics, smoke).
 Updated `atomicity` + `script_isolation` rerun (deterministic Pub/Sub spin beacon and R1.3-acid write-error assertion): `20261206T124959Z-1b1090-atomicity+script_isolation`.

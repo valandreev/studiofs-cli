@@ -2,16 +2,14 @@
 
 ## Status
 
-This document is the canonical PostgreSQL sync contract for SFS-695 and the
-shipped implementation issues listed in its map. Shipped invariants, including
-the local-only destroy boundary from SFS-721, must be preserved.
+This is the canonical PostgreSQL sync contract. Preserve the invariants in the
 
 This is a breaking on-disk/protocol change. Migration compatibility is not
 required for existing test disks. A client or test fixture must use the new
 format/protocol boundary rather than relying on an old PostgreSQL startup
 layout.
 
-SFS-696 establishes the new boundary at metadata format version `5`. Local
+The format boundary establishes the new boundary at metadata format version `5`. Local
 `redb` metadata and the PostgreSQL `metadata_state` row must carry that same
 version. The PostgreSQL row also carries the live bootstrap checkpoint's
 SHA-256 digest, publication state, and monotonically increasing publication
@@ -414,9 +412,8 @@ rejects gaps between adjacent batches in one page. Those structural or
 corruption cases return typed `MetaError::ReplayGap`; an empty page while the
 cursor is below the requested target uses the same error with
 `first_available_version = local_version + 1` as an empty-window marker. Both
-errors record `Degraded` and block new mutations while recovery runs. SFS-711
-implements the explicit rebootstrap signal for retained-history gaps. During
-startup catch-up, SFS-712 automatically attempts checkpoint import and local
+errors record `Degraded` and block new mutations while recovery runs. Retained-history During
+startup catch-up, Checkpoint recovery automatically attempts checkpoint import and local
 rebase while preserving local state. A successful rebase recaptures the frozen
 target and resumes replay; failed or unavailable recovery leaves the client
 degraded read-only.
@@ -566,27 +563,27 @@ credentials, full DSNs, or secret-bearing configuration.
 
 The implementation map reflects the current repository head:
 
-| Issue | Status | Implementation in current HEAD |
+| Behavior | Status | Implementation in current HEAD |
 |---|---|---|
-| SFS-696 | Implemented | Establishes metadata format version `5` and rejects legacy PG sync state without migration. |
-| SFS-697 | Implemented | Defines PG sync lifecycle and separates local serving, catch-up progress, health, and write authority. |
-| SFS-698 | Implemented | Keeps remote history replay out of normal `PgMetaEngine` open so valid local state can serve first. |
-| SFS-699 | Implemented | Bounded complete-batch paging reads event-log pages without splitting a `batch_version`, between a replay cursor and fixed target. |
-| SFS-700 | Implemented | Commits durable per-page serving-state progress and the replay cursor together in local `redb`. |
-| SFS-701 | Implemented | Bounded background catch-up drains toward one frozen startup target with a finite page budget; later sessions resume from the durable cursor. |
-| SFS-703 | Implemented | Enforces the checkpoint freshness bound in `max_checkpoint_lag_versions` and reports stale/degraded checkpoints. |
-| SFS-704 | Implemented | Uses a bounded, volume-scoped coordination lease to serialize checkpoint publication across clients. |
-| SFS-705 | Implemented | Discovers and validates the atomic bootstrap checkpoint descriptor during initial discovery. |
-| SFS-706 | Implemented | Keeps fresh clients read-only until the frozen startup target and write-authority checks are satisfied. |
-| SFS-709 | Implemented | Prunes complete event-log batches through the safe retention floor and persists `event_log_prune_floor` under replay/prune coordination. |
-| SFS-711 | Implemented | Reports retained-history gaps through the explicit `RebootstrapRequired` signal with checkpoint coordinates. |
-| SFS-712 | Implemented | Imports a fresh checkpoint while preserving local state, then resumes replay from the new checkpoint. |
-| SFS-721 | Implemented | Local-only destroy preserves cleanup without PostgreSQL or S3. |
-| SFS-729 | Implemented | Applies cooperative deadline and cancellation checks across metadata sync. |
+| Format boundary | Implemented | Establishes metadata format version `5` and rejects legacy PG sync state without migration. |
+| Sync lifecycle | Implemented | Defines PG sync lifecycle and separates local serving, catch-up progress, health, and write authority. |
+| Local-first open | Implemented | Keeps remote history replay out of normal `PgMetaEngine` open so valid local state can serve first. |
+| Batch paging | Implemented | Bounded complete-batch paging reads event-log pages without splitting a `batch_version`, between a replay cursor and fixed target. |
+| Durable cursor | Implemented | Commits durable per-page serving-state progress and the replay cursor together in local `redb`. |
+| Background catch-up | Implemented | Bounded background catch-up drains toward one frozen startup target with a finite page budget; later sessions resume from the durable cursor. |
+| Checkpoint freshness | Implemented | Enforces the checkpoint freshness bound in `max_checkpoint_lag_versions` and reports stale/degraded checkpoints. |
+| Publication lease | Implemented | Uses a bounded, volume-scoped coordination lease to serialize checkpoint publication across clients. |
+| Bootstrap descriptor | Implemented | Discovers and validates the atomic bootstrap checkpoint descriptor during initial discovery. |
+| Initial write authority | Implemented | Keeps fresh clients read-only until the frozen startup target and write-authority checks are satisfied. |
+| History pruning | Implemented | Prunes complete event-log batches through the safe retention floor and persists `event_log_prune_floor` under replay/prune coordination. |
+| Replay gaps | Implemented | Reports retained-history gaps through the explicit `RebootstrapRequired` signal with checkpoint coordinates. |
+| Checkpoint recovery | Implemented | Imports a fresh checkpoint while preserving local state, then resumes replay from the new checkpoint. |
+| Local-only destroy | Implemented | Local-only destroy preserves cleanup without PostgreSQL or S3. |
+| Cancellation | Implemented | Applies cooperative deadline and cancellation checks across metadata sync. |
 
 ## Validation Boundary
 
-The portable SFS-695 documentation test checks that this contract and its
+The portable sync documentation test checks that this contract and its
 cross-document links retain the required invariants. Focused runtime tests cover
 checkpoint bootstrap, bounded page replay, resume after interruption, target
 freezing, fresh-client read-only gating, finite-history recovery, and local-only

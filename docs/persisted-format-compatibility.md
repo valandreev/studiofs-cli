@@ -1,7 +1,7 @@
 # Persisted-Format Audit And Forward-Compatibility Policy
 
-The [0.3.0 rolling upgrade](#030-rolling-upgrade) (SFS-982) extends the
-accepted 0.2.5 baseline (SFS-1001) and
+The [0.3.0 rolling upgrade](#030-rolling-upgrade) extends the
+accepted 0.2.5 baseline and
 [ADR 0018](adr/0018-version-identities-and-capability-model.md).
 It defines release requirements. Cross-release verification is still required.
 
@@ -45,7 +45,7 @@ Valkey accepts a missing `proto` only for shared format 7 with `publication_epoc
 ### Format freeze
 
 The release-candidate seal records the source commit, generator commands and
-fixture SHA-256 values in the [SFS-1002 manifest](../crates/studiofs-meta/tests/fixtures/baseline-0.2.5/manifest.json).
+fixture SHA-256 values in the [fixture capture manifest](../crates/studiofs-meta/tests/fixtures/baseline-0.2.5/manifest.json).
 It also records the test-successor build manifest with its declared changes
 and the hashes of both binaries. Once sealed, any change to a persisted format
 in 0.2.5 requires a new seal and fresh acceptance evidence for the affected
@@ -53,7 +53,7 @@ boundary. Run the [fixture manifest tests](../crates/studiofs-meta/tests/baselin
 to catch byte drift and unlisted files. Pair them with decode and compiled-binary checks
 to detect changes in format behavior.
 
-SFS-1020 pinned the format-7 `FormatInfo` and v5 dump from the working tree
+The crash recovery tests pinned the format-7 `FormatInfo` and v5 dump from the working tree
 based on `7fe972358f9e48655249739ae7c8415bcac5504d` with uncommitted changes.
 The manifest records the fixture seal and the binaries used for local
 acceptance. Final release acceptance requires evidence from the clean candidate.
@@ -64,8 +64,8 @@ for the current seal status.
 ### redb 5 storage engine (0.2.6)
 
 0.2.6 moves the local metadata and payload-index files from redb 4.4.0 (0.2.5)
-to redb 5.0.0 ([SFS-1138](https://linear.app/valandreev/issue/SFS-1138)).
-[SFS-1139](https://linear.app/valandreev/issue/SFS-1139) audited the stored
+to redb 5.0.0 ([redb upgrade](https://linear.app/valandreev/issue/SFS-1138)).
+[storage compatibility](https://linear.app/valandreev/issue/SFS-1139) audited the stored
 bytes and found no incompatible encoding, so no identity changes: local layout
 revision 6, payload index format 2 / entry encoding 3, shared format 7, event
 wire 1 and checkpoint format 4 stay as listed above, and no local migration
@@ -101,9 +101,9 @@ Evidence:
   layout 6 and the same unpublished event count after every stop. A final
   pass drained the pending work and a fresh client read every file. The
   procedure and results are in
-  [SFS-1139 rollback evidence](#sfs-1139-rollback-evidence) below.
-- The 0.2.5 and pre-SFS-1140 0.2.6 status command rewrote stopped cache
-  files. SFS-1140 moves status to read-only inspection of metadata and
+  [storage compatibility rollback evidence](#rollback-evidence) below.
+- The status command in 0.2.5 and early 0.2.6 builds rewrote stopped cache
+  files. The fix moves status to read-only inspection of metadata and
   payload counters. Status reports unavailable counters when it cannot
   acquire a read lock. Existing mounted process diagnostics remain available
   for an ordinary busy metadata file.
@@ -119,7 +119,7 @@ metadata uses shared read-only locks. The supported rollback is sequential,
 after clean unmount. On Linux, redb 4.2 and earlier used a different
 whole-file locking mechanism and are outside this compatibility baseline.
 
-#### SFS-1139 rollback evidence
+#### Rollback evidence
 
 Run on 2026-11-30, Windows 11 with WinFSP, against the `.env` RustFS bucket
 and PostgreSQL in an isolated `search_path` schema. Binaries: the published
@@ -151,12 +151,12 @@ All 173 functional checks passed. Every `compatibility` report from either
 binary was `compatible_rw` with local layout 6 and shared format 7, and every
 `upgrade --dry-run` reported no schema migrations and format 7 unchanged. The only
 recorded differences were the 18 `status` runs, which rewrite the stopped
-file in both versions (see above). Not covered by SFS-1139: native Linux FUSE
+file in both versions (see above). Not covered by storage compatibility: native Linux FUSE
 and macOS macFUSE, an interrupted (unclean) stop before rollback (later covered
-by SFS-1144/1145/1146), and a 0.2.5 rollback after a 0.2.6 local compaction
-(covered by [SFS-1161](#sfs-1161-rollback-after-compaction-evidence) below).
+by Windows, Linux and macOS validation), and a 0.2.5 rollback after a 0.2.6 local compaction
+(covered by [compaction rollback](#rollback-after-compaction-evidence) below).
 
-#### SFS-1161 rollback after compaction evidence
+#### Rollback after compaction evidence
 
 Run `r4` on 2026-12-01, macOS (Apple M5) with macFUSE. Binaries: published
 v0.2.5 `studiofs` (redb 4.4.0, SHA-256
@@ -169,7 +169,7 @@ v0.2.5 `studiofs` (redb 4.4.0, SHA-256
 `target/sfs-1161/r4/` (`results.json`, `driver.log`, per-step logs).
 
 The run used disposable PostgreSQL and RustFS from `docker/compose.e2e.yml`
-instead of the `.env` services, as SFS-1146 did: the `.env` S3 access key is
+instead of the `.env` services, as macOS validation did: the `.env` S3 access key is
 shorter than the 8 characters the driver needs to redact it from logs, and the
 host has no `psql`, so a shim runs it inside the Compose PostgreSQL container.
 To reproduce (credentials are the Compose defaults):
@@ -269,14 +269,14 @@ Use separate local caches for concurrent mounts. For rollback on the same
 cache, stop its mount cleanly and follow the sequential rollback procedure
 above. Pending work belongs to its original cache until it publishes.
 
-The [SFS-1142 mounted matrix](tests.md#sfs-1142-published-025-and-workspace-release-matrix)
+The [mixed-release mounted matrix](tests.md#published-025-and-workspace-release-matrix)
 runs both releases side by side on a volume that 0.2.5 creates and populates
 earlier in the same run. Each mount has its own cache. The matrix also mounts
 each release on a fresh cache that bootstraps from the other release's
 checkpoint. This is how one client switches releases. It also covers warm
 event replay across a stopped peer and offline process restart. It never
 reopens one release's cache with the other release, so it does not test
-same-cache rollback. The SFS-1139 and SFS-1161 sequential rollback evidence
+same-cache rollback. The sequential rollback evidence with and without compaction
 above and the redb 5 compaction fixture tests cover the local redb and payload
 index.
 
@@ -305,12 +305,12 @@ index.
   supported release produces.
 - 0.2.x volumes join the baseline only through `studiofs mupdate`. Format 5
   (0.2.0–0.2.2) and format 6 (0.2.3–0.2.4) chain to format 7
-  ([SFS-1132](https://linear.app/valandreev/issue/SFS-1132)). That bump fences
+  ([downgrade fence](https://linear.app/valandreev/issue/SFS-1132)). That bump fences
   every older 0.2.x writer, because their publication predicate compares
   against the old format number. Interop with them is out of scope.
 - Writer fencing reuses the existing publication predicate and adds a
   PostgreSQL trigger keyed on a session GUC
-  ([SFS-1014](https://linear.app/valandreev/issue/SFS-1014)). A GUC is a
+  ([publication fence](https://linear.app/valandreev/issue/SFS-1014)). A GUC is a
   per-session PostgreSQL setting set with `set_config`. Separate PostgreSQL
   roles are out of scope.
 - The [0.3.0 rolling upgrade](#030-rolling-upgrade) applies within each
@@ -345,7 +345,7 @@ descriptor, and the publication predicate. Every check is an exact equality:
 So a harmless additive change, such as a new optional table, must either reuse
 format 6 (and be invisible to older readers) or bump the number (and lock out
 every older reader and writer at once). The rest of this page splits that
-number into separate identities. SFS-1003 implemented the split in code
+number into separate identities. The version module implemented the split in code
 (`crates/studiofs-meta/src/version.rs`) without changing any value; see
 "Version-bump rules" below. The line references in this audit describe `main`
 before that change.
@@ -354,7 +354,7 @@ before that change.
 
 Each subsection covers one persisted boundary. "Successor" means any release
 that declares support for 0.2.5 (the compiled test successor of
-[SFS-1131](https://linear.app/valandreev/issue/SFS-1131), and 0.2.7).
+[successor build](https://linear.app/valandreev/issue/SFS-1131), and 0.2.7).
 
 ### 1. FormatInfo (shared volume header)
 
@@ -383,7 +383,7 @@ that declares support for 0.2.5 (the compiled test successor of
 - Incompatible: any new field, new backend variant, or identity change.
 - Fail-closed outcome required: typed `UpgradeRequired` naming the field or
   variant, never `Serialization`. Owner:
-  [SFS-1003](https://linear.app/valandreev/issue/SFS-1003).
+  [version identities](https://linear.app/valandreev/issue/SFS-1003).
 
 ### 2. Local redb metadata
 
@@ -403,15 +403,14 @@ that declares support for 0.2.5 (the compiled test successor of
 - Writers: the mounted engine, `discover`, `mupdate`, snapshot materialization.
 - Successor may change additively: new tables that an older binary never
   opens, if the local format identity records them as optional.
-  `PENDING_BASE_REPLACEMENT_TABLE` (`pending_base_replacement`, `u64 -> u64`,
-  SFS-1175) is an optional local-only table opened alongside the other tables;
+  `PENDING_BASE_REPLACEMENT_TABLE` (`pending_base_replacement`, `u64 -> u64`) is an optional local-only table opened alongside the other tables;
   0.2.5 and 0.2.6 binaries ignore it and publish the local journal's tag 8
   records on reconnect.
 - Incompatible: changing an existing table's key or value encoding.
 - Fail-closed outcome: typed `LocalUpgradeRequired` before any write
   transaction; the cache is never reset. Owner:
-  [SFS-1003](https://linear.app/valandreev/issue/SFS-1003) (identity split) and
-  [SFS-1012](https://linear.app/valandreev/issue/SFS-1012) (crash-safe local
+  [version identities](https://linear.app/valandreev/issue/SFS-1003) (identity split) and
+  [local formats](https://linear.app/valandreev/issue/SFS-1012) (crash-safe local
   migration).
 
 ### 3. PostgreSQL schema and DDL
@@ -426,7 +425,7 @@ that declares support for 0.2.5 (the compiled test successor of
   (`crates/studiofs-meta/src/pg_engine/schema.rs:922`). The marker insert is the
   last statement and never moves backwards
   (`crates/studiofs-meta/src/pg_engine/schema.rs:912`).
-- Reader strictness (SFS-1006): mount startup runs `validate_postgres_schema`
+- Reader strictness: mount startup runs `validate_postgres_schema`
   (`crates/studiofs-meta/src/pg_engine/startup_schema.rs`) per component, not
   against one global list of tables. `MOUNT_COMPONENTS` names the components
   a mount uses and the objects it touches:
@@ -465,7 +464,7 @@ that declares support for 0.2.5 (the compiled test successor of
   `load`
   (`crates/studiofs/src/cli/dump_load.rs:413`) and `mupdate`
   (`crates/studiofs/src/cli/mupdate.rs:43`). Mounts run no DDL in 0.3.0.
-  SFS-984 covers first-client additive expansion for later releases.
+  The migration registry covers first-client additive expansion for later releases.
 - Database-wide versus per-volume: DDL, functions and triggers are database
   wide; every volume in the database shares them. Format, policy and
   activation are per volume (`metadata_state` row). The DDL uses
@@ -480,12 +479,12 @@ that declares support for 0.2.5 (the compiled test successor of
   0.2.5.
 - Incompatible: dropping or retyping a column 0.2.5 reads, changing trigger
   semantics 0.2.5 relies on, or raising a component version 0.2.5 checks.
-- Migration registry (SFS-1005,
+- Migration registry (migration registry,
   `crates/studiofs-meta/src/pg_engine/migrations.rs`): `MIGRATIONS` lists
   numbered steps per component, each `additive`, `backfill` or `contract`.
   The `core` component's version 1 is the 0.2.5 baseline
   (`studiofs_pg_schema_sql`, checksum pinned by a unit test). It freezes at the
-  0.2.5 release; until then 0.2.5 issues extend it (SFS-1007 added the volume
+  0.2.5 release; until then 0.2.5 issues extend it (volume policy added the volume
   protocol policy), and a development database recorded with an older baseline
   checksum is reconciled by `studiofs mupdate`. Every schema change after the
   release is a new step, and `POSTGRES_CORE_SCHEMA` tracks the latest
@@ -504,14 +503,14 @@ that declares support for 0.2.5 (the compiled test successor of
   differing baseline, and `--repair-schema` re-applies a verified one to
   restore dropped objects. It runs no DDL against a verified schema
   otherwise. Neither path checks the shape of tables that already existed;
-  that is SFS-1006. The test successor adds `core` 2, one additive table.
+  that is startup validation. The test successor adds `core` 2, one additive table.
 - Fail-closed outcome: typed `UpgradeRequired` (unknown required component) or
   `MaintenanceForbidden` (Janitor); no DDL from an older binary. Owner:
-  [SFS-1005](https://linear.app/valandreev/issue/SFS-1005) (migration registry)
-  and [SFS-1006](https://linear.app/valandreev/issue/SFS-1006)
+  [migration registry](https://linear.app/valandreev/issue/SFS-1005) (migration registry)
+  and [startup validation](https://linear.app/valandreev/issue/SFS-1006)
   (capability-scoped validation). A missing PostgreSQL column reaches the
   capability evaluator only as `schema_component_missing` or
-  `schema_component_outdated` for its component, produced by SFS-1006 schema
+  `schema_component_outdated` for its component, produced by startup validation schema
   validation; the evaluator never inspects columns.
 
 ### 4. Shared metadata state and publication
@@ -540,14 +539,13 @@ that declares support for 0.2.5 (the compiled test successor of
   (`crates/studiofs-meta/src/pg_engine/janitor.rs:571`) require exact
   equality. Raising it would lock out 0.2.5 readers, so a successor must not
   raise it at Activate. From format 7 on it stays fixed (ADR 0018).
-- Policy (SFS-1007): `volume_protocol` stores the required capabilities,
+- Policy: `volume_protocol` stores the required capabilities,
   feature states, checkpoint format and state schema, and policy epoch.
   Provisioning writes the baseline policy with checkpoint format 4 and
   schema 1. Schema reconciliation creates the shared tables. A legacy
-  format 5 or 6 volume receives its policy during explicit adoption in
-  SFS-1132. When `load` replaces an existing metadata state, it preserves the
+  format 5 or 6 volume receives its policy during explicit format adoption. When `load` replaces an existing metadata state, it preserves the
   target policy and write requirement.
-- Write requirement (SFS-1007): `metadata_state.write_requirement SMALLINT`,
+- Write requirement: `metadata_state.write_requirement SMALLINT`,
   value 1 (`SHARED_WRITE_REQUIREMENT`). `BUMP_METADATA_VERSION` also requires
   `write_requirement <= $4`, where `$4` is the publisher's
   `SHARED_WRITE_REQUIREMENT.current`. Event and volume-settings publication
@@ -561,8 +559,8 @@ that declares support for 0.2.5 (the compiled test successor of
   is re-checked on its next publication.
 - Fail-closed outcome: publication returns `UpgradeRequired`; the local
   journal is kept as unpublished local work. Owner:
-  [SFS-1007](https://linear.app/valandreev/issue/SFS-1007) (per-volume
-  requirements) and [SFS-1014](https://linear.app/valandreev/issue/SFS-1014)
+  [volume policy](https://linear.app/valandreev/issue/SFS-1007) (per-volume
+  requirements) and [publication fence](https://linear.app/valandreev/issue/SFS-1014)
   (trigger).
 
 ### 5. Events and event tags
@@ -593,8 +591,8 @@ that declares support for 0.2.5 (the compiled test successor of
   unconditional xattr assignment with a name relative to `user.`. The
   ordinary encoder in both builds emits tag 10 for the equivalent mutation.
   Publishing a successor tag requires an activated capability and the
-  encoding selection from [SFS-1010](https://linear.app/valandreev/issue/SFS-1010).
-- Tag 23 `replace_regular_file_base_slices` (SFS-1175) carries the tag 8
+  encoding selection from [event compatibility](https://linear.app/valandreev/issue/SFS-1010).
+- Tag 23 `replace_regular_file_base_slices` carries the tag 8
   payload, but every peer applies it as a complete publication: the whole
   published base graph is replaced, and holes and tombstones read as zeros
   instead of keeping the receiver's data. The protected-base merge still keeps
@@ -641,13 +639,13 @@ that declares support for 0.2.5 (the compiled test successor of
     Tag 23 rows that were already persisted in PostgreSQL stay in the log;
     0.2.5 and 0.2.6 readers decode them as `UpgradeRequired` (unknown tag),
     so downgrade of replay across that history is unsupported.
-- Publication negotiation (SFS-1010): the registry names each tag's read
+- Publication negotiation: the registry names each tag's read
   capability. The publisher validates its session against the policy epoch
   and checks every event's oldest faithful tag against the policy `read`
   set. A missing capability returns
   `VolumeProtocolRejected(EventNotRepresentable)` before any write and the
   local journal stays pending. Online settings changes apply the same check.
-- Publication fencing (SFS-1014): the backend must check the authorized
+- Publication fencing: the backend must check the authorized
   writer's epoch atomically with the metadata head advance and the full
   event batch append. A newer epoch or stale session leaves the head and
   event log unchanged. A future Redis backend must enforce the same contract.
@@ -711,7 +709,7 @@ that declares support for 0.2.5 (the compiled test successor of
   and a new checkpoint suffix, gated by a required capability.
 - Fail-closed outcome: a 0.2.5 binary must refuse to rewrite settings it
   cannot represent (`UpgradeRequired`), never drop a field. Owner:
-  [SFS-1009](https://linear.app/valandreev/issue/SFS-1009).
+  [event codec](https://linear.app/valandreev/issue/SFS-1009).
 
 ### 8. Remote payload objects (STFS inside SFEC)
 
@@ -719,7 +717,7 @@ that declares support for 0.2.5 (the compiled test successor of
 - STFS: magic `STFS` (`crates/studiofs-data/src/object.rs:23`), version 2 for
   raw payloads and version 3 for zstd chunks with a seek table
   (`crates/studiofs-data/src/object.rs:26`,
-  `crates/studiofs-data/src/object.rs:29`, SFS-1087). The reader rejects
+  `crates/studiofs-data/src/object.rs:29`). The reader rejects
   `version > 3` with the typed `UnsupportedVersion`
   (`crates/studiofs-data/src/object.rs:325`) and an unknown codec byte with
   `UnsupportedCodec` (`crates/studiofs-data/src/object.rs:160`).
@@ -727,7 +725,7 @@ that declares support for 0.2.5 (the compiled test successor of
   no flags supported (`crates/studiofs-data/src/envelope.rs:28`). The frame
   size is written per object: 64 KiB for STFS v3 and 1 MiB for v2
   (`crates/studiofs-data/src/envelope.rs:18`,
-  `crates/studiofs-data/src/envelope.rs:21`, SFS-1086). The reader accepts only
+  `crates/studiofs-data/src/envelope.rs:21`). The reader accepts only
   those two sizes (`crates/studiofs-data/src/envelope.rs:580`).
 - Key material: `volume_crypto_keys`
   (`crates/studiofs-meta/src/pg_engine/schema.rs:33`) and
@@ -748,8 +746,8 @@ that declares support for 0.2.5 (the compiled test successor of
 - Fail-closed outcome: typed read error for that object only; the payload is
   never cached and the read returns `EIO`. Writers never emit a format the
   volume has not activated. Owner:
-  [SFS-1009](https://linear.app/valandreev/issue/SFS-1009) (capability gating
-  of writes) and [SFS-1002](https://linear.app/valandreev/issue/SFS-1002)
+  [event codec](https://linear.app/valandreev/issue/SFS-1009) (capability gating
+  of writes) and [fixture capture](https://linear.app/valandreev/issue/SFS-1002)
   (fixtures).
 
 ### 9. Local payload index
@@ -772,7 +770,7 @@ that declares support for 0.2.5 (the compiled test successor of
   local migration that 0.2.5 can refuse cleanly.
 - Fail-closed outcome: typed `LocalUpgradeRequired` before the mount serves;
   dirty entries are left untouched. Owner:
-  [SFS-1012](https://linear.app/valandreev/issue/SFS-1012).
+  [local formats](https://linear.app/valandreev/issue/SFS-1012).
 
 ### 10. Snapshot artifacts
 
@@ -791,8 +789,8 @@ that declares support for 0.2.5 (the compiled test successor of
 - Fail-closed outcome: the 0.2.5 binary refuses to mount, delete, or
   re-verify an artifact it cannot decode; cleanup of such artifacts is a
   maintenance capability. Owner:
-  [SFS-1013](https://linear.app/valandreev/issue/SFS-1013) and
-  [SFS-1016](https://linear.app/valandreev/issue/SFS-1016).
+  [dump compatibility](https://linear.app/valandreev/issue/SFS-1013) and
+  [maintenance capabilities](https://linear.app/valandreev/issue/SFS-1016).
 
 ### 11. Dump and load
 
@@ -805,7 +803,7 @@ data until you have verified the restored volume. Keep the dump private: it
 contains volume connection and storage settings.
 
 A dump is portable between the PostgreSQL and the Redis-compatible backend
-(SFS-1165). `studiofs dump` writes version 6 JSON:
+(volume import). `studiofs dump` writes version 6 JSON:
 
 | Field | Version 5 (0.2.5, 0.2.6) | Version 6 |
 |---|---|---|
@@ -848,7 +846,7 @@ before it writes anything:
   target URL, target volume ID and, for Redis, the default key prefix. The
   other backend's binding is cleared. Volume name, UUID, block size, data
   prefix, object-store settings and encryption key stay as dumped.
-- PostgreSQL: the SFS-1005 migration registry prepares the target schema. The
+- PostgreSQL: the migration registry prepares the target schema. The
   volume, policy, checkpoint, and replay tail are then published in one
   transaction, so a failed load publishes nothing and can be retried. A
   committed schema migration can remain after a failed load.
@@ -872,7 +870,7 @@ serving checkpoint used for live mounts.
 - Location: `snapshot_payload_upload_objects`, `snapshot_payload_gc_candidates`,
   `snapshot_payload_sweep_checkpoints`, `snapshot_payload_upload_watermarks`
   (`crates/studiofs-meta/src/pg_engine/schema.rs:543` onward), versioned as the
-  `payload_gc` component (SFS-980).
+  `payload_gc` component.
 - Existing fences: `fence_maintenance` locks `metadata_state`, checks the
   volume policy and sets the transaction-local maintenance epoch and capability
   GUCs before destructive SQL. PostgreSQL checks them on payload deletion
@@ -897,7 +895,7 @@ serving checkpoint used for live mounts.
   the database until all Janitors are upgraded.
 - Fail-closed outcome: `MaintenanceForbidden` on a new claim or renewal
   under incompatible policy. Owner:
-  [SFS-1016](https://linear.app/valandreev/issue/SFS-1016).
+  [maintenance capabilities](https://linear.app/valandreev/issue/SFS-1016).
 
 ## Existing mechanisms to extend, not duplicate
 
@@ -905,14 +903,14 @@ Later issues must build on these instead of adding parallel mechanisms:
 
 | Mechanism | Source | Extend in |
 |---|---|---|
-| `studiofs_schema_components` with monotonic marker (SFS-980) | `crates/studiofs-meta/src/pg_engine/schema.rs:903` | SFS-1005, SFS-1006 |
-| `studiofs mupdate` (format 5→6→7 or 6→7) | `crates/studiofs/src/cli/mupdate.rs`, `crates/studiofs-meta/src/pg_engine/format_upgrade.rs` | SFS-1132 |
-| `BUMP_METADATA_VERSION` format and write-requirement predicates on publication | `crates/studiofs-meta/src/pg_engine/sql.rs:51` | SFS-1014 |
-| Per-volume policy record `volume_protocol` with epoch, audit history and `check_update` transition rules | `crates/studiofs-meta/src/volume_protocol.rs`, `crates/studiofs-meta/src/pg_engine/volume_protocol.rs` | SFS-1008, SFS-1015, SFS-1017, SFS-1132 |
-| `studiofs_fence_legacy_deletion_claim` trigger with `studiofs.deletion_format` GUC | `crates/studiofs-meta/src/pg_engine/schema.rs:569`, `crates/studiofs-meta/src/pg_engine/janitor.rs:1089` | SFS-1014, SFS-1016 |
-| `bootstrap_checkpoint_leases` (server-clock expiry, fencing token) | `crates/studiofs-meta/src/pg_engine/schema.rs:158`, `crates/studiofs-meta/src/pg_engine/sql.rs:158` | SFS-1008, SFS-1011 |
-| VolumeSettings tag-per-version events (19, 20, 21) | `crates/studiofs-meta/src/events.rs:25` | SFS-1009 |
-| `STFS_V3_BASELINE_FIXTURE` | `crates/studiofs-data/src/object.rs:2358` | SFS-1002 |
+| `studiofs_schema_components` with monotonic marker | `crates/studiofs-meta/src/pg_engine/schema.rs:903` | migration registry, startup validation |
+| `studiofs mupdate` (format 5→6→7 or 6→7) | `crates/studiofs/src/cli/mupdate.rs`, `crates/studiofs-meta/src/pg_engine/format_upgrade.rs` | downgrade fence |
+| `BUMP_METADATA_VERSION` format and write-requirement predicates on publication | `crates/studiofs-meta/src/pg_engine/sql.rs:51` | publication fence |
+| Per-volume policy record `volume_protocol` with epoch, audit history and `check_update` transition rules | `crates/studiofs-meta/src/volume_protocol.rs`, `crates/studiofs-meta/src/pg_engine/volume_protocol.rs` | session leases, publication epoch, feature activation, downgrade fence |
+| `studiofs_fence_legacy_deletion_claim` trigger with `studiofs.deletion_format` GUC | `crates/studiofs-meta/src/pg_engine/schema.rs:569`, `crates/studiofs-meta/src/pg_engine/janitor.rs:1089` | publication fence, maintenance capabilities |
+| `bootstrap_checkpoint_leases` (server-clock expiry, fencing token) | `crates/studiofs-meta/src/pg_engine/schema.rs:158`, `crates/studiofs-meta/src/pg_engine/sql.rs:158` | session leases, checkpoint format |
+| VolumeSettings tag-per-version events (19, 20, 21) | `crates/studiofs-meta/src/events.rs:25` | event codec |
+| `STFS_V3_BASELINE_FIXTURE` | `crates/studiofs-data/src/object.rs:2358` | fixture capture |
 
 ## Multi-volume databases
 
@@ -924,7 +922,7 @@ they change shared objects:
   applies to every volume's rows. The trigger body must branch on per-volume
   state (as `studiofs_fence_legacy_deletion_claim` does with
   `metadata_format_version >= 6`). The registered `format_fences` migration
-  (SFS-1132) adds triggers under names the 0.2.x DDL never touches, so an
+  adds triggers under names the 0.2.x DDL never touches, so an
   older `init` cannot replace them. `studiofs_deletion_claim_volume_format_fence`
   compares the actor's `studiofs.deletion_volume_format` with the format of a
   volume at format 7 or later, so a 0.2.4 Janitor, which sets only
@@ -947,19 +945,19 @@ successor can fence it safely. "Current state" is what `main` does today.
 
 | Obligation | Current state | Owner |
 |---|---|---|
-| Publication checks a per-volume field that a successor can raise at Activate, in the same UPDATE as the version bump. | Present (SFS-1007): `BUMP_METADATA_VERSION` checks `write_requirement <= SHARED_WRITE_REQUIREMENT.current` beside the format predicate (`crates/studiofs-meta/src/pg_engine/sql.rs`); the read gate `metadata_format_version` is separate. | [SFS-1007](https://linear.app/valandreev/issue/SFS-1007) |
-| A refused volume-settings publication reports a typed reason, like event publication. | Present (SFS-1007): both paths call `refused_publication` (`crates/studiofs-meta/src/pg_engine/volume_protocol.rs`), which returns `UnsupportedFormatVersion` or `UpgradeRequired` (`write_requirement_newer`). | [SFS-1007](https://linear.app/valandreev/issue/SFS-1007) |
-| Every publication stamps its session and policy epoch so the backend can reject stale writers. | Implemented. The PostgreSQL version-bump predicate checks the stamped epoch and the event insert trigger verifies the current session and fencing token. | [SFS-1014](https://linear.app/valandreev/issue/SFS-1014), [SFS-1008](https://linear.app/valandreev/issue/SFS-1008) |
-| Destructive maintenance sets a maintenance capability GUC before deleting. | Payload claims, snapshot cleanup and shared event/checkpoint pruning use the transaction-bound epoch and capability check. | [SFS-1016](https://linear.app/valandreev/issue/SFS-1016) |
-| Unknown required capabilities fail closed with a typed reason. | Present in the pure evaluator (SFS-1004): `compat::evaluate` refuses unknown required capabilities, unknown safety-critical optional ones, unknown events and payload formats with stable reason codes. Not wired into mount, replay or publication until the volume policy and enforcement land. | [SFS-1004](https://linear.app/valandreev/issue/SFS-1004) |
-| Unknown event tags fail closed with a typed reason. | Present: replay preserves `UpgradeRequired` with `UnsupportedEventReason` and leaves the durable cursor at its last applied position. | [SFS-1009](https://linear.app/valandreev/issue/SFS-1009) |
-| Unknown checkpoint formats fail closed with a typed reason. | Tagged serving checkpoints and retained sources report unsupported format or schema separately from invalid bytes or a missing compatible cut. | [SFS-1011](https://linear.app/valandreev/issue/SFS-1011) |
-| Unknown payload object formats fail closed with a typed reason. | Present: `UnsupportedVersion` and `UnsupportedCodec` (`crates/studiofs-data/src/object.rs:325`, `crates/studiofs-data/src/object.rs:160`); SFEC version and flags are strict. | [SFS-1009](https://linear.app/valandreev/issue/SFS-1009) (write gating) |
-| Unknown local formats fail closed with a typed reason. | Partial: payload index format is typed (`crates/studiofs-cache/src/payload_index.rs:1299`), entry encoding is `Corruption` (`crates/studiofs-cache/src/payload_index.rs:1790`); redb has no own identity. | [SFS-1012](https://linear.app/valandreev/issue/SFS-1012), [SFS-1003](https://linear.app/valandreev/issue/SFS-1003) |
-| Additive PG objects are tolerated when declared capabilities allow it. | Present for mount startup: `validate_postgres_schema` checks only the components and objects used by the mount (`crates/studiofs-meta/src/pg_engine/startup_schema.rs`). DDL from `init`/`load`/`mupdate` goes through the SFS-1005 migration registry, which refuses newer or unknown components before any DDL. | [SFS-1006](https://linear.app/valandreev/issue/SFS-1006) |
-| Policy epoch is revalidated after reconnect. | Partial: the format and write-requirement predicates are re-evaluated in every publication transaction; the policy epoch exists (`volume_protocol.policy_epoch`, SFS-1007) but no client caches or compares it yet. | [SFS-1015](https://linear.app/valandreev/issue/SFS-1015), [SFS-1007](https://linear.app/valandreev/issue/SFS-1007) |
-| Unknown `MetadataBackend` variant or unknown `FormatInfo` field fails closed with typed `UpgradeRequired`. | Present (SFS-1003): `decode_format_info` returns `MetaError::UpgradeRequired` naming the field or variant, including nested configs, and the bootstrap descriptor keeps it instead of reporting an invalid checkpoint. | [SFS-1003](https://linear.app/valandreev/issue/SFS-1003) |
-| 0.2.x volumes adopt the baseline by `studiofs mupdate` to format 7. | Pending migrations run before policy initialization and the format bump. The stopped client then upgrades its local stores in place. | [SFS-1132](https://linear.app/valandreev/issue/SFS-1132) |
+| Publication checks a per-volume field that a successor can raise at Activate, in the same UPDATE as the version bump. | Present: `BUMP_METADATA_VERSION` checks `write_requirement <= SHARED_WRITE_REQUIREMENT.current` beside the format predicate (`crates/studiofs-meta/src/pg_engine/sql.rs`); the read gate `metadata_format_version` is separate. | [volume policy](https://linear.app/valandreev/issue/SFS-1007) |
+| A refused volume-settings publication reports a typed reason, like event publication. | Present: both paths call `refused_publication` (`crates/studiofs-meta/src/pg_engine/volume_protocol.rs`), which returns `UnsupportedFormatVersion` or `UpgradeRequired` (`write_requirement_newer`). | [volume policy](https://linear.app/valandreev/issue/SFS-1007) |
+| Every publication stamps its session and policy epoch so the backend can reject stale writers. | Implemented. The PostgreSQL version-bump predicate checks the stamped epoch and the event insert trigger verifies the current session and fencing token. | [publication fence](https://linear.app/valandreev/issue/SFS-1014), [session leases](https://linear.app/valandreev/issue/SFS-1008) |
+| Destructive maintenance sets a maintenance capability GUC before deleting. | Payload claims, snapshot cleanup and shared event/checkpoint pruning use the transaction-bound epoch and capability check. | [maintenance capabilities](https://linear.app/valandreev/issue/SFS-1016) |
+| Unknown required capabilities fail closed with a typed reason. | Present in the pure evaluator: `compat::evaluate` refuses unknown required capabilities, unknown safety-critical optional ones, unknown events and payload formats with stable reason codes. Not wired into mount, replay or publication until the volume policy and enforcement land. | [capability evaluation](https://linear.app/valandreev/issue/SFS-1004) |
+| Unknown event tags fail closed with a typed reason. | Present: replay preserves `UpgradeRequired` with `UnsupportedEventReason` and leaves the durable cursor at its last applied position. | [event codec](https://linear.app/valandreev/issue/SFS-1009) |
+| Unknown checkpoint formats fail closed with a typed reason. | Tagged serving checkpoints and retained sources report unsupported format or schema separately from invalid bytes or a missing compatible cut. | [checkpoint format](https://linear.app/valandreev/issue/SFS-1011) |
+| Unknown payload object formats fail closed with a typed reason. | Present: `UnsupportedVersion` and `UnsupportedCodec` (`crates/studiofs-data/src/object.rs:325`, `crates/studiofs-data/src/object.rs:160`); SFEC version and flags are strict. | [event codec](https://linear.app/valandreev/issue/SFS-1009) (write gating) |
+| Unknown local formats fail closed with a typed reason. | Partial: payload index format is typed (`crates/studiofs-cache/src/payload_index.rs:1299`), entry encoding is `Corruption` (`crates/studiofs-cache/src/payload_index.rs:1790`); redb has no own identity. | [local formats](https://linear.app/valandreev/issue/SFS-1012), [version identities](https://linear.app/valandreev/issue/SFS-1003) |
+| Additive PG objects are tolerated when declared capabilities allow it. | Present for mount startup: `validate_postgres_schema` checks only the components and objects used by the mount (`crates/studiofs-meta/src/pg_engine/startup_schema.rs`). DDL from `init`/`load`/`mupdate` goes through the migration registry, which refuses newer or unknown components before any DDL. | [startup validation](https://linear.app/valandreev/issue/SFS-1006) |
+| Policy epoch is revalidated after reconnect. | Partial: the format and write-requirement predicates are re-evaluated in every publication transaction; the policy epoch exists (`volume_protocol.policy_epoch`) but no client caches or compares it yet. | [publication epoch](https://linear.app/valandreev/issue/SFS-1015), [volume policy](https://linear.app/valandreev/issue/SFS-1007) |
+| Unknown `MetadataBackend` variant or unknown `FormatInfo` field fails closed with typed `UpgradeRequired`. | Present: `decode_format_info` returns `MetaError::UpgradeRequired` naming the field or variant, including nested configs, and the bootstrap descriptor keeps it instead of reporting an invalid checkpoint. | [version identities](https://linear.app/valandreev/issue/SFS-1003) |
+| 0.2.x volumes adopt the baseline by `studiofs mupdate` to format 7. | Pending migrations run before policy initialization and the format bump. The stopped client then upgrades its local stores in place. | [downgrade fence](https://linear.app/valandreev/issue/SFS-1132) |
 
 ## Version and operation support matrix
 
@@ -1032,7 +1030,7 @@ Never count offline work as published or add a remote check to each file I/O.
 
 These are the 0.3.0 release steps for `myvolume` on WinFSP drive `Z:`.
 The 0.3.0 CLI reserves `studiofs upgrade` for program updates and moves
-metadata operations to `studiofs mupdate` (SFS-1224). Examples elsewhere
+metadata operations to `studiofs mupdate`. Examples elsewhere
 on this page using `upgrade <volume>` describe **0.2.x** binaries.
 
 1. Inventory all computers, including offline ones, and their client roots,
@@ -1116,7 +1114,7 @@ rollback on Linux/FUSE and macOS/macFUSE for each backend.
 
 On both PostgreSQL and Valkey, start with a supported older peer mounted
 read/write and a candidate with a pending compatible additive step. Use a
-fixture step for 0.3.0, which has none (SFS-985/SFS-999). Mount the first
+fixture step for 0.3.0, which has none. Mount the first
 upgraded client without `mupdate`. Interrupt before and after commit and
 retry the mount. Verify the step takes effect exactly once and the older
 peer keeps reading and writing throughout, remounts read/write and converges.
@@ -1153,7 +1151,7 @@ ends binary rollback at commit, even if a later policy change is reversible.
 Rows are release pairs: the first release owns the persisted state or has
 activated the volume; the second is the binary acting on it. "Successor" is
 the compiled test successor
-([SFS-1131](https://linear.app/valandreev/issue/SFS-1131)) or 0.2.7.
+([successor build](https://linear.app/valandreev/issue/SFS-1131)) or 0.2.7.
 The fenced rows exercise the refusal behavior for clients outside the support
 window or synthetic test-successor changes. A production activation that would
 remove mount, read, write or delete from clients within the window must wait.
@@ -1169,7 +1167,7 @@ maintenance operation (reason `maintenance_capability_missing`,
 |---|---|---|---|---|---|---|---|
 | 0.2.5 ↔ 0.2.5 | Supported | Supported | Supported | Supported | Supported | Publishes on reconnect | Not applicable |
 | Successor state, 0.2.5 binary, successor capability not activated | Supported | Supported | Supported if `payload_gc` is unchanged; otherwise `MaintenanceForbidden` | Supported for artifacts it can decode; others `unsupported_artifact_version` | Load of a successor dump: `UpgradeRequired` (unsupported dump) | Publishes on reconnect | Supported: nothing activated |
-| Successor state, 0.2.5 binary, capability activated as read-compatible (Activate raised the per-volume write-requirement field from SFS-1007; `metadata_format_version` unchanged) | Supported | `UpgradeRequired` at publication, from the write-requirement check; journal kept | `MaintenanceForbidden` | Mount of new artifacts refused; create refused | `UpgradeRequired` (unsupported dump) | Keeps serving locally; publication refused with `UpgradeRequired`; pending work kept until the binary is upgraded | Only before Contract, by the successor's documented deactivate step |
+| Successor state, 0.2.5 binary, capability activated as read-compatible (Activate raised the per-volume write-requirement field from volume policy; `metadata_format_version` unchanged) | Supported | `UpgradeRequired` at publication, from the write-requirement check; journal kept | `MaintenanceForbidden` | Mount of new artifacts refused; create refused | `UpgradeRequired` (unsupported dump) | Keeps serving locally; publication refused with `UpgradeRequired`; pending work kept until the binary is upgraded | Only before Contract, by the successor's documented deactivate step |
 | Successor state, 0.2.5 binary, capability activated as read-incompatible | `UpgradeRequired` at mount and discover; an open mount stops replay at the last applied version | `UpgradeRequired` | `MaintenanceForbidden` | Refused | `UpgradeRequired` (unsupported dump) | Local journal kept; never discarded or reset | None after Activate |
 | 0.2.5 state, successor binary | Supported | Supported until it activates | Supported | Supported | Loads 0.2.5 dumps | Publishes on reconnect | Not applicable |
 | Unknown future ↔ 0.2.5 binary | `UpgradeRequired` for any unknown required capability, tag, checkpoint or payload format; `LocalUpgradeRequired` for an unknown local format | `UpgradeRequired` | `MaintenanceForbidden` | Refused with typed reason | `UpgradeRequired` (unsupported dump) | Local journal kept; refused at publication | No guarantee |
@@ -1179,7 +1177,7 @@ maintenance operation (reason `maintenance_capability_missing`,
 
 ### Version-bump rules
 
-The identities live in `crates/studiofs-meta/src/version.rs` (SFS-1003). Each
+The identities live in `crates/studiofs-meta/src/version.rs`. Each
 is a `VersionIdentity` with the version this binary writes (`current`) and the
 oldest it reads (`min_supported`); `check` refuses anything outside that range
 with the typed `UnsupportedFormatVersion`. The version to change depends on the
@@ -1187,15 +1185,15 @@ persisted boundary:
 
 | Change | Identity to bump | Not bumped |
 |---|---|---|
-| Shared volume layout or the `metadata_state` protocol all writers must speak (only the SFS-1132 6→7 adoption; from format 7 on, use capabilities) | `SHARED_VOLUME_FORMAT` (`FormatInfo.format_version`, `metadata_format_version`) | `LOCAL_METADATA_LAYOUT`, codecs |
-| Key or value encoding of an existing local redb table | `LOCAL_METADATA_LAYOUT`, through the SFS-1012 local revision marker and upgrader | shared format |
+| Shared volume layout or the `metadata_state` protocol all writers must speak (only the downgrade fence 6→7 adoption; from format 7 on, use capabilities) | `SHARED_VOLUME_FORMAT` (`FormatInfo.format_version`, `metadata_format_version`) | `LOCAL_METADATA_LAYOUT`, codecs |
+| Key or value encoding of an existing local redb table | `LOCAL_METADATA_LAYOUT`, through the local revision marker and upgrader | shared format |
 | New `MetaEvent` wire envelope | `EVENT_CODEC_WIRE`; a new event kind is a new append-only tag instead | shared format |
 | New serving checkpoint suffix | `SERVING_CHECKPOINT_FORMAT` (keep older formats in range) | shared format |
 | Serving-state schema change | `SERVING_CHECKPOINT_SCHEMA` | checkpoint format |
 | Additive PostgreSQL table, column or index | a new step in `pg_engine::migrations::MIGRATIONS`, which raises its component (`POSTGRES_CORE_SCHEMA` for `core`); `POSTGRES_PAYLOAD_GC_SCHEMA` only when the Janitor's GC schema changes | every identity above |
 | Payload index, snapshot artifact, dump, STFS, SFEC | the owner constant listed in `version.rs` | every identity above |
 
-The two identities are independent since SFS-1012. The local redb revision
+The two identities are independent since local formats. The local redb revision
 comes from its own marker (`read_local_revision`; an unmarked format-6 header
 is revision 6) and is checked against `LOCAL_METADATA_LAYOUT`, which is 6 in
 0.2.5. Shared `FormatInfo`, the descriptor,
@@ -1220,9 +1218,9 @@ Redis backend) is a required capability: writing it fences 0.2.5 readers with
 
 ### Test successor
 
-The compiled test successor (SFS-1131) is `studiofs` built with the
+The compiled test successor is `studiofs` built with the
 test-only `test-successor` Cargo feature. It plays the newer release in the
-forward-compatibility matrix (SFS-1019, SFS-1020). Each format issue adds its
+forward-compatibility matrix. Each format issue adds its
 change in the owning code behind `#[cfg(feature = "test-successor")]` and
 registers one `SuccessorChange` in `CHANGES` in
 `crates/studiofs-meta/src/test_successor.rs`. The entry records the change
@@ -1243,7 +1241,7 @@ bump; changes that share an identity declare one combined bump.
 unchanged. It writes `target/test-successor/manifest.json` with the source
 commit, both binary SHA-256 values, both identity lists, and the declared
 changes. `--require-complete` also requires one change of each kind, plus
-one reversible change and one irreversible change. SFS-1019 runs that check
+one reversible change and one irreversible change. The compatibility matrix runs that check
 before the matrix (`python3 tools/test_successor/run_compat_matrix.py`,
 invoking the registered `studiofs-e2e` scenario `mounted-forward-compat-matrix`
 and publishing `forward-compat-matrix.json` under the run sandbox).
@@ -1263,7 +1261,7 @@ journal publishes. `studiofs mupdate` refuses to run while a mount holds the
 cache (`crates/studiofs/src/cli/mupdate.rs:16`) and owns the redb lock across
 both commits. A successor's Activate must not invalidate pending 0.2.5 work
 that it can still apply; if it cannot, the operator documentation must say so
-before Activate (SFS-1018).
+before Activate.
 
 ### Snapshot and GC
 

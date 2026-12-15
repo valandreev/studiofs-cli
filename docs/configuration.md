@@ -46,7 +46,7 @@ On macOS, the legacy native macFUSE bridge is the default mount backend.
 `STUDIOFS_MOUNT_BACKEND=legacy` and `STUDIOFS_MOUNT_BACKEND=macfuse` select it
 explicitly. `STUDIOFS_MOUNT_BACKEND=fskit` opts into the experimental native
 FSKit path; it requires macOS 15.4+ and macFUSE 5.3.3+.
-See [SFS-485 macOS Native Bridge Readiness](./perf/sfs-485-macos-native-bridge-readiness.md)
+See [macOS Native Bridge Readiness](./perf/sfs-485-macos-native-bridge-readiness.md)
 for legacy validation commands and rollout notes.
 
 Priority for each setting:
@@ -180,7 +180,7 @@ Attaches another client to an existing PG-backed volume.
 studiofs discover <name> --meta <postgres-server-dsn>
 ```
 
-Current behavior (SFS-695 through SFS-705):
+Current behavior (checkpoint bootstrap):
 
 - reads one consistent latest remote-visible checkpoint and frozen startup
   target from PostgreSQL,
@@ -580,7 +580,7 @@ Notes:
 Benchmark and statistics tooling is being consolidated under the mounted
 filesystem benchmark path. `studiofs bench <mountpoint>` runs the fixed public
 mounted filesystem benchmark. `studiofs devbench <mountpoint>` preserves the
-developer benchmark surface and accepts JuiceFS-style workload controls such as
+developer benchmark surface and accepts workload controls such as
 `--block-size`, `--big-file-size`, `--small-file-size`,
 `--small-file-count`, and `--threads`.
 
@@ -880,7 +880,7 @@ the default foreground reserve cannot collapse cold sequential prefetch to only
 one or two active S3 GETs during ramp-up.
 
 The writeback dirty-buffer default is `300MB` (`max_dirty_bytes`), matching the
-JuiceFS default read/write buffer size. StudioFS derives the soft throttle window
+reference implementation’s default read/write buffer size. StudioFS derives the soft throttle window
 and hard safety threshold from that single dirty budget. Upload backlog bytes are
 reported separately and do not by themselves stall ordinary writes while local
 cache headroom remains available.
@@ -902,10 +902,10 @@ raw/validated VFS config pipeline. They are not the normal operator API.
 
 Use them only when one of these is true:
 
-- you are migrating existing scripts during the `SFS-249` cleanup window
+- you are migrating existing scripts during the `CLI migration` cleanup window
 - you are debugging or benchmarking a specific runtime heuristic
-- you are working on bridge-specific tuning that belongs to `SFS-250`
-- you are changing maintenance/recovery behavior that belongs to `SFS-251`
+- you are working on bridge-specific tuning
+- you are changing maintenance/recovery behavior
 
 For the public IO knobs, the env mapping is:
 

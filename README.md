@@ -493,7 +493,7 @@ attribution requirements; this declaration does not relicense them. Consult the
 [dependency audit](docs/legal/rust-dependency-audit.md),
 [platform terms and required notices](docs/legal/platform-distribution.md#required-notices),
 and [contribution guidance](docs/contributing.md#licensing-and-provenance).
-The complete third-party notice artifact is tracked in SFS-853 and remains
+The complete third-party notice artifact is tracked separately and remains
 required before release.
 
 The [source and asset provenance audit](docs/legal/source-provenance.md)

@@ -1,4 +1,4 @@
-# PostgreSQL Baseline Characterization Gate (SFS-1033)
+# PostgreSQL Baseline Characterization Gate
 
 This document defines the executable PostgreSQL baseline gate established before
 the backend-neutral metadata refactor. It maps every required behavioral
@@ -51,7 +51,7 @@ by `tools/pg-baseline/`:
 - `crates/studiofs/tests/detached_mount_test.rs` (1 ignored test; manual, not selected by CI)
 - `crates/studiofs/src/cli/janitor.rs` and `crates/studiofs/src/cli/janitor/tests/adversarial_live*.rs` (12 ignored tests)
 
-## Characterization Tests Added in SFS-1033
+## Characterization Tests Added in PostgreSQL baseline
 
 Seven focused ignored tests were added to pin current PostgreSQL behavior in
 previously thin areas:
@@ -98,7 +98,7 @@ child `cargo test` processes (never printing or logging it), preflight every
 step with `--ignored --list` and fail if any step matches or runs 0 tests,
 write per-step logs and `summary.md` under `target/pg-baseline/<timestamp>/`,
 and remove the container on exit. Functional checks use Cargo's test profile.
-Both benchmarks use `--release`. SFS-720 runs at 1,000 and 10,000 entries with
+Both benchmarks use `--release`. The scalability benchmark runs at 1,000 and 10,000 entries with
 two samples per size, and the summary records both metric objects. Missing
 benchmark output fails the step. PowerShell validates the JSON with
 `ConvertFrom-Json`. Bash validates it when `python3` is available.
@@ -127,5 +127,5 @@ the repository root:
 | Platform | Date (UTC) | Git Commit | PostgreSQL Image | Result | Tests Passed | Benchmark Highlights | Artifacts |
 | --- | --- | --- | --- | --- | ---: | --- | --- |
 | Windows 11 + Docker Desktop (`run-pg-baseline.ps1`) | TODO | TODO | `postgres:18-alpine` | TODO (not yet run on Windows host) | — | TODO | `target/pg-baseline/<timestamp>/summary.md` |
-| macOS arm64 + OrbStack (`run-pg-baseline.sh`, original test-profile benchmarks) | 2026-12-04T19:06:00Z | `6f539dff` (+ uncommitted SFS-1033 test/tool changes) | `postgres:18-alpine` | PASS (24/24 steps, 0 failed, 3m 08s) | 251 | Publish: 31.15 batches/s (124.6 entries/s, p50 26.59 ms, p95 33.40 ms); Replay: 107.79 ms (927.7 entries/s); Ckpt publish: 1.31 ms, bootstrap read: 13.20 ms (9,567 B); SFS-720 (1k entries, 2 samples, 124,566 B): export med 39.96 ms, PG read med 11.75 ms, redb import med 147.15 ms | `target/pg-baseline/20261204T190600Z/summary.md` |
-| macOS arm64 + OrbStack (`run-pg-baseline.sh`, release benchmarks) | 2026-12-04T19:22:52Z | `df986999` with local SFS-1033 review changes | `postgres:18-alpine` | PASS (24/24 steps) | 251 | Publish 62.89 batches/s, peer replay 20.37 ms, checkpoint publish 0.23 ms and bootstrap read 4.12 ms. SFS-720 median export 4.55 ms at 1,000 entries and 33.97 ms at 10,000 entries (two samples per size). | `target/pg-baseline/20261204T192252Z/summary.md` |
+| macOS arm64 + OrbStack (`run-pg-baseline.sh`, original test-profile benchmarks) | 2026-12-04T19:06:00Z | `6f539dff` (+ uncommitted PostgreSQL baseline test/tool changes) | `postgres:18-alpine` | PASS (24/24 steps, 0 failed, 3m 08s) | 251 | Publish: 31.15 batches/s (124.6 entries/s, p50 26.59 ms, p95 33.40 ms); Replay: 107.79 ms (927.7 entries/s); Ckpt publish: 1.31 ms, bootstrap read: 13.20 ms (9,567 B); scalability benchmark (1k entries, 2 samples, 124,566 B): export med 39.96 ms, PG read med 11.75 ms, redb import med 147.15 ms | `target/pg-baseline/20261204T190600Z/summary.md` |
+| macOS arm64 + OrbStack (`run-pg-baseline.sh`, release benchmarks) | 2026-12-04T19:22:52Z | `df986999` with local PostgreSQL baseline review changes | `postgres:18-alpine` | PASS (24/24 steps) | 251 | Publish 62.89 batches/s, peer replay 20.37 ms, checkpoint publish 0.23 ms and bootstrap read 4.12 ms. scalability benchmark median export 4.55 ms at 1,000 entries and 33.97 ms at 10,000 entries (two samples per size). | `target/pg-baseline/20261204T192252Z/summary.md` |
