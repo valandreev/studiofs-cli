@@ -11,7 +11,9 @@ Refuse unreadable shared volumes before mount, snapshot mount or discovery can w
 - [x] (2026-12-15 02:15Z) Verified the access contract, shared adapters and deferred startup on acc45fe58.
 - [x] (2026-12-15 02:32Z) Gated cold opens and discovery. PostgreSQL and Valkey live refusal tests passed. Added a running outage regression.
 - [x] (2026-12-15 02:33Z) Added readiness and an isolated negative mount probe. The focused CLI filter passed 34 tests.
-- [ ] Complete focused gates and run the mixed release scenario on a clean commit.
+- [x] (2026-12-15 02:40Z) Completed focused gates. Mixed run sfs983-mixed passed preflight, two-way writes and replay, then exposed DatabaseClosed on unclean cache restart.
+- [x] (2026-12-15 02:41Z) Reproduced the unclean failure in the baseline cache fixture. Retained the redb owner through revision inspection. All five fixture tests passed with pending uploads preserved.
+- [ ] Rerun the mixed release scenario with the repaired check.
 
 ## Surprises & Discoveries
 
@@ -50,5 +52,7 @@ Reuse VolumeProtocol::check_operations_with_client, ClientCapabilities::for_back
 PostgreSQL initially admitted a missing policy in deferred mode. The same regression now accepts baseline and maintenance-only mounts, fences write-incompatible mounts and refuses missing policy, read-incompatible and damaged schemas. The Valkey regression covers discovery and admission. Missing counters and ambiguous stage directories cannot establish readiness.
 
 ## Artifacts and Notes
+
+An unclean redb index requires the exclusive database to outlive the format check. The first matrix run and the focused regression both exposed the dropped owner. Revision 3 records the repair and the pending rerun.
 
 The runner lists scenario 53 for the mixed release matrix. Revision 1 records the corrected access contract. Revision 2 records implementation and live evidence, including the failure before correction. Use cargo test -p studiofs-meta --lib deferred_mount_admission_checks_policy_before_local_writes -- --ignored to reproduce the six PostgreSQL cases and cargo test -p studiofs-meta --features redis --test redis_mount_live redis_mount_admission_and_discovery -- --ignored for Valkey.

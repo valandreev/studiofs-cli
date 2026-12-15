@@ -333,15 +333,14 @@ impl CacheIndex {
         if !path.try_exists()? || is_zero_byte_file(path) {
             return Ok(());
         }
-        let txn = match ReadOnlyDatabase::open(path) {
-            Ok(db) => db.begin_read(),
+        match ReadOnlyDatabase::open(path) {
+            Ok(db) => Self::check_format(&db.begin_read().map_err(storage_error)?),
             Err(DatabaseError::RepairAborted) => {
-                Database::open(path).map_err(storage_error)?.begin_read()
+                let db = Database::open(path).map_err(storage_error)?;
+                Self::check_format(&db.begin_read().map_err(storage_error)?)
             }
-            Err(error) => return Err(storage_error(error)),
+            Err(error) => Err(storage_error(error)),
         }
-        .map_err(storage_error)?;
-        Self::check_format(&txn)
     }
 
     fn check_format(txn: &ReadTransaction) -> Result<(), CacheIndexError> {
@@ -2746,6 +2745,22 @@ mod tests {
             index.get_entry(43).unwrap().unwrap().upload_state,
             LocalPayloadUploadState::Uploading
         );
+    }
+
+    #[test]
+    fn baseline_payload_index_fixture_admits_unclean_cache_without_losing_uploads() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-unclean-payload-index-");
+        let path = temp.path().join("cache.redb");
+        studiofs_test_support::copy_file_contents(baseline_payload_index_fixture(), &path).unwrap();
+        let before = CacheIndex::read_status(&path).unwrap();
+        assert!(before.0.dirty_bytes > 0 && before.1 > 0);
+        studiofs_test_support::mark_redb_repair_required(&path).unwrap();
+        assert!(matches!(
+            CacheIndex::read_status(&path),
+            Err(CacheIndexError::RepairRequired)
+        ));
+        CacheIndex::check_mount_format(&path).unwrap();
+        assert_eq!(CacheIndex::read_status(&path).unwrap(), before);
     }
 
     #[test]
