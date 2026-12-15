@@ -9,6 +9,7 @@ use clap::Args;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
+use studiofs_cache::runtime::{CacheIndex, CacheIndexError, LocalPayloadLayout};
 use studiofs_meta::client_sessions::ClientSession;
 use studiofs_meta::compat::{
     CheckpointDescriptor, ClientCapabilities, Compatibility, CompatibilityDecision, Operation,
@@ -30,21 +31,26 @@ use tokio_util::sync::CancellationToken;
 const SESSION_ACTION: &str = "upgrade or unmount that client";
 const UNPUBLISHED_ACTION: &str = "do not reinitialize or clear this cache; mount it with a compatible release so it publishes, or keep it until upgraded";
 const UNKNOWN_ACTION: &str = "check that this cache points at the right PostgreSQL database and volume; run `studiofs discover` to list the volumes there";
-const MISSING_POLICY_ACTION: &str = "mounts refuse this volume; do not reinitialize it or clear any cache; restore the PostgreSQL backup or ask for support";
-const REDIS_SCHEMA_ACTION: &str =
-    "run `studiofs mupdate <volume> --dry-run` to preview the pending schema migrations";
+const MISSING_POLICY_ACTION: &str = "mounts refuse this volume; do not reinitialize it or clear any cache; restore the metadata backup or ask for support";
+const SCHEMA_ACTION: &str = "back up the metadata, then run `studiofs mupdate <volume> --dry-run` to preview the pending schema migrations";
 const MOUNTED_HERE: &str = "This volume is mounted on this computer, and the mount holds its local metadata lock. The mount already enforces compatibility. Unmount it to run this report, or run the report on another computer. Nothing was changed.";
 
 #[derive(Args, Debug)]
 pub struct CompatibilityArgs {
     /// Locally discovered volume with a stopped local cache on this computer.
     pub name: String,
+    /// Cache directory used by mount, when set with --cache-dir.
+    #[arg(long)]
+    pub cache_dir: Option<std::path::PathBuf>,
 }
 
 /// Local redb facts from read-only snapshots.
 pub(crate) struct LocalFacts {
     pub(crate) format: FormatInfo,
     pub(crate) state: CutoverLocalState,
+    /// Dirty bytes and pending uploads from one read-only index transaction.
+    pub(crate) cache: Option<(u64, usize)>,
+    pub(crate) staging_clear: bool,
     /// Local store identities by `VersionIdentity::name`, as `evaluate` expects;
     /// empty for a cache whose volume format still needs `studiofs mupdate`.
     pub(crate) stores: BTreeMap<String, u16>,
@@ -80,22 +86,55 @@ pub(crate) struct SharedFacts {
     pub(crate) sessions: Option<Vec<ClientSession>>,
 }
 
-pub(crate) fn read_local_facts(path: &Path) -> anyhow::Result<LocalFacts> {
+pub(crate) fn read_local_facts(
+    path: &Path,
+    cache_dir: Option<&Path>,
+) -> anyhow::Result<LocalFacts> {
     let (format, state) = RedbMetaEngine::read_upgrade_and_cutover_state_readonly(path)
         .context("Cannot read local metadata. Nothing was changed")?;
     // The layout reader decodes strictly and refuses formats 5/6; their
     // report comes from the volume format instead.
-    let stores = if format.format_version == CURRENT_FORMAT_VERSION {
+    let mut stores = if format.format_version == CURRENT_FORMAT_VERSION {
         let layout = RedbMetaEngine::read_local_revision(path)
             .context("Cannot read the local metadata layout; nothing was changed")?;
         BTreeMap::from([(LOCAL_METADATA_LAYOUT.name.to_owned(), layout)])
     } else {
         BTreeMap::new()
     };
+    let settings = super::settings::load_studiofs_config()?;
+    let cache_dir = super::mount::resolve_cache_dir_for_mount(&settings, cache_dir)
+        .unwrap_or_else(|| path.with_file_name("cache"));
+    let layout = LocalPayloadLayout::from_cache_root(cache_dir.join(&format.uuid));
+    let cache = match CacheIndex::read_status(&layout.redb_index_path) {
+        Ok((stats, pending)) => Some((stats.dirty_bytes, pending)),
+        Err(CacheIndexError::UnsupportedFormat { found, .. }) => {
+            stores.insert(
+                studiofs_meta::compat::LOCAL_PAYLOAD_INDEX_FORMAT
+                    .name
+                    .to_owned(),
+                u16::try_from(found).unwrap_or(u16::MAX),
+            );
+            None
+        }
+        Err(_) => None,
+    };
+    // One directory entry is enough to lose proof of an empty stage. Shard
+    // directories can outlive uploads, so do not infer a count or walk them.
+    let staging_clear = std::fs::read_dir(&layout.upload_stage_objects_dir)
+        .is_ok_and(|mut entries| entries.next().is_none())
+        && matches!(
+            layout
+                .cache_root
+                .join("runtime/zeroio-active-session")
+                .try_exists(),
+            Ok(false)
+        );
     Ok(LocalFacts {
         format,
         state,
         stores,
+        cache,
+        staging_clear,
     })
 }
 
@@ -196,16 +235,12 @@ fn volume_refusal(local: &LocalFacts, shared: &SharedFacts) -> Option<VolumeRefu
             action: upgrade,
         });
     }
-    // Redis reads its policy only after the schema is ready; without this the
-    // baseline protocol would be evaluated over pending migrations.
-    if shared.shared_format == Some(CURRENT_FORMAT_VERSION)
-        && matches!(shared.policy, SharedPolicy::NotRead)
-        && local.format.metadata.backend == MetadataBackend::RedisCompatible
-    {
+    // A pending schema prevents reading the actual policy on either backend.
+    if shared.shared_format == Some(CURRENT_FORMAT_VERSION) && !shared.pending.is_empty() {
         return Some(VolumeRefusal {
             overall: "unknown",
             reason: "schema_migrations_pending".to_owned(),
-            action: REDIS_SCHEMA_ACTION,
+            action: SCHEMA_ACTION,
         });
     }
     match &shared.policy {
@@ -270,6 +305,104 @@ fn decide(
             .find(|decision| decision.allows(Operation::Bootstrap))
             .unwrap_or(first),
     }
+}
+
+/// Readiness is stricter than this client's ability to mount. Only require
+/// ordinary reader/writer operations from the oldest supported release.
+fn rolling_upgrade(
+    local: &LocalFacts,
+    shared: &SharedFacts,
+    overall: &str,
+    reason: Option<&str>,
+) -> (&'static str, String, &'static str) {
+    let blocked = |reason: &str, action| ("blocked", reason.to_owned(), action);
+    let unknown = |reason: &str, action| ("unknown", reason.to_owned(), action);
+    if !shared.pending.is_empty() {
+        return blocked("schema_migrations_pending", SCHEMA_ACTION);
+    }
+    if overall == "unknown" {
+        return unknown(reason.unwrap_or("volume_policy_unchecked"), UNKNOWN_ACTION);
+    }
+    if overall != Compatibility::CompatibleRw.as_str() {
+        return blocked(
+            reason.unwrap_or("client_incompatible"),
+            "resolve the reported compatibility refusal before upgrading",
+        );
+    }
+    let (
+        Some(format),
+        SharedPolicy::Read {
+            policy,
+            checkpoints,
+        },
+    ) = (shared.shared_format, &shared.policy)
+    else {
+        return unknown("volume_policy_unchecked", UNKNOWN_ACTION);
+    };
+    let backend = local.format.metadata.backend;
+    let oldest = ClientCapabilities::oldest_supported(backend);
+    let profile = if backend == MetadataBackend::RedisCompatible {
+        "0.2.7"
+    } else {
+        "0.2.5"
+    };
+    let decision = decide(&oldest, backend, policy, format, checkpoints, &local.stores);
+    if let Some(refusal) = decision.reason {
+        return blocked(
+            &format!(
+                "{profile}: {} ({})",
+                refusal.reason.as_str(),
+                refusal.subject
+            ),
+            "keep the previous line writable and postpone the upgrade",
+        );
+    }
+    if local.state.unpublished_events > 0 {
+        return blocked("unpublished_events", UNPUBLISHED_ACTION);
+    }
+    if local.cache.is_some_and(|counts| counts != (0, 0)) {
+        return blocked("dirty_cache", UNPUBLISHED_ACTION);
+    }
+    let Some(sessions) = &shared.sessions else {
+        return unknown(
+            "sessions_unchecked",
+            "restore access to client sessions and retry",
+        );
+    };
+    if sessions.iter().any(|session| {
+        session.active && !missing_capabilities_for_session(session, policy).is_empty()
+    }) {
+        return blocked("active_session_incompatible", SESSION_ACTION);
+    }
+    if checkpoints.is_empty() {
+        return unknown(
+            "compatible_checkpoint_missing",
+            "publish a compatible serving checkpoint and retry",
+        );
+    }
+    if local.state.local_version.is_none() || shared.remote_head.is_none() {
+        return unknown(
+            "metadata_counters_unchecked",
+            "verify the metadata counters and retry",
+        );
+    }
+    if local.cache.is_none() {
+        return unknown(
+            "cache_counters_unchecked",
+            "keep the cache and retry with the stopped mount's --cache-dir",
+        );
+    }
+    if !local.staging_clear {
+        return unknown(
+            "staged_payloads_unchecked",
+            "keep the cache and verify staged payloads with a compatible client",
+        );
+    }
+    (
+        "ready",
+        format!("{profile} supports read/write and this cache is clean"),
+        "upgrade one client at a time",
+    )
 }
 
 /// Renders the report from already-read facts. Pure: it prints numbers and the
@@ -460,6 +593,14 @@ pub(crate) fn format_report(
         or_unknown(local.state.local_version),
         or_unknown(shared.remote_head)
     ));
+    lines.push(format!(
+        "  Dirty bytes:        {}",
+        or_unknown(local.cache.map(|(bytes, _)| bytes))
+    ));
+    lines.push(format!(
+        "  Pending uploads:    {}",
+        or_unknown(local.cache.map(|(_, pending)| pending))
+    ));
     if local.state.unpublished_events > 0 {
         lines.push(
             "  Unsafe pending:     yes; these changes are not on the shared volume yet".to_owned(),
@@ -468,9 +609,14 @@ pub(crate) fn format_report(
     }
 
     lines.push(format!("Overall: {overall}"));
-    if let Some(reason) = overall_reason {
+    if let Some(reason) = &overall_reason {
         lines.push(format!("  reason: {reason}"));
     }
+    let (state, reason, action) =
+        rolling_upgrade(local, shared, overall, overall_reason.as_deref());
+    lines.push(format!("Rolling upgrade: {state}"));
+    lines.push(format!("  reason: {reason}"));
+    lines.push(format!("  action: {action}"));
     lines.push("Actions".to_owned());
     if actions.is_empty() {
         lines.push("  none".to_owned());
@@ -643,7 +789,7 @@ impl CompatibilityArgs {
         if super::utils::active_mount_record_for_volume(&self.name)?.is_some() {
             bail!(MOUNTED_HERE);
         }
-        let local = read_local_facts(&path)?;
+        let local = read_local_facts(&path, self.cache_dir.as_deref())?;
         let binding = super::mupdate::shared_binding(&local.format, &self.name)?;
         let local = &local;
         let runtime = tokio::runtime::Runtime::new()?;
@@ -731,6 +877,8 @@ mod tests {
             format,
             state,
             stores,
+            cache: Some((0, 0)),
+            staging_clear: true,
         }
     }
 
@@ -817,6 +965,171 @@ mod tests {
             ]),
             ..healthy_shared()
         }
+    }
+
+    #[test]
+    fn compatibility_report_checks_oldest_supported_profile_without_sessions() {
+        use studiofs_meta::compat::CAP_EVENT_REPLACE_BASE_SLICES_V1 as TAG_23;
+        let mut local = local_facts(
+            CURRENT_FORMAT_VERSION,
+            CutoverLocalState {
+                local_version: Some(10),
+                unpublished_events: 0,
+            },
+        );
+        for (backend, profile) in [
+            (MetadataBackend::Postgres, "0.2.5"),
+            (MetadataBackend::RedisCompatible, "0.2.7"),
+        ] {
+            local.format.metadata.backend = backend;
+            let mut shared = healthy_shared();
+            let clean = report(&local, &shared);
+            assert!(
+                clean.contains(&format!("Rolling upgrade: ready\n  reason: {profile}")),
+                "{clean}"
+            );
+            let mut policy = VolumeProtocol::baseline();
+            policy.requirements.read.insert(TAG_23.to_owned());
+            policy
+                .requirements
+                .features
+                .insert(TAG_23.to_owned(), FeatureState::Required);
+            shared.policy = read_policy(policy, vec![baseline_checkpoint()]);
+            let text = report(&local, &shared);
+            assert!(text.contains("Overall: compatible_rw"), "{text}");
+            if backend == MetadataBackend::Postgres {
+                assert!(
+                    text.contains("Rolling upgrade: blocked\n  reason: 0.2.5: event_kind_unknown"),
+                    "{text}"
+                );
+            } else {
+                assert!(text.contains("Rolling upgrade: ready"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn compatibility_report_reads_only_selected_stopped_cache() {
+        use studiofs_meta::MetaFormat;
+        let dir = studiofs_test_support::workspace_target_tempdir("compat-cache-");
+        let path = dir.path().join("volume.db");
+        let format = local_facts(CURRENT_FORMAT_VERSION, CutoverLocalState::default()).format;
+        RedbMetaEngine::open(&path)
+            .unwrap()
+            .set_format_info(&format)
+            .unwrap();
+        let cache = dir.path().join("custom");
+        let layout = LocalPayloadLayout::from_cache_root(cache.join(&format.uuid));
+        let inspect = || read_local_facts(&path, Some(&cache)).unwrap();
+        assert_eq!(inspect().cache, None);
+        assert!(!cache.exists());
+        layout.provision().unwrap();
+        drop(CacheIndex::open(&layout.redb_index_path).unwrap());
+        let facts = inspect();
+        assert_eq!(facts.cache, Some((0, 0)));
+        assert!(facts.staging_clear);
+        let shard = layout.upload_stage_objects_dir.join("ab");
+        std::fs::create_dir(&shard).unwrap();
+        assert!(!inspect().staging_clear);
+        assert!(shard.exists());
+    }
+
+    #[test]
+    fn compatibility_report_checks_schema_cache_and_missing_evidence() {
+        let mut local = local_facts(
+            CURRENT_FORMAT_VERSION,
+            CutoverLocalState {
+                local_version: Some(10),
+                unpublished_events: 0,
+            },
+        );
+        let mut shared = healthy_shared();
+        shared.pending.push("core".into());
+        shared.policy = SharedPolicy::NotRead;
+        let text = report(&local, &shared);
+        assert!(
+            text.contains("Overall: unknown")
+                && text.contains("Rolling upgrade: blocked\n  reason: schema_migrations_pending")
+                && text.contains("publication  not evaluated"),
+            "{text}"
+        );
+        let mut shared = healthy_shared();
+        for (cache, staging, reason) in [
+            (None, true, "unknown\n  reason: cache_counters_unchecked"),
+            (Some((1, 0)), true, "blocked\n  reason: dirty_cache"),
+            (Some((0, 1)), true, "blocked\n  reason: dirty_cache"),
+            (
+                Some((0, 0)),
+                false,
+                "unknown\n  reason: staged_payloads_unchecked",
+            ),
+        ] {
+            local.cache = cache;
+            local.staging_clear = staging;
+            let text = report(&local, &shared);
+            assert!(
+                text.contains(&format!("Rolling upgrade: {reason}")),
+                "{text}"
+            );
+        }
+        local.staging_clear = true;
+        local.state.unpublished_events = 1;
+        assert!(report(&local, &shared).contains("blocked\n  reason: unpublished_events"));
+        local.state.unpublished_events = 0;
+        shared.sessions = None;
+        assert!(report(&local, &shared).contains("unknown\n  reason: sessions_unchecked"));
+        shared.sessions = Some(vec![]);
+        shared.policy = read_policy(VolumeProtocol::baseline(), vec![]);
+        assert!(
+            report(&local, &shared).contains("unknown\n  reason: compatible_checkpoint_missing")
+        );
+        local.stores.insert(
+            studiofs_meta::compat::LOCAL_PAYLOAD_INDEX_FORMAT
+                .name
+                .to_owned(),
+            3,
+        );
+        assert!(
+            report(&local, &shared)
+                .contains("Overall: upgrade_required\n  reason: local_format_newer")
+        );
+    }
+
+    #[test]
+    fn compatibility_report_distinguishes_maintenance_and_write_refusals() {
+        let local = local_facts(
+            CURRENT_FORMAT_VERSION,
+            CutoverLocalState {
+                local_version: Some(10),
+                unpublished_events: 0,
+            },
+        );
+        let mut shared = healthy_shared();
+        let mut policy = VolumeProtocol::baseline();
+        policy
+            .requirements
+            .maintain
+            .insert("maintenance.future".into());
+        policy
+            .requirements
+            .features
+            .insert("maintenance.future".into(), FeatureState::Required);
+        shared.policy = read_policy(policy.clone(), vec![baseline_checkpoint()]);
+        let text = report(&local, &shared);
+        assert!(
+            text.contains("Overall: compatible_rw")
+                && text.contains("maintenance  blocked")
+                && text.contains("Rolling upgrade: ready"),
+            "{text}"
+        );
+        policy.write_requirement += 1;
+        shared.policy = read_policy(policy, vec![baseline_checkpoint()]);
+        let text = report(&local, &shared);
+        assert!(
+            text.contains("Overall: compatible_ro\n  reason: write_requirement_newer")
+                && text.contains("Rolling upgrade: blocked"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -923,7 +1236,7 @@ mod tests {
         );
         assert!(!report.contains("compatible_rw"), "{report}");
         assert!(report.contains("  publication  not evaluated"), "{report}");
-        assert!(report.contains(REDIS_SCHEMA_ACTION), "{report}");
+        assert!(report.contains(SCHEMA_ACTION), "{report}");
         check_recovery_commands(&report, false);
     }
 
@@ -962,9 +1275,14 @@ Local
   Layout:             {layout}
   Unpublished events: 2
   Local version:      8 (shared head 10)
+  Dirty bytes:        0
+  Pending uploads:    0
   Unsafe pending:     yes; these changes are not on the shared volume yet
 Overall: compatible_ro
   reason: write_capability_missing (table.future_writer.v1)
+Rolling upgrade: blocked
+  reason: write_capability_missing (table.future_writer.v1)
+  action: resolve the reported compatibility refusal before upgrading
 Actions
   - upgrade StudioFS to a release that supports this volume
   - upgrade or unmount that client
@@ -1115,7 +1433,7 @@ Actions
         let dir = studiofs_test_support::workspace_target_tempdir("compatibility-format6-");
         let path = dir.path().join("cache.redb");
         studiofs_test_support::copy_file_contents(&fixture, &path).expect("copy fixture");
-        let local = read_local_facts(&path).expect("format-6 cache is readable");
+        let local = read_local_facts(&path, None).expect("format-6 cache is readable");
         assert_eq!(local.format.format_version, 6);
         assert!(local.stores.is_empty());
         let shared = SharedFacts {
@@ -1129,9 +1447,14 @@ Actions
 
     #[test]
     fn compatibility_subcommand_parses_one_volume() {
-        let parsed = super::super::parse_for_test(&["compatibility", "volume"]).unwrap();
+        let parsed =
+            super::super::parse_for_test(&["compatibility", "volume", "--cache-dir", "cache"])
+                .unwrap();
         match parsed.command {
-            super::super::Commands::Compatibility(args) => assert_eq!(args.name, "volume"),
+            super::super::Commands::Compatibility(args) => {
+                assert_eq!(args.name, "volume");
+                assert_eq!(args.cache_dir.as_deref(), Some(Path::new("cache")));
+            }
             other => panic!("expected Compatibility command, got {other:?}"),
         }
         assert!(super::super::parse_for_test(&["compatibility"]).is_err());

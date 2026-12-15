@@ -130,7 +130,7 @@ impl MupdateArgs {
         let runtime = tokio::runtime::Runtime::new()?;
         if self.dry_run {
             // Read-only: the exclusive open below creates missing tables and commits.
-            let local = compatibility::read_local_facts(&path)?;
+            let local = compatibility::read_local_facts(&path, self.cache_dir.as_deref())?;
             let binding = shared_binding(&local.format, &self.name)?;
             let report = runtime
                 .block_on(async {
@@ -754,6 +754,8 @@ mod tests {
         let local = LocalFacts {
             format,
             state: CutoverLocalState::default(),
+            cache: None,
+            staging_clear: false,
             stores: std::collections::BTreeMap::new(),
         };
         let shared = SharedFacts {
