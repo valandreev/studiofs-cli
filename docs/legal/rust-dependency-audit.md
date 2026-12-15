@@ -56,6 +56,11 @@ The Linux-generated inventory (`rust:1.95.0` container,
 entries, 664 registry and 12 workspace packages, and the strict notice
 generator reports zero unresolved entries.
 
+## Serde and Tokio patch updates, 2026-12-15
+
+The [0.3.0 dependency review](dependency-refresh-030-serde-tokio.md) records
+the four updated packages and verifies unchanged license and notice evidence.
+
 ## Compatible dependency refresh (SFS-1150), 2026-12-02
 
 The 0.2.6 refresh updates the locked async, TLS, CLI, allocator, compression,
@@ -240,7 +245,7 @@ change versions and still declare Apache-2.0. The update also removes
 `http 0.2.12`, `http-body 0.4.6`, `md-5 0.10.6` and `sha1 0.10.6`. Only the S3
 tests use these packages. The new `aws-smithy-types` requires
 `serde 1.0.229`, and Cargo resolves one lockfile for all targets, so the
-product build now uses `serde`, `serde_core` and `serde_derive` 1.0.229.
+product build now uses `serde`, `serde_core` and `serde_derive` 1.0.230.
 These patch releases still declare MIT OR Apache-2.0.
 
 The inventory verifies the packaged license files of `lru 0.18.5`,
