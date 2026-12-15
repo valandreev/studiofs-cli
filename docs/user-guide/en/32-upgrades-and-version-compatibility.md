@@ -127,6 +127,8 @@ studiofs upgrade myvolume --dry-run
 studiofs upgrade myvolume
 ```
 
+If you customized `--cache-dir`, add the same path to both commands, for example `studiofs upgrade myvolume --cache-dir <cache-path>`. Otherwise 0.2.5 looks for the payload index in the default cache and leaves the original one unchanged.
+
 Wait for format 7 on every cache before remounting. A cache still on the old format reports `local_format_outdated`. Older writers cannot publish after adoption. Keep their local changes. The database-wide `payload_gc` schema moves to version 2. Update Janitors for all volumes in that database. Adoption leaves retention unchanged.
 
 ### If the upgrade is interrupted
@@ -138,7 +140,7 @@ Stop any process holding the metadata file. Repeat the same 0.2.5 command. Commi
 On either backend, leave other computers mounted with their own client roots and caches. Keep the same backend and Valkey prefix. Repeat these steps on one computer at a time. Replace `Z:` with your mount point.
 
 1. Close writers and [confirm synchronization](17-unplug-safely-studiofs-umount.md#wait-for-synchronization-to-be-confirmed). Run `studiofs umount Z:`. Copy the stopped client root and any separate payload cache together.
-2. With the installed **0.2.x** binary, run `studiofs compatibility myvolume` and `studiofs upgrade myvolume --dry-run`. Check the backend, format 7, local layout, sessions and pending work. Resolve blockers first.
+2. With the installed **0.2.x** binary, run `studiofs compatibility myvolume` and `studiofs upgrade myvolume --dry-run`. Check the backend, format 7, local layout, sessions and unpublished events. Resolve blockers first. These older reports read only the metadata. They do not check the payload cache or pending uploads, so they cannot replace the synchronization check on the original mount in step 1.
 3. Install 0.3.0 on this computer, preserving both paths. Run the two [checks above](#check-before-you-upgrade). Require `Overall: compatible_rw`, `Rolling upgrade: ready` and no pending migrations. Leave features that would exclude supported clients inactive.
 4. Run `studiofs mount myvolume Z: -d`. Read an existing file. Create, overwrite, rename and delete a test file. Verify changes in both directions with an older peer. Remount that peer and check the files before upgrading it.
 
