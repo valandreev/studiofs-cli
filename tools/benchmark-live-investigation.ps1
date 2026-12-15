@@ -42,6 +42,11 @@ if (-not $StudioFsPath) {
 if (-not $StatePath) {
     $safeMount = ($MountPoint -replace '[:\\/ ]', '_')
     $StatePath = Join-Path $env:TEMP "studiofs-benchmark-investigation-$safeMount.json"
+    # Resume a run prepared before the script was renamed.
+    $oldStatePath = Join-Path $env:TEMP "studiofs-aja-investigation-$safeMount.json"
+    if ($Action -ne "prepare" -and -not (Test-Path -LiteralPath $StatePath) -and (Test-Path -LiteralPath $oldStatePath)) {
+        $StatePath = $oldStatePath
+    }
 }
 
 if (-not $RunWorkloadIdentity) {

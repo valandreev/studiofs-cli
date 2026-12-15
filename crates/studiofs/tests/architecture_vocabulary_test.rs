@@ -905,7 +905,7 @@ fn e2e_runner_contract_covers_required_surfaces() {
 
     assert!(
         missing.is_empty(),
-        "runner contract E2E runner contract is missing required surfaces:\n{}",
+        "E2E runner contract is missing required surfaces:\n{}",
         missing.join("\n")
     );
 }
@@ -1616,7 +1616,7 @@ fn macos_native_bridge_split_note_covers_boundary() {
 
     assert!(
         missing.is_empty(),
-        "native bridge split macOS native bridge split note is missing required surfaces:\n{}",
+        "macOS native bridge split note is missing required surfaces:\n{}",
         missing.join("\n")
     );
 }
@@ -1838,7 +1838,7 @@ fn removed_configuration_knobs_have_no_active_surface() {
 
     assert!(
         leaked.is_empty(),
-        "configuration defaults removed configuration knobs still have active references:\n{}",
+        "removed configuration knobs still have active references:\n{}",
         leaked.join("\n")
     );
 }
@@ -1880,7 +1880,7 @@ fn macos_native_bridge_readiness_report_covers_decision_gate() {
 
     assert!(
         missing.is_empty(),
-        "readiness macOS native bridge readiness report is missing required decision-gate surfaces:\n{}",
+        "macOS native bridge readiness report is missing required decision-gate surfaces:\n{}",
         missing.join("\n")
     );
 }

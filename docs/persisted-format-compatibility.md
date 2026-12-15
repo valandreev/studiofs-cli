@@ -479,8 +479,8 @@ that declares support for 0.2.5 (the compiled test successor of
   0.2.5.
 - Incompatible: dropping or retyping a column 0.2.5 reads, changing trigger
   semantics 0.2.5 relies on, or raising a component version 0.2.5 checks.
-- Migration registry (migration registry,
-  `crates/studiofs-meta/src/pg_engine/migrations.rs`): `MIGRATIONS` lists
+- Migration registry
+  (`crates/studiofs-meta/src/pg_engine/migrations.rs`): `MIGRATIONS` lists
   numbered steps per component, each `additive`, `backfill` or `contract`.
   The `core` component's version 1 is the 0.2.5 baseline
   (`studiofs_pg_schema_sql`, checksum pinned by a unit test). It freezes at the

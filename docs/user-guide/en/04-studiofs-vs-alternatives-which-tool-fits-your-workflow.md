@@ -25,7 +25,7 @@ The difference is in the approach. LucidLink is a ready-made commercial product:
 
 Another open-source filesystem helped shape the architecture of StudioFS. Both systems use S3, a separate metadata database, and a local cache.
 
-But there is a fundamental difference: **local-first design**. In that system, a round-trip time (RTT) to the metadata server above 10 ms can make the system practically unsuitable for post-production work, especially when writing. Metadata caching helps with reads, but does not solve the write problem.
+But there is a fundamental difference: **local-first design**. In that system, metadata-heavy work, especially writing, slows down as the round-trip time (RTT) to the metadata server grows. Metadata caching helps with reads, but does not solve the write problem.
 
 In StudioFS, file operations happen locally, and changes synchronize through PostgreSQL in the background. So even with a 100 ms RTT, regular file work does not depend on every network request.
 
