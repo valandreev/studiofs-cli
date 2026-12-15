@@ -699,6 +699,10 @@ fn exercise_replay_kill(
 pub(in crate::scenario) struct MountedForwardCompatMatrix;
 
 impl Scenario for MountedForwardCompatMatrix {
+    fn supported_meta_backends(&self) -> &'static [crate::infra::MetaBackend] {
+        &crate::infra::MetaBackend::ALL
+    }
+
     fn definition(&self) -> ScenarioDefinition {
         ScenarioDefinition {
             name: MOUNTED_FORWARD_COMPAT_MATRIX,
@@ -723,6 +727,9 @@ impl Scenario for MountedForwardCompatMatrix {
             return mixed_release::run(context, &config, &compose, &inputs.to_string_lossy());
         }
 
+        if config.meta_backend() != crate::infra::MetaBackend::Postgres {
+            return Err(io::Error::other("Valkey requires the published 0.2.8 pair").into());
+        }
         let binaries = resolve_matrix_binaries(&config.studiofs_bin)?;
         let baseline_id = query_version_identities(&binaries.baseline_bin, "0.2.5-baseline")?;
         let successor_id =
@@ -4002,7 +4009,7 @@ pub(crate) fn validate_matrix_report(report: &ForwardCompatMatrixReport) -> Vec<
     } else if report
         .pairs
         .iter()
-        .any(|pair| pair.pair_id == mixed_release::PAIR_ID)
+        .any(|pair| pair.pair_id.ends_with("-published-vs-workspace"))
     {
         issues.push("mixed release pair is missing provenance and Compose evidence".into());
     }

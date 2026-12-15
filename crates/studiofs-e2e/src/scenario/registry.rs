@@ -153,6 +153,7 @@ pub const BACKEND_MATRIX_SELECTOR: &str = "backend-matrix";
 pub fn backend_matrix_scenarios() -> Vec<&'static str> {
     available_scenarios()
         .iter()
+        .filter(|scenario| scenario.name != MOUNTED_FORWARD_COMPAT_MATRIX)
         .map(|scenario| scenario.name)
         .filter(|name| {
             resolve_scenario(name).is_some_and(|scenario| {

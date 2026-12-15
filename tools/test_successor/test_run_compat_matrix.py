@@ -227,6 +227,14 @@ class WorkspaceRedbTests(unittest.TestCase):
 
 @unittest.skipIf(sys.version_info < (3, 11), "mixed release mode uses tomllib")
 class MixedPairTests(unittest.TestCase):
+    def test_dual_redb_lock_requires_pinned_release(self):
+        commit = "b4e2327c12dae232e92c3f31b35f7f37701fe451"
+        lock = "f5649770d3e89e38c8062ab58892d90239736591ddf61f47ee67821227c51fbb"
+        self.assertEqual(rcm.redb_028(commit, lock), "5.0.0")
+        for args in [(commit, "0"*64), ("0"*40, lock)]:
+            with self.assertRaises(ValueError):
+                rcm.redb_028(*args)
+
     def test_provenance_uses_the_workspace_manifest_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
