@@ -1414,6 +1414,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rustcrypto_report_checksums() {
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(super::bytes_sha256(b"abc"), expected);
+        assert_eq!(
+            super::super::namespace_collision::bytes_sha256(b"abc"),
+            expected
+        );
+    }
+
+    #[test]
     fn snapshot_summary_round_trips_through_json() {
         let summary = SnapshotV2Summary::new(SnapshotV2Kind::ManualRecovery);
         let encoded = serde_json::to_vec(&summary).expect("serialize summary");

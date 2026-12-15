@@ -3372,6 +3372,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rustcrypto_mount_record_suffix() {
+        let stem = "a".repeat(300);
+        let path = super::mount_record_path(
+            std::path::Path::new("root"),
+            std::path::Path::new(&stem),
+            "pid",
+        );
+        assert!(path.to_str().unwrap().ends_with("-9835fa6bf4e20a9b.pid"));
+    }
+
+    #[test]
     fn controller_config_debug_redacts_meta_dsn_and_s3_keys() {
         let config = ClientControllerConfig {
             studiofs_bin: PathBuf::from("studiofs"),

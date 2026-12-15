@@ -696,6 +696,15 @@ mod unix_tests {
     use super::*;
 
     #[test]
+    fn rustcrypto_short_socket_name() {
+        let path = unix_socket_path(Path::new("/tmp"), &"a".repeat(300), 42);
+        assert_eq!(
+            path.file_name().unwrap(),
+            "sfsdiag-42-9835fa6bf4e20a9b.sock"
+        );
+    }
+
+    #[test]
     fn unix_client_broken_pipe_is_expected() {
         let disconnect = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         let other_error =

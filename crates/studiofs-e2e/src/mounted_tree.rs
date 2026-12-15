@@ -1160,6 +1160,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rustcrypto_file_checksum() {
+        let temp = studiofs_test_support::workspace_target_tempdir("sha256-");
+        let file = temp.path().join("sample");
+        std::fs::write(&file, b"abc").unwrap();
+        assert_eq!(
+            super::file_sha256(&file).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
     fn metadata_only_prefix_skips_file_payload_reads_but_preserves_namespace() {
         let temp = studiofs_test_support::workspace_target_tempdir("mounted-tree-options-");
         let root = temp.path();

@@ -1021,6 +1021,14 @@ mod tests {
     }
 
     #[test]
+    fn rustcrypto_publication_request_fingerprint() {
+        assert_eq!(
+            publication_request_fingerprint(&one_event_request()),
+            "267c9dca1bbf2e8b"
+        );
+    }
+
+    #[test]
     fn rejects_empty_request_and_empty_batch() {
         expect_storage(build_lua_publish_request(&request(Vec::new()), identity()));
         let empty_batch = EncodedEventBatch {
