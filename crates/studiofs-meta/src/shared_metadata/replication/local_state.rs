@@ -61,6 +61,8 @@ pub(crate) enum StartupSnapshotImportMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PendingMutationHint {
     Unknown,
+    /// A single redb xattr transaction ending in touch_xattr_ctime_in_txn.
+    Xattr,
     LocalOnly,
     LocalOnlyDeletion,
 }

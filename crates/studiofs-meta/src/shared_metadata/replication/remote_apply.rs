@@ -178,7 +178,7 @@ impl VisibleWindowProjection {
     /// Folds `suffix` into the window when the window's earlier events keep
     /// their projection; returns `false` and leaves the window unchanged
     /// otherwise, so the caller re-projects the whole window.
-    pub(crate) fn extend(&mut self, suffix: &[MetaEvent]) -> bool {
+    pub(crate) fn extend(&mut self, suffix: &[MetaEvent], trailing_xattr: bool) -> bool {
         let mut touched: HashMap<Ino, RegularFileProjectionState> = HashMap::new();
         for event in suffix {
             let Some(ino) = RemoteApplyCoordinator::projection_event_inode(event) else {
@@ -227,7 +227,8 @@ impl VisibleWindowProjection {
         }
         let projected = RemoteApplyCoordinator::project_local_events(suffix, &hidden, None);
         let suffix_ops = u32::try_from(projected.len()).unwrap_or(u32::MAX);
-        self.needs_eager_flush |= RemoteApplyCoordinator::local_events_need_eager_flush(&projected);
+        self.needs_eager_flush |=
+            RemoteApplyCoordinator::local_events_need_eager_flush(&projected, trailing_xattr);
         self.visible_ops = self.visible_ops.saturating_add(suffix_ops);
         self.states.extend(touched);
         self.trailing_set_attr = Self::trailing_set_attr(suffix);
@@ -428,19 +429,27 @@ impl<'a> RemoteApplyCoordinator<'a> {
     }
 
     pub(crate) fn project_local_batch(events: &[MetaEvent]) -> ProjectedRemoteBatch {
-        Self::project_local_batch_inner(events, None)
+        Self::project_local_batch_inner(events, None, false)
+    }
+
+    pub(crate) fn project_pending_batch(
+        events: &[MetaEvent],
+        trailing_xattr: bool,
+    ) -> ProjectedRemoteBatch {
+        Self::project_local_batch_inner(events, None, trailing_xattr)
     }
 
     pub(crate) fn project_local_batch_with_event_sources(
         events: &[MetaEvent],
         source_event_indices: &mut Vec<usize>,
     ) -> ProjectedRemoteBatch {
-        Self::project_local_batch_inner(events, Some(source_event_indices))
+        Self::project_local_batch_inner(events, Some(source_event_indices), false)
     }
 
     fn project_local_batch_inner(
         events: &[MetaEvent],
         source_event_indices: Option<&mut Vec<usize>>,
+        trailing_xattr: bool,
     ) -> ProjectedRemoteBatch {
         let hidden_regular_inodes = Self::hidden_regular_inodes_for_local_events(events);
         let needs_local_replay =
@@ -473,7 +482,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             Self::project_local_events(events, &hidden_regular_inodes, source_event_indices)
         };
         let visible_ops = u32::try_from(remote_events.len()).unwrap_or(u32::MAX);
-        let needs_eager_flush = Self::local_events_need_eager_flush(&remote_events);
+        let needs_eager_flush = Self::local_events_need_eager_flush(&remote_events, trailing_xattr);
         let overlay = Self::overlay_conflicts_for_events(&remote_events);
         ProjectedRemoteBatch {
             events: remote_events,
@@ -668,7 +677,17 @@ impl<'a> RemoteApplyCoordinator<'a> {
     }
 
     // Publication passes projected events; local-only variants remain non-eager.
-    fn local_events_need_eager_flush(events: &[MetaEvent]) -> bool {
+    fn local_events_need_eager_flush(events: &[MetaEvent], trailing_xattr: bool) -> bool {
+        // Only skip the known ctime touch for scheduling. Both records still
+        // participate in publication, overlay conflict tracking and self-replay.
+        let events = match events {
+            [
+                prefix @ ..,
+                MetaEvent::SetXattr { ino, .. } | MetaEvent::RemoveXattr { ino, .. },
+                MetaEvent::SetAttr { attr },
+            ] if trailing_xattr && *ino == attr.ino => prefix,
+            _ => events,
+        };
         events.iter().any(|event| match event {
             MetaEvent::SetVolumeSettings { .. } => false,
             MetaEvent::SetAttr { attr } if attr.is_unpublished_empty_draft() => false,

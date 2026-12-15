@@ -554,11 +554,17 @@ impl MetaXattr for PgMetaEngine {
     }
 
     fn set_xattr(&self, ino: Ino, name: &[u8], value: &[u8], flags: u32) -> MetaResult<()> {
-        self.mutate(|local| local.set_xattr(ino, name, value, flags))
+        self.mutate_with_hint(
+            |local| local.set_xattr(ino, name, value, flags),
+            |_| PendingMutationHint::Xattr,
+        )
     }
 
     fn remove_xattr(&self, ino: Ino, name: &[u8]) -> MetaResult<()> {
-        self.mutate(|local| local.remove_xattr(ino, name))
+        self.mutate_with_hint(
+            |local| local.remove_xattr(ino, name),
+            |_| PendingMutationHint::Xattr,
+        )
     }
 
     fn list_xattrs(&self, ino: Ino) -> MetaResult<Vec<Vec<u8>>> {

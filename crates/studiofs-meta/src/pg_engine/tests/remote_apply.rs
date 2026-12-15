@@ -9264,25 +9264,28 @@ fn test_pg_local_xattr_overlay_masks_foreign_update_until_flush() {
     let a = PgMetaEngine::open(&db_a).expect("open a");
     let b = PgMetaEngine::open(&db_b).expect("open b");
 
-    // A Ready regular file's xattr ctime SetAttr flushes eagerly (like chmod), so a
-    // directory keeps B's xattr local until its explicit flush.
-    let file = a
-        .create_dir(ROOT_INO, b"shared-dir", 0, 0, 0o755)
-        .expect("create shared dir on a");
-    a.set_xattr(file.ino, b"user.color", b"red", 0)
-        .expect("set red xattr on a");
-    a.flush_metadata().expect("flush red on a");
+    let file = create_published_small_file(&a, ROOT_INO, b"shared-file", 77_032);
+    a.flush_metadata().expect("flush published file");
     assert!(wait_visible(
         &b,
         ROOT_INO,
-        b"shared-dir",
+        b"shared-file",
         Duration::from_secs(10)
     ));
-    assert_eq!(
-        b.get_xattr(file.ino, b"user.color").unwrap(),
-        Some(b"red".to_vec())
-    );
+    let published = b.get_attr(file.ino).unwrap();
+    assert_eq!(published.upload_state, UploadState::Ready);
+    a.set_xattr(file.ino, b"user.color", b"red", 0)
+        .expect("set red xattr on a");
+    let red_ctime = a.get_attr(file.ino).unwrap().ctime;
+    assert!(red_ctime > published.ctime);
+    a.flush_metadata().expect("flush red on a");
+    assert!(wait_until(Duration::from_secs(10), || {
+        let _ = b.sync_metadata();
+        b.get_xattr(file.ino, b"user.color").unwrap().as_deref() == Some(b"red")
+            && b.get_attr(file.ino).unwrap().ctime == red_ctime
+    }));
 
+    let before_green = b.local_version.load(Ordering::SeqCst);
     b.set_xattr(file.ino, b"user.color", b"blue", 0)
         .expect("set blue xattr on b");
 
@@ -9292,9 +9295,7 @@ fn test_pg_local_xattr_overlay_masks_foreign_update_until_flush() {
 
     assert!(wait_until(Duration::from_secs(12), || {
         let _ = b.sync_metadata();
-        b.get_xattr(file.ino, b"user.color")
-            .map(|value| value == Some(b"blue".to_vec()))
-            .unwrap_or(false)
+        b.local_version.load(Ordering::SeqCst) > before_green
     }));
     assert_eq!(
         b.get_xattr(file.ino, b"user.color").unwrap(),
