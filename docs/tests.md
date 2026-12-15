@@ -557,7 +557,13 @@ final tree comparison includes payload checksums.
 Status: required, not yet run. The mixed-release matrix above never transfers
 the snapshot evaluator lease, and the single-version timestamp fixtures cannot
 show a skipped or duplicate slot across an upgrade. SFS-999 must record this
-check before 0.3.0 ships. A missing run or a failure blocks the release.
+check for the final 0.3.0 release candidate, and that candidate must pass it.
+
+If the Jiff candidate fails, the replacement is not an automatic release
+blocker. Record the affected backend and the evidence, then ask the project
+owner whether to fix and retest, keep the previous dependency for this release,
+or revisit scope. The candidate chosen after that decision still has to pass
+its applicable compatibility and data-safety checks.
 
 Run it once on PostgreSQL and once on the selected Valkey server, with the
 published 0.2.8 binary and the exact 0.3.0 candidate on the same volume:
