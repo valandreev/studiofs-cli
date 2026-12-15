@@ -31,6 +31,7 @@ pub const TOXIPROXY_META_LISTEN_PORT: u16 = 26_380;
 const TOXIPROXY_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPOSE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPOSE_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(30);
+const COMPOSE_STOPPED_TIMEOUT: Duration = Duration::from_secs(30);
 const PRIMARY_EXIT_OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(500);
 #[cfg(windows)]
 const TASKKILL_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1357,7 +1358,7 @@ impl ComposeServiceControl {
             .args
             .extend(["stop".to_string(), service.to_string()]);
         run_success(executor, &format!("docker compose stop {service}"), command)?;
-        Ok(())
+        self.wait_until_not_listed_running(service, executor, COMPOSE_STOPPED_TIMEOUT)
     }
 
     /// Starts a compose service in this project.
@@ -1420,7 +1421,42 @@ impl ComposeServiceControl {
             &format!("docker compose kill --signal SIGKILL {service}"),
             command,
         )?;
-        Ok(())
+        self.wait_until_not_listed_running(service, executor, COMPOSE_STOPPED_TIMEOUT)
+    }
+
+    /// Waits until Docker stops listing `service` as running.
+    ///
+    /// On a slow disk, `kill` and `stop` can return before the exit reaches the
+    /// container list. `up --wait` reads the same list: it would take the dead
+    /// container for a running one, start nothing and fail with `exited (137)`.
+    fn wait_until_not_listed_running(
+        &self,
+        service: &str,
+        executor: &dyn CommandExecutor,
+        limit: Duration,
+    ) -> Result<(), InfraError> {
+        let deadline = Instant::now() + limit;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(InfraError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{service} is still listed as running {limit:?} after it was stopped"),
+                )));
+            }
+            let mut command = self.compose_command();
+            // A slow daemon must not carry the last probe past the deadline.
+            command.timeout = Some(remaining);
+            command
+                .args
+                .extend(["ps", "--status", "running", "--quiet", service].map(str::to_string));
+            let output = run_success(executor, &format!("docker compose ps {service}"), command)?;
+            if output.stdout.trim().is_empty() {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
     }
 
     /// Tears down this compose project and cleans up resources.
@@ -1978,6 +2014,42 @@ mod tests {
                 .iter()
                 .any(|path| path.extension() == Some(std::ffi::OsStr::new("json"))),
             "command timeout should capture process diagnostics before kill"
+        );
+    }
+
+    #[test]
+    fn wait_for_a_stopped_service_never_exceeds_its_budget() {
+        /// Always lists the service as running; records each probe's timeout.
+        struct AlwaysRunning(std::cell::RefCell<Vec<Duration>>);
+        impl CommandExecutor for AlwaysRunning {
+            fn run(&self, command: &CommandSpec) -> io::Result<CommandOutput> {
+                let timeout = command.timeout.expect("every probe must be bounded");
+                self.0.borrow_mut().push(timeout);
+                Ok(CommandOutput {
+                    status: 0,
+                    stdout: "0123456789ab\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let control = ComposeServiceControl::for_project("studiofs-e2e-bounded".into()).unwrap();
+        let executor = AlwaysRunning(std::cell::RefCell::default());
+        let limit = Duration::from_millis(200);
+        let error = control
+            .wait_until_not_listed_running("postgres", &executor, limit)
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, InfraError::Io(source) if source.kind() == io::ErrorKind::TimedOut),
+            "{error:?}"
+        );
+        // Each probe may use only what earlier probes and pauses left.
+        let timeouts = executor.0.into_inner();
+        assert!(
+            timeouts.iter().all(|timeout| *timeout <= limit)
+                && timeouts.windows(2).all(|pair| pair[1] < pair[0]),
+            "probe timeouts {timeouts:?} exceed the {limit:?} budget"
         );
     }
 
