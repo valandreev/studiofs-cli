@@ -3846,8 +3846,8 @@ fn run_mount_expect_failure(
     scenario_dir: &Path,
     timeout: Duration,
 ) -> Result<ClientCommandOutput, ScenarioError> {
-    let stdout = scenario_dir.join("rev7-refusal.stdout.log");
-    let stderr = scenario_dir.join("rev7-refusal.stderr.log");
+    let stdout = scenario_dir.join(format!("{}-refusal.stdout.log", client.name));
+    let stderr = scenario_dir.join(format!("{}-refusal.stderr.log", client.name));
     let mut cmd = Command::new(bin);
     cmd.args([
         "mount",

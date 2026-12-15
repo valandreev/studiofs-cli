@@ -607,6 +607,26 @@ fn run_cell_with_contract(
             for name in [BASE, CANDIDATE] {
                 preflight(config, controller, name, "before-first-candidate-mount")?;
             }
+            // Both clients are stopped. Hide the required component only for
+            // this probe, then restore it before the positive remount.
+            let fault = SqlFault {
+                name: "missing mount schema component",
+                install: "UPDATE studiofs_schema_components SET component = 'sfs983_hidden_core' WHERE component = 'core'",
+                remove: "UPDATE studiofs_schema_components SET component = 'core' WHERE component = 'sfs983_hidden_core'",
+            };
+            with_sql_fault(config, &fault, || {
+                let output = run_mount_expect_failure(
+                    &evidence.binaries.candidate_path,
+                    candidate,
+                    &config.sandbox,
+                    EXPECTED_FAIL_TIMEOUT,
+                )?;
+                assert_refusal(
+                    "candidate mount without core schema",
+                    &output,
+                    &["schema_component_missing"],
+                )
+            })?;
             assert_shared_state_unchanged(
                 config,
                 &before_preflight,
@@ -686,11 +706,35 @@ fn preflight(
     client: &str,
     phase: &str,
 ) -> Result<(), ScenarioError> {
-    let compatibility = controller.run_cli(
-        client,
-        &format!("{phase}-compatibility"),
-        vec!["compatibility".into(), config.volume_name.clone()],
-    )?;
+    let mut args = vec!["compatibility".into(), config.volume_name.clone()];
+    if client == CANDIDATE {
+        args.extend([
+            "--cache-dir".into(),
+            controller
+                .client_by_name(client)?
+                .cache_dir
+                .display()
+                .to_string(),
+        ]);
+    }
+    let compatibility = controller.run_cli(client, &format!("{phase}-compatibility"), args)?;
+    if client == CANDIDATE {
+        // Discovery alone has no payload index. After publication an empty
+        // shard may still exist, so the bounded report can lack stage proof.
+        let report = &compatibility.stdout;
+        let expected = if phase == "before-first-candidate-mount" {
+            report.contains("Rolling upgrade: unknown\n  reason: cache_counters_unchecked")
+        } else {
+            report.lines().any(|line| line == "Rolling upgrade: ready")
+                || report.contains("Rolling upgrade: unknown\n  reason: staged_payloads_unchecked")
+        };
+        if !expected {
+            return Err(io::Error::other(format!(
+                "{phase}: unexpected rolling upgrade readiness. See retained CLI logs"
+            ))
+            .into());
+        }
+    }
     // The published 0.2.5 binary predates the command split.
     let command = if client == BASE { "upgrade" } else { "mupdate" };
     let upgrade = controller.run_cli(
