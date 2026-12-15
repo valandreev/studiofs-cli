@@ -3415,14 +3415,13 @@ qualify for a symlink creation skip after the bounded mount-readiness retry.
 Linux FUSE and macOS macFUSE require both checks to pass. Supported behavior
 must converge through mounted reads and the mounted-tree validator.
 
-The PR gate mounts one scenario, `redis-multi-client-smoke` on Valkey, in the
-"S3 and PostgreSQL tests" job. It fails when the scenario is skipped.
-
-All other hosted Linux real mounted E2E is operator-run once the target host has
+Hosted Linux real mounted E2E is operator-run once the target host has
 `/dev/fuse`, `fusermount3`, libfuse3, Docker, PostgreSQL, and RustFS available.
 `mounted-recoverable-trash-two-client` also needs `dbus-run-session` and the
 `gvfs` package (`gvfsd-trash`); without it `gio list trash:///` fails with
 `Operation not supported`.
+The exception is `redis-multi-client-smoke` on Valkey: the "S3 and PostgreSQL
+tests" job mounts it on every PR and fails when the scenario is skipped.
 See the Linux Platform Release Gate in
 [docs/local-first-validation-matrix.md](local-first-validation-matrix.md#linux-platform-release-gate).
 
