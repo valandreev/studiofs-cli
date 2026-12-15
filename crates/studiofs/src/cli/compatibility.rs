@@ -32,6 +32,8 @@ use tokio_util::sync::CancellationToken;
 
 const SESSION_ACTION: &str = "upgrade or unmount that client";
 const UNPUBLISHED_ACTION: &str = "do not reinitialize or clear this cache; mount it with a compatible release so it publishes, or keep it until upgraded";
+const SCHEMA_HISTORY_ACTION: &str = "preserve the cache and have an administrator verify schema history or the Valkey registry and library";
+const KEEP_CACHE_ACTION: &str = "keep a compatible binary and preserve the cache";
 const UNKNOWN_ACTION: &str = "check that this cache points at the right PostgreSQL database and volume; run `studiofs discover` to list the volumes there";
 const MISSING_POLICY_ACTION: &str = "mounts refuse this volume; do not reinitialize it or clear any cache; restore the metadata backup or ask for support";
 const SCHEMA_ACTION: &str = "back up the metadata, then run `studiofs mupdate <volume> --dry-run` to preview the pending schema migrations";
@@ -285,7 +287,7 @@ fn volume_refusal(local: &LocalFacts, shared: &SharedFacts) -> Option<VolumeRefu
         return Some(VolumeRefusal {
             overall: "unknown",
             reason: "schema_history_unverified".to_owned(),
-            action: "preserve the cache and have an administrator verify schema history or the Valkey registry and library",
+            action: SCHEMA_HISTORY_ACTION,
         });
     }
     // Only explicit migrations can prevent policy inspection.
@@ -410,12 +412,25 @@ fn rolling_upgrade(
         }
     }
     if overall == "unknown" {
-        return unknown(reason.unwrap_or("volume_policy_unchecked"), UNKNOWN_ACTION);
+        let reason = reason.unwrap_or("volume_policy_unchecked");
+        return unknown(
+            reason,
+            if reason == "schema_history_unverified" {
+                SCHEMA_HISTORY_ACTION
+            } else {
+                UNKNOWN_ACTION
+            },
+        );
     }
     if overall != Compatibility::CompatibleRw.as_str() {
         return blocked(
             reason.unwrap_or("client_incompatible"),
-            "resolve the reported compatibility refusal before upgrading",
+            match target {
+                Target::OldestSupported => {
+                    "resolve the reported compatibility refusal before upgrading"
+                }
+                Target::Rollback028 => KEEP_CACHE_ACTION,
+            },
         );
     }
     let (
@@ -439,10 +454,7 @@ fn rolling_upgrade(
         ),
         Target::Rollback028 => {
             if local.format.format_version != 7 || format != 7 || policy.write_requirement != 1 {
-                return blocked(
-                    "rollback_boundary_crossed",
-                    "keep a compatible binary and preserve the cache",
-                );
+                return blocked("rollback_boundary_crossed", KEEP_CACHE_ACTION);
             }
             if !local.stores.contains_key(LOCAL_METADATA_LAYOUT.name) {
                 return unknown(
@@ -461,7 +473,7 @@ fn rolling_upgrade(
                 refusal.reason.as_str(),
                 refusal.subject
             ),
-            "keep a compatible binary and preserve the cache",
+            KEEP_CACHE_ACTION,
         );
     }
     if local.state.unpublished_events > 0 {
@@ -1219,7 +1231,12 @@ mod tests {
         assert!(report(&local, &shared).contains("Rollback to 0.2.8: blocked"));
         local.stores.insert(LOCAL_METADATA_LAYOUT.name.into(), 6);
         shared.action = SchemaAction::Blocked;
-        assert!(report(&local, &shared).contains("Rollback to 0.2.8: unknown"));
+        let text = report(&local, &shared);
+        for target in ["Rolling upgrade", "Rollback to 0.2.8"] {
+            assert!(text.contains(&format!("{target}: unknown\n  reason: schema_history_unverified\n  action: {SCHEMA_HISTORY_ACTION}")), "{text}");
+        }
+        assert!(text.contains(&format!("  - {SCHEMA_HISTORY_ACTION}")));
+        assert!(!text.contains(UNKNOWN_ACTION));
         shared.action = SchemaAction::None;
         let mut policy = VolumeProtocol::baseline();
         policy.write_requirement = 2;
@@ -1491,7 +1508,7 @@ Rolling upgrade: blocked
 Schema action: none
 Rollback to 0.2.8: blocked
   reason: write_capability_missing (table.future_writer.v1)
-  action: resolve the reported compatibility refusal before upgrading
+  action: keep a compatible binary and preserve the cache
 Actions
   - upgrade StudioFS to a release that supports this volume
   - upgrade or unmount that client

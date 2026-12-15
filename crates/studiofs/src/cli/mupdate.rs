@@ -369,10 +369,13 @@ fn redis_action(
     let compatibility::SharedPolicy::Read { policy, .. } = &shared.policy else {
         bail!(REDIS_RECHECK);
     };
+    if let Some(detail) = policy.write_requirement_refusal_detail() {
+        bail!("{detail}: upgrade StudioFS to a release that supports this volume before retrying.");
+    }
     let backend = MetadataBackend::RedisCompatible;
     policy
         .check_operations_with_client(
-            &ClientCapabilities::oldest_supported(backend),
+            &ClientCapabilities::for_backend(backend),
             VolumeRequirements::baseline_for(backend),
             Some(policy.requirements.checkpoint),
             &Default::default(),
@@ -860,9 +863,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mupdate_valkey_format_and_recovery_require_positive_evidence() {
-        use super::render_dry_run;
+    fn valkey_facts() -> (
+        super::compatibility::LocalFacts,
+        super::compatibility::SharedFacts,
+    ) {
         use crate::cli::compatibility::{LocalFacts, SharedFacts, SharedPolicy};
         use studiofs_meta::schema::{FormatInfo, FormatInfoDataStore, shared_metadata_config};
         use studiofs_meta::volume_protocol::CutoverLocalState;
@@ -889,7 +893,7 @@ mod tests {
             staging_clear: false,
             stores: std::collections::BTreeMap::new(),
         };
-        let mut shared = SharedFacts {
+        let shared = SharedFacts {
             action: super::SchemaAction::Explicit,
             recorded: Vec::new(),
             pending: vec!["studiofs_meta_v1 layout".to_owned()],
@@ -900,6 +904,84 @@ mod tests {
             sessions: None,
         };
 
+        (local, shared)
+    }
+
+    #[cfg(feature = "test-successor")]
+    #[test]
+    fn mupdate_valkey_accepts_running_binary_read_capability() {
+        use studiofs_meta::test_successor::SET_USER_XATTR_CAPABILITY;
+        use studiofs_meta::volume_protocol::{FeatureState, VolumeProtocol};
+
+        let (local, mut shared) = valkey_facts();
+        let mut policy = VolumeProtocol::baseline();
+        policy
+            .requirements
+            .read
+            .insert(SET_USER_XATTR_CAPABILITY.into());
+        policy
+            .requirements
+            .features
+            .insert(SET_USER_XATTR_CAPABILITY.into(), FeatureState::Required);
+        shared.policy = super::compatibility::SharedPolicy::Read {
+            policy,
+            checkpoints: vec![],
+        };
+        for (action, repair, expected) in [
+            (
+                super::SchemaAction::None,
+                false,
+                "already current, no writes",
+            ),
+            (
+                super::SchemaAction::Explicit,
+                true,
+                "recover the missing registry",
+            ),
+        ] {
+            shared.action = action;
+            assert_eq!(
+                super::redis_action(&local.format, &shared, repair).unwrap(),
+                action
+            );
+            assert!(super::render_dry_run(&local, &shared, None, repair).contains(expected));
+        }
+    }
+
+    #[test]
+    fn mupdate_valkey_explains_newer_write_requirement() {
+        let (local, mut shared) = valkey_facts();
+        let mut policy = studiofs_meta::volume_protocol::VolumeProtocol::baseline();
+        policy.write_requirement = 2;
+        shared.policy = super::compatibility::SharedPolicy::Read {
+            policy,
+            checkpoints: vec![],
+        };
+        for repair in [false, true] {
+            shared.action = if repair {
+                super::SchemaAction::Explicit
+            } else {
+                super::SchemaAction::None
+            };
+            let error = super::redis_action(&local.format, &shared, repair)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("write_requirement_newer (2)") && error.contains("upgrade"),
+                "{error}"
+            );
+            let report = super::render_dry_run(&local, &shared, None, repair);
+            assert!(report.contains(&format!("blocked: {error}")));
+            assert!(!report.contains("SECRETPW"));
+        }
+    }
+
+    #[test]
+    fn mupdate_valkey_format_and_recovery_require_positive_evidence() {
+        use super::render_dry_run;
+        use crate::cli::compatibility::SharedPolicy;
+
+        let (local, mut shared) = valkey_facts();
         let report = render_dry_run(&local, &shared, None, false);
         assert!(
             report.contains("Schema migrations to apply:\n  studiofs_meta_v1 layout\n"),

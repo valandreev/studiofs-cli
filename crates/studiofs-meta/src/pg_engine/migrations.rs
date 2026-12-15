@@ -497,7 +497,10 @@ pub(super) async fn expand_on_mount(client: &mut tokio_postgres::Client) -> Meta
                             )))
         })
     }) {
-        return Ok(());
+        return tx
+            .rollback()
+            .await
+            .map_err(|e| pg_failure("roll back unchanged rolling expansion", &e));
     }
     let pending = plan(&recorded, MIGRATIONS, false)?;
     if let Some(step) = pending.iter().find(|step| !eligible(step)) {
