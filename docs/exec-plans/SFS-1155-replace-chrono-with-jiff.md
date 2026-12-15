@@ -108,12 +108,17 @@ resolved the mismatch without changes to the generator or policy.
 ## Outcomes & Retrospective
 
 Chrono baseline passed on Windows (42 metadata, 5 VFS, 8 CLI, 3 E2E) and
-in WSL (9 CLI including pprof). The configured test database failed provisioning.
-An isolated PostgreSQL 18 instance passed all three live tests after initial
-concurrent provisioning failed for two clients.
+in WSL (9 CLI including pprof).
 
-After the rebase, Windows passed 43 metadata, 5 VFS, 8 CLI, 3 E2E runner
-and 3 live PostgreSQL tests. Linux under WSL passed 43 metadata, 5 VFS,
+The three ignored PostgreSQL tests (`snapshot_timestamp_pg_round_trip`,
+`policy_slot_claim_and_job_insert_are_one_transaction`,
+`pg_session_port_returns_persisted_lease_expiry`) passed against the
+configured `.env` service (`STUDIOFS_TEST_PG_DSN`, PostgreSQL 18 from
+`tools/local-backend.py`) with `--test-threads=1`. An earlier attempt failed
+while the service was not running; that run is not counted as evidence.
+
+After the rebase, Windows passed 43 metadata, 5 VFS, 8 CLI and 3 E2E runner
+tests. Linux under WSL passed 43 metadata, 5 VFS,
 9 CLI and 3 E2E runner tests. A Windows build overlapping the rebase saw
 transient chrono imports. The clean post-rebase rerun passed. Rust 1.95
 check and Clippy, formatting and diff checks passed. Both reverse tree
