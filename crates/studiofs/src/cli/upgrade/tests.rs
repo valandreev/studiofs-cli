@@ -69,10 +69,13 @@ fn releases(name: &str) -> Vec<u8> {
 }
 
 #[test]
-fn check_and_non_newer_versions_never_fetch_assets_or_open_binary() {
+fn check_and_non_newer_versions_never_fetch_assets() {
     let dir = studiofs_test_support::workspace_target_tempdir("upgrade-check-");
-    let exe = dir.path().join("absent");
+    let exe = dir.path().join("studiofs.exe");
     for (version, check) in [("1.9.0", true), ("1.10.0+local", false), ("2.0.0", false)] {
+        if !check {
+            fs::write(&exe, b"installed").unwrap();
+        }
         let mut calls = 0;
         update(
             &Version::parse(version).unwrap(),
@@ -91,8 +94,49 @@ fn check_and_non_newer_versions_never_fetch_assets_or_open_binary() {
         )
         .unwrap();
         assert_eq!(calls, 1);
-        assert!(!exe.exists());
+        assert_eq!(exe.exists(), !check);
     }
+}
+
+#[test]
+fn stale_release_decision_cannot_replace_a_newer_installation() {
+    const CHILD: &str = "STUDIOFS_TEST_UPGRADE_HANDOFF";
+    if std::env::var_os(CHILD).is_some() {
+        let exe = Path::new("studiofs.exe");
+        assert_eq!(fs::read(exe).unwrap(), b"1.9.0");
+        let _guard = install::exclusive(exe).unwrap();
+        install::replace(exe, b"2.0.0", &Version::new(2, 0, 0)).unwrap();
+        return;
+    }
+    let dir = studiofs_test_support::workspace_target_tempdir("upgrade-handoff-");
+    let exe = dir.path().join("studiofs.exe");
+    fs::write(&exe, b"1.9.0").unwrap();
+    let error = update(&Version::new(1, 9, 0), WINDOWS, false, &exe, |url, _| {
+        assert!(
+            url.starts_with("https://api.github.com/"),
+            "stale updater downloaded an asset"
+        );
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .current_dir(dir.path())
+            .env(CHILD, "1")
+            .arg("stale_release_decision_cannot_replace_a_newer_installation")
+            .output()?;
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        assert_eq!(fs::read(&exe)?, b"2.0.0");
+        Ok(releases("studiofs-1.10.0-x86_64-pc-windows.zip"))
+    })
+    .unwrap_err();
+    assert_eq!(fs::read(&exe).unwrap(), b"2.0.0");
+    assert!(
+        error
+            .to_string()
+            .contains("installation changed during upgrade"),
+        "{error:#}"
+    );
 }
 
 fn archive(target: &str, manifest_target: &str) -> Vec<u8> {
@@ -236,20 +280,17 @@ fn redirects_are_limited_to_github_asset_storage() {
 
 #[test]
 fn dirty_build_only_upgrades_to_a_newer_stable_version() {
+    let dir = studiofs_test_support::workspace_target_tempdir("upgrade-dirty-");
+    let exe = dir.path().join("studiofs.exe");
+    fs::write(&exe, b"dirty").unwrap();
     let current = build_version("0.3.0-dev.0-dirty (e918776b8)").unwrap();
     assert_eq!(current.to_string(), "0.3.0-dev.0-dirty");
     for stable in ["0.2.8", "0.3.0"] {
         let mut calls = 0;
-        let result = update(
-            &current,
-            WINDOWS,
-            false,
-            std::path::Path::new("unused"),
-            |_, _| {
-                calls += 1;
-                Ok(serde_json::to_vec(&[json!({"tag_name":format!("v{stable}"),"draft":false,"prerelease":false,"assets":[]})]).unwrap())
-            },
-        );
+        let result = update(&current, WINDOWS, false, &exe, |_, _| {
+            calls += 1;
+            Ok(serde_json::to_vec(&[json!({"tag_name":format!("v{stable}"),"draft":false,"prerelease":false,"assets":[]})]).unwrap())
+        });
         assert_eq!(calls, 1);
         if stable == "0.2.8" {
             result.unwrap();

@@ -65,12 +65,15 @@ the executable name, version, target and binary hash against `BUILD-INFO.json`.
 These checks rely on the official GitHub release. Packages are unsigned.
 
 Only the executable changes. Drivers, configuration, caches, volumes and other
-clients stay untouched. On Unix the staged file replaces the original by
-atomic rename. On Windows the running binary moves to
-`studiofs.exe.studiofs-update-<target-version>.old` first. If installation
-fails the updater attempts to restore it. If interrupted between renames,
-rename that backup to `studiofs.exe` before retrying. The new version cleans
-up its backup on the next normal command.
+clients stay untouched. A single same-directory rename replaces the executable.
+Windows first creates a hard link named
+`studiofs.exe.studiofs-update-<target-version>.old`. If the filesystem cannot
+create that link or replace a running application, use a manual installation.
+An interruption leaves `studiofs.exe` runnable. Check `studiofs --version`.
+If it still reports the previous version, confirm with `fsutil hardlink list studiofs.exe`
+that the backup links to that same file, then remove only the backup link
+before retrying. If the new version is installed, its next normal command
+cleans up the backup.
 
 Use `studiofs mupdate <volume> --dry-run` to preview metadata changes and
 `studiofs mupdate <volume>` to apply them after following the

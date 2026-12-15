@@ -20,7 +20,10 @@ pub struct UpgradeArgs {
 }
 
 fn reject_volume(_: &str) -> Result<String, String> {
-    Err("Use `studiofs mupdate <volume>` for volume migration and feature cutover.".into())
+    Err(
+        "Use `studiofs mupdate <volume> --dry-run` for volume migration and feature cutover."
+            .into(),
+    )
 }
 
 impl UpgradeArgs {
@@ -52,12 +55,13 @@ impl UpgradeArgs {
 
 // Development builds append the commit in parentheses after their SemVer.
 fn build_version(value: &str) -> Result<Version> {
-    Ok(Version::parse(
+    Version::parse(
         value
             .split_whitespace()
             .next()
             .context("Missing StudioFS build version")?,
-    )?)
+    )
+    .context("Invalid StudioFS build version")
 }
 
 fn github_client() -> Result<reqwest::blocking::Client> {
@@ -104,7 +108,9 @@ fn asset_redirect(url: &url::Url) -> bool {
 
 fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    reader.take(limit + 1).read_to_end(&mut bytes)?;
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 <= limit,
         "Release data exceeds the size limit"
@@ -125,6 +131,13 @@ struct Asset {
     name: String,
 }
 
+fn fingerprint(mut file: &std::fs::File) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest)?;
+    Ok(digest.finalize().into())
+}
+
 fn update(
     current: &Version,
     target: &str,
@@ -132,6 +145,11 @@ fn update(
     exe: &Path,
     mut fetch: impl FnMut(&str, u64) -> Result<Vec<u8>>,
 ) -> Result<()> {
+    let original = if check {
+        None
+    } else {
+        Some(fingerprint(&std::fs::File::open(exe)?)?)
+    };
     println!("Current StudioFS version: {current}");
     let mut latest: Option<(Version, Release)> = None;
     for page in 1..=10 {
@@ -182,7 +200,14 @@ fn update(
     if check {
         return Ok(());
     }
-    let _guard = install::exclusive(exe)?;
+    let guard = same_file::Handle::from_file(install::exclusive(exe)?)?;
+    // A competing updater can replace the path between open and try_lock.
+    // Read through the locked handle: Windows locks exclude other readers.
+    ensure!(
+        guard == same_file::Handle::from_path(exe)?
+            && Some(fingerprint(guard.as_file())?) == original,
+        "installation changed during upgrade; rerun studiofs upgrade"
+    );
     // Construct both URLs from the same validated version, never from API-provided links.
     let base = format!("https://github.com/{REPO}/releases/download/v{version}");
     let digest = fetch(&format!("{base}/{checksum}"), 1024)?;
