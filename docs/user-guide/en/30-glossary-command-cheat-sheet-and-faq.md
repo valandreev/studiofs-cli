@@ -37,9 +37,12 @@ In the examples, `projectfs` is your volume name and `Z:` is an available Window
 | Set a cache limit for a mount | `studiofs mount projectfs Z: --cache-size 500GB` | [Cache](20-cache-why-is-the-cloud-using-my-ssd.md) |
 | View status | `studiofs status projectfs` | [Settings, status, and activity](22-settings-status-and-activity.md) |
 | Get more detailed status | `studiofs status projectfs --verbose` | The same chapter |
-| Check what this version can do with a volume (read-only) | `studiofs compatibility projectfs` | [Upgrades and version compatibility](32-upgrades-and-version-compatibility.md) |
-| Preview an upgrade without changing anything | `studiofs mupdate projectfs --dry-run` | The same chapter |
-| View saved settings | `studiofs settings` | The same chapter |
+| Check volume compatibility | `studiofs compatibility projectfs` | [Upgrades and version compatibility](32-upgrades-and-version-compatibility.md) |
+| Check for a program update (0.3.0+) | `studiofs upgrade --check` | The same chapter |
+| Update the program (0.3.0+) | `studiofs upgrade` | The same chapter |
+| Preview metadata changes | `studiofs mupdate projectfs --dry-run` | The same chapter |
+| Apply a planned migration after backup | `studiofs mupdate projectfs` | The same chapter |
+| View saved settings | `studiofs settings` | [Settings](22-settings-status-and-activity.md) |
 | Save a default cache limit | `studiofs settings --cache-size 500GB` | The same chapter |
 | Watch mount activity | `studiofs perf Z: --count 5` | The same chapter |
 | Disconnect a drive | `studiofs umount Z:` | [Disconnecting safely](17-unplug-safely-studiofs-umount.md) |
@@ -53,7 +56,7 @@ In the examples, `projectfs` is your volume name and `Z:` is an available Window
 | Promote a scratch path to tracked | `studiofs scratch promote --volume projectfs -- renders/tmp` | The same chapter |
 | Restore an orphaned scratch entry | `studiofs scratch restore --volume projectfs <orphan>` | The same chapter |
 
-For a snapshot, copy its actual identifier from the list. For example, if it is `projectfs.2026-08-12T14-07-09.482Z`:
+[Unmount the live volume first](24-snapshots-a-time-machine-for-your-volume.md) if it uses the same client root. For a snapshot, copy its actual identifier from the list. For example, if it is `projectfs.2026-08-12T14-07-09.482Z`:
 
 ```powershell
 studiofs snapshot projectfs inspect projectfs.2026-08-12T14-07-09.482Z

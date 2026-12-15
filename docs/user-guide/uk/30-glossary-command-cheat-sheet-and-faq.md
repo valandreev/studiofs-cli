@@ -37,7 +37,12 @@
 | Задати ліміт кешу під час підключення | `studiofs mount projectfs Z: --cache-size 500GB` | [Кеш](20-cache-why-is-the-cloud-using-my-ssd.md) |
 | Переглянути стан | `studiofs status projectfs` | [Налаштування, стан та активність](22-settings-status-and-activity.md) |
 | Отримати докладніший стан | `studiofs status projectfs --verbose` | Та сама глава |
-| Переглянути збережені налаштування | `studiofs settings` | Та сама глава |
+| Перевірити сумісність тому | `studiofs compatibility projectfs` | [Оновлення та сумісність версій](32-upgrades-and-version-compatibility.md) |
+| Перевірити наявність нової версії програми (0.3.0+) | `studiofs upgrade --check` | Той самий розділ |
+| Оновити програму (0.3.0+) | `studiofs upgrade` | Той самий розділ |
+| Переглянути зміни метаданих | `studiofs mupdate projectfs --dry-run` | Той самий розділ |
+| Застосувати заплановану міграцію після резервного копіювання | `studiofs mupdate projectfs` | Той самий розділ |
+| Переглянути збережені налаштування | `studiofs settings` | [Налаштування](22-settings-status-and-activity.md) |
 | Зберегти типовий ліміт кешу | `studiofs settings --cache-size 500GB` | Та сама глава |
 | Переглянути активність підключеного тому | `studiofs perf Z: --count 5` | Та сама глава |
 | Відключити диск | `studiofs umount Z:` | [Безпечне відключення](17-unplug-safely-studiofs-umount.md) |
@@ -51,7 +56,7 @@
 | Перевести scratch-шлях у відстежувані | `studiofs scratch promote --volume projectfs -- renders/tmp` | Та сама глава |
 | Відновити осиротілий scratch-запис | `studiofs scratch restore --volume projectfs <orphan>` | Та сама глава |
 
-Для роботи зі знімком скопіюйте справжній ідентифікатор зі списку. Наприклад, якщо це `projectfs.2026-08-12T14-07-09.482Z`:
+[Відмонтуйте робочий том](24-snapshots-a-time-machine-for-your-volume.md), якщо використовуєте той самий кореневий каталог клієнта. Для роботи зі знімком скопіюйте справжній ідентифікатор зі списку. Наприклад, якщо це `projectfs.2026-08-12T14-07-09.482Z`:
 
 ```powershell
 studiofs snapshot projectfs inspect projectfs.2026-08-12T14-07-09.482Z
