@@ -504,7 +504,10 @@ PostgreSQL and Valkey in separate Compose projects. This selection is opt-in.
 Keep the 0.2.8 peer mounted while the other client upgrades and rolls back on
 its original cache. Verify a cold snapshot and pending upload recovery after
 forced termination. The PostgreSQL run also interrupts and retries automatic
-core expansion with the compiled successor. Valkey has no product expansion
+core expansion with the compiled successor. While the retry is blocked before
+commit, the 0.2.8 peer must publish a marker that the successor then reads.
+Valkey fingerprints the entire volume namespace and checks that adding and
+removing a snapshot proof changes and restores the digest. Valkey has no product expansion
 mechanism in 0.3.0. The release introducing one must add mounted coverage.
 
 The PostgreSQL run uploads immutable SFEC v1 captures from v0.2.0 and v0.2.4

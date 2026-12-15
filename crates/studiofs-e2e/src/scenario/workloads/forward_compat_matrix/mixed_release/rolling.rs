@@ -97,6 +97,99 @@ fn require(ok: bool, reason: &str) -> Result<(), ScenarioError> {
     Ok(())
 }
 
+fn mount_during_expansion(
+    config: &ClientControllerConfig,
+    c: &mut Controller,
+    writer: &str,
+    peer: &str,
+) -> Result<(), ScenarioError> {
+    const WAITER: &str = "SELECT l.pid, s.version, m.version
+        FROM pg_locks l CROSS JOIN studiofs_schema_components s
+        JOIN metadata_state m ON true JOIN volumes v ON v.vol=m.vol
+        WHERE l.locktype='advisory' AND l.classid=985 AND l.objid=2 AND l.objsubid=2
+          AND NOT l.granted AND pg_backend_pid()=ANY(pg_blocking_pids(l.pid))
+          AND s.component='core' AND v.name=$1";
+    let peer = c.client_by_name(peer)?.clone();
+    let marker = peer.mount_point.join("during");
+    with_sql_fault(config, &CORE_EXPANSION_GATE, || {
+        std::thread::scope(|scope| {
+            let budget = config.mount_ready_timeout / 2;
+            let (ready, locked) = std::sync::mpsc::channel();
+            // The controller owns non-Send process handles. Run the lock holder
+            // and diagnostics on the worker, leaving mount on the owning thread.
+            let worker = scope.spawn(move || {
+                let deadline = Instant::now() + budget;
+                with_pg_timeout(config, "paused expansion", Some(budget), |db| async move {
+                    let err = pg_err("paused expansion");
+                    db.query_one("SELECT pg_advisory_lock(985, 2)", &[])
+                        .await
+                        .map_err(&err)?;
+                    ready.send(()).map_err(io::Error::other)?;
+                    let row = loop {
+                        if let Some(row) = db
+                            .query_opt(WAITER, &[&config.volume_name])
+                            .await
+                            .map_err(&err)?
+                        {
+                            break row;
+                        }
+                        tokio::time::sleep(POLL_INTERVAL).await;
+                    };
+                    let pid: i32 = row.get(0);
+                    let version: i64 = row.get(2);
+                    run_bounded_mounted_io(
+                        "during",
+                        remaining_observation_time(deadline),
+                        move || write_sync(&marker, b"during"),
+                    )?;
+                    wait_for_matrix_state(
+                        "old peer publication during expansion",
+                        remaining_observation_time(deadline),
+                        |end| {
+                            let output = SystemCommandExecutor.run(&CommandSpec {
+                                program: config.studiofs_bin.display().to_string(),
+                                args: vec![
+                                    "internal".into(),
+                                    "diagnostics-attach".into(),
+                                    peer.mount_point.display().to_string(),
+                                ],
+                                env: vec![(
+                                    "STUDIOFS_CLIENT_ROOT".into(),
+                                    peer.client_root.display().to_string(),
+                                )],
+                                cwd: None,
+                                timeout: Some(remaining_observation_time(end)),
+                            })?;
+                            require(output.status == 0, "old peer diagnostics failed")?;
+                            let data: serde_json::Value = serde_json::from_str(&output.stdout)?;
+                            Ok(data["runtime_snapshot"]["sync_safety"]["state"] == "safe")
+                        },
+                    )?;
+                    let row = db
+                        .query_one(WAITER, &[&config.volume_name])
+                        .await
+                        .map_err(&err)?;
+                    require(
+                        row.get::<_, i32>(0) == pid
+                            && row.get::<_, i32>(1) == 1
+                            && row.get::<_, i64>(2) > version,
+                        "old peer did not publish while core expansion was blocked",
+                    )
+                })
+            });
+            // with_pg_timeout closes the lock-owning session on every exit.
+            let mounted = match locked.recv_timeout(budget) {
+                Ok(()) => c.mount(writer).map_err(Into::into),
+                Err(error) => Err(io::Error::other(error).into()),
+            };
+            let check = worker
+                .join()
+                .map_err(|_| io::Error::other("expansion observer panicked"))?;
+            finish_cleanup("successor mount", check, mounted)
+        })
+    })
+}
+
 pub(super) fn rolling_release(
     context: &ScenarioContext,
     config: &ClientControllerConfig,
@@ -389,8 +482,14 @@ pub(super) fn rolling_release(
             let mount = c.client_by_name(writer)?.mount_point.clone();
             write_marker(&a, "before", b"before")?;
             wait_for_sync_safe(c, A)?;
-            c.mount(writer)?;
-            let committed = if pg { Some(ledger(2)?) } else { None };
+            let committed = if pg {
+                mount_during_expansion(config, c, writer, A)?;
+                expect_bytes(&mount, "during", b"during")?;
+                Some(ledger(2)?)
+            } else {
+                c.mount(writer)?;
+                None
+            };
             expect_bytes(&mount, "before", b"before")?;
             write_marker(&a, "after", b"after")?;
             expect_bytes(&mount, "after", b"after")?;
@@ -454,6 +553,40 @@ pub(super) fn rolling_release(
     })
 }
 
+fn valkey_error(operation: &str, error: anyhow::Error) -> io::Error {
+    // Redis conversion and server messages can echo raw replies or credentials.
+    let cause = if let Some(redis) = error.downcast_ref::<redis::RedisError>() {
+        format!("{:?}", redis.kind())
+    } else if let Some(json) = error.downcast_ref::<serde_json::Error>() {
+        format!(
+            "session JSON {:?} at {}:{}",
+            json.classify(),
+            json.line(),
+            json.column()
+        )
+    } else {
+        format!("{error:#}")
+    };
+    io::Error::other(format!("Valkey {operation} failed: {cause}"))
+}
+
+fn valkey_connection(format: &FormatInfo) -> anyhow::Result<(VolumeKeys, redis::Connection)> {
+    let redis = format
+        .metadata
+        .redis
+        .as_ref()
+        .ok_or_else(|| io::Error::other("missing Redis configuration"))?;
+    let keys = VolumeKeys::new(
+        &RedisKeyPrefix::new(redis.key_prefix.clone())?,
+        redis.volume_id,
+    )?;
+    let conn = redis::Client::open(redis.url.as_str())?
+        .get_connection_with_timeout(PG_OBSERVATION_TIMEOUT)?;
+    conn.set_read_timeout(Some(PG_OBSERVATION_TIMEOUT))?;
+    conn.set_write_timeout(Some(PG_OBSERVATION_TIMEOUT))?;
+    Ok((keys, conn))
+}
+
 fn writer_refusal(
     context: &ScenarioContext,
     config: &ClientControllerConfig,
@@ -477,15 +610,9 @@ fn writer_refusal(
             policy.requirements.read.insert(cap.clone());
         }
         let json = policy.encode_requirements().map_err(io::Error::other)?;
-        if let Some(redis) = &format.metadata.redis {
+        if format.metadata.redis.is_some() {
             let update = || -> anyhow::Result<()> {
-                let keys = VolumeKeys::new(
-                    &RedisKeyPrefix::new(redis.key_prefix.clone())?,
-                    redis.volume_id,
-                )?;
-                let mut conn = redis::Client::open(redis.url.as_str())?
-                    .get_connection_with_timeout(PG_OBSERVATION_TIMEOUT)?;
-                conn.set_read_timeout(Some(PG_OBSERVATION_TIMEOUT))?;
+                let (keys, mut conn) = valkey_connection(format)?;
                 let epoch: i64 = redis::cmd("HGET")
                     .arg(&keys.meta)
                     .arg("publication_epoch")
@@ -509,7 +636,7 @@ fn writer_refusal(
                     .query::<()>(&mut conn)?;
                 Ok(())
             };
-            update().map_err(|_| io::Error::other("Valkey policy update failed"))?;
+            update().map_err(|error| valkey_error("policy update", error))?;
         } else {
             let name = config.volume_name.clone();
             with_pg_timeout(
@@ -550,6 +677,33 @@ fn writer_refusal(
         };
         if read {
             let before = digest()?;
+            if format.metadata.redis.is_some() {
+                // Only a dynamic snapshot proof changes, outside the old fixed key list.
+                let (keys, mut conn) =
+                    valkey_connection(format).map_err(|e| valkey_error("probe connection", e))?;
+                let key = keys.snapshot_proofs_key("sfs985-digest-probe");
+                let inserted: bool = redis::cmd("HSETNX")
+                    .arg(&key)
+                    .arg("probe")
+                    .arg(1)
+                    .query(&mut conn)
+                    .map_err(|e| valkey_error("insert proof", e.into()))?;
+                require(inserted, "snapshot proof probe already exists")?;
+                let changed = digest().and_then(|after| {
+                    require(
+                        before.0 == after.0 && before.1 != after.1,
+                        "snapshot proof mutation must change only the metadata digest",
+                    )
+                });
+                let restore = redis::cmd("HDEL")
+                    .arg(key)
+                    .arg("probe")
+                    .query::<bool>(&mut conn)
+                    .map_err(|e| valkey_error("restore proof", e.into()).into())
+                    .and_then(|removed| require(removed, "snapshot proof probe disappeared"));
+                finish_cleanup("snapshot proof", changed, restore)?;
+                unchanged("restored proof", before.clone(), digest()?)?;
+            }
             let out = run_mount_expect_failure(bin, b, &context.scenario_dir, CONVERGENCE_TIMEOUT)?;
             assert_refusal(
                 "missing read capability",
@@ -596,44 +750,37 @@ fn metadata_digest(
     format: &FormatInfo,
     refused: bool,
 ) -> Result<String, ScenarioError> {
-    if let Some(redis) = &format.metadata.redis {
+    if format.metadata.redis.is_some() {
         let digest = || -> anyhow::Result<String> {
-            let keys = VolumeKeys::new(
-                &RedisKeyPrefix::new(redis.key_prefix.clone())?,
-                redis.volume_id,
-            )?;
-            let mut conn = redis::Client::open(redis.url.as_str())?
-                .get_connection_with_timeout(PG_OBSERVATION_TIMEOUT)?;
-            conn.set_read_timeout(Some(PG_OBSERVATION_TIMEOUT))?;
-            // DUMP preserves binary values and stream entries without key TTLs.
-            let mut pipe = redis::pipe();
-            pipe.atomic();
-            for key in [
-                &keys.meta,
-                &keys.proto,
-                &keys.counters,
-                &keys.events,
-                &keys.events_idx,
-                &keys.chk_index,
-                &keys.chk_readers,
-                &keys.snap_cuts,
-                &keys.snap_reach_open,
-                &keys.snap_reach_hist,
-                &keys.snap_iref,
-                &keys.snap_refcnt,
-            ] {
-                pipe.cmd("DUMP").arg(key);
+            let (keys, mut conn) = valkey_connection(format)?;
+            // RedisKeyPrefix rejects glob metacharacters. Keep the volume hash tag.
+            let base = keys
+                .meta
+                .strip_suffix("meta")
+                .ok_or_else(|| io::Error::other("invalid volume namespace"))?;
+            let pattern = format!("{base}*");
+            let mut names = BTreeSet::new();
+            let mut cursor = 0_u64;
+            loop {
+                let (next, page): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN")
+                    .arg(cursor)
+                    .arg("MATCH")
+                    .arg(&pattern)
+                    .query(&mut conn)?;
+                names.extend(page);
+                cursor = next;
+                if cursor == 0 {
+                    break;
+                }
             }
-            let values: Vec<Option<Vec<u8>>> = pipe.query(&mut conn)?;
-            let mut sessions: BTreeMap<String, String> = redis::cmd("HGETALL")
-                .arg(&keys.sess_data)
-                .query(&mut conn)?;
-            let mut expiry = redis::cmd("ZRANGE");
-            expiry.arg(&keys.sess_exp).arg(0).arg(-1);
-            if refused {
-                expiry.arg("WITHSCORES");
-            } else {
-                // A mounted client renews its heartbeat, lease and expiry score.
+            let mut sessions = BTreeMap::<String, String>::new();
+            let mut index = Vec::<String>::new();
+            if !refused {
+                // Mounted sessions renew only heartbeat and lease timestamps.
+                names.remove(keys.sess_data.as_bytes());
+                sessions = redis::cmd("HGETALL")
+                    .arg(&keys.sess_data)
+                    .query(&mut conn)?;
                 for data in sessions.values_mut() {
                     let mut row: serde_json::Value = serde_json::from_str(data)?;
                     let fields = row
@@ -643,16 +790,26 @@ fn metadata_digest(
                     fields.remove("lease_expires_at_ms");
                     *data = row.to_string();
                 }
-            }
-            let mut index: Vec<String> = expiry.query(&mut conn)?;
-            if !refused {
+                // Lease renewal also moves expiry scores. Preserve membership.
+                names.remove(keys.sess_exp.as_bytes());
+                index = redis::cmd("ZRANGE")
+                    .arg(&keys.sess_exp)
+                    .arg(0)
+                    .arg(-1)
+                    .query(&mut conn)?;
                 index.sort();
             }
+            let mut pipe = redis::pipe();
+            pipe.atomic();
+            for name in &names {
+                pipe.cmd("DUMP").arg(name);
+            }
+            let values: Vec<Vec<u8>> = pipe.query(&mut conn)?;
             Ok(bytes_sha256(&serde_json::to_vec(&(
-                values, sessions, index,
+                names, values, sessions, index,
             ))?))
         };
-        return digest().map_err(|_| io::Error::other("Valkey metadata fingerprint failed").into());
+        return digest().map_err(|error| valkey_error("metadata fingerprint", error).into());
     }
     let name = config.volume_name.clone();
     with_pg_timeout(

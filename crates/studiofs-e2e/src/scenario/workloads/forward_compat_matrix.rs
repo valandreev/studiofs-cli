@@ -140,6 +140,21 @@ const CORE_MIGRATION_FAULT: SqlFault = SqlFault {
          DROP FUNCTION IF EXISTS sfs1020_cancel_core();",
 };
 
+const CORE_EXPANSION_GATE: SqlFault = SqlFault {
+    name: "core expansion gate",
+    install: "CREATE FUNCTION sfs985_pause_core() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM set_config('lock_timeout', '0', true);
+             PERFORM pg_advisory_xact_lock(985, 2);
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER sfs985_pause_core AFTER UPDATE ON studiofs_schema_components
+         FOR EACH ROW WHEN (NEW.component = 'core' AND NEW.version = 2)
+         EXECUTE FUNCTION sfs985_pause_core();",
+    remove: "DROP TRIGGER IF EXISTS sfs985_pause_core ON studiofs_schema_components;
+         DROP FUNCTION IF EXISTS sfs985_pause_core();",
+};
+
 const ADOPTION_FAULT: SqlFault = SqlFault {
     name: "format-7 adoption cancellation",
     install: "CREATE FUNCTION sfs1020_cancel_adoption() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -700,7 +715,11 @@ pub(in crate::scenario) struct MountedForwardCompatMatrix;
 
 impl Scenario for MountedForwardCompatMatrix {
     fn supported_meta_backends(&self) -> &'static [crate::infra::MetaBackend] {
-        &crate::infra::MetaBackend::ALL
+        if env::var_os(mixed_release::INPUTS_ENV).is_some() {
+            &crate::infra::MetaBackend::ALL
+        } else {
+            &[crate::infra::MetaBackend::Postgres]
+        }
     }
 
     fn definition(&self) -> ScenarioDefinition {
@@ -727,9 +746,6 @@ impl Scenario for MountedForwardCompatMatrix {
             return mixed_release::run(context, &config, &compose, &inputs.to_string_lossy());
         }
 
-        if config.meta_backend() != crate::infra::MetaBackend::Postgres {
-            return Err(io::Error::other("Valkey requires the published 0.2.8 pair").into());
-        }
         let binaries = resolve_matrix_binaries(&config.studiofs_bin)?;
         let baseline_id = query_version_identities(&binaries.baseline_bin, "0.2.5-baseline")?;
         let successor_id =
