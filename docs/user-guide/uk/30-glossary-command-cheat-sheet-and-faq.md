@@ -38,10 +38,10 @@
 | Переглянути стан | `studiofs status projectfs` | [Налаштування, стан та активність](22-settings-status-and-activity.md) |
 | Отримати докладніший стан | `studiofs status projectfs --verbose` | Та сама глава |
 | Перевірити сумісність тому | `studiofs compatibility projectfs` | [Оновлення та сумісність версій](32-upgrades-and-version-compatibility.md) |
-| Перевірити наявність нової версії програми (0.3.0+) | `studiofs upgrade --check` | Той самий розділ |
-| Оновити програму (0.3.0+) | `studiofs upgrade` | Той самий розділ |
-| Переглянути зміни метаданих | `studiofs mupdate projectfs --dry-run` | Той самий розділ |
-| Застосувати заплановану міграцію після резервного копіювання | `studiofs mupdate projectfs` | Той самий розділ |
+| Перевірити наявність нової версії програми (0.3.0+) | `studiofs upgrade --check` | Та сама глава |
+| Оновити програму (0.3.0+) | `studiofs upgrade` | Та сама глава |
+| Переглянути зміни метаданих | `studiofs mupdate projectfs --dry-run` | Та сама глава |
+| Застосувати заплановану міграцію після резервного копіювання | `studiofs mupdate projectfs` | Та сама глава |
 | Переглянути збережені налаштування | `studiofs settings` | [Налаштування](22-settings-status-and-activity.md) |
 | Зберегти типовий ліміт кешу | `studiofs settings --cache-size 500GB` | Та сама глава |
 | Переглянути активність підключеного тому | `studiofs perf Z: --count 5` | Та сама глава |

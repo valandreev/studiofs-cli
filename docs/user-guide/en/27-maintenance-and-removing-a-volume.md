@@ -5,7 +5,7 @@ Maintaining StudioFS involves several different tasks: checking metadata, findin
 
 ## Upgrade an existing volume
 
-For PostgreSQL formats 5 and 6, use 0.2.5 to adopt format 7 first. Stop all mounts and Janitors sharing that database. Let any deletion claim settle before stopping its Janitor. Follow the backup and adoption steps in [chapter 32](32-upgrades-and-version-compatibility.md).
+For PostgreSQL formats 5 and 6, use 0.2.5 to adopt format 7 first. PostgreSQL schema migrations are database-wide and affect every volume in that database. Stop all mounts and Janitors sharing it. Let any deletion claim settle before stopping its Janitor. Follow the backup and adoption steps in [chapter 32](32-upgrades-and-version-compatibility.md).
 
 For format 7 on PostgreSQL or Valkey, update one computer at a time. In 0.3.0, `studiofs upgrade` updates the program. With the volume unmounted locally, run `studiofs compatibility myvolume` and `studiofs mupdate myvolume --dry-run`. The command `studiofs mupdate myvolume` changes metadata. Use it only for a documented migration after backup.
 

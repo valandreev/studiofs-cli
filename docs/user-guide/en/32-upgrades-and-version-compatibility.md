@@ -86,7 +86,7 @@ What each part tells you:
 | `needs_migration` | The volume or this cache must be upgraded with `studiofs mupdate` first. |
 | `upgrade_required` | This StudioFS version is too old for something on the volume. Install a newer release. |
 | `incompatible` | The volume predates every supported release, or its rule record is gone (`volume_policy_missing`). Do not reinitialize anything. Recover the authoritative metadata, or restore the volume with the release that wrote it. |
-| `unknown` | The shared volume record could not be found. Check that this cache points at the right server and volume. Check access and retry. |
+| `unknown` | The volume record is missing, or the schema could not be confirmed (`schema_history_unverified`, `schema_migrations_pending`). Read the printed reason and *Actions*. Check that this cache points at the right server and volume. Check access and retry. |
 
 ### The four explicit actions
 
@@ -99,18 +99,18 @@ When something needs attention, the *Actions* list names it; for a healthy volum
 | A session with `missing capabilities` | Upgrade that computer, or unmount it. A session that is only on a stale epoch refreshes by itself on its next heartbeat. |
 | Unsafe local pending data (unpublished events above zero) | Do not reinitialize or clear this cache. Mount it with a compatible release so it publishes. If you cannot do that yet, keep the cache until this computer is upgraded. |
 
-### If the rolling check is blocked or unknown
+### If Rolling upgrade or Rollback to 0.2.8 is blocked or unknown
 
 Stop on either result. Correct the reason and repeat the check.
 
 | Reason | Action |
 |---|---|
-| `dirty_cache`, `unpublished_events`, unchecked counters or staged payloads | Reopen the original cache with the last compatible client. Wait for both uploads and metadata acknowledgements. Zero unpublished events alone is insufficient. Check the cache path and permissions. |
-| `cache_not_last_used`, `last_cache_unverified`, `local_revision_unchecked` | Verify the stopped client root, local layout and last writable mount’s cache. Without a mount record, stay on 0.3.0. |
-| `sessions_unchecked`, unchecked policy or unverified schema history | Restore access to the metadata server and verify the volume, permissions and migration history. Resolve incompatible active sessions as above. |
+| `dirty_cache`, `unpublished_events`, `cache_counters_unchecked`, `metadata_counters_unchecked`, `staged_payloads_unchecked` | Reopen the original cache with the last compatible client. Wait for both uploads and metadata acknowledgements. Zero unpublished events alone is insufficient. Check the cache path and permissions. |
+| `cache_not_last_used`, `last_cache_unverified`, `local_revision_unchecked` | Pass the `--cache-dir` the last writable mount used and verify the stopped client root and local layout. If no 0.3.x mount record exists yet, mount once with 0.3.0 and unmount cleanly, or stay on 0.3.0. |
+| `sessions_unchecked`, `active_session_incompatible`, `volume_policy_unchecked`, `schema_history_unverified` | Restore access to the metadata server and verify the volume, permissions and migration history. Resolve incompatible active sessions as above. |
 | `schema_migrations_pending` | Review the dry run. A normal 0.3.0 rollout needs no migration. Never force an unexpected step. |
 | `compatible_checkpoint_missing` | Have a compatible client publish a serving checkpoint. Preserve unknown events and use a release that understands them. |
-| Valkey read-only, unsupported or unchecked | Restore connectivity, credentials and write access. Check the server version, mode and [durability settings](33-valkey-a-metadata-server-without-postgresql.md). A newer component needs a newer client. A damaged registry or mismatched library needs backend recovery. |
+| `redis_server_read_only`, `redis_server_unsupported`, `redis_admission_unchecked` (Valkey) | Restore connectivity, credentials and write access. Check the server version, mode and [durability settings](33-valkey-a-metadata-server-without-postgresql.md). A newer component needs a newer client. A damaged registry or mismatched library needs backend recovery. |
 | Maintenance denied, unsupported snapshot or `EIO` reading an object | Stop cleanup, preserve the snapshot and original objects, and use a compatible reader or maintenance client. |
 | `rollback_boundary_crossed` or a refusal for a named version | Keep the compatible binary and cache. Do not lower a revision or bypass the check. |
 

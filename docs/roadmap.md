@@ -112,6 +112,8 @@ These proposals can change in scope and timing.
 - Online cache resize that preserves dirty, pinned, and unpublished data and
   reports when the requested capacity cannot safely be reached.
 - Installers, saved mounts and optional auto-mount.
+- Shutdown guidance around pending work while retaining crash recovery, and tray
+  extensions.
 
 ### Suggested 0.4.x — creative workflows and cache management
 
@@ -147,9 +149,8 @@ These proposals can change in scope and timing.
 - Benchmark-driven WAN upload concurrency/batching, encrypted range-read
   improvements beyond the implemented baseline, and adaptive RAM/SSD placement.
 - Small-object packing only if measurements justify read, encryption, metadata,
-  and garbage-collection complexity. The canceled
-  This roadmap is not a commitment to
-  revive chunk grouping.
+  and garbage-collection complexity. This roadmap is not a
+  commitment to revive chunk grouping.
 - Multi-volume runtime sharing where deployments demonstrate a need; a native
   LAN peer cache only after the simpler proxy experiment establishes value.
 - Fast same-volume copies that share immutable payloads instead of downloading
