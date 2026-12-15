@@ -12,7 +12,7 @@
    prints the path to the published `forward-compat-matrix.json` artifact.
 
 With --mixed-baseline-workspace, run published v0.2.5 and the current
-workspace build. For 0.3.0 also run v0.2.8 against that build on PostgreSQL
+workspace build. For 0.3.x also run v0.2.8 against that build on PostgreSQL
 and Valkey. --mixed-025-026 is an alias for this mode.
 """
 
@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import tarfile
@@ -312,18 +313,26 @@ def redb_028(commit: str, lock_hash: str) -> str:
     return "5.0.0"
 
 
+def requires_rolling_matrix(release: str) -> bool:
+    match = re.fullmatch(r"0\.([23])\.(0|[1-9][0-9]*)", release)
+    if not match or (match[1] == "2" and int(match[2]) < 6):
+        raise ValueError(f"FAIL: unsupported candidate release {release}")
+    return match[1] == "3"
+
+
 def mixed_pair_inputs(repo: Path, tag: str = V025_TAG) -> tuple[Path, dict]:
     import tomllib
 
     with (repo / "Cargo.toml").open("rb") as manifest:
         candidate_release = tomllib.load(manifest)["workspace"]["package"]["version"]
+    rolling = requires_rolling_matrix(candidate_release)
     baseline = ensure_published_binary(repo, tag, None, False)
     if baseline is None:
         raise ValueError(f"the required {tag} release asset is unavailable for {host_key()}")
     candidate = repo / "target" / "debug" / studiofs_exe_name()
     if tag == V025_TAG:
         command = (["cargo", "build", "-p", "studiofs", "--bin", "studiofs", "--locked",
-                    "--target-dir", str(repo / "target")] if candidate_release != "0.3.0" else
+                    "--target-dir", str(repo / "target")] if not rolling else
                    [sys.executable, str(repo / "tools/test_successor/build.py"), "--require-complete"])
         subprocess.run(command, cwd=repo, check=True)
 
@@ -388,7 +397,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--mixed-baseline-workspace", "--mixed-025-026", action="store_true",
-        help="run published 0.2.5 and, for 0.3.0, 0.2.8 against the workspace (requires Python 3.11+)",
+        help="run published 0.2.5 and, for 0.3.x, 0.2.8 against the workspace (requires Python 3.11+)",
     )
     args = parser.parse_args()
     if args.mixed_baseline_workspace and any((args.crash_rollback, args.v024_bin, args.v022_bin, args.skip_v024, args.skip_v022)):
@@ -487,6 +496,8 @@ def main() -> int:
     )
     if artifact.is_file():
         print(f"matrix artifact: {artifact}")
+    if args.mixed_baseline_workspace and proc.returncode:
+        print("FAIL: 0.2.5 mixed-release matrix", file=sys.stderr)
     if not args.mixed_baseline_workspace or proc.returncode:
         return proc.returncode
 
@@ -499,7 +510,7 @@ def main() -> int:
             raise ValueError(f"FAIL: incomplete matrix {run_id}")
 
     require_report(args.run_id, 4)
-    if provenance["candidate_release"] == "0.3.0":
+    if requires_rolling_matrix(provenance["candidate_release"]):
         baseline, inputs = mixed_pair_inputs(repo, "v0.2.8")
         manifest = json.loads(manifest_path.read_bytes())
         successor = repo / manifest["binary"]
@@ -520,8 +531,12 @@ def main() -> int:
         index = cmd.index("--run-id")
         cmd[index:index+2] = ["--run-id-prefix", prefix]
         result = subprocess.run(cmd, cwd=repo, env=env)
-        summary = json.loads((repo / args.root / f"{prefix}-backend-matrix.json").read_bytes())
-        if result.returncode or summary["status"] != "passed" or [
+        summary_path = repo / args.root / f"{prefix}-backend-matrix.json"
+        if result.returncode or not summary_path.is_file():
+            print("FAIL: cross-release backend matrix did not complete", file=sys.stderr)
+            return result.returncode or 1
+        summary = json.loads(summary_path.read_bytes())
+        if summary["status"] != "passed" or [
             row["backend"] for row in summary["backends"] if row["status"] == "passed" and row["executed"] == 1
         ] != ["postgres", "valkey"]:
             print("FAIL: cross-release backend matrix", file=sys.stderr)

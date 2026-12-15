@@ -1,5 +1,6 @@
 use super::*;
 use anyhow::ensure;
+use studiofs_meta::redis_engine::{RedisKeyPrefix, VolumeKeys};
 use studiofs_meta::{MetaFormat, schema::FormatInfo};
 
 async fn old_encrypted_payloads(format: &FormatInfo) -> anyhow::Result<()> {
@@ -306,7 +307,17 @@ pub(super) fn rolling_release(
     let cold = |c: &Controller| {
         pinned()?;
         require(inspect(c, &snap)? == catalog, "snapshot catalog changed")?;
-        let client = c.client_by_name(D)?;
+        // D is used only here, and finish_cleanup unmounts it before the next call.
+        let mut snapshot_client = c.client_by_name(D)?.clone();
+        let scenario = context.scenario_dir.canonicalize()?;
+        let cache = scenario.join("snapshot-D-cache");
+        if cache.try_exists()? {
+            require(cache.canonicalize()? == cache, "unsafe snapshot cache path")?;
+            fs::remove_dir_all(&cache)?;
+        }
+        fs::create_dir(&cache)?;
+        snapshot_client.cache_dir = cache;
+        let client = &snapshot_client;
         let mount = available_snapshot_mount_point(&context.sandbox)
             .map(|p| crate::client::product_mount_path(vol, p))
             .ok_or_else(|| io::Error::other("no snapshot drive"))?;
@@ -439,7 +450,7 @@ pub(super) fn rolling_release(
         },
     )?;
     cell("writer_refusal", &mut || {
-        writer_refusal(context, config, c, &b, bin, &format)
+        writer_refusal(context, config, c, &b, bin, &format, &rt)
     })
 }
 
@@ -450,12 +461,9 @@ fn writer_refusal(
     b: &ClientSpec,
     bin: &Path,
     format: &FormatInfo,
+    rt: &tokio::runtime::Runtime,
 ) -> Result<String, ScenarioError> {
-    use studiofs_meta::redis_engine::{RedisKeyPrefix, VolumeKeys};
     use studiofs_meta::volume_protocol::{FeatureState, VolumeProtocol};
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     let mut policy = VolumeProtocol::baseline();
     let cap = "metadata.future.v1".to_owned();
     policy
@@ -490,15 +498,13 @@ fn writer_refusal(
                     .arg(epoch + 1)
                     .arg("requirements_json")
                     .arg(&json)
-                    .arg("write_requirement")
-                    .arg(1)
+                    .arg(("write_requirement", 1))
                     .ignore()
                     .cmd("HSET")
                     .arg(&keys.meta)
                     .arg("publication_epoch")
                     .arg(epoch + 1)
-                    .arg("write_requirement")
-                    .arg(1)
+                    .arg(("write_requirement", 1))
                     .ignore()
                     .query::<()>(&mut conn)?;
                 Ok(())
@@ -537,7 +543,10 @@ fn writer_refusal(
                 .map_err(io::Error::other)?
                 .map_err(io::Error::other)?;
             require(!result.is_empty(), "empty bucket digest")?;
-            Ok(bytes_sha256(&serde_json::to_vec(&result)?))
+            Ok((
+                bytes_sha256(&serde_json::to_vec(&result)?),
+                metadata_digest(config, format, read)?,
+            ))
         };
         if read {
             let before = digest()?;
@@ -547,7 +556,7 @@ fn writer_refusal(
                 &out,
                 &["read_capability_missing"],
             )?;
-            require(digest()? == before, "refused mount changed bucket")?;
+            unchanged("refused mount", before, digest()?)?;
         } else {
             c.mount_until_lifecycle_ready(&b.name)?;
             wait_for_matrix_state("read-only admission", CONVERGENCE_TIMEOUT, |deadline| {
@@ -564,9 +573,163 @@ fn writer_refusal(
                 "expected read-only write denial",
             )?;
             expect_absent(&b.mount_point, "denied")?;
-            require(digest()? == before, "denied write changed bucket")?;
+            unchanged("denied write", before, digest()?)?;
             c.unmount(&b.name)?;
         }
     }
-    Ok("read_only_compatible, denied write, read_capability_missing, bucket unchanged".into())
+    Ok("read_only_compatible, denied write, read_capability_missing, bucket and metadata unchanged".into())
+}
+
+fn unchanged(
+    probe: &str,
+    before: (String, String),
+    after: (String, String),
+) -> Result<(), ScenarioError> {
+    require(
+        before == after,
+        &format!("{probe} changed shared state (bucket, metadata): {before:?} -> {after:?}"),
+    )
+}
+
+fn metadata_digest(
+    config: &ClientControllerConfig,
+    format: &FormatInfo,
+    refused: bool,
+) -> Result<String, ScenarioError> {
+    if let Some(redis) = &format.metadata.redis {
+        let digest = || -> anyhow::Result<String> {
+            let keys = VolumeKeys::new(
+                &RedisKeyPrefix::new(redis.key_prefix.clone())?,
+                redis.volume_id,
+            )?;
+            let mut conn = redis::Client::open(redis.url.as_str())?
+                .get_connection_with_timeout(PG_OBSERVATION_TIMEOUT)?;
+            conn.set_read_timeout(Some(PG_OBSERVATION_TIMEOUT))?;
+            // DUMP preserves binary values and stream entries without key TTLs.
+            let mut pipe = redis::pipe();
+            pipe.atomic();
+            for key in [
+                &keys.meta,
+                &keys.proto,
+                &keys.counters,
+                &keys.events,
+                &keys.events_idx,
+                &keys.chk_index,
+                &keys.chk_readers,
+                &keys.snap_cuts,
+                &keys.snap_reach_open,
+                &keys.snap_reach_hist,
+                &keys.snap_iref,
+                &keys.snap_refcnt,
+            ] {
+                pipe.cmd("DUMP").arg(key);
+            }
+            let values: Vec<Option<Vec<u8>>> = pipe.query(&mut conn)?;
+            let mut sessions: BTreeMap<String, String> = redis::cmd("HGETALL")
+                .arg(&keys.sess_data)
+                .query(&mut conn)?;
+            let mut expiry = redis::cmd("ZRANGE");
+            expiry.arg(&keys.sess_exp).arg(0).arg(-1);
+            if refused {
+                expiry.arg("WITHSCORES");
+            } else {
+                // A mounted client renews its heartbeat, lease and expiry score.
+                for data in sessions.values_mut() {
+                    let mut row: serde_json::Value = serde_json::from_str(data)?;
+                    let fields = row
+                        .as_object_mut()
+                        .ok_or_else(|| io::Error::other("invalid session"))?;
+                    fields.remove("heartbeat_at_ms");
+                    fields.remove("lease_expires_at_ms");
+                    *data = row.to_string();
+                }
+            }
+            let mut index: Vec<String> = expiry.query(&mut conn)?;
+            if !refused {
+                index.sort();
+            }
+            Ok(bytes_sha256(&serde_json::to_vec(&(
+                values, sessions, index,
+            ))?))
+        };
+        return digest().map_err(|_| io::Error::other("Valkey metadata fingerprint failed").into());
+    }
+    let name = config.volume_name.clone();
+    with_pg_timeout(
+        config,
+        "metadata fingerprint",
+        Some(PG_OBSERVATION_TIMEOUT),
+        |mut db| async move {
+            let err = pg_err("metadata fingerprint");
+            let tx = db
+                .build_transaction()
+                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await
+                .map_err(&err)?;
+            let vol: i64 = tx
+                .query_one("SELECT vol FROM volumes WHERE name=$1", &[&name])
+                .await
+                .map_err(&err)?
+                .get(0);
+            // Includes the schema component ledger and unscoped tables.
+            let tables = tx
+                .query(
+                    "SELECT format('%I.%I', t.table_schema, t.table_name),
+                        t.table_name = 'client_sessions',
+                        EXISTS (SELECT FROM information_schema.columns c
+                                WHERE c.table_schema=t.table_schema AND c.table_name=t.table_name
+                                  AND c.column_name='vol')
+                 FROM information_schema.tables t
+                 WHERE table_schema=current_schema() AND table_type='BASE TABLE'
+                 ORDER BY table_name",
+                    &[],
+                )
+                .await
+                .map_err(&err)?;
+            let mut hashes = Vec::new();
+            for table in tables {
+                let ident: String = table.get(0);
+                // The mounted client renews these two lease timestamps during the write probe.
+                let strip = if !refused && table.get::<_, bool>(1) {
+                    " - 'heartbeat_at' - 'lease_expires_at'"
+                } else {
+                    ""
+                };
+                let filter = if table.get::<_, bool>(2) {
+                    "WHERE r.vol=$1"
+                } else {
+                    "WHERE $1::bigint IS NOT NULL"
+                };
+                let sql = format!(
+                    r#"SELECT (to_jsonb(r){strip})::text COLLATE "C" AS body FROM {ident} r {filter} ORDER BY body"#
+                );
+                let rows = tx.query(&sql, &[&vol]).await.map_err(&err)?;
+                let digests: Vec<_> = rows
+                    .iter()
+                    .map(|row| bytes_sha256(row.get::<_, &str>(0).as_bytes()))
+                    .collect();
+                hashes.push((ident, digests));
+            }
+            let sequences = tx
+                .query(
+                    "SELECT format('%I.%I', schemaname, sequencename) FROM pg_sequences
+                 WHERE schemaname=current_schema() ORDER BY sequencename",
+                    &[],
+                )
+                .await
+                .map_err(&err)?;
+            for seq in sequences {
+                let ident: String = seq.get(0);
+                let sql = format!(
+                    "SELECT jsonb_build_array(last_value, is_called, log_cnt)::text FROM {ident}"
+                );
+                let row = tx.query_one(&sql, &[]).await.map_err(&err)?;
+                hashes.push((ident, vec![bytes_sha256(row.get::<_, &str>(0).as_bytes())]));
+            }
+            tx.commit().await.map_err(&err)?;
+            Ok(bytes_sha256(&serde_json::to_vec(&hashes)?))
+        },
+    )
 }

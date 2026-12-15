@@ -492,7 +492,14 @@ coverage and outstanding platform gates.
 
 ### SFS-985 Rolling upgrade and encrypted payloads
 
-For workspace 0.3.0 the same mixed command also runs published 0.2.8 on
+The native Linux FUSE and macOS macFUSE smoke commands below have not yet run.
+
+```sh
+python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --platform linux-fuse --run-id sfs985-linux --retain always
+python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --platform macos-fuse --run-id sfs985-macos --retain always
+```
+
+For workspace 0.3.x the same mixed command also runs published 0.2.8 on
 PostgreSQL and Valkey in separate Compose projects. This selection is opt-in.
 Keep the 0.2.8 peer mounted while the other client upgrades and rolls back on
 its original cache. Verify a cold snapshot and pending upload recovery after

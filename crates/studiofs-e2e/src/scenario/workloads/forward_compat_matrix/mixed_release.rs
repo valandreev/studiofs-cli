@@ -266,7 +266,11 @@ fn binary_check_failures(
     [
         (
             pair.baseline.client_release == if rolling { "0.2.8" } else { "0.2.5" },
-            "baseline client_release is not 0.2.5",
+            if rolling {
+                "baseline client_release is not 0.2.8"
+            } else {
+                "baseline client_release is not 0.2.5"
+            },
         ),
         (
             pair.successor.client_release == provenance.candidate_release,
@@ -335,9 +339,13 @@ fn binary_check_failures(
         (
             provenance.baseline_tag == "v0.2.5"
                 || (rolling
-                    && release == "0.3.0"
+                    && patch_above("0.3.", 0)
                     && provenance.baseline_commit == "b4e2327c12dae232e92c3f31b35f7f37701fe451"),
-            "baseline tag is not v0.2.5",
+            if rolling {
+                "v0.2.8 requires its pinned commit and a 0.3.x candidate"
+            } else {
+                "baseline tag is not v0.2.5"
+            },
         ),
         (
             if rolling {
@@ -345,7 +353,11 @@ fn binary_check_failures(
             } else {
                 provenance.baseline_redb.starts_with("4.4.")
             },
-            "baseline redb is not 4.4.x",
+            if rolling {
+                "baseline redb is not 5.0.0"
+            } else {
+                "baseline redb is not 4.4.x"
+            },
         ),
         (
             provenance.candidate_redb.starts_with("5."),
@@ -1574,12 +1586,12 @@ mod tests {
         let pair = &mut rolling.pairs[0];
         pair.baseline.client_release = "0.2.8".into();
         pair.pair_id = "0.2.8-published-vs-workspace".into();
-        pair.successor.client_release = "0.3.0".into();
+        pair.successor.client_release = "0.3.1".into();
         let bins = &mut rolling.mixed_release.as_mut().unwrap().binaries;
         bins.baseline_tag = "v0.2.8".into();
         bins.baseline_commit = "b4e2327c12dae232e92c3f31b35f7f37701fe451".into();
         bins.baseline_redb = "5.0.0".into();
-        bins.candidate_release = "0.3.0".into();
+        bins.candidate_release = "0.3.1".into();
         for (cell, name) in pair.cells.iter_mut().zip([
             "old_encrypted_payloads",
             "rolling_release",

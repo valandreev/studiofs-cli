@@ -17,6 +17,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_compat_matrix as rcm  # noqa: E402
 
 
+class CandidateLineTests(unittest.TestCase):
+    def test_patch_release_requires_both_baselines(self):
+        self.assertTrue(rcm.requires_rolling_matrix("0.3.1"))
+        self.assertFalse(rcm.requires_rolling_matrix("0.2.17"))
+
+    def test_unsupported_line_fails(self):
+        with self.assertRaisesRegex(ValueError, "unsupported candidate"):
+            rcm.requires_rolling_matrix("0.4.0")
+
+
 class HostKeyTests(unittest.TestCase):
     def test_normalizes_os_and_cpu_names(self) -> None:
         for plat, machine, expected in (
