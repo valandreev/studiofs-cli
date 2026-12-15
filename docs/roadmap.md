@@ -59,19 +59,20 @@ Wayland protocol scanner to close the two `quick-xml` advisories. The local
 metadata and payload-index database moves from redb 4.4.0 to 5.0.0 with no
 persisted-format change, and the
 dependency updates cover lru, postcard,
-winfsp, rand, sysinfo, serde-saphyr and compatible crates. 0.2.6 is a release
-candidate pending the combined gate in
-`.agent/execplans/SFS-1147-026-release-gate.md`; the chrono and chrono-tz
-maintenance warnings move to 0.3.0. The 0.3.0 release gates build
-on this dependency baseline.
+winfsp, rand, sysinfo, serde-saphyr and compatible crates.
+
+## 0.3.0 — rolling upgrades (candidate)
+
+The [candidate](release-notes/v0.3.0.md) checks mixed-version access and
+rollback to 0.2.8 on PostgreSQL and Valkey. It separates program updates
+(`upgrade`) from metadata changes (`mupdate`). Jiff replaces chrono and
+chrono-tz while retaining the same daily snapshot times.
 
 ## Migration and compatibility gates
 
-- **Current metadata boundary:** the [PG sync contract](pg-sync-contract.md)
-  establishes format v5.
-  Legacy test-disk state is rejected; there is no automatic migration, dual-read,
-  or dual-write path across that boundary. Follow documented recreate or discover
-  guidance rather than assuming an in-place upgrade.
+- **Current metadata boundary:** format 7. PostgreSQL formats 5 and 6 require
+  [adoption with 0.2.5](user-guide/en/32-upgrades-and-version-compatibility.md#upgrading-a-volume-from-02x-to-025).
+  Valkey requires 0.2.7 or later.
 - **Post-public-release upgrades:** the client support window is the previous
   minor line, starting at 0.2.5 (see [persisted-format compatibility](persisted-format-compatibility.md));
   test mixed-version operation inside it before promising rolling upgrades. Evolve schemas
@@ -91,27 +92,28 @@ on this dependency baseline.
   gated follow-ups.
   Legacy macFUSE stays the default meanwhile.
 
-## Proposed directions after 0.2.0
+## Proposed directions
 
-These groups summarize the product discussion in
-the roadmap. They are proposals,
-not approved feature scope. Their order and version assignment may change freely.
-Detailed design, user validation, and acceptance criteria belong in dedicated
-issues when a direction is selected.
+These proposals can change in scope and timing.
 
-### Suggested 0.3.x — user and operator experience
+### Proposed 0.3.1 — diagnostics and status
 
-- A read-only localhost dashboard using existing
-  [runtime telemetry](perf/studiofs-perf-command.md), plus StudioFS Doctor for
-  actionable storage, network, driver, configuration, and recovery diagnostics.
-- Clear sync/activity states across CLI, dashboard, and tray: local acceptance,
-  local durability, upload, publication, catch-up, and degraded operation.
-  Improve shutdown guidance around pending work while retaining crash recovery;
-  extend the existing tray.
+- StudioFS Doctor would check storage, network, drivers and configuration.
+- Expanded `status` output would distinguish local acceptance and durability
+  from upload, publication, catch-up and degraded operation.
+
+### Proposed 0.3.2 — dashboard
+
+- A read-only localhost dashboard would display existing
+  [runtime telemetry](perf/studiofs-perf-command.md).
+
+### Other proposals without a target release
+
 - Online cache resize that preserves dirty, pinned, and unpublished data and
   reports when the requested capacity cannot safely be reached.
-- Friendly installers/updates, saved mounts, optional auto-mount, and client
-  compatibility checks. Establish the cross-release upgrade policy above early.
+- Installers, saved mounts and optional auto-mount.
+- Shutdown guidance around pending work while retaining crash recovery, and tray
+  extensions.
 
 ### Suggested 0.4.x — creative workflows and cache management
 
@@ -147,9 +149,8 @@ issues when a direction is selected.
 - Benchmark-driven WAN upload concurrency/batching, encrypted range-read
   improvements beyond the implemented baseline, and adaptive RAM/SSD placement.
 - Small-object packing only if measurements justify read, encryption, metadata,
-  and garbage-collection complexity. The canceled
-  This roadmap is not a commitment to
-  revive chunk grouping.
+  and garbage-collection complexity. This roadmap is not a
+  commitment to revive chunk grouping.
 - Multi-volume runtime sharing where deployments demonstrate a need; a native
   LAN peer cache only after the simpler proxy experiment establishes value.
 - Fast same-volume copies that share immutable payloads instead of downloading

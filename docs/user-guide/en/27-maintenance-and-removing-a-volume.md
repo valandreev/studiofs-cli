@@ -3,33 +3,11 @@
 
 Maintaining StudioFS involves several different tasks: checking metadata, finding unused objects in S3, removing a client's local data, or permanently deleting a volume. Each has its own command. We will start with checks and move on to deletion once we understand exactly what it removes.
 
-## Upgrade an existing format-5 volume
+## Upgrade an existing volume
 
-Before using format 6, stop the volume's mounts and janitors on all computers.
-Keep each computer's metadata and payload cache, including unpublished offline
-changes. Run the updated binary on each stopped local cache:
+For PostgreSQL formats 5 and 6, use 0.2.5 to adopt format 7 first. PostgreSQL schema migrations are database-wide and affect every volume in that database. Stop all mounts and Janitors sharing it. Let any deletion claim settle before stopping its Janitor. Follow the backup and adoption steps in [chapter 32](32-upgrades-and-version-compatibility.md).
 
-```bash
-studiofs mupdate myvolume --dry-run
-studiofs mupdate myvolume
-```
-
-Back up the PostgreSQL database first. `--dry-run` shows the schema migrations
-and the format change that would run, and changes nothing.
-
-The command requires online PostgreSQL access and schema deployment privileges.
-It verifies the volume identity, fences old publishers and deletion claims,
-then completes the local header without clearing the journal or cached data.
-If a janitor still owns a deletion, let it settle and stop it before retrying.
-After a timeout, lost response or failed local completion, repeat the same
-command; do not reinitialize the volume or clear its cache. Other computers
-must complete their own local upgrade before mounting with the updated binary.
-Older clients cannot publish into the upgraded volume.
-
-Schema deployment changes the database-wide `payload_gc` schema marker to 2.
-Older janitors fail closed throughout that database, including volumes still
-using format 5. Use a compatible updated janitor for every volume in that
-database. This command upgrades compatibility; it does not enable retention.
+For format 7 on PostgreSQL or Valkey, update one computer at a time. In 0.3.0, `studiofs upgrade` updates the program. With the volume unmounted locally, run `studiofs compatibility myvolume` and `studiofs mupdate myvolume --dry-run`. The command `studiofs mupdate myvolume` changes metadata. Use it only for a documented migration after backup.
 
 ## Update shared S3 settings: `umeta`
 
@@ -85,7 +63,7 @@ studiofs trash-days myvolume 0     # stop keeping new items
 ```
 
 A new volume can be created with `studiofs init ... --trash-days 7`. The setting
-needs format 6 on every computer; `studiofs mupdate` does not change it.
+requires at least format 6 on every computer. `studiofs mupdate` does not change it.
 Setting 0 does not clear existing items: they expire under the last positive
 period. Purged and expired items free S3 space only after a `janitor` run.
 What is kept, who can restore or clear an item, and how each operating system
@@ -313,20 +291,7 @@ None of these cases has a "force" option. If the janitor is not sure an object i
 
 ### After an upgrade
 
-The janitor stores its queue and saved position in PostgreSQL tables with a version number. After installing a new StudioFS version, update these tables once, from any computer with the new version. Run `studiofs init` with the same storage and PostgreSQL options you used to create the volume ([chapter 13](13-create-your-first-volume-studiofs-init.md)):
-
-```powershell
-studiofs init myvolume --endpoint https://s3.example.com --bucket my-bucket `
-  --access-key "<key>" --secret-key "<secret>" --meta "<postgresql-dsn>"
-```
-
-Use exactly the same endpoint and bucket: `init` creates a bucket that does not exist, so a typo creates a new, empty bucket.
-
-For an existing volume, the command applies the update first and then stops with `Volume 'myvolume' already exists in PostgreSQL metadata`. **That message is expected here. Do not follow its suggestion to run `destroy`: that would delete the volume.** The update does not change your files, and repeating it is safe.
-
-If the janitor reports that the schema does not fit, either the update was not applied, or PostgreSQL was updated by a **newer** StudioFS. An older version cannot downgrade the tables. Install the matching version instead of editing the database by hand.
-
-The background janitor inside mounted clients works as before. Only the `studiofs janitor` command changed.
+If Janitor reports a PostgreSQL schema mismatch, check the binary version and pending migrations using the [upgrade steps](#upgrade-an-existing-volume). Use a compatible Janitor for every volume in the database. Never reinitialize the volume or lower table revisions by hand.
 
 ## Remove a volume from this computer or delete it for everyone?
 

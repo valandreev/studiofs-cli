@@ -309,9 +309,9 @@ studiofs janitor projectfs --dry-run      # коли том на цьому ко
 
 ## Оновлення, змішані версії й повернення
 
-- Комп’ютери з 0.2.5 або 0.2.6 **узагалі не можуть працювати з томом у Valkey**: вони відхиляють URL `redis://` і `rediss://`. Оновіть до 0.2.7 усі комп’ютери, що користуються томом, перш ніж створювати або переносити том у Valkey.
-- Томів у PostgreSQL це не стосується: комп’ютери з 0.2.5, 0.2.6 і 0.2.7 можуть і далі працювати з ними спільно.
-- Щоб повернутися до PostgreSQL, виконайте міграцію вище у зворотному напрямку. Понизити версію тому у Valkey на місці неможливо.
+Для Valkey потрібна версія 0.2.7 або новіша на кожному комп’ютері. Версії 0.2.5 і 0.2.6 відхиляють адреси `redis://` і `rediss://`. З PostgreSQL можна перейти на 0.3.0 з 0.2.5 або новішої версії.
+
+У 0.3.0 перевірте `studiofs compatibility projectfs` і `studiofs mupdate projectfs --dry-run`. Поетапне оновлення та відкат програми до 0.2.8 зі збереженням префікса Valkey описано в [розділі 32](32-upgrades-and-version-compatibility.md). Щоб повернутися до PostgreSQL, виконайте описане вище перенесення у зворотному напрямку.
 
 ## Коли щось пішло не так
 
@@ -331,4 +331,4 @@ studiofs janitor projectfs --dry-run      # коли том на цьому ко
 
 ---
 
-[Зміст](README.md) · [English](../en/33-valkey-a-metadata-server-without-postgresql.md) · [← Назад](31-scratch-layer-and-studiofsignore.md)
+[Зміст](README.md) · [English](../en/33-valkey-a-metadata-server-without-postgresql.md) · [← Попередня](32-upgrades-and-version-compatibility.md)

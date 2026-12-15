@@ -50,6 +50,7 @@
 - [25. Перенесення метаданих StudioFS на новий сервер PostgreSQL](25-migrating-studiofs-metadata-to-new-postgresql-server.md)
 - [26. Облікові дані, шифрування та доступ](26-credentials-encryption-and-access.md)
 - [27. Обслуговування та видалення тому](27-maintenance-and-removing-a-volume.md)
+- [32. Оновлення та сумісність версій](32-upgrades-and-version-compatibility.md)
 
 ## Допомога та довідка
 

@@ -309,9 +309,9 @@ Treat the dump file like a password: it contains the volume's settings and S3 ac
 
 ## Upgrading, mixing releases and going back
 
-- Computers that run 0.2.5 or 0.2.6 **cannot use a Valkey volume** at all: they reject `redis://` and `rediss://` URLs. Upgrade every computer that uses the volume to 0.2.7 before you create or move a volume to Valkey.
-- PostgreSQL volumes are not affected: 0.2.5, 0.2.6 and 0.2.7 computers can keep sharing them, as described in [chapter 32](32-upgrades-and-version-compatibility.md).
-- To go back to PostgreSQL, use the migration above in the other direction. There is no in-place downgrade of a Valkey volume to an older release.
+Every computer using Valkey needs 0.2.7 or later. Versions 0.2.5 and 0.2.6 reject `redis://` and `rediss://` URLs. PostgreSQL supports upgrades to 0.3.0 from 0.2.5 or later.
+
+With 0.3.0 run `studiofs compatibility projectfs` and `studiofs mupdate projectfs --dry-run`. Follow [chapter 32](32-upgrades-and-version-compatibility.md) to roll out the program or return to 0.2.8 on the original Valkey prefix. To return to PostgreSQL, reverse the migration above.
 
 ## When something goes wrong
 

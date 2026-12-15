@@ -2,40 +2,39 @@
 
 A volume is shared by every computer that mounts it, so one computer's StudioFS version can affect the others. This chapter explains how to check before you upgrade, how to read the report, and what to do when a computer cannot use a volume.
 
-From 0.3.0, check the [local executable](../../releases.md#update-the-installed-binary) with `studiofs upgrade --check` and install a newer stable release with `studiofs upgrade`. Use `studiofs mupdate <volume>` for metadata. On published 0.2.x clients, use `studiofs upgrade <volume>` wherever this chapter shows `mupdate`.
+From 0.3.0, check the [local executable](../../releases.md#update-the-installed-binary) with `studiofs upgrade --check` and install a newer stable release with `studiofs upgrade`. Use `studiofs mupdate <volume>` for metadata.
 
 Two rules apply to every upgrade:
 
 - Check first. Run the read-only report on each computer before you change anything.
 - Never reinitialize a volume or clear its local cache to "fix" an upgrade. Local cache holds changes that may not be on the shared volume yet.
 
-The support window starts at StudioFS 0.2.5. When a minor line changes the schema, clients on the previous minor line retain read-write access throughout the new line. Only 0.2.5 and later patches count in the 0.2 line. StudioFS 0.3.0 upgrades only from 0.2.5 or later. See the [release support matrix](../../persisted-format-compatibility.md#version-and-operation-support-matrix).
+The support window starts at StudioFS 0.2.5. When a minor line changes the schema, clients on the previous minor line retain read-write access throughout the new line. Only 0.2.5 and later patches count in the 0.2 line. StudioFS 0.3.0 upgrades only from 0.2.5 or later on PostgreSQL and 0.2.7 or later on Valkey. If you use StudioFS 0.2.0–0.2.4 with PostgreSQL, install 0.2.5 first. See the [release support matrix](../../persisted-format-compatibility.md#version-and-operation-support-matrix).
 
 ## Operator checklist
 
-1. **Inventory.** Record the binary, metadata file and cache path on each computer, including offline ones. Identify every volume and Janitor that uses the same PostgreSQL database.
-2. **Preflight.** Run `studiofs compatibility <volume>` and `studiofs mupdate <volume> --dry-run`. Check the session list, pending migrations and unpublished local work. Keep caches with unpublished work and let compatible clients publish before cutover.
-3. **Back up.** Before a schema change or activation, stop affected mounts and Janitors. Take a consistent PostgreSQL backup and copy each stopped local redb metadata file and its payload cache. Retain access to the corresponding S3 objects and the binary needed to restore that backup.
-4. **Roll out in stages.** Start with one client and verify `compatible_rw` and normal file operations before advancing. For a legacy format 5 or 6 volume, follow the [adoption procedure](#upgrading-a-volume-from-02x-to-025) before any client remounts.
-5. **Plan activation.** Run the feature dry run, resolve active and expired session blockers and check the rollback boundary. Keep breaking features inactive while the support window protects affected clients. See [Planning a feature activation](#planning-a-feature-activation).
-6. **Set the rollback boundary.** Follow the successor's documented deactivation procedure when it can preserve compatible persisted state. Format-7 adoption, irreversible activation and Contract have no supported downgrade. Recover from a consistent backup only as a disaster-recovery action.
+1. **Inventory.** Record each computer’s version, client root and cache path, including offline computers. Identify the backend, volumes and Janitors.
+2. **Preflight.** Check sessions, pending migrations and local changes as described below.
+3. **Back up.** Verify the backend backup, encryption keys and referenced S3 objects. Record snapshot IDs with `studiofs snapshot myvolume list`. Keep a copy of the 0.2.8 program.
+4. **Roll out in stages.** For format 7, follow the [rolling procedure](#staged-rollout-of-new-clients). For PostgreSQL formats 5 and 6, use [0.2.5 first](#upgrading-a-volume-from-02x-to-025).
+5. **Plan activation separately.** Check [feature blockers](#planning-a-feature-activation) and [rollback limits](#rollback-limits) before changing any requirements.
 
 ## Check before you upgrade
 
-Run these commands on each computer that uses the volume. Neither one changes anything. Both need the volume unmounted on the computer where you run them: a mount holds the local metadata lock, and the commands then tell you to unmount instead of reading. Other computers can keep the volume mounted; they show up under *Sessions*.
+With 0.3.0, run these commands on each computer in turn. If you customized `--cache-dir`, pass the same path to both commands and to the mount. Neither one changes anything. Both need the volume unmounted on the computer where you run them: a mount holds the local metadata lock, and the commands then tell you to unmount instead of reading. Other computers can keep the volume mounted; they show up under *Sessions*.
 
 ```bash
 studiofs compatibility myvolume
 studiofs mupdate myvolume --dry-run
 ```
 
-`studiofs compatibility` reads the local metadata and the shared PostgreSQL metadata. It tells you what this version of StudioFS can do with the volume. `studiofs mupdate --dry-run` shows the same report after the list of schema migrations that an upgrade would apply.
+`studiofs compatibility` reads the local metadata and shared metadata on PostgreSQL or Valkey. It tells you what this version of StudioFS can do with the volume. `studiofs mupdate myvolume --dry-run` shows the same report after the list of schema migrations that an upgrade would apply.
 
-Both commands may take up to 45 seconds. If they time out, nothing was changed. Run them again.
+The shared metadata check has a 45-second timeout. The Valkey server probe runs separately. If they time out, nothing was changed. Run them again.
 
 ## Read the report
 
-The report has seven parts. This example shows a volume that requires a writer that neither this computer nor another connected computer has, an expired session, and two unpublished local changes:
+Read *Overall* and the separate *Rolling upgrade* and *Rollback to 0.2.8* decisions. Valkey also has a *Redis server* check. This shortened example from 0.2.5 shows a volume that requires a writer that neither this computer nor another connected computer has, an expired session, and two unpublished local changes:
 
 ```text
 Client
@@ -86,8 +85,8 @@ What each part tells you:
 | `compatible_ro` | This computer can mount and read, but its changes cannot be published yet. Its local work waits. |
 | `needs_migration` | The volume or this cache must be upgraded with `studiofs mupdate` first. |
 | `upgrade_required` | This StudioFS version is too old for something on the volume. Install a newer release. |
-| `incompatible` | The volume predates every supported release, or its rule record is gone (`volume_policy_missing`). Do not reinitialize anything. Restore the PostgreSQL backup, or restore the volume with the release that wrote it. |
-| `unknown` | The shared volume record could not be found. Check that this cache points at the right PostgreSQL database and volume; `studiofs discover` lists the volumes there. |
+| `incompatible` | The volume predates every supported release, or its rule record is gone (`volume_policy_missing`). Do not reinitialize anything. Recover the authoritative metadata, or restore the volume with the release that wrote it. |
+| `unknown` | The volume record is missing, or the schema could not be confirmed (`schema_history_unverified`, `schema_migrations_pending`). Read the printed reason and *Actions*. Check that this cache points at the right server and volume. Check access and retry. |
 
 ### The four explicit actions
 
@@ -96,46 +95,54 @@ When something needs attention, the *Actions* list names it; for a healthy volum
 | If the report says | Do this |
 |---|---|
 | A missing feature, such as `write_capability_missing` or `read_capability_missing` | Install a StudioFS release that supports the volume. Do not mount with an older release. |
-| `needs_migration`, `volume_format_needs_migration`, `schema_component_missing`, or `local_format_outdated` | Stop every mount of the volume, then run `studiofs mupdate myvolume` on this computer. See the upgrade steps below. |
+| `needs_migration`, `volume_format_needs_migration`, `schema_component_missing`, or `local_format_outdated` | Stop the rollout. For formats 5 and 6, follow the 0.2.5 procedure below. For a newer layout, back up and follow the instructions for that specific migration. |
 | A session with `missing capabilities` | Upgrade that computer, or unmount it. A session that is only on a stale epoch refreshes by itself on its next heartbeat. |
 | Unsafe local pending data (unpublished events above zero) | Do not reinitialize or clear this cache. Mount it with a compatible release so it publishes. If you cannot do that yet, keep the cache until this computer is upgraded. |
+
+### If Rolling upgrade or Rollback to 0.2.8 is blocked or unknown
+
+Stop on either result. Correct the reason and repeat the check.
+
+| Reason | Action |
+|---|---|
+| `dirty_cache`, `unpublished_events`, `cache_counters_unchecked`, `metadata_counters_unchecked`, `staged_payloads_unchecked` | Reopen the original cache with the last compatible client. Wait for both uploads and metadata acknowledgements. Zero unpublished events alone is insufficient. Check the cache path and permissions. |
+| `cache_not_last_used`, `last_cache_unverified`, `local_revision_unchecked` | Pass the `--cache-dir` the last writable mount used and verify the stopped client root and local layout. If no 0.3.x mount record exists yet, mount once with 0.3.0 and unmount cleanly, or stay on 0.3.0. |
+| `sessions_unchecked`, `active_session_incompatible`, `volume_policy_unchecked`, `schema_history_unverified` | Restore access to the metadata server and verify the volume, permissions and migration history. Resolve incompatible active sessions as above. |
+| `schema_migrations_pending` | Review the dry run. A normal 0.3.0 rollout needs no migration. Never force an unexpected step. |
+| `compatible_checkpoint_missing` | Have a compatible client publish a serving checkpoint. Preserve unknown events and use a release that understands them. |
+| `redis_server_read_only`, `redis_server_unsupported`, `redis_admission_unchecked` (Valkey) | Restore connectivity, credentials and write access. Check the server version, mode and [durability settings](33-valkey-a-metadata-server-without-postgresql.md). A newer component needs a newer client. A damaged registry or mismatched library needs backend recovery. |
+| Maintenance denied, unsupported snapshot or `EIO` reading an object | Stop cleanup, preserve the snapshot and original objects, and use a compatible reader or maintenance client. |
+| `rollback_boundary_crossed` or a refusal for a named version | Keep the compatible binary and cache. Do not lower a revision or bypass the check. |
 
 ## Upgrading a volume from 0.2.x to 0.2.5
 
 Volumes written by StudioFS 0.2.0 to 0.2.4 use format 5 or 6. They must be adopted into the 0.2.5 format before 0.2.5 can mount them. Plan this as a short, planned change:
 
-1. Use `studiofs status myvolume` with the old release to record the `Metadata` file and the `Root` under `Local Cache`. Run `studiofs dump` with the release that last opened the volume if you also want a logical backup.
-2. Stop every mount and Janitor sharing the PostgreSQL database. Take the PostgreSQL and local backups in the checklist before upgrading the shared metadata. `studiofs mupdate` refuses to run while the volume is mounted on that computer.
-3. On each computer, run the check, then the upgrade:
+1. Use `studiofs status myvolume` with the old release to record the `Metadata` file and the `Root` under `Local Cache`. For a logical backup, use the dump command from the release that last opened the volume.
+2. Stop every mount and Janitor sharing the PostgreSQL database. Back up the database and each stopped client root together with its payload cache.
+3. Install **0.2.5**. On each stopped cache, run these commands with that binary:
 
 ```bash
-studiofs mupdate myvolume --dry-run
-studiofs mupdate myvolume
+studiofs upgrade myvolume --dry-run
+studiofs upgrade myvolume
 ```
 
-The upgrade applies any pending schema migrations and writes the new format. It prints one line for each migration and then a line such as:
+If you customized `--cache-dir`, add the same path to both commands, for example `studiofs upgrade myvolume --cache-dir <cache-path>`. Otherwise 0.2.5 looks for the payload index in the default cache and leaves the original one unchanged.
 
-```text
-Volume 'myvolume' now uses format 7. Repeat mupdate on every other stopped cache before remounting.
-```
-
-Do the same on every other computer's stopped cache before you mount again. On a computer that has not run the upgrade yet, `studiofs compatibility` reports `needs_migration` with the reason `local_format_outdated`. An older computer that is not upgraded has its publication refused by the shared volume. Its unpublished changes stay in its local cache until it is upgraded.
-
-Schema upgrades affect the whole PostgreSQL database, not just this volume. The `payload_gc` cleanup schema moves to version 2, and older janitors then stop working for every volume in that database. Upgrade the janitor for every volume in the same database before you rely on cleanup. The upgrade does not turn retention on.
+Wait for format 7 on every cache before remounting. A cache still on the old format reports `local_format_outdated`. Older writers cannot publish after adoption. Keep their local changes. The database-wide `payload_gc` schema moves to version 2. Update Janitors for all volumes in that database. Adoption leaves retention unchanged.
 
 ### If the upgrade is interrupted
 
-Run the same `studiofs mupdate myvolume` command again. A migration that already committed stays applied, and a failed one is rolled back. Your accepted local data is kept. Do not reinitialize the volume or clear its cache. If the command says it cannot own the local metadata, a process still has the file open: stop it and retry.
+Stop any process holding the metadata file. Repeat the same 0.2.5 command. Committed migrations remain applied and failed transactions roll back. Keep the original cache.
 
 ## Staged rollout of new clients
 
-Clients in the support window can share a volume during a rollout. Before you start, run `studiofs compatibility myvolume` on a stopped computer and read *Sessions*. Check that every client you plan to keep is in the new release's support window. Then upgrade one computer at a time and check the report after each step:
+On either backend, leave other computers mounted with their own client roots and caches. Keep the same backend and Valkey prefix. Repeat these steps on one computer at a time. Replace `Z:` with your mount point.
 
-1. Install the new release on one computer. With the volume unmounted there, run `studiofs compatibility myvolume`. Confirm `Overall` is still `compatible_rw`.
-2. Mount and use the volume there. On another stopped computer, check that the sessions still show `ok`.
-3. Upgrade the remaining computers in the same way.
-
-A feature whose activation would take away read-write access from a supported client must stay inactive while that client release is in the support window.
+1. Close writers and [confirm synchronization](17-unplug-safely-studiofs-umount.md#wait-for-synchronization-to-be-confirmed). Run `studiofs umount Z:`. Copy the stopped client root and any separate payload cache together.
+2. With the installed **0.2.x** binary, run `studiofs compatibility myvolume` and `studiofs upgrade myvolume --dry-run`. Check the backend, format 7, local layout, sessions and unpublished events. Resolve blockers first. These older reports read only the metadata. They do not check the payload cache or pending uploads, so they cannot replace the synchronization check on the original mount in step 1.
+3. Install 0.3.0 on this computer, preserving both paths. Run the two [checks above](#check-before-you-upgrade). Require `Overall: compatible_rw`, `Rolling upgrade: ready` and no pending migrations. Leave features that would exclude supported clients inactive.
+4. Run `studiofs mount myvolume Z: -d`. Read an existing file. Create, overwrite, rename and delete a test file. Verify changes in both directions with an older peer. Remount that peer and check the files before upgrading it.
 
 ## Planning a feature activation
 
@@ -149,23 +156,25 @@ The dry run lists the blocking sessions, the unpublished local work, and the rol
 
 ## Interrupted or stuck upgrades
 
-If an upgrade does not finish, do not reinitialize the volume and do not delete the cache. Check the report, stop any process that still has the metadata open, and rerun the same command. For a cutover that stopped after its dry run, rerun the dry run first, because the state may have changed.
+After a crash or a metadata or S3 outage, restore service and check which binary is installed with `studiofs --version`. Preserve both local paths. Repeat preflight with that version before retrying the mount. Repeat any cutover dry run because sessions may have changed.
 
 ## Rollback limits
 
-- Clients older than 0.2.5 cannot mount or publish to a volume that 0.2.5 uses. Upgrade them before you rely on the volume.
-- Restore a consistent pre-cutover PostgreSQL, local redb and payload backup with the matching release only as a disaster-recovery step. Expect to lose changes made after that backup. See the [exact rollback boundaries](../../persisted-format-compatibility.md#rollback-limits).
-- StudioFS 0.3.0 upgrades only from 0.2.5 or later. Upgrade to 0.2.5 first.
+Rollback requires local revision 6, format 7, write requirement 1, a readable checkpoint and compatible replay. The payload index must be supported and clean, with known counters and no staged data. A committed incompatible layout or encoding rules out binary rollback.
+
+1. Close writers, confirm synchronization, unmount and copy the stopped files as in step 1 above.
+2. **Before replacing 0.3.0**, run `studiofs compatibility myvolume` with the original `--cache-dir` if customized. Require `Rollback to 0.2.8: ready`. This checks the clean cache recorded by the last writable 0.3.x mount. A different cache is blocked. No record means unknown. In either case stop and preserve the cache.
+3. Reinstall 0.2.8 and remount that same cache on the same backend. Repeat the file checks. Leave additive schema changes in place. Never use an older migrator to undo them.
+
+For a lost or damaged cache proven clean, use a fresh client root and separate cache for discovery. Verify the volume identity and peer data. Discovery cannot recover unpublished work. Format-7 adoption cannot be undone. After irreversible activation or Contract, recovery requires a consistent backup and matching release. Later changes may be lost. See [rollback limits](../../persisted-format-compatibility.md#rollback-limits).
 
 ## StudioFS 0.2.7 and Valkey volumes
 
-0.2.7 adds Valkey as a second metadata backend ([chapter 33](33-valkey-a-metadata-server-without-postgresql.md)). It changes nothing for PostgreSQL volumes: 0.2.5, 0.2.6 and 0.2.7 computers can share them, and the checklist above applies.
-
-A Valkey volume works only with 0.2.7 or later. Older releases reject `redis://` and `rediss://` URLs, so they cannot discover or mount it. Before you create a Valkey volume, or move a PostgreSQL volume to Valkey, upgrade every computer that will use it. To go back to PostgreSQL, or to an older release, move the volume back with `dump` and `load` while every computer is stopped; there is no in-place downgrade.
+Clients before 0.2.7 reject `redis://` and `rediss://`. Update all computers before moving to Valkey. Changing backends requires a separate [dump and load with all clients stopped](33-valkey-a-metadata-server-without-postgresql.md). Rolling back the program to 0.2.8 keeps the Valkey volume in place.
 
 ## Status is local only
 
-When the volume is not mounted, `studiofs status myvolume` includes a short compatibility section before *Local Cache*. These lines come only from this computer's local metadata and add no PostgreSQL or object-store call:
+When the volume is not mounted, `studiofs status myvolume` includes a short compatibility section before *Local Cache*. These lines come only from this computer's local metadata and add no metadata-server or object-store call:
 
 ```text
 Compatibility (local only)
@@ -176,3 +185,7 @@ Compatibility (local only)
 ```
 
 For the shared view, run `studiofs compatibility myvolume`.
+
+---
+
+[Contents](README.md) · [Українська](../uk/32-upgrades-and-version-compatibility.md) · [← Previous](31-scratch-layer-and-studiofsignore.md) · [Next →](33-valkey-a-metadata-server-without-postgresql.md)

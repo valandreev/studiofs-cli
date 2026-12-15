@@ -83,6 +83,8 @@ If you interrupt `create` with Ctrl+C, its registration remains in PostgreSQL. C
 
 ## Opening the past as a separate drive
 
+Unmount the live volume first. If it is mounted with the same client root, `studiofs smount` fails with `local redb database is already open`. This also happens in 0.2.8.
+
 Use `smount` for a ready snapshot. This is where the volume name **is required**, followed by the snapshot identifier and a separate mount point.
 
 On Windows, if drive letter `Z:` is available:
@@ -101,11 +103,13 @@ Choose a path your user can access; do not mount the snapshot over the working v
 
 `smount` always opens the snapshot **read-only**. You can browse files on this drive and copy them elsewhere, but you cannot modify, rename, or delete them.
 
-To recover a file, copy it from the snapshot to a separate folder on an ordinary drive or on the working volume. Check that it is the version you need before replacing the current file. For a project with multiple files, copy the required set together and check it in the appropriate application. There is no separate command here to roll back the entire volume.
+To recover a file, copy it from the snapshot to a separate folder on an ordinary drive. Unmount the snapshot before remounting the working volume with this client root. Check that it is the version you need before replacing the current file. For a project with multiple files, copy the required set together and check it in the appropriate application. There is no separate command here to roll back the entire volume.
 
 ## Daily snapshots without calendar reminders
 
-Daily snapshots work only on volumes that use PostgreSQL. On a Valkey or Redis volume, `policy set` returns an error; create snapshots manually there.
+Daily policies run only on PostgreSQL. On Valkey or Redis, 0.3.0 refuses `policy set`. You can still use `policy show`, `policy cancel` and manual snapshots.
+
+Both 0.2.x and 0.3.0 use IANA 2025b so clients agree on the same daily slot. Local times can be off where rules changed later. In `America/Vancouver`, daily snapshots run one hour late from November 2026.
 
 You can set one daily policy for the volume. For example, create snapshots every day at 02:30 Kyiv time and retain ready snapshots for two weeks:
 
