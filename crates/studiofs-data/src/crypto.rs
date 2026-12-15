@@ -5,8 +5,12 @@ use crate::envelope::{
 };
 use bytes::{Buf, BufMut, Bytes};
 use chacha20poly1305::{
-    Key, Tag, XChaCha20Poly1305, XNonce,
-    aead::{Aead, AeadInPlace, KeyInit, OsRng, Payload, rand_core::RngCore},
+    Tag, XChaCha20Poly1305,
+    aead::{
+        Aead, AeadInOut, KeyInit, Payload,
+        common::getrandom::SysRng,
+        rand_core::{Rng, UnwrapErr},
+    },
 };
 use hkdf::Hkdf;
 use opendal::Buffer;
@@ -152,7 +156,7 @@ impl ObjectCipher {
         };
         // One OS RNG call yields the DEK, wrap nonce and data nonce prefix.
         let mut random = Zeroizing::new([0u8; KEY_LEN + XNONCE_LEN + DATA_NONCE_PREFIX_LEN]);
-        OsRng.fill_bytes(random.as_mut());
+        UnwrapErr(SysRng).fill_bytes(random.as_mut());
         // Infallible: the buffer length is exactly the sum of the three chunks.
         let (dek, rest) = random.split_first_chunk::<KEY_LEN>().expect("fixed buffer");
         let (wrap_nonce, rest) = rest
@@ -337,7 +341,7 @@ fn encrypt_frames(
     context: ObjectEncryptionContext<'_>,
     workers: usize,
 ) -> Result<Vec<u8>, CryptoError> {
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(dek));
+    let cipher = XChaCha20Poly1305::new(dek.into());
     let tag_len = SfecAlgorithm::XChaCha20Poly1305V1.tag_len();
     let plaintext_len = plaintext.remaining();
     let frame_size = header.frame_size() as usize;
@@ -368,7 +372,7 @@ fn encrypt_frames(
             let nonce = data_nonce(data_nonce_prefix, frame_index);
             let (body, tag_slot) = frame.split_at_mut(frame.len() - tag_len);
             let tag = cipher
-                .encrypt_in_place_detached(XNonce::from_slice(&nonce), aad, body)
+                .encrypt_inout_detached((&nonce).into(), aad, body.into())
                 .map_err(|_| CryptoError::AuthenticationFailed)?;
             tag_slot.copy_from_slice(&tag);
             Ok(())
@@ -396,7 +400,7 @@ fn decrypt_frames(
     if first_frame > frames.end || frames.end > header.frame_count() {
         return Err(CryptoError::FrameLayoutOverflow);
     }
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(dek));
+    let cipher = XChaCha20Poly1305::new(dek.into());
     let frame_count = (frames.end - first_frame) as usize;
     let tag_bytes = frame_count
         .checked_mul(SfecAlgorithm::XChaCha20Poly1305V1.tag_len())
@@ -450,7 +454,7 @@ fn decrypt_frames(
                 .get(tag_index)
                 .ok_or(CryptoError::FrameLayoutOverflow)?;
             cipher
-                .decrypt_in_place_detached(XNonce::from_slice(&nonce), aad, frame, tag)
+                .decrypt_inout_detached((&nonce).into(), aad, frame.into(), tag)
                 .map_err(|_| CryptoError::AuthenticationFailed)
         },
     )?;
@@ -530,10 +534,10 @@ fn encrypt_with_key(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = XChaCha20Poly1305::new(key.into());
     cipher
         .encrypt(
-            XNonce::from_slice(nonce),
+            nonce.into(),
             Payload {
                 msg: plaintext,
                 aad,
@@ -548,10 +552,10 @@ fn decrypt_with_key(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = XChaCha20Poly1305::new(key.into());
     cipher
         .decrypt(
-            XNonce::from_slice(nonce),
+            nonce.into(),
             Payload {
                 msg: ciphertext,
                 aad,
@@ -829,6 +833,13 @@ mod tests {
                 UNSUPPORTED_FRAME_SIZE
             )))
         ));
+    }
+
+    #[test]
+    fn rustcrypto_keys_zeroize_on_drop() {
+        fn require_zeroize<T: ZeroizeOnDrop>() {}
+        require_zeroize::<VolumeMasterKey>();
+        require_zeroize::<XChaCha20Poly1305>();
     }
 
     #[test]
@@ -1415,12 +1426,13 @@ mod tests {
         ];
 
         for err in errors {
-            let rendered = err.to_string();
-            for needle in sensitive {
-                assert!(
-                    !rendered.contains(needle),
-                    "{rendered:?} leaked sensitive marker {needle:?}"
-                );
+            for rendered in [err.to_string(), format!("{err:?}")] {
+                for needle in sensitive {
+                    assert!(
+                        !rendered.contains(needle),
+                        "{rendered:?} leaked sensitive marker {needle:?}"
+                    );
+                }
             }
         }
     }

@@ -3,7 +3,7 @@
 use crate::cli::operator_test::run_operator_test;
 use anyhow::{Context, anyhow};
 use clap::Args;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 

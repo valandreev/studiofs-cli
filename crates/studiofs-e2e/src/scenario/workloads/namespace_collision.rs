@@ -1359,7 +1359,5 @@ pub(in crate::scenario) fn crash_restart_mode_slug(mode: CrashRestartMode) -> &'
 }
 
 pub(in crate::scenario) fn bytes_sha256(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    crate::mounted_tree::hex_lower(&Sha256::digest(bytes))
 }

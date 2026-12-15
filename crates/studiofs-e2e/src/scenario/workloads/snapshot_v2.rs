@@ -1390,9 +1390,7 @@ fn repeated_payload(prefix: &[u8], len: usize) -> Vec<u8> {
 }
 
 fn bytes_sha256(bytes: &[u8]) -> String {
-    let mut digest = Sha256::new();
-    digest.update(bytes);
-    format!("{:x}", digest.finalize())
+    crate::mounted_tree::hex_lower(&Sha256::digest(bytes))
 }
 
 fn snapshot_mount_client(

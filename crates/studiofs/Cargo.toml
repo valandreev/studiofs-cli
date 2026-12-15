@@ -45,8 +45,8 @@ home.workspace = true
 libc.workspace = true
 bytes.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
-hmac = "0.12"
-sha2 = "0.10"
+hmac = "0.13"
+sha2.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
 semver = "1"
