@@ -1,0 +1,30 @@
+{
+  "v020.bin": {
+    "tag": "v0.2.0",
+    "commit": "b615480240a7b5cdac3e2c0e9669c3ad95016f61",
+    "lock": "dded12951cd1c32fce190f9410fdc5db0176fc7d2118eb6c7a4af1f4a08b4017",
+    "key": "sfs985/objects/0000/0000000000000001/0",
+    "uuid": "1a4c0fe2-8550-4892-952c-5ec26c0e0d8d",
+    "dummy": "0x42 repeated 32 times",
+    "key_id": 1,
+    "sfec": 1,
+    "stfs": 2,
+    "frame_size": 1048576,
+    "plaintext_sha256": "6adb4f034a1a24be255deb86503e029c04c81c7c4f05231bcd20952d362fe24a",
+    "sha256": "07f7c82576e53e371be63205d936b1f6c6b3d592d8c56e9cb9126058ebf22cbc"
+  },
+  "v024.bin": {
+    "tag": "v0.2.4",
+    "commit": "11547be0242b1d37e40e8edcc981ccd631c1c51e",
+    "lock": "db6e56bbd3593982e97c24bf95938f0e706b1af3654235663bc4439fcc424084",
+    "key": "sfs985/objects/0000/0000000000000002/0",
+    "uuid": "1a4c0fe2-8550-4892-952c-5ec26c0e0d8d",
+    "dummy": "0x42 repeated 32 times",
+    "key_id": 1,
+    "sfec": 1,
+    "stfs": 3,
+    "frame_size": 65536,
+    "plaintext_sha256": "6adb4f034a1a24be255deb86503e029c04c81c7c4f05231bcd20952d362fe24a",
+    "sha256": "bc00ec684e7fe6bc9029a4a1e12345c3dc1ec42cbeb97c71d7c4cf843ca68dec"
+  }
+}

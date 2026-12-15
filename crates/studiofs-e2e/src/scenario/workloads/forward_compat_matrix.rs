@@ -140,6 +140,21 @@ const CORE_MIGRATION_FAULT: SqlFault = SqlFault {
          DROP FUNCTION IF EXISTS sfs1020_cancel_core();",
 };
 
+const CORE_EXPANSION_GATE: SqlFault = SqlFault {
+    name: "core expansion gate",
+    install: "CREATE FUNCTION sfs985_pause_core() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM set_config('lock_timeout', '0', true);
+             PERFORM pg_advisory_xact_lock(985, 2);
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER sfs985_pause_core AFTER UPDATE ON studiofs_schema_components
+         FOR EACH ROW WHEN (NEW.component = 'core' AND NEW.version = 2)
+         EXECUTE FUNCTION sfs985_pause_core();",
+    remove: "DROP TRIGGER IF EXISTS sfs985_pause_core ON studiofs_schema_components;
+         DROP FUNCTION IF EXISTS sfs985_pause_core();",
+};
+
 const ADOPTION_FAULT: SqlFault = SqlFault {
     name: "format-7 adoption cancellation",
     install: "CREATE FUNCTION sfs1020_cancel_adoption() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -699,6 +714,14 @@ fn exercise_replay_kill(
 pub(in crate::scenario) struct MountedForwardCompatMatrix;
 
 impl Scenario for MountedForwardCompatMatrix {
+    fn supported_meta_backends(&self) -> &'static [crate::infra::MetaBackend] {
+        if env::var_os(mixed_release::INPUTS_ENV).is_some() {
+            &crate::infra::MetaBackend::ALL
+        } else {
+            &[crate::infra::MetaBackend::Postgres]
+        }
+    }
+
     fn definition(&self) -> ScenarioDefinition {
         ScenarioDefinition {
             name: MOUNTED_FORWARD_COMPAT_MATRIX,
@@ -4002,7 +4025,7 @@ pub(crate) fn validate_matrix_report(report: &ForwardCompatMatrixReport) -> Vec<
     } else if report
         .pairs
         .iter()
-        .any(|pair| pair.pair_id == mixed_release::PAIR_ID)
+        .any(|pair| pair.pair_id.ends_with("-published-vs-workspace"))
     {
         issues.push("mixed release pair is missing provenance and Compose evidence".into());
     }

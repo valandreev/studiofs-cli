@@ -17,6 +17,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_compat_matrix as rcm  # noqa: E402
 
 
+class CandidateLineTests(unittest.TestCase):
+    def test_patch_release_requires_both_baselines(self):
+        self.assertTrue(rcm.requires_rolling_matrix("0.3.1"))
+        self.assertFalse(rcm.requires_rolling_matrix("0.2.17"))
+
+    def test_unsupported_line_fails(self):
+        with self.assertRaisesRegex(ValueError, "unsupported candidate"):
+            rcm.requires_rolling_matrix("0.4.0")
+
+
 class HostKeyTests(unittest.TestCase):
     def test_normalizes_os_and_cpu_names(self) -> None:
         for plat, machine, expected in (
@@ -227,6 +237,14 @@ class WorkspaceRedbTests(unittest.TestCase):
 
 @unittest.skipIf(sys.version_info < (3, 11), "mixed release mode uses tomllib")
 class MixedPairTests(unittest.TestCase):
+    def test_dual_redb_lock_requires_pinned_release(self):
+        commit = "b4e2327c12dae232e92c3f31b35f7f37701fe451"
+        lock = "f5649770d3e89e38c8062ab58892d90239736591ddf61f47ee67821227c51fbb"
+        self.assertEqual(rcm.redb_028(commit, lock), "5.0.0")
+        for args in [(commit, "0"*64), ("0"*40, lock)]:
+            with self.assertRaises(ValueError):
+                rcm.redb_028(*args)
+
     def test_provenance_uses_the_workspace_manifest_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

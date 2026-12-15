@@ -3,8 +3,11 @@
 
 use super::super::namespace_collision::bytes_sha256;
 use super::*;
+mod rolling;
+use crate::infra::MetaBackend;
 use crate::infra::{ComposeServiceImage, ServicePort, compose_service_images};
 use crate::report::RunManifest;
+use rolling::rolling_release;
 use std::collections::BTreeMap;
 use studiofs_meta::{BootstrapCheckpointDescriptor, CheckpointEncoding};
 
@@ -135,6 +138,7 @@ struct BinaryProvenance {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct RunEvidence {
+    backend: MetaBackend,
     binaries: BinaryProvenance,
     compose_project: String,
     compose_file_sha256: String,
@@ -155,11 +159,12 @@ pub(super) fn run(
     raw_inputs: &str,
 ) -> Result<(), ScenarioError> {
     let binaries: BinaryProvenance = serde_json::from_str(raw_inputs)?;
-    let baseline = query_version_identities(&config.studiofs_bin, "published-v0.2.5")?;
+    let baseline = query_version_identities(&config.studiofs_bin, &binaries.baseline_tag)?;
     let successor = query_version_identities(&binaries.candidate_path, "workspace")?;
     let manifest: RunManifest =
         serde_json::from_slice(&fs::read(context.sandbox.join("run.json"))?)?;
     let evidence = RunEvidence {
+        backend: config.meta_backend(),
         binaries,
         compose_project: compose.project_name.clone(),
         compose_file_sha256: sha256_file(&compose.compose_file)?,
@@ -170,13 +175,20 @@ pub(super) fn run(
         bucket: config.s3.bucket.clone(),
         region: config.s3.region.clone(),
         client_settings: recorded_client_settings(&fast_sync_env()),
-        maintenance_fault: FaultRecord {
-            name: CHECKPOINT_AND_PRUNE_FAULT.name.into(),
-            description: MAINTENANCE_FAULT_DESCRIPTION.into(),
+        maintenance_fault: if baseline.client_release == "0.2.8" {
+            FaultRecord {
+                name: "none".into(),
+                description: String::new(),
+            }
+        } else {
+            FaultRecord {
+                name: CHECKPOINT_AND_PRUNE_FAULT.name.into(),
+                description: MAINTENANCE_FAULT_DESCRIPTION.into(),
+            }
         },
     };
     let mut pair = ReleasePairReport {
-        pair_id: PAIR_ID.into(),
+        pair_id: format!("{}-published-vs-workspace", baseline.client_release),
         baseline,
         successor,
         observed_protocol: ObservedProtocolState::default(),
@@ -240,6 +252,7 @@ fn binary_check_failures(
     provenance: &BinaryProvenance,
 ) -> Vec<&'static str> {
     // The 0.3 line must keep 0.2.5+ clients working, so it pairs with the 0.2.5 baseline too.
+    let rolling = provenance.baseline_tag == "v0.2.8";
     let release = provenance.candidate_release.as_str();
     let patch_above = |prefix: &str, floor: u64| {
         release.strip_prefix(prefix).is_some_and(|patch| {
@@ -252,8 +265,12 @@ fn binary_check_failures(
     let supported_successor = patch_above("0.2.", 6) || patch_above("0.3.", 0);
     [
         (
-            pair.baseline.client_release == "0.2.5",
-            "baseline client_release is not 0.2.5",
+            pair.baseline.client_release == if rolling { "0.2.8" } else { "0.2.5" },
+            if rolling {
+                "baseline client_release is not 0.2.8"
+            } else {
+                "baseline client_release is not 0.2.5"
+            },
         ),
         (
             pair.successor.client_release == provenance.candidate_release,
@@ -320,12 +337,27 @@ fn binary_check_failures(
             "baseline archive name is empty",
         ),
         (
-            provenance.baseline_tag == "v0.2.5",
-            "baseline tag is not v0.2.5",
+            provenance.baseline_tag == "v0.2.5"
+                || (rolling
+                    && patch_above("0.3.", 0)
+                    && provenance.baseline_commit == "b4e2327c12dae232e92c3f31b35f7f37701fe451"),
+            if rolling {
+                "v0.2.8 requires its pinned commit and a 0.3.x candidate"
+            } else {
+                "baseline tag is not v0.2.5"
+            },
         ),
         (
-            provenance.baseline_redb.starts_with("4.4."),
-            "baseline redb is not 4.4.x",
+            if rolling {
+                provenance.baseline_redb == "5.0.0"
+            } else {
+                provenance.baseline_redb.starts_with("4.4.")
+            },
+            if rolling {
+                "baseline redb is not 5.0.0"
+            } else {
+                "baseline redb is not 4.4.x"
+            },
         ),
         (
             provenance.candidate_redb.starts_with("5."),
@@ -366,7 +398,16 @@ pub(super) fn validate(
         issues.push("mixed-release mode requires exactly one pair".into());
         return;
     };
-    if pair.pair_id != PAIR_ID {
+    let rolling = evidence.binaries.baseline_tag == "v0.2.8";
+    let pg = evidence.backend == MetaBackend::Postgres;
+    if (!rolling && !pg)
+        || pair.pair_id
+            != if rolling {
+                "0.2.8-published-vs-workspace"
+            } else {
+                PAIR_ID
+            }
+    {
         issues.push(format!("unexpected mixed-release pair id {}", pair.pair_id));
     }
     if let Err(error) = verify_binaries(pair, &evidence.binaries) {
@@ -379,15 +420,17 @@ pub(super) fn validate(
         issues
             .push("mixed-release source_commit must match the candidate provenance commit".into());
     }
-    if pair.observed_protocol.checkpoint_formats_observed != [4] {
-        issues.push("mixed-release mode requires observed format-4 serving checkpoints".into());
-    }
-    let missing_events = missing_gap_event_types(&pair.observed_protocol.event_types_observed);
-    if !missing_events.is_empty() {
-        issues.push(format!(
-            "mixed-release mode requires replayed event types {}",
-            missing_events.join(", ")
-        ));
+    if !rolling {
+        if pair.observed_protocol.checkpoint_formats_observed != [4] {
+            issues.push("mixed-release mode requires observed format-4 serving checkpoints".into());
+        }
+        let missing_events = missing_gap_event_types(&pair.observed_protocol.event_types_observed);
+        if !missing_events.is_empty() {
+            issues.push(format!(
+                "mixed-release mode requires replayed event types {}",
+                missing_events.join(", ")
+            ));
+        }
     }
     if evidence.client_settings.is_empty()
         || !evidence
@@ -403,8 +446,9 @@ pub(super) fn validate(
                 .into(),
         );
     }
-    if evidence.maintenance_fault.name != CHECKPOINT_AND_PRUNE_FAULT.name
-        || evidence.maintenance_fault.description.is_empty()
+    if !rolling
+        && (evidence.maintenance_fault.name != CHECKPOINT_AND_PRUNE_FAULT.name
+            || evidence.maintenance_fault.description.is_empty())
     {
         issues.push("mixed-release mode requires the checkpoint and prune fault record".into());
     }
@@ -413,22 +457,41 @@ pub(super) fn validate(
         || evidence.volume.is_empty()
         || evidence.bucket.is_empty()
         || evidence.region.is_empty()
-        || ![POSTGRES_SERVICE_NAME, RUSTFS_SERVICE_NAME]
+        || ![evidence.backend.service_name(), RUSTFS_SERVICE_NAME]
             .into_iter()
             .all(|service| {
-                evidence
-                    .service_images
+                evidence.service_images.iter().any(|image| {
+                    image.service == service
+                        && (service != crate::infra::VALKEY_SERVICE_NAME
+                            || image.image == crate::infra::VALKEY_IMAGE)
+                }) && evidence
+                    .allocated_ports
                     .iter()
-                    .any(|image| image.service == service)
-                    && evidence
-                        .allocated_ports
-                        .iter()
-                        .any(|port| port.service == service)
+                    .any(|port| port.service == service)
             })
     {
         issues.push("mixed-release mode requires PostgreSQL and RustFS Compose evidence".into());
     }
-    let cells = expected_cells();
+    let cells = if rolling {
+        let mut names = vec![
+            "rolling_release",
+            if pg {
+                "successor_expansion"
+            } else {
+                "pending_restart"
+            },
+            "writer_refusal",
+        ];
+        if pg {
+            names.insert(0, "old_encrypted_payloads");
+        }
+        names
+            .into_iter()
+            .map(|name| (name, vec![name.into()]))
+            .collect()
+    } else {
+        expected_cells()
+    };
     if report.summary != MatrixSummary::from_pairs(&report.pairs)
         || pair.cells.len() != cells.len()
         || !cells
@@ -457,6 +520,12 @@ fn exercise(
     pair: &mut ReleasePairReport,
 ) -> Result<(), ScenarioError> {
     verify_binaries(pair, &evidence.binaries)?;
+    if evidence.binaries.baseline_tag == "v0.2.8" {
+        return rolling_release(context, config, compose, evidence, controller, pair);
+    }
+    if config.meta_backend() != MetaBackend::Postgres {
+        return Err(io::Error::other("0.2.5 requires PostgreSQL").into());
+    }
     let original_contract = run_cell_with_contract(config, controller, pair, evidence)?;
     let baseline_mount = controller.client_by_name(BASE)?.mount_point.clone();
     let candidate_mount = controller.client_by_name(CANDIDATE)?.mount_point.clone();
@@ -1236,6 +1305,18 @@ fn observe_serving_checkpoint(
     )
 }
 
+fn raw_operator(format: &studiofs_meta::schema::FormatInfo) -> io::Result<opendal::Operator> {
+    let s3 = opendal::services::S3::default()
+        .endpoint(&format.endpoint)
+        .bucket(&format.bucket)
+        .access_key_id(&format.access_key)
+        .secret_access_key(&format.secret_key)
+        .region(&format.region)
+        .disable_config_load()
+        .disable_ec2_metadata();
+    studiofs_data::http::s3_operator(s3).map_err(io::Error::other)
+}
+
 fn inspect_remote_marker(
     database: &Path,
     marker: &str,
@@ -1272,15 +1353,7 @@ fn inspect_remote_marker(
         .build()?;
     runtime.block_on(async {
         tokio::time::timeout(CONVERGENCE_TIMEOUT, async {
-            let s3 = opendal::services::S3::default()
-                .endpoint(&format.endpoint)
-                .bucket(&format.bucket)
-                .access_key_id(&format.access_key)
-                .secret_access_key(&format.secret_key)
-                .region(&format.region)
-                .disable_config_load()
-                .disable_ec2_metadata();
-            let operator = studiofs_data::http::s3_operator(s3).map_err(io::Error::other)?;
+            let operator = raw_operator(&format)?;
             let cipher = ObjectCipher::new(
                 &VolumeMasterKey::from_bytes(format.encryption.volume_master_key),
                 &format.uuid,
@@ -1458,6 +1531,7 @@ mod tests {
             future_pairs_slot: String::new(),
             passed: true,
             mixed_release: Some(RunEvidence {
+                backend: MetaBackend::Postgres,
                 binaries: BinaryProvenance {
                     candidate_path: PathBuf::from("target/debug/studiofs"),
                     candidate_release: "0.2.7".into(),
@@ -1507,6 +1581,35 @@ mod tests {
             report
         );
         assert!(validate_matrix_report(&report).is_empty());
+
+        let mut rolling = report.clone();
+        let pair = &mut rolling.pairs[0];
+        pair.baseline.client_release = "0.2.8".into();
+        pair.pair_id = "0.2.8-published-vs-workspace".into();
+        pair.successor.client_release = "0.3.1".into();
+        let bins = &mut rolling.mixed_release.as_mut().unwrap().binaries;
+        bins.baseline_tag = "v0.2.8".into();
+        bins.baseline_commit = "b4e2327c12dae232e92c3f31b35f7f37701fe451".into();
+        bins.baseline_redb = "5.0.0".into();
+        bins.candidate_release = "0.3.1".into();
+        for (cell, name) in pair.cells.iter_mut().zip([
+            "old_encrypted_payloads",
+            "rolling_release",
+            "successor_expansion",
+            "writer_refusal",
+        ]) {
+            cell.id = name.into();
+            cell.operations.truncate(1);
+            cell.operations[0].name = name.into();
+        }
+        assert!(validate_matrix_report(&rolling).is_empty());
+        let mut altered = rolling.clone();
+        altered.mixed_release.as_mut().unwrap().backend = MetaBackend::Valkey;
+        assert!(!validate_matrix_report(&altered).is_empty());
+        rolling.pairs[0].cells[0].operations[0].status = CellStatus::Skipped;
+        assert!(!validate_matrix_report(&rolling).is_empty());
+        rolling.pairs[0].cells[0].operations.clear();
+        assert!(!validate_matrix_report(&rolling).is_empty());
 
         let mut pair = report.pairs[0].clone();
         let mut provenance = report.mixed_release.as_ref().unwrap().binaries.clone();

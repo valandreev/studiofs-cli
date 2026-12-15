@@ -490,6 +490,51 @@ or Windows signal-delivery acceptance. See the living
 [SFS-978 plan](exec-plans/SFS-978-adversarial-janitor.md) for exact verified
 coverage and outstanding platform gates.
 
+### SFS-985 Rolling upgrade and encrypted payloads
+
+The native Linux FUSE and macOS macFUSE smoke commands below have not yet run.
+
+```sh
+python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --platform linux-fuse --run-id sfs985-linux --retain always
+python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --platform macos-fuse --run-id sfs985-macos --retain always
+```
+
+For workspace 0.3.x the same mixed command also runs published 0.2.8 on
+PostgreSQL and Valkey in separate Compose projects. This selection is opt-in.
+Keep the 0.2.8 peer mounted while the other client upgrades and rolls back on
+its original cache. Verify a cold snapshot and pending upload recovery after
+forced termination. The PostgreSQL run also interrupts and retries automatic
+core expansion with the compiled successor. While the retry is blocked before
+commit, the 0.2.8 peer must publish a marker that the successor then reads.
+Valkey fingerprints the entire volume namespace and checks that adding and
+removing a snapshot proof changes and restores the digest. Valkey has no product expansion
+mechanism in 0.3.0. The release introducing one must add mounted coverage.
+
+The PostgreSQL run uploads immutable SFEC v1 captures from v0.2.0 and v0.2.4
+to RustFS. It checks full and selective reads, authentication failures and
+restoration. The manifest in crates/studiofs-data/tests/fixtures/cross-release
+pins both producers. Never regenerate these objects in CI.
+
+Use a fresh run ID. Retain forward-compat-matrix.json and mixed-release-final-tree.json
+under each run's artifacts/scenarios/mounted-forward-compat-matrix directory
+for the original ID, its -028-postgres and -028-valkey variants, and the
+-028-backend-matrix.json summary alongside the run directories. A skipped
+operation or missing report fails the gate.
+
+On 2026-12-15, clean commit `db2b93ac45c83864db457c03217ad39fcec99c30`
+passed on Windows x64 with WinFSP 2.2.26286.14d6e02, postgres:18-alpine,
+rustfs/rustfs:latest and Valkey 9.2.1. The run used `--port-range 37200-37249`
+and one candidate SHA-256 `aa55838251aa8bac52df6a34ac833a489108571dfac01aa1366be651e5f84e13`.
+
+| Run ID | UTC including cleanup | Result |
+| --- | --- | --- |
+| `sfs985-20261215093411` | 07:35:34-07:37:21 | 0.2.5 PostgreSQL 4/4 |
+| `sfs985-20261215093411-028-postgres` | 07:37:23-07:38:43 | 0.2.8 PostgreSQL 4/4 |
+| `sfs985-20261215093411-028-valkey` | 07:38:45-07:40:00 | 0.2.8 Valkey 3/3 |
+
+All trees converged. Refusal checks cover mounted access and raw bucket
+contents. They do not fingerprint every metadata relation or session.
+
 ### SFS-1142 Published 0.2.5 and Workspace Release Matrix
 
 Run the same registered scenario in its released-client mode with Python 3.11+
@@ -534,8 +579,8 @@ check requires that. The policy also lists `payload.stfs.v3` as required.
 Both releases support it, but this matrix never writes v3 objects. The
 `mounted-compression` scenario above covers STFS v3.
 
-The matrix runs mixed clients side by side, each with its own cache. A
-client switches releases only on a fresh cache. Same-cache rollback is
+The 0.2.5 pair runs side by side, each client with its own cache. In this
+pair a client switches releases only on a fresh cache. Same-cache rollback is
 covered by the SFS-1139 evidence in
 [persisted-format-compatibility.md](persisted-format-compatibility.md#sfs-1139-rollback-evidence).
 
@@ -1501,11 +1546,11 @@ target/debug/studiofs-e2e backend-matrix --studiofs-bin target/debug/studiofs \
   --run-id-prefix <prefix> --infra compose --retain always
 ```
 
-Without `--scenario` it runs the `backend-matrix` selector, which holds every
-registered scenario whose `supported_meta_backends` lists both backends.
+Without `--scenario` it runs the `backend-matrix` selector, which includes
+dual-backend scenarios except the opt-in forward-compatibility matrix.
 Scenarios that read or stop PostgreSQL directly (Snapshot v2 recovery, the
 large-history fixture, Recoverable Trash durability, the Janitor CLI
-scenarios, the forward-compat matrix) stay PostgreSQL-only, and so do the
+scenarios) stay PostgreSQL-only, and so do the
 scenarios that have not been run on Valkey yet (compression, cache scrub,
 logical quota, Recoverable Trash, Scratch, POSIX ACL xattrs). On a Valkey run
 they are skipped with `skip_kind: unsupported_meta_backend`.
