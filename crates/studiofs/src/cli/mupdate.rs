@@ -7,14 +7,16 @@ use clap::{Args, ValueEnum};
 use std::collections::BTreeSet;
 use std::time::Duration;
 use studiofs_meta::RedbMetaEngine;
-use studiofs_meta::compat::ClientCapabilities;
+use studiofs_meta::compat::{ClientCapabilities, Operation, VolumeRequirements};
 use studiofs_meta::schema::{FormatInfo, MetadataBackend};
+use studiofs_meta::shared_metadata::admin::SchemaAction;
 use studiofs_meta::volume_protocol::{
-    CapabilityRole, CutoverDryRunReport, CutoverPhase, CutoverRequest, OfflineClientPolicy,
+    CapabilityRole, CutoverBlocker, CutoverDryRunReport, CutoverPhase, CutoverRequest,
+    OfflineClientPolicy,
 };
 
 const BACKUP_GUIDANCE: &str = "Before upgrading: stop every mount and janitor of every volume in this PostgreSQL database, back up the database (for example with pg_dump), and run `studiofs dump` with the version that last opened each volume. Schema migrations are database-wide and never move back.";
-const REDIS_UPGRADE_GAP: &str = "The shared format upgrade is not available for Redis-backed volumes yet (SFS-1048 gap). Applied schema migrations stay applied; the local metadata and cache were not changed.";
+const REDIS_RECHECK: &str = "Cannot confirm Valkey metadata. Check the binding, layout and library with `studiofs mupdate <volume> --dry-run` before retrying.";
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CliCutoverPhase {
@@ -142,33 +144,43 @@ impl MupdateArgs {
                 })
                 .context("Schema preflight timed out; nothing was changed")?
                 .context("Schema preflight failed; nothing was changed")?;
-            println!("{report}{BACKUP_GUIDANCE}");
+            print!("{report}");
+            if binding.redis.is_none() {
+                println!("{BACKUP_GUIDANCE}");
+            }
             return Ok(());
         }
-        // redb owns the same exclusive database lock required by mount startup.
-        // Keep it through shared and local completion, including retries.
-        let local = RedbMetaEngine::open_for_format_upgrade(&path)
-            .context("Cannot own local metadata; stop every process using this volume and retry")?;
+        // A healthy Valkey volume needs only a shared lock. Keep the existing
+        // exclusive PostgreSQL adoption path, including redb crash recovery.
+        let stopped = match RedbMetaEngine::open_read_only(&path) {
+            Ok(local)
+                if local.format_info_for_upgrade()?.metadata.backend
+                    == MetadataBackend::RedisCompatible =>
+            {
+                Some(local)
+            }
+            Ok(_) | Err(studiofs_meta::MetaError::RedbRepairRequired) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let local = match stopped {
+            Some(local) => local,
+            None => RedbMetaEngine::open_for_format_upgrade(&path).context(
+                "Cannot own local metadata; stop every process using this volume and retry",
+            )?,
+        };
         let format = local.format_info_for_upgrade()?;
         let binding = shared_binding(&format, &self.name)?;
-        if format.metadata.backend == MetadataBackend::RedisCompatible {
-            // Only the schema step has a Redis implementation; refuse the format step.
-            let steps = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(45), async {
-                        let mut admin = binding.open_admin().await?;
-                        let result = admin.migrate_schema(self.repair_schema).await;
-                        admin.abort().await;
-                        Ok::<_, anyhow::Error>(result?)
-                    })
-                    .await
-                })
-                .context("Schema step timed out; nothing else was changed")?
-                .context("Schema step failed; nothing else was changed")?;
-            for step in &steps {
-                println!("Applied schema migration {step}.");
-            }
-            bail!(REDIS_UPGRADE_GAP);
+        if binding.redis.is_some() {
+            let message = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(45),
+                    update_redis(&format, binding, self.repair_schema),
+                )
+                .await
+                .context(REDIS_RECHECK)?
+            })?;
+            println!("{message}");
+            return Ok(());
         }
         let settings = super::settings::load_studiofs_config()?;
         let cache_dir =
@@ -211,8 +223,25 @@ impl MupdateArgs {
         feature: String,
         phase: CutoverPhase,
     ) -> anyhow::Result<()> {
-        let (format, local_state) = RedbMetaEngine::read_upgrade_and_cutover_state_readonly(path)
-            .context("Cannot read local metadata. Nothing was changed")?;
+        // Exclude a mount from the fresh counter read through the remote
+        // transition. A stopped mount record alone does not exclude a reopen.
+        let stopped = RedbMetaEngine::open_read_only(path)
+            .context("Cannot inspect the stopped local metadata. Nothing was changed")?;
+        let (format, state) = stopped.upgrade_and_cutover_state()?;
+        let (format, local_state, unsafe_cache) =
+            if matches!(phase, CutoverPhase::Activate | CutoverPhase::Contract) {
+                let facts = compatibility::read_cache_facts(
+                    path,
+                    self.cache_dir.as_deref(),
+                    format,
+                    state,
+                    Default::default(),
+                )?;
+                let unsafe_cache = !cache_ready(&facts);
+                (facts.format, facts.state, unsafe_cache)
+            } else {
+                (format, state, false)
+            };
         let binding = shared_binding(&format, &self.name)?;
         let roles: BTreeSet<CapabilityRole> = self.roles.into_iter().map(Into::into).collect();
         let request = CutoverRequest {
@@ -229,7 +258,7 @@ impl MupdateArgs {
         let actor = ClientCapabilities::for_backend(format.metadata.backend);
         let runtime = tokio::runtime::Runtime::new()?;
         if self.dry_run {
-            let report = runtime
+            let mut report = runtime
                 .block_on(async {
                     tokio::time::timeout(Duration::from_secs(45), async {
                         let mut admin = binding.open_admin().await?;
@@ -249,8 +278,14 @@ impl MupdateArgs {
                 })
                 .context("Feature cutover dry-run timed out; nothing was changed")?
                 .context("Feature cutover dry-run failed; nothing was changed")?;
+            if unsafe_cache {
+                report.blockers.push(CutoverBlocker::UnsafeLocalCache);
+            }
             print!("{}", format_cutover_report(&report, true));
             return Ok(());
+        }
+        if unsafe_cache {
+            bail!("{}", CutoverBlocker::UnsafeLocalCache);
         }
         let expected_epoch = self.expected_epoch;
         let actor_id = cutover_actor_id(&request);
@@ -280,6 +315,77 @@ impl MupdateArgs {
             )?;
         print!("{}", format_cutover_report(&report, false));
         Ok(())
+    }
+}
+
+fn cache_ready(local: &compatibility::LocalFacts) -> bool {
+    local.state.local_version.is_some() && local.cache == Some((0, 0)) && local.staging_clear
+}
+
+async fn update_redis(
+    header: &FormatInfo,
+    binding: SharedBinding<'_>,
+    repair: bool,
+) -> anyhow::Result<&'static str> {
+    let mut admin = binding
+        .open_admin()
+        .await
+        .map_err(|_| anyhow::anyhow!(REDIS_RECHECK))?;
+    let result = async {
+        let shared =
+            compatibility::read_shared_facts(admin.as_mut(), binding.volume_id, header, repair)
+                .await?;
+        if redis_action(header, &shared, repair)? == SchemaAction::None {
+            return Ok("Valkey volume already uses format 7. Nothing was changed.");
+        }
+        admin
+            .migrate_schema(true)
+            .await
+            .map_err(|_| anyhow::anyhow!(REDIS_RECHECK))?;
+        let after =
+            compatibility::read_shared_facts(admin.as_mut(), binding.volume_id, header, false)
+                .await?;
+        redis_action(header, &after, false)?;
+        Ok("Valkey registry recovery verified. Volume format remains 7.")
+    }
+    .await;
+    admin.abort().await;
+    result
+}
+
+fn redis_action(
+    local: &FormatInfo,
+    shared: &compatibility::SharedFacts,
+    repair: bool,
+) -> anyhow::Result<SchemaAction> {
+    if local.format_version != 7 || shared.shared_format != Some(7) {
+        bail!("Valkey requires local and shared format 7. No format transition is supported.");
+    }
+    if shared.action == SchemaAction::Explicit && !repair {
+        bail!(
+            "Valkey registry missing. Verify the backup and run `studiofs mupdate <volume> --repair-schema --dry-run` before explicit recovery."
+        );
+    }
+    let compatibility::SharedPolicy::Read { policy, .. } = &shared.policy else {
+        bail!(REDIS_RECHECK);
+    };
+    let backend = MetadataBackend::RedisCompatible;
+    policy
+        .check_operations_with_client(
+            &ClientCapabilities::oldest_supported(backend),
+            VolumeRequirements::baseline_for(backend),
+            Some(policy.requirements.checkpoint),
+            &Default::default(),
+            &[
+                Operation::Bootstrap,
+                Operation::Replay,
+                Operation::Publication,
+            ],
+        )
+        .map_err(|_| anyhow::anyhow!(REDIS_RECHECK))?;
+    match shared.action {
+        SchemaAction::None | SchemaAction::Explicit => Ok(shared.action),
+        _ => bail!(REDIS_RECHECK),
     }
 }
 
@@ -394,9 +500,17 @@ pub(super) fn shared_binding<'a>(
     if format.name != name {
         bail!("Local volume name does not match its header; metadata was not changed.");
     }
-    let no_binding = "This volume has no PostgreSQL authority binding";
+    let no_binding = "This volume has no shared metadata authority binding";
     let url = format.metadata.shared_metadata_url().context(no_binding)?;
     let volume_id = format.metadata.shared_volume_id().context(no_binding)?;
+    if volume_id <= 0
+        || format.uuid.is_empty()
+        || url.trim().is_empty()
+        || (format.metadata.backend == MetadataBackend::RedisCompatible)
+            != format.metadata.redis.is_some()
+    {
+        bail!("Invalid shared metadata binding. Check the stopped cache.");
+    }
     Ok(SharedBinding {
         url,
         volume_id,
@@ -413,7 +527,7 @@ async fn dry_run_report(
     let shared = compatibility::read_shared_facts(
         admin.as_mut(),
         binding.volume_id,
-        &local.format.uuid,
+        &local.format,
         repair_schema,
     )
     .await;
@@ -423,13 +537,19 @@ async fn dry_run_report(
         Some(redis) => Some(compatibility::probe_redis_server(&redis.url).await),
         None => None,
     };
-    Ok(render_dry_run(local, &shared, probe.as_ref()))
+    Ok(render_dry_run(
+        local,
+        &shared,
+        probe.as_ref(),
+        repair_schema,
+    ))
 }
 
 fn render_dry_run(
     local: &compatibility::LocalFacts,
     shared: &compatibility::SharedFacts,
     probe: Option<&compatibility::RedisServerProbe>,
+    repair_schema: bool,
 ) -> String {
     let mut report = String::from("Dry run: nothing was changed.\nSchema components:\n");
     for row in &shared.recorded {
@@ -449,9 +569,13 @@ fn render_dry_run(
         .shared_format
         .map_or_else(|| "missing".to_owned(), |v| v.to_string());
     if local.format.metadata.backend == MetadataBackend::RedisCompatible {
-        // Mirrors the apply path: schema migrations only, then the format refusal.
+        let decision = match redis_action(&local.format, shared, repair_schema) {
+            Ok(SchemaAction::None) => "already current, no writes".to_owned(),
+            Ok(_) => "recover the missing registry and verify it, keep format 7".to_owned(),
+            Err(error) => format!("blocked: {error}"),
+        };
         report.push_str(&format!(
-            "Volume format: local {}, shared {}; the format step is not available for Redis-backed volumes yet (SFS-1048 gap), so mupdate applies only the schema migrations above.\n",
+            "Volume format: local {}, shared {}; {decision}.\n",
             local.format.format_version, shared_format
         ));
     } else {
@@ -737,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_reports_schema_only_plan_and_refusal_for_redis_volume() {
+    fn mupdate_valkey_format_and_recovery_require_positive_evidence() {
         use super::render_dry_run;
         use crate::cli::compatibility::{LocalFacts, SharedFacts, SharedPolicy};
         use studiofs_meta::schema::{FormatInfo, FormatInfoDataStore, shared_metadata_config};
@@ -765,7 +889,8 @@ mod tests {
             staging_clear: false,
             stores: std::collections::BTreeMap::new(),
         };
-        let shared = SharedFacts {
+        let mut shared = SharedFacts {
+            action: super::SchemaAction::Explicit,
             recorded: Vec::new(),
             pending: vec!["studiofs_meta_v1 layout".to_owned()],
             schema_newer: None,
@@ -775,18 +900,78 @@ mod tests {
             sessions: None,
         };
 
-        let report = render_dry_run(&local, &shared, None);
+        let report = render_dry_run(&local, &shared, None, false);
         assert!(
             report.contains("Schema migrations to apply:\n  studiofs_meta_v1 layout\n"),
             "{report}"
         );
         assert!(
-            report.contains("the format step is not available for Redis-backed volumes"),
+            report.contains("blocked: Valkey registry missing"),
             "{report}"
         );
         assert!(!report.contains("stay applied"), "{report}");
         assert!(!report.contains("mupdate writes"), "{report}");
         assert!(!report.contains("compatible_rw"), "{report}");
         assert!(!report.contains("SECRETPW"), "{report}");
+        assert!(super::redis_action(&local.format, &shared, true).is_err());
+        shared.policy = SharedPolicy::Read {
+            policy: studiofs_meta::volume_protocol::VolumeProtocol::baseline(),
+            checkpoints: Vec::new(),
+        };
+        assert_eq!(
+            super::redis_action(&local.format, &shared, true).unwrap(),
+            super::SchemaAction::Explicit
+        );
+        shared.pending.clear();
+        shared.action = super::SchemaAction::None;
+        assert!(
+            render_dry_run(&local, &shared, None, false).contains("already current, no writes")
+        );
+        assert!(super::compatibility::verify_volume_uuid(&local.format.uuid, "wrong").is_err());
+        for format in [None, Some(5), Some(6), Some(8)] {
+            shared.shared_format = format;
+            assert!(super::redis_action(&local.format, &shared, true).is_err());
+        }
+        let mut local = local;
+        shared.shared_format = Some(7);
+        local.format.format_version = 6;
+        assert!(super::redis_action(&local.format, &shared, true).is_err());
+    }
+
+    #[test]
+    fn mupdate_irreversible_cutover_requires_clean_payload_evidence() {
+        use studiofs_meta::volume_protocol::CutoverLocalState;
+        let mut local = super::compatibility::LocalFacts {
+            format: studiofs_meta::schema::FormatInfo::new(
+                "test".into(),
+                uuid::Uuid::new_v4().to_string(),
+                studiofs_meta::schema::FormatInfoDataStore {
+                    endpoint: "http://localhost".into(),
+                    bucket: "test".into(),
+                    access_key: String::new(),
+                    secret_key: String::new(),
+                    region: "local".into(),
+                },
+                1,
+            )
+            .unwrap(),
+            state: CutoverLocalState::default(),
+            cache: None,
+            staging_clear: false,
+            stores: Default::default(),
+        };
+        local.state.local_version = Some(0);
+        local.staging_clear = true;
+        for cache in [None, Some((1, 0)), Some((0, 1))] {
+            local.cache = cache;
+            assert!(!super::cache_ready(&local));
+        }
+        local.cache = Some((0, 0));
+        assert!(super::cache_ready(&local));
+        local.staging_clear = false;
+        assert!(!super::cache_ready(&local));
+        local.staging_clear = true;
+        local.state.local_version = None;
+        assert!(!super::cache_ready(&local));
     }
 }
