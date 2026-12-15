@@ -1540,7 +1540,8 @@ mod tests {
 
         let message = error.to_string();
         assert!(message.contains("matching StudioFS binary"));
-        assert!(message.contains("If the stored state is older"));
+        assert!(message.contains("preserve local caches and backups"));
+        assert!(!message.contains("recreate"));
     }
 
     #[test]

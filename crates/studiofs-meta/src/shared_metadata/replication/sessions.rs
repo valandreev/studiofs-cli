@@ -200,9 +200,8 @@ pub(crate) async fn validate_volume_protocol_via_port(
         Err(error) => return Err(error.into_meta_error()),
     };
     let Some(protocol) = protocol else {
-        return Ok(PolicyValidation::Compatible(
-            0,
-            Arc::new(VolumeProtocol::baseline_for(backend)),
+        return Ok(PolicyValidation::Incompatible(
+            crate::volume_protocol::ProtocolRejection::Missing.into(),
         ));
     };
     let epoch = i64::try_from(protocol.epoch)

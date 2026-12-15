@@ -234,14 +234,24 @@ impl SharedBackendHandle {
         }
     }
 
-    /// Fail-closed check that the Redis layout and Lua library match this
-    /// binary, run whenever remote format validation is (re)established.
-    /// PostgreSQL keeps its existing startup-only schema check.
+    /// Check the required objects at admission and after losing remote validation.
     pub(super) async fn revalidate_remote_layout(&self, ctx: &RemoteCallContext) -> MetaResult<()> {
         match self {
-            Self::Postgres { .. } => {
-                let _ = ctx;
-                Ok(())
+            Self::Postgres { command_pool, .. } => {
+                let timeout = ctx.remaining().ok_or_else(|| {
+                    MetaError::Timeout("schema validation deadline expired".into())
+                })?;
+                PgMetaEngine::with_postgres_client_timeout(
+                    Arc::clone(command_pool),
+                    timeout,
+                    "validate mount schema",
+                    |client| {
+                        Box::pin(
+                            async move { PgMetaEngine::validate_mount_components(client).await },
+                        )
+                    },
+                )
+                .await
             }
             #[cfg(feature = "redis")]
             Self::Redis { adapter, .. } => adapter

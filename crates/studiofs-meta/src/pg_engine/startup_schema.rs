@@ -215,6 +215,42 @@ fn mount_schema_refusal(recorded: &BTreeMap<String, i32>, missing: &[String]) ->
 }
 
 impl PgMetaEngine {
+    pub(super) async fn validate_mount_components<C: tokio_postgres::GenericClient + Sync>(
+        client: &C,
+    ) -> MetaResult<()> {
+        let ([components, tables, objects], triggers) = required_objects();
+        let row = client
+            .query_one(
+                MISSING_OBJECTS_SQL,
+                &[&components, &tables, &objects, &triggers],
+            )
+            .await
+            .map_err(|error| Self::classify_pg_error("postgres schema validation failed", error))?;
+        let has_registry: bool = row.get(0);
+        let missing: Vec<String> = row.get(1);
+        let mut recorded = BTreeMap::new();
+        if has_registry {
+            let names: Vec<&str> = MOUNT_COMPONENTS.iter().map(|c| c.name).collect();
+            let rows = client
+                        .query(
+                            "SELECT component, version FROM studiofs_schema_components WHERE component = ANY($1::TEXT[])",
+                            &[&names],
+                        )
+                        .await
+                        .map_err(|error| {
+                            Self::classify_pg_error("postgres schema component query failed", error)
+                        })?;
+            for row in rows {
+                recorded.insert(row.get::<_, String>(0), row.get::<_, i32>(1));
+            }
+        }
+        if let Some(message) = mount_schema_refusal(&recorded, &missing) {
+            return Err(MetaError::Storage(message));
+        }
+
+        Ok(())
+    }
+
     /// Validates the components this mount uses. Unreachable PostgreSQL and
     /// bounded timeouts fall back to local-first startup; a proven schema
     /// problem or a rejected probe statement fails startup.
@@ -248,35 +284,7 @@ impl PgMetaEngine {
                 let _ = connection.await;
             });
             let result = tokio::time::timeout(command_timeout, async move {
-                let ([components, tables, objects], triggers) = required_objects();
-                let row = client
-                    .query_one(MISSING_OBJECTS_SQL, &[&components, &tables, &objects, &triggers])
-                    .await
-                    .map_err(|error| {
-                        Self::classify_pg_error("postgres schema validation failed", error)
-                    })?;
-                let has_registry: bool = row.get(0);
-                let missing: Vec<String> = row.get(1);
-                let mut recorded = BTreeMap::new();
-                if has_registry {
-                    let names: Vec<&str> = MOUNT_COMPONENTS.iter().map(|c| c.name).collect();
-                    let rows = client
-                        .query(
-                            "SELECT component, version FROM studiofs_schema_components WHERE component = ANY($1::TEXT[])",
-                            &[&names],
-                        )
-                        .await
-                        .map_err(|error| {
-                            Self::classify_pg_error("postgres schema component query failed", error)
-                        })?;
-                    for row in rows {
-                        recorded.insert(row.get::<_, String>(0), row.get::<_, i32>(1));
-                    }
-                }
-                if let Some(message) = mount_schema_refusal(&recorded, &missing) {
-                    return Err(MetaError::Storage(message));
-                }
-
+                Self::validate_mount_components(&client).await?;
                 super::check_volume_read_policy(&client, volume_id, None).await
             })
             .await

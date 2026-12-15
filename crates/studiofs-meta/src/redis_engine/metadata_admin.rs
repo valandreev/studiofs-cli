@@ -286,6 +286,9 @@ async fn read_discovery_checkpoint(
 ) -> Result<BootstrapCheckpointDescriptor, SharedAdminError> {
     let ctx = admin_ctx();
     let globals = adapter.global_keys();
+    validate_layout_and_library(adapter.transport(), &globals, &ctx)
+        .await
+        .map_err(admin_meta)?;
     let volume_text = hget_text(adapter, &globals.vol_names, name, OP_DISCOVER, &ctx)
         .await
         .map_err(|error| SharedAdminError::Meta(error.into()))?
@@ -300,6 +303,13 @@ async fn read_discovery_checkpoint(
     let keys = adapter
         .volume_keys(volume_id)
         .map_err(|error| SharedAdminError::Meta(error.into()))?;
+    let head = read_head_state(adapter.transport(), &keys, &ctx)
+        .await
+        .map_err(admin_meta)?;
+    let policy = head.policy.ok_or(MetaError::VolumeProtocolRejected(
+        crate::volume_protocol::ProtocolRejection::Missing,
+    ))?;
+    policy.check_mount_reads(MetadataBackend::RedisCompatible)?;
     let query_spec = CompatibleCheckpointQuery {
         min_format: SERVING_CHECKPOINT_FORMAT.min_supported as i16,
         max_format: ServingCheckpoint::FORMAT_VERSION,
@@ -1131,15 +1141,23 @@ async fn read_volume_head(
 ) -> MetaResult<Option<SharedVolumeHead>> {
     let ctx = admin_ctx();
     let keys = adapter.volume_keys(volume_id)?;
-    match read_head_state(adapter.transport(), &keys, &ctx).await {
-        Ok(state) => Ok(Some(SharedVolumeHead {
-            format: Some(state.metadata_format_version),
-            head_version: state.head_version,
-            uuid: adapter.fetch_volume_uuid(volume_id, &ctx).await?,
-        })),
-        Err(SharedMetadataError::NotFound { .. }) => Ok(None),
-        Err(error) => Err(error.into()),
+    // The compatibility report needs the actual format and identity even if
+    // policy decoding will subsequently refuse this volume.
+    use super::settings::{field_str, field_u64};
+    const OP: &str = "read_volume_head";
+    let fields = read_hash(adapter.transport(), &keys.meta, OP, &ctx).await?;
+    if fields.is_empty() {
+        return Ok(None);
     }
+    let format = u16::try_from(field_u64(&fields, "metadata_format_version", OP)?)
+        .map_err(|_| integrity(OP, "metadata format is out of range"))?;
+    let head_version = i64::try_from(field_u64(&fields, "version", OP)?)
+        .map_err(|_| integrity(OP, "head version is out of range"))?;
+    Ok(Some(SharedVolumeHead {
+        format: Some(format),
+        head_version,
+        uuid: field_str(&fields, "uuid", OP)?.to_owned(),
+    }))
 }
 
 /// Refuses when `volume_id` holds no volume or a volume other than `expected`,

@@ -149,9 +149,8 @@ pub(super) async fn validate_volume_protocol_for_role<C: GenericClient + Sync>(
         .await
         .map_err(|error| classify_session_pg_error("read volume protocol for session", error))?;
     let Some(row) = row else {
-        return Ok(PolicyValidation::Compatible(
-            0,
-            Arc::new(VolumeProtocol::baseline()),
+        return Ok(PolicyValidation::Incompatible(
+            crate::volume_protocol::ProtocolRejection::Missing.into(),
         ));
     };
     let epoch: i64 = row.get(0);

@@ -115,9 +115,8 @@ fn bind_discovered_format(
 
 fn load_remote_discovery_state(name: &str, meta_dsn: &str) -> DiscoveryResult<DiscoveredState> {
     let (binding_dsn, descriptor) = crate::runtime_bridge::block_on(async move {
-        let connection = studiofs_meta::connect_shared_metadata_admin(meta_dsn).await?;
-        let binding_dsn = connection.metadata_dsn;
-        let mut admin = connection.backend;
+        let binding_dsn = studiofs_meta::resolve_shared_metadata_dsn(meta_dsn)?;
+        let mut admin = studiofs_meta::open_shared_metadata_admin(&binding_dsn).await?;
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             admin.read_discovery_checkpoint(name),

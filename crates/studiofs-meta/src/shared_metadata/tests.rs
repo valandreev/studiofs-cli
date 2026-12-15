@@ -2097,6 +2097,33 @@ fn validate_volume_protocol_undecodable_policy_registers_at_epoch_zero() {
     ));
 }
 
+#[tokio::test]
+async fn validate_volume_protocol_missing_policy_fences_sessions() {
+    use crate::shared_metadata::replication::sessions::{
+        PolicyValidation, SessionRole, validate_volume_protocol_via_port,
+    };
+    let adapter = InMemorySharedMetadataAdapter::new(SharedBackendProfile::postgres_baseline());
+    adapter.state.lock().unwrap().policy = None;
+    for role in [SessionRole::Mount, SessionRole::Maintenance] {
+        let ctx = RemoteCallContext::with_timeout(Duration::from_secs(5), CancellationToken::new());
+        let result = validate_volume_protocol_via_port(
+            &adapter,
+            adapter.volume_id,
+            role,
+            crate::schema::MetadataBackend::Postgres,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            PolicyValidation::Incompatible(MetaError::VolumeProtocolRejected(
+                crate::volume_protocol::ProtocolRejection::Missing
+            ))
+        ));
+    }
+}
+
 #[test]
 fn validate_volume_protocol_propagates_transient_remote_errors() {
     use crate::shared_metadata::replication::sessions::{
