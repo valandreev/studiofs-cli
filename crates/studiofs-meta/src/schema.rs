@@ -1858,7 +1858,7 @@ pub struct MetadataConfig {
     /// Optional PostgreSQL authority configuration.
     pub postgres: Option<PostgresConfig>,
     // Omitted when absent so PostgreSQL `FormatInfo` stays byte-identical for
-    // 0.2.5/0.2.6 readers (SFS-1003 rule).
+    // 0.2.5/0.2.6 readers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Optional Redis-compatible authority configuration.
     pub redis: Option<RedisConfig>,

@@ -1,5 +1,5 @@
 //! Backend-neutral file-lock lease policy, local cache, renewal tracker, and
-//! port coordinator (SFS-1037).
+//! port coordinator.
 //!
 //! All shared/exclusive compatibility rules, upgrade/downgrade transitions,
 //! expiry evaluation, monotonic generation advancement, and stale-owner fencing

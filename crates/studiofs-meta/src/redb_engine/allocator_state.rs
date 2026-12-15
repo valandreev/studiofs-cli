@@ -1,6 +1,6 @@
 #![allow(
     dead_code,
-    reason = "SFS-632 wires this staged private state into PostgreSQL-backed local roots."
+    reason = "This private allocator state is reserved for PostgreSQL-backed local roots."
 )]
 
 use super::*;
@@ -191,7 +191,7 @@ mod tests {
         assert_eq!(engine.immediate_barriers_for_test(), 1);
     }
 
-    /// SFS-1149: the pending self-replay row keeps the 0.2.5 postcard layout
+    /// the pending self-replay row keeps the 0.2.5 postcard layout
     /// `(cursor varint, batches: Vec<Vec<event wire bytes>>)` around the
     /// pinned 0.2.5 event bytes, and a truncated row fails closed.
     #[test]

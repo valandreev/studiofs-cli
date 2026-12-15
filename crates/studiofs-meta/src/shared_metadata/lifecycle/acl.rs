@@ -1,4 +1,4 @@
-//! Backend-neutral ACL projection delta extraction (SFS-1038).
+//! Backend-neutral ACL projection delta extraction.
 //!
 //! Foreground ACL reads are served from local `redb` (populated from
 //! `MetaEvent::SetAclRule` / `MetaEvent::RemoveAclRule` and serving

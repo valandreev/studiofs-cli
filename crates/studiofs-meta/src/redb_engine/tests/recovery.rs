@@ -33,7 +33,7 @@ fn test_recover_pending_create_intent_removes_dangling_dentry() {
 #[test]
 fn recover_undo_logs_keeps_linked_inode_with_legacy_deferred_delete() {
     // Earlier builds recorded a deferred delete when one name of a hard-linked
-    // file was unlinked while open (SFS-932).
+    // file was unlinked while open.
     let engine = temp_engine();
     let attr = engine
         .create_file(ROOT_INO, b"legacy-open-link.txt", 1000, 1000, 0o644)

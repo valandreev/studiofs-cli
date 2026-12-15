@@ -1,4 +1,4 @@
-//! SFS-1005: the PostgreSQL migration registry against a live database.
+//! the PostgreSQL migration registry against a live database.
 
 use super::*;
 use crate::pg_engine::migrations::{

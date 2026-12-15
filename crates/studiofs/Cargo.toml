@@ -14,7 +14,7 @@ name = "studiofs"
 path = "src/main.rs"
 
 [features]
-# Test-only successor build (SFS-1131); refused by release profiles.
+# Test-only successor build; refused by release profiles.
 test-successor = ["studiofs-meta/test-successor"]
 
 [build-dependencies]
@@ -91,7 +91,7 @@ tray-icon = { version = "0.26.1", default-features = false, features = ["ksni"] 
 [dev-dependencies]
 redb.workspace = true
 # PostgreSQL fixtures only: production CLI code reaches shared metadata through
-# `studiofs_meta::shared_metadata::admin` (SFS-1039).
+# `studiofs_meta::shared_metadata::admin`.
 studiofs-data = { workspace = true, features = ["test-utils"] }
 tokio-postgres.workspace = true
 dotenvy.workspace = true

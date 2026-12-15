@@ -1,4 +1,4 @@
-//! SFS-1033 PostgreSQL baseline failure-injection and degraded-mode characterization tests.
+//! PostgreSQL baseline failure-injection and degraded-mode characterization tests.
 
 use super::*;
 use std::net::{Ipv4Addr, TcpListener};

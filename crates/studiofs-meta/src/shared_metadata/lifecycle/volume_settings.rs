@@ -1,5 +1,5 @@
 //! Backend-neutral mutable `VolumeSettings` CAS, `umeta` S3 settings patch,
-//! and shared volume lifecycle admin contracts (SFS-1038).
+//! and shared volume lifecycle admin contracts.
 
 use crate::engine::{MetaError, MetaResult};
 use crate::events::MetaEvent;

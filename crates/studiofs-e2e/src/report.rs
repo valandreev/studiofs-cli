@@ -26,7 +26,7 @@ pub struct RunManifest {
     pub selected_platform: String,
     /// Infra mode used for this run.
     pub infra: InfraMode,
-    /// Shared metadata server of the run; manifests written before SFS-1050
+    /// Shared metadata server of the run; manifests written before backend selection
     /// carry no value and ran on PostgreSQL.
     #[serde(default)]
     pub meta_backend: MetaBackend,

@@ -4133,7 +4133,7 @@ mod tests {
         );
     }
 
-    /// Reads a numeric SFS-979 benchmark knob from the environment.
+    /// Reads a numeric benchmark knob from the environment.
     fn bench_knob(key: &str, default: u64) -> u64 {
         std::env::var(key)
             .ok()
@@ -4172,7 +4172,7 @@ mod tests {
         (stop, sampler)
     }
 
-    /// SFS-979 synthetic listing benchmark: real OpenDAL S3 client and request gate against
+    /// synthetic listing benchmark: real OpenDAL S3 client and request gate against
     /// a loopback S3 listing, with fake metadata protecting all but every Nth object.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "synthetic listing benchmark; tune with STUDIOFS_JANITOR_SYNTHETIC_* (see docs/perf/sfs-979-janitor-benchmark.md)"]
@@ -5359,7 +5359,7 @@ mod tests {
         Ok(())
     }
 
-    /// SFS-973 live check: S3 `start_after` resume, partial hex prefixes without a
+    /// live check: S3 `start_after` resume, partial hex prefixes without a
     /// trailing `/`, and repeated one-entry runs of the resumable listing.
     /// Reads an ignored-test setting from the process environment, then the workspace `.env`.
     fn test_env(key: &str) -> Option<String> {

@@ -1,4 +1,4 @@
-//! SFS-1007: per-volume protocol policy and write requirement on a live database.
+//! per-volume protocol policy and write requirement on a live database.
 
 use super::*;
 use crate::compat::ClientCapabilities;

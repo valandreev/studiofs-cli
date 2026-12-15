@@ -258,7 +258,7 @@ pub enum UpgradeRequiredReason {
         known: i32,
     },
     /// The volume's write requirement was raised above what this binary can
-    /// publish (SFS-1007); reads keep working, publication is refused.
+    /// publish; reads keep working, publication is refused.
     #[error("volume write requirement is {found}, this binary publishes up to {supported}")]
     WriteRequirementNewer {
         /// Stored `write_requirement`.
@@ -561,7 +561,7 @@ pub enum MetaError {
     },
 
     /// A non-additive PostgreSQL schema migration is pending, so implicit
-    /// schema provisioning refuses to run (SFS-1005).
+    /// schema provisioning refuses to run.
     #[error(
         "PostgreSQL schema migration {component} {version} ({name}, {phase}) is pending; stop mounts and janitors, then run `studiofs mupdate <volume> --dry-run`"
     )]
@@ -576,7 +576,7 @@ pub enum MetaError {
         phase: &'static str,
     },
 
-    /// A volume protocol policy change was rejected (SFS-1007).
+    /// A volume protocol policy change was rejected.
     #[error("volume protocol change rejected: {0}")]
     VolumeProtocolRejected(#[from] crate::volume_protocol::ProtocolRejection),
 

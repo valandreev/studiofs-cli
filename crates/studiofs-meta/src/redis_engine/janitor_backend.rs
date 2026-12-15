@@ -1,4 +1,4 @@
-//! Redis [`JanitorRemoteBackend`](crate::janitor::JanitorRemoteBackend) for one volume (SFS-1047 WU4).
+//! Redis [`JanitorRemoteBackend`](crate::janitor::JanitorRemoteBackend) for one volume.
 //!
 //! The Janitor lock delegates to [`SharedJanitorLockPort`](crate::shared_metadata::ports::SharedJanitorLockPort) (`janitor_lock.rs`);
 //! every other operation is one `studiofs_meta_v1` function (`sfs_janitor_*`,

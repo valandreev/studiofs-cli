@@ -1,4 +1,4 @@
-//! Mounted E2E acceptance scenarios for the ADR 0014 local-only scratch layer (SFS-1083).
+//! Mounted E2E acceptance scenarios for the ADR 0014 local-only scratch layer.
 
 use std::collections::BTreeSet;
 

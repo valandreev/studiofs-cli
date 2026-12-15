@@ -501,7 +501,7 @@ async fn verify_or_claim_destroy_marker(
 ///
 /// The marker is matched by UUID only, so a volume loaded from a PostgreSQL
 /// dump into Redis keeps owning its PostgreSQL-era marker. An absent marker is
-/// claimed, on every backend (SFS-1171 legacy rule): volumes from before the
+/// claimed, on every backend: volumes from before the
 /// marker have none, and the conditional create either proves no other volume
 /// owns `<name>/` or reports that owner as foreign before anything is deleted.
 async fn delete_volume_payload_and_marker(

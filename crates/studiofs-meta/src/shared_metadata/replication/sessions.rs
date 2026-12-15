@@ -1,5 +1,5 @@
 //! Backend-neutral client session lifecycle, heartbeats, policy-epoch
-//! revalidation, and single-flight refresh (SFS-1035).
+//! revalidation, and single-flight refresh.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};

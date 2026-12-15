@@ -54,7 +54,7 @@ jobs:
       - name: cargo clippy (all features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Test-successor release guard
-        # SFS-1131: a release profile must refuse the test-only feature.
+        # A release profile must refuse the test-only feature.
         run: |
           mkdir -p target
           python3 tools/test_successor/test_build.py

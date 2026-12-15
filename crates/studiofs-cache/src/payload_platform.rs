@@ -537,7 +537,7 @@ fn open_file_descriptor_limit_impl() -> Option<usize> {
 #[cfg(windows)]
 fn open_read_only_impl(path: &Path) -> io::Result<File> {
     // Let Windows apply its default cache and readahead policy here.
-    // JuiceFS uses plain read-only opens for cache/staging files, and forcing
+    // The reference implementation uses plain read-only opens for cache/staging files, and forcing
     // FILE_FLAG_RANDOM_ACCESS made our large sequential read/writeback mix much
     // less cooperative with the OS page cache.
     std::fs::OpenOptions::new().read(true).open(path)

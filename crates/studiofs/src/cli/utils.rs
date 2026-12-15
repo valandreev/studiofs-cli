@@ -1460,7 +1460,7 @@ mod tests {
 }
 
 /// Detail text of a shared metadata admin failure without the generic
-/// `MetaError` category prefix, so CLI messages keep their pre-SFS-1039
+/// `MetaError` category prefix, so CLI messages keep their original
 /// wording for failures. The adapter supplies redacted diagnostics.
 pub(crate) fn shared_admin_detail(error: &studiofs_meta::MetaError) -> String {
     shared_admin_plain_detail(error).map_or_else(|| error.to_string(), str::to_owned)

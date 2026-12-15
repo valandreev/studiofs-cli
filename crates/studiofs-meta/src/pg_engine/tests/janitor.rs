@@ -1214,7 +1214,7 @@ fn pg_janitor_sweep_checkpoint_restart_scope_dry_run_and_version() {
     assert!(session.save_sweep_checkpoint(scope, &saved).is_err());
 }
 
-/// SFS-980: the payload GC schema deploys atomically and repeatably, and the CLI
+/// the payload GC schema deploys atomically and repeatably, and the CLI
 /// Janitor refuses any missing, interrupted, drifted or unsupported schema.
 /// Runs in a private PostgreSQL schema so dropping guards cannot affect other tests.
 #[test]

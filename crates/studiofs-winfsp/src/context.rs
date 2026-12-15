@@ -387,7 +387,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 
 /// Map WinFSP granted access to StudioFS open flags.
 ///
-/// As part of SFS-122, StudioFS removed the Windows direct-I/O product surface,
+/// StudioFS removed the Windows direct-I/O product surface,
 /// so `FILE_NO_INTERMEDIATE_BUFFERING` and `FILE_WRITE_THROUGH` no longer
 /// select an alternate read/write data plane. What still matters here is the
 /// actual access mask: treating every Windows handle as RDWR confuses VFS
@@ -1863,7 +1863,7 @@ impl FileSystemContext for StudioFsContext {
         let disable_os_cache =
             self.should_disable_os_cache_for_handle(handle.handle(), trunc, raw_create_options, 0);
         handle.handle_mut().set_disable_os_cache(disable_os_cache);
-        // Uncached readers (FILE_FLAG_NO_BUFFERING, e.g. AJA System Test) get no
+        // Uncached readers (FILE_FLAG_NO_BUFFERING) get no
         // cache-manager read-ahead; overlap their disk reads in the VFS instead.
         if disable_os_cache && !handle.handle().is_dir && !open_flags.allows_write() {
             self.vfs.enable_sequential_ram_readahead(handle.handle().fh);

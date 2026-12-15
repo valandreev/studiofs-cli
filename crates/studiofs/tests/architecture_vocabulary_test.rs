@@ -561,7 +561,7 @@ fn active_docs_drop_superseded_io_architecture_terms() {
 
 #[test]
 fn pg_sync_contract_contains_required_invariants() {
-    // CONTEXT: This guards the SFS-695 contract and the shipped PG sync map;
+    // CONTEXT: This guards the contract and the shipped PG sync map;
     // it does not validate runtime startup behavior.
     let contract = read_workspace_file("docs/pg-sync-contract.md");
     let normalized_contract = normalize_doc_whitespace(&contract);
@@ -1459,7 +1459,7 @@ fn linux_async_fuse_benchmark_report_covers_decision() {
 fn benchmark_methodology_covers_operator_contract() {
     let doc = read_workspace_file("docs/perf/benchmark-methodology.md");
     let normalized_doc = normalize_doc_whitespace(&doc);
-    // CONTEXT: This is a documentation contract guard for the SFS-558 public
+    // CONTEXT: This is a documentation contract guard for the public
     // methodology. Keep the list to stable concepts, command names, JSON field
     // names, and platform names so normal editorial rewrites do not break CI.
     let required_terms = [
@@ -2721,7 +2721,7 @@ fn test_only_cli_files_are_declared_only_under_cfg_test() {
 
 #[test]
 fn cli_production_code_has_no_postgres_driver_or_adapter_dependency() {
-    // SFS-1039: CLI admin commands reach shared metadata only through
+    // CLI admin commands reach shared metadata only through
     // `studiofs_meta::shared_metadata::admin` and the lib.rs factories.
     let terms = [
         "tokio_postgres",

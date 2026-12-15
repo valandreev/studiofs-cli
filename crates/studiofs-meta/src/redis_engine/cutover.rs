@@ -1,4 +1,4 @@
-//! Redis feature cutover (SFS-1170): the readiness read and the atomic
+//! Redis feature cutover: the readiness read and the atomic
 //! `sfs_execute_feature_cutover` epoch compare-and-set.
 //!
 //! Readiness is the backend-neutral

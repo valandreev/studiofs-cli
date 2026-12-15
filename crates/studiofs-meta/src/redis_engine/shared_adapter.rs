@@ -1,11 +1,11 @@
-//! Backend-neutral shared metadata adapter for Redis OSS / Valkey (SFS-1043).
+//! Backend-neutral shared metadata adapter for Redis OSS / Valkey.
 //!
 //! [`RedisEventLogAdapter`] implements [`SharedEventLogPort`](crate::shared_metadata::ports::SharedEventLogPort),
 //! [`SharedAllocatorPort`](crate::shared_metadata::ports::SharedAllocatorPort), [`SharedVolumeSettingsPort`](crate::shared_metadata::ports::SharedVolumeSettingsPort), and
 //! [`SharedRetainedAuthorityPort`](crate::shared_metadata::ports::SharedRetainedAuthorityPort) over a [`RedisCommandTransport`] (typically
 //! an admitted [`RedisPool`](crate::redis_transport::RedisPool)). An adapter built with
 //! [`RedisEventLogAdapter::from_pool`] also implements
-//! [`SharedChangeNotificationPort`](crate::shared_metadata::ports::SharedChangeNotificationPort) over Pub/Sub (SFS-1046), in
+//! [`SharedChangeNotificationPort`](crate::shared_metadata::ports::SharedChangeNotificationPort) over Pub/Sub, in
 //! `notifications.rs`. It also exposes Redis-specific slot-addressed
 //! publication, unknown-outcome reconciliation, `client:ack` release, and
 //! diagnostics snapshots.
@@ -80,7 +80,7 @@ struct PendingSlotPublication {
     fingerprint: String,
     /// The pending request itself. A later, different request republishes it
     /// at `slot_seq` instead of taking the sequence, so a delayed copy of it
-    /// can never win the sequence from a replacement (SFS-1172).
+    /// can never win the sequence from a replacement.
     request: Box<PublishEventBatchRequest>,
 }
 
@@ -1672,7 +1672,7 @@ mod tests {
 
     /// Leaves `req` as an unresolved unknown outcome at slot sequence 1: the
     /// FCALL reply is lost and the in-call reconciliation fails too, as when
-    /// the server is killed mid-publication (SFS-1172).
+    /// the server is killed mid-publication.
     async fn leave_unknown_outcome(adapter: &RedisEventLogAdapter, req: &PublishEventBatchRequest) {
         let err = adapter.publish_event_batch(req, &ctx()).await.unwrap_err();
         assert!(matches!(err, SharedMetadataError::Unavailable { .. }));

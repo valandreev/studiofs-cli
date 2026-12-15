@@ -1,5 +1,5 @@
 //! PostgreSQL implementations of [`SharedFileLockPort`] and
-//! [`SharedChangeNotificationPort`] (SFS-1037).
+//! [`SharedChangeNotificationPort`].
 //!
 //! File-lock lease transitions (shared/exclusive compatibility, expiry,
 //! monotonic generation, and stale-owner fencing) are delegated to

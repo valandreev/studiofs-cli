@@ -1,4 +1,4 @@
-//! Pinned 0.2.5 baseline persisted-format fixtures (SFS-1002).
+//! Pinned 0.2.5 baseline persisted-format fixtures.
 //!
 //! The files live in `tests/fixtures/baseline-0.2.5/` and are listed with their
 //! SHA-256 in `manifest.json` there. Normal test runs only read them. The
@@ -753,7 +753,7 @@ fn baseline_clean_cache_has_no_unpublished_journal() {
     assert!(engine.read_events_range(0, u64::MAX).unwrap().is_empty());
 }
 
-/// SFS-1137 reference measurement: reopen time of disposable copies of the
+/// reference measurement: reopen time of disposable copies of the
 /// sealed clean and dirty local caches. Reports, never asserts, timings.
 #[test]
 #[ignore = "manual redb reference measurement; see .agent/execplans/SFS-1137-redb-025-baseline.md"]
@@ -863,7 +863,7 @@ fn local_state(path: &Path) -> LocalCacheState {
     }
 }
 
-/// SFS-1139: redb 5 commits and runs compaction to completion on the clean and
+/// redb 5 commits and runs compaction to completion on the clean and
 /// dirty caches, and the reopened files keep the same logical state,
 /// unpublished journal, overlay entries, logical usage and local layout
 /// revision 6.
@@ -886,7 +886,7 @@ fn baseline_caches_round_trip_through_redb_5_compaction() {
     }
 }
 
-/// SFS-1139: a damaged redb header fails closed. Neither the metadata engine
+/// a damaged redb header fails closed. Neither the metadata engine
 /// nor the format-upgrade path resets, recreates or rewrites the file.
 #[test]
 fn damaged_local_cache_fails_closed_without_reset() {

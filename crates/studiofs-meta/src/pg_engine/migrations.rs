@@ -1,6 +1,6 @@
-//! Ordered, checksummed PostgreSQL schema migrations (SFS-1005).
+//! Ordered, checksummed PostgreSQL schema migrations.
 //!
-//! The registry extends `studiofs_schema_components` (SFS-980) instead of
+//! The registry extends `studiofs_schema_components` instead of
 //! adding a second version table. Each row records a component's highest
 //! applied version and a SHA-256 chained over every migration of that
 //! component up to it, so a database whose history differs from this binary's
@@ -33,7 +33,7 @@ pub const SCHEMA_ADVISORY_LOCK: i64 = 902_202_603;
 /// Database-wide component that the baseline and its successors version.
 pub const CORE_COMPONENT: &str = "core";
 
-/// Database-wide additive component for per-volume client session leases (SFS-1008).
+/// Database-wide additive component for per-volume client session leases.
 pub const CLIENT_SESSIONS_COMPONENT: &str = "client_sessions";
 pub(super) const CHECKPOINT_ENCODINGS_COMPONENT: &str = "checkpoint_encodings";
 pub(super) const FORMAT_FENCES_COMPONENT: &str = "format_fences";
@@ -209,7 +209,7 @@ const MAINTENANCE_FENCE: Migration = Migration {
     sql: super::schema::MAINTENANCE_FENCE_SQL,
 };
 
-/// Test-successor change (SFS-1131): one additive table that 0.2.5 ignores.
+/// Test-successor change: one additive table that 0.2.5 ignores.
 #[cfg(feature = "test-successor")]
 const SUCCESSOR_PROBE: Migration = Migration {
     component: CORE_COMPONENT,
@@ -253,7 +253,7 @@ pub struct RecordedComponent {
     pub component: String,
     /// Highest applied version.
     pub version: i32,
-    /// Chained checksum; `None` for rows written before SFS-1005.
+    /// Chained checksum; `None` for rows written before checksum tracking.
     pub checksum: Option<Vec<u8>>,
 }
 
@@ -373,7 +373,7 @@ pub(super) fn pg_failure(context: &str, error: &tokio_postgres::Error) -> MetaEr
 }
 
 /// Reads the registry rows without creating anything; an absent table or a
-/// pre-SFS-1005 table without `checksum` reads as empty or `None` checksums.
+/// legacy table without `checksum` reads as empty or `None` checksums.
 /// The flag is false when the registry table needs [`BOOTSTRAP_SQL`].
 async fn read_recorded<C>(client: &C) -> MetaResult<(Vec<RecordedComponent>, bool)>
 where

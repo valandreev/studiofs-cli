@@ -1,4 +1,4 @@
-//! Live admin round trip for a Redis-backed `studiofs init` volume (SFS-1048).
+//! Live admin round trip for a Redis-backed `studiofs init` volume.
 //!
 //! Provisions the schema, creates a volume, seeds its head-0 state, applies the
 //! initial settings, reads the head and the discovery checkpoint back by name,
@@ -216,7 +216,7 @@ async fn run_admin_flow(url: &str, prefix: &str) -> TestResult {
         !admin.reclaim_abandoned_init(&name).await?,
         "reclaim touched a fully seeded volume",
     )?;
-    // Full destroy (SFS-1169): a stale local UUID refuses before the fence; the
+    // Full destroy: a stale local UUID refuses before the fence; the
     // fence repeats, so a retried destroy resumes on the fenced volume.
     check(
         matches!(
@@ -331,7 +331,7 @@ fn live_format(
 
 /// An init that stopped after activation but before its head-0 checkpoint: a
 /// foreign checkpoint lease makes the publish fail after the volume is active.
-/// A later admin connection must reclaim the name (P1 of the SFS-1048 review).
+/// A later admin connection must reclaim the name (P1 of the review).
 async fn run_interrupted_init_flow(url: &str, prefix: &str) -> TestResult {
     let mut admin = RedisMetadataAdminBackend::connect(url, prefix)
         .await
@@ -604,7 +604,7 @@ async fn stored_epochs(
 }
 
 /// Expand, Migrate, Activate, Deactivate and Contract on a Redis volume
-/// (SFS-1170), with the PostgreSQL workflow's blockers, retry and fencing.
+/// with the PostgreSQL workflow's blockers, retry and fencing.
 async fn run_cutover_flow(url: &str, prefix: &str) -> TestResult {
     let SeededVolume {
         mut admin,

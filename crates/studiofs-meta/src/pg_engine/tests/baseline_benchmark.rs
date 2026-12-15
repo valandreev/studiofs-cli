@@ -1,4 +1,4 @@
-//! SFS-1033 compact PostgreSQL baseline benchmark (publish/replay throughput and checkpoint latency).
+//! compact PostgreSQL baseline benchmark (publish/replay throughput and checkpoint latency).
 
 use super::*;
 

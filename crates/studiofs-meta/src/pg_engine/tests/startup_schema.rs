@@ -1,4 +1,4 @@
-//! SFS-1006: capability-scoped startup schema validation against live PostgreSQL.
+//! capability-scoped startup schema validation against live PostgreSQL.
 
 use super::*;
 use crate::snapshot_ports::{SnapshotPolicyStore, SnapshotPortError};

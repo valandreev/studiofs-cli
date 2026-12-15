@@ -1,4 +1,4 @@
-//! PostgreSQL implementation of [`SharedCheckpointPort`] (SFS-1036).
+//! PostgreSQL implementation of [`SharedCheckpointPort`].
 //!
 //! Checkpoint leases live in `bootstrap_checkpoint_leases`. Publication stamps
 //! the caller's session (`STAMP_PUBLICATION_SESSION`) and runs the fenced

@@ -1,5 +1,4 @@
-//! Multi-client metadata-server chaos for the shared PostgreSQL/Valkey matrix
-//! (SFS-1050).
+//! Multi-client metadata-server chaos for the shared PostgreSQL/Valkey matrix.
 //!
 //! Three clients mount one volume through a Toxiproxy listener that fronts the
 //! run's metadata server, PostgreSQL or Valkey. They run parallel creates,

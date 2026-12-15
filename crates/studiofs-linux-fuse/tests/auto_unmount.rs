@@ -1,4 +1,4 @@
-//! Mounted Linux FUSE regression for SFS-1162: a SIGKILLed mount must
+//! Mounted Linux FUSE regression: a SIGKILLed mount must
 //! auto-unmount without leaving a stale `ENOTCONN` mount point behind, and a
 //! fresh mount on the same path must succeed without manual `fusermount3`.
 //!

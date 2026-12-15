@@ -1,4 +1,4 @@
-//! Redis Pub/Sub change notifications over `ch:meta` and `ch:lock` (SFS-1046).
+//! Redis Pub/Sub change notifications over `ch:meta` and `ch:lock`.
 //!
 //! [`SharedChangeNotificationPort`](crate::shared_metadata::ports::SharedChangeNotificationPort) for [`RedisEventLogAdapter`]. Messages are
 //! ephemeral hints: a payload is never trusted as data, malformed payloads still

@@ -1,5 +1,5 @@
 //! Redis Snapshot v2 automatic policies: generation CAS, evaluator lease, and the
-//! idempotent slot map (SFS-1047 WU6).
+//! idempotent slot map.
 //!
 //! The slot decision is the shared Rust policy module's (`latest_due_slot`,
 //! `next_snapshot_policy_wake`), not a Redis copy of it. The Rust side loads the

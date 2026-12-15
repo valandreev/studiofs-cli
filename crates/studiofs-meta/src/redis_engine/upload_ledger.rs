@@ -1,4 +1,4 @@
-//! Redis upload-fragment ledger and payload deletion claims (SFS-1047 WU3).
+//! Redis upload-fragment ledger and payload deletion claims.
 //!
 //! The upload worker records each fragment proof with `sfs_frag_upload_begin`
 //! before its remote PUT and `sfs_frag_upload_confirm` after it. The Janitor
@@ -162,7 +162,7 @@ pub fn frag_reconcile_finish_cmd(
 
 /// Builds `FCALL sfs_claim_uploaded_object_deletion` (10 keys). `capabilities`
 /// are the maintenance capabilities of this binary, checked against the volume
-/// protocol inside the script (SFS-1016). The script refuses unless `janitor`
+/// protocol inside the script. The script refuses unless `janitor`
 /// is the live janitor lease.
 #[must_use]
 pub fn claim_uploaded_object_deletion_cmd(

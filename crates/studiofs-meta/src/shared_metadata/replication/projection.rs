@@ -15,7 +15,7 @@ fn published_object_ids(chunk_slices: &[(ChunkId, Vec<SliceRecord>)]) -> BTreeSe
 
 /// Applies one event to the per-inode published object sets: a later event for
 /// the same inode overrides an earlier one, and removal events clear the set.
-/// `load` folds a restored tail with the same rule (SFS-1165).
+/// `load` folds a restored tail with the same rule.
 pub(crate) fn fold_inode_objects(after: &mut BTreeMap<u64, BTreeSet<u64>>, event: &MetaEvent) {
     if let Some((ino, chunk_slices)) = event.base_slices() {
         after.insert(ino, published_object_ids(chunk_slices));

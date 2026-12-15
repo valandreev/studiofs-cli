@@ -2879,7 +2879,7 @@ fn overlay_visibility_metadata_only_apply_keeps_attrs_and_file_graph_consistent(
 
 #[test]
 fn test_stored_slices_cover_huge_sparse_range_without_walking_holes() {
-    // SFS-958: 1 byte at 2^63-2 with logical size 2^63-1 spans ~2^37 chunks.
+    // 1 byte at 2^63-2 with logical size 2^63-1 spans ~2^37 chunks.
     let engine = temp_engine();
     let ino = 42;
     let size = i64::MAX as u64;

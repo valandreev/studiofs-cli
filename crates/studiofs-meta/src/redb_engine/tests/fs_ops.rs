@@ -922,7 +922,7 @@ fn test_rename_no_replace_does_not_overwrite_concurrently_created_destination() 
 
 #[test]
 fn concurrent_links_to_one_name_admit_exactly_one() {
-    // generic/089's t_mtab lock relies on link() returning EEXIST (SFS-932).
+    // generic/089's t_mtab lock relies on link() returning EEXIST.
     let engine = Arc::new(temp_engine());
     for round in 0..32 {
         let lock = format!("lock-{round}").into_bytes();

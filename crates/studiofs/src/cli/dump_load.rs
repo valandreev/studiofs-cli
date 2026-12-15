@@ -1,5 +1,5 @@
 //! `studiofs dump` / `studiofs load` — portable shared-metadata backup and
-//! restore between PostgreSQL and Redis-compatible servers (SFS-1165).
+//! restore between PostgreSQL and Redis-compatible servers.
 
 use clap::Args;
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,7 +60,7 @@ struct DumpEvent {
 /// byte fields as integer arrays. Older dumps are refused.
 const DUMP_V5: u16 = 5;
 /// Dump version this binary writes: adds `manifest.source_backend` and writes
-/// byte fields as base64 strings (SFS-1165).
+/// byte fields as base64 strings.
 const DUMP_VERSION: u16 = 6;
 
 /// Byte fields of a dump. Version 6 writes standard base64 strings; version 5

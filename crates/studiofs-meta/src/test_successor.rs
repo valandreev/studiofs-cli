@@ -1,7 +1,7 @@
-//! Compiled test successor (SFS-1131): the registry of declared changes.
+//! Compiled test successor: the registry of declared changes.
 //!
 //! The `test-successor` feature builds a binary that plays a newer release
-//! for the forward-compatibility matrix (SFS-1019, SFS-1020). Each format
+//! for the forward-compatibility matrix. Each format
 //! issue adds its change behind `#[cfg(feature = "test-successor")]` in the
 //! owning code and registers one [`SuccessorChange`] in [`CHANGES`]. The
 //! successor only adds behavior; it never edits a baseline encoder.
@@ -24,13 +24,13 @@ pub const BUILD_MARKER: &str = "STUDIOFS-TEST-SUCCESSOR-BUILD";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeKind {
-    /// Additive PostgreSQL migration (SFS-1005).
+    /// Additive PostgreSQL migration.
     PostgresMigration,
-    /// New `MetaEvent` kind (SFS-1009).
+    /// New `MetaEvent` kind.
     EventKind,
-    /// New serving checkpoint format (SFS-1011).
+    /// New serving checkpoint format.
     CheckpointFormat,
-    /// New local redb metadata or payload-index format (SFS-1012).
+    /// New local redb metadata or payload-index format.
     LocalFormat,
 }
 

@@ -1,4 +1,4 @@
-//! Backend-neutral Janitor/GC eligibility and sweep key validation (SFS-1038).
+//! Backend-neutral Janitor/GC eligibility and sweep key validation.
 
 use std::collections::{HashMap, HashSet};
 

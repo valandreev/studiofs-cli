@@ -996,7 +996,7 @@ impl RedbMetaEngine {
     /// A base regular-file dentry whose inode is gone from the merged view is
     /// hidden by the remote visibility filter, so neither lookup nor readdir
     /// can reach it for a foreground heal. Such children are retired here, as
-    /// the VFS heal does for visible dangling entries (SFS-953). A hidden child
+    /// the VFS heal does for visible dangling entries. A hidden child
     /// with a live inode (an unpublished draft) still blocks removal. Callers
     /// must drop the transaction on error so a retirement is never committed
     /// without the directory change.

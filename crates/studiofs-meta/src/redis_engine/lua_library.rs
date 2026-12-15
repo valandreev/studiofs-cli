@@ -35,9 +35,9 @@ pub const FN_REGISTER_SESSION: &str = "sfs_register_session";
 pub const FN_RENEW_SESSION: &str = "sfs_renew_session";
 /// `FCALL` name of session close.
 pub const FN_CLOSE_SESSION: &str = "sfs_close_session";
-/// `FCALL` name of the read-only session listing (SFS-1045 WU3).
+/// `FCALL` name of the read-only session listing.
 pub const FN_LIST_SESSIONS: &str = "sfs_list_sessions";
-/// `FCALL` name of bounded expired-session pruning (SFS-1045 WU3).
+/// `FCALL` name of bounded expired-session pruning.
 pub const FN_PRUNE_EXPIRED_SESSIONS: &str = "sfs_prune_expired_sessions";
 /// Most session records one `sfs_list_sessions` reply may carry (mirrors Lua `MAX_LISTED_SESSIONS`).
 pub const MAX_LISTED_SESSIONS: usize = 256;
@@ -74,19 +74,19 @@ pub const FN_REAP_CHECKPOINT: &str = "sfs_reap_checkpoint";
 /// `FCALL_RO` name of the read-only atomic checkpoint commit classification.
 pub const FN_CHECKPOINT_COMMIT_STATUS: &str = "sfs_checkpoint_commit_status";
 
-/// Acquires or takes over the Janitor lock (`gc:lock`) with a fencing token (SFS-1045).
+/// Acquires or takes over the Janitor lock (`gc:lock`) with a fencing token.
 pub const FN_JANITOR_LOCK_ACQUIRE: &str = "sfs_janitor_lock_acquire";
-/// Renews a live Janitor lock held by `(owner, fencing_token)` (SFS-1045).
+/// Renews a live Janitor lock held by `(owner, fencing_token)`.
 pub const FN_JANITOR_LOCK_RENEW: &str = "sfs_janitor_lock_renew";
-/// Releases a live Janitor lock held by `(owner, fencing_token)` as a tombstone (SFS-1045).
+/// Releases a live Janitor lock held by `(owner, fencing_token)` as a tombstone.
 pub const FN_JANITOR_LOCK_RELEASE: &str = "sfs_janitor_lock_release";
-/// Read-only check that `(owner, fencing_token)` holds the Janitor lock (SFS-1045).
+/// Read-only check that `(owner, fencing_token)` holds the Janitor lock.
 pub const FN_JANITOR_LOCK_VALIDATE: &str = "sfs_janitor_lock_validate";
-/// Read-only `gc:lock` snapshot with server time, for ambiguous-outcome reconciliation (SFS-1045).
+/// Read-only `gc:lock` snapshot with server time, for ambiguous-outcome reconciliation.
 pub const FN_JANITOR_LOCK_READ: &str = "sfs_janitor_lock_read";
-/// Read-only maintenance-activity probe over the Janitor and expiry indexes (SFS-1045).
+/// Read-only maintenance-activity probe over the Janitor and expiry indexes.
 pub const FN_MAINTENANCE_ACTIVITY: &str = "sfs_maintenance_activity";
-/// Atomic feature cutover: policy epoch CAS over a re-checked readiness read (SFS-1170).
+/// Atomic feature cutover: policy epoch CAS over a re-checked readiness read.
 pub const FN_EXECUTE_FEATURE_CUTOVER: &str = "sfs_execute_feature_cutover";
 /// `FCALL` name of the atomic `{global}` volume identity reservation.
 pub const FN_RESERVE_VOLUME_IDENTITY: &str = "sfs_reserve_volume_identity";
@@ -102,51 +102,51 @@ pub const FN_ABORT_VOLUME_INIT: &str = "sfs_abort_volume_init";
 pub const FN_BEGIN_DESTROY: &str = "sfs_begin_destroy";
 /// `FCALL` name of atomic `{global}` layout registry commit with lock & downgrade check.
 pub const FN_COMMIT_LAYOUT: &str = "sfs_commit_layout";
-/// `FCALL_RO` name of the read-only file-lock lease lookup (SFS-1045).
+/// `FCALL_RO` name of the read-only file-lock lease lookup.
 pub const FN_READ_FILE_LOCK: &str = "sfs_read_file_lock";
-/// `FCALL` name of the fenced file-lock acquire (SFS-1045).
+/// `FCALL` name of the fenced file-lock acquire.
 pub const FN_ACQUIRE_FILE_LOCK: &str = "sfs_acquire_file_lock";
-/// `FCALL` name of the fenced file-lock renew (SFS-1045).
+/// `FCALL` name of the fenced file-lock renew.
 pub const FN_RENEW_FILE_LOCK: &str = "sfs_renew_file_lock";
-/// `FCALL` name of the file-lock release (SFS-1045).
+/// `FCALL` name of the file-lock release.
 pub const FN_RELEASE_FILE_LOCK: &str = "sfs_release_file_lock";
-/// `FCALL` name of the bounded expired file-lock pruner (SFS-1045).
+/// `FCALL` name of the bounded expired file-lock pruner.
 pub const FN_PRUNE_EXPIRED_LOCKS: &str = "sfs_prune_expired_locks";
-/// `FCALL` name of upload-fragment registration, with the watermark fence (SFS-1047 WU3).
+/// `FCALL` name of upload-fragment registration, with the watermark fence.
 pub const FN_FRAG_UPLOAD_BEGIN: &str = "sfs_frag_upload_begin";
-/// `FCALL` name of upload-fragment proof confirmation (SFS-1047 WU3).
+/// `FCALL` name of upload-fragment proof confirmation.
 pub const FN_FRAG_UPLOAD_CONFIRM: &str = "sfs_frag_upload_confirm";
-/// `FCALL` name of the bounded reconcile claim over uploading objects (SFS-1047 WU3).
+/// `FCALL` name of the bounded reconcile claim over uploading objects.
 pub const FN_FRAG_RECONCILE_CLAIM: &str = "sfs_frag_reconcile_claim";
-/// `FCALL` name of one fenced reconcile finish (SFS-1047 WU3).
+/// `FCALL` name of one fenced reconcile finish.
 pub const FN_FRAG_RECONCILE_FINISH: &str = "sfs_frag_reconcile_finish";
-/// `FCALL` name of the fenced object deletion claim (SFS-1047 WU3).
+/// `FCALL` name of the fenced object deletion claim.
 pub const FN_CLAIM_UPLOADED_OBJECT_DELETION: &str = "sfs_claim_uploaded_object_deletion";
-/// `FCALL` name of the fenced object deletion settlement (SFS-1047 WU3).
+/// `FCALL` name of the fenced object deletion settlement.
 pub const FN_FINISH_UPLOADED_OBJECT_DELETION: &str = "sfs_finish_uploaded_object_deletion";
 
-/// Seeds `trash:auth` for a loaded volume (SFS-1047 WU2, 2 keys).
+/// Seeds `trash:auth` for a loaded volume (2 keys).
 pub const FN_SEED_TRASH_AUTHORITY: &str = "sfs_seed_trash_authority";
-/// Installs a loaded volume's policy, counters and head (SFS-1165, 6 keys).
+/// Installs a loaded volume's policy, counters and head (6 keys).
 pub const FN_RESTORE_VOLUME_BEGIN: &str = "sfs_restore_volume_begin";
-/// Appends one page of a loaded volume's event tail (SFS-1165, 3 keys).
+/// Appends one page of a loaded volume's event tail (3 keys).
 pub const FN_RESTORE_EVENT_PAGE: &str = "sfs_restore_event_page";
-/// Seeds a loaded volume's current object references (SFS-1165, 4 keys).
+/// Seeds a loaded volume's current object references (4 keys).
 pub const FN_RESTORE_REACHABILITY: &str = "sfs_restore_reachability";
 
-/// Read-only Janitor eligibility flags per object (SFS-1047 WU4).
+/// Read-only Janitor eligibility flags per object.
 pub const FN_JANITOR_PROTECTION: &str = "sfs_janitor_protection";
-/// Read-only bounded page of GC candidates (SFS-1047 WU4).
+/// Read-only bounded page of GC candidates.
 pub const FN_GC_CANDIDATE_PAGE: &str = "sfs_gc_candidate_page";
-/// Batch fenced Janitor deletion claims (SFS-1047 WU4).
+/// Batch fenced Janitor deletion claims.
 pub const FN_CLAIM_OBJECT_DELETIONS: &str = "sfs_claim_object_deletions";
-/// Batch deletion settlement under per-object fences (SFS-1047 WU4).
+/// Batch deletion settlement under per-object fences.
 pub const FN_SETTLE_OBJECT_DELETIONS: &str = "sfs_settle_object_deletions";
-/// Bounded fence pruning under the Janitor lock (SFS-1047 WU4).
+/// Bounded fence pruning under the Janitor lock.
 pub const FN_PRUNE_DELETION_FENCES: &str = "sfs_prune_deletion_fences";
-/// Abandoned-upload retirement, dry-run capable (SFS-1047 WU4).
+/// Abandoned-upload retirement, dry-run capable.
 pub const FN_RETIRE_ABANDONED_UPLOADS: &str = "sfs_retire_abandoned_uploads";
-/// Fenced Janitor sweep checkpoint save (SFS-1047 WU4).
+/// Fenced Janitor sweep checkpoint save.
 pub const FN_SAVE_SWEEP_CHECKPOINT: &str = "sfs_save_sweep_checkpoint";
 
 /// Payload object ids pack `namespace << 39 | counter`.
@@ -370,7 +370,7 @@ pub struct LuaPayloadWatermark {
 /// Request for `sfs_publish_event_batch` (19 KEYS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaPublishRequest {
-    /// SFS-1014 publication fence (format, write requirement, epoch, session).
+    /// publication fence (format, write requirement, epoch, session).
     pub fence: PublicationFence,
     /// Client slot whose acknowledgement proves idempotency.
     pub client_slot: u64,
@@ -410,7 +410,7 @@ pub struct LuaSettingsEvent {
 /// Request for `sfs_cas_volume_settings` (6 KEYS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaSettingsCasRequest {
-    /// SFS-1014 publication fence.
+    /// publication fence.
     pub fence: PublicationFence,
     /// Revision the caller read; the CAS commits only on an exact match.
     pub expected_revision: u64,
@@ -421,7 +421,7 @@ pub struct LuaSettingsCasRequest {
 /// Request for `sfs_update_s3_settings` (7 KEYS).
 #[derive(Clone, PartialEq, Eq)]
 pub struct LuaS3UpdateRequest {
-    /// SFS-1014 publication fence.
+    /// publication fence.
     pub fence: PublicationFence,
     /// Immutable volume UUID the caller expects.
     pub expected_uuid: String,
@@ -480,7 +480,7 @@ pub struct LuaRenewSession {
 /// Request for `sfs_release_client_ack` (4 KEYS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaReleaseClientAck {
-    /// SFS-1014 publication fence of the releasing session.
+    /// publication fence of the releasing session.
     pub fence: PublicationFence,
     /// Client slot to release.
     pub client_slot: u64,
@@ -1684,7 +1684,7 @@ fn mapped_refusal(
         "NEED_COMPATIBLE_CHECKPOINT" => SharedMetadataError::NeedCompatibleCheckpoint {
             replay_floor: int(0)?,
         },
-        // Upload ledger refusals (SFS-1047 WU3). Each writes nothing.
+        // Upload ledger refusals. Each writes nothing.
         "UPLOAD_STATE_CONFLICT" => SharedMetadataError::Storage {
             operation,
             detail: RedactedBackendMessage::new(format!(

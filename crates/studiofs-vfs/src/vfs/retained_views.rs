@@ -1,4 +1,4 @@
-//! SFS-1054 private retained store and trash-name views.
+//! private retained store and trash-name views.
 //!
 //! Retained entries live under a hidden root directory that no user path can
 //! reach. A positive trash period turns a rename into the trash root into a

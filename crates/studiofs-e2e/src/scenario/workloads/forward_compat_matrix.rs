@@ -1,7 +1,7 @@
-//! Supported-release forward-compatibility integration and mounted E2E matrix (SFS-1019).
+//! Supported-release forward-compatibility integration and mounted E2E matrix.
 //!
 //! Runs the 0.2.5 baseline binary and the compiled, versioned `test-successor`
-//! binary (SFS-1131) — plus the published `v0.2.4` binary for the fenced-client
+//! binary — plus the published `v0.2.4` binary for the fenced-client
 //! upgrade cell — against isolated Compose PostgreSQL + RustFS services with a
 //! dedicated local `redb` database per client.
 //!
@@ -2052,7 +2052,7 @@ fn run_baseline_successor_pair(
             },
         )?;
 
-        // Cell 5: Session expiry and SFS-1017 feature cutover / activation refusal + reversible rollback.
+        // Cell 5: Session expiry and feature cutover / activation refusal + reversible rollback.
         run_cell(
             config,
             &mut pair.cells,

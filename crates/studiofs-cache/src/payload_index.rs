@@ -2599,7 +2599,7 @@ mod tests {
             .expect("upsert scratch payload object");
     }
 
-    /// SFS-1002 baseline: index format 2, entry encoding 3, with a dirty, an
+    /// baseline: index format 2, entry encoding 3, with a dirty, an
     /// uploading and an uploaded (evictable) payload.
     fn baseline_payload_index_fixture() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/payload-index-0.2.5.redb")
@@ -2624,7 +2624,7 @@ mod tests {
         while db.compact(redb::CompactionMode::Balanced).unwrap() {}
     }
 
-    /// SFS-1137 reference measurement: payload-index accounting churn, reopen,
+    /// reference measurement: payload-index accounting churn, reopen,
     /// file size and redb 4.x compaction (5.x `CompactionMode::Balanced`).
     /// Asserts accounting, reports timings only.
     #[test]
@@ -2836,7 +2836,7 @@ mod tests {
         assert_eq!(replay, vec![41, 43]);
     }
 
-    /// SFS-1139: redb 5 commits and a full compaction keep the 0.2.5 entries,
+    /// redb 5 commits and a full compaction keep the 0.2.5 entries,
     /// replay order, accounting and format 2 / entry encoding 3.
     #[test]
     fn baseline_payload_index_fixture_round_trips_through_redb_5_compaction() {
@@ -2888,7 +2888,7 @@ mod tests {
         );
     }
 
-    /// SFS-1139: a damaged redb header fails closed; open never recreates,
+    /// a damaged redb header fails closed; open never recreates,
     /// resets or rewrites the index.
     #[test]
     fn damaged_payload_index_fails_closed_without_reset() {
@@ -3912,7 +3912,7 @@ mod tests {
 
     #[test]
     fn stray_scratch_access_links_written_after_migration_are_dropped_on_transition() {
-        // An older binary (pre-SFS-1124) can reopen a migrated index and relink a scratch row.
+        // An older binary can reopen a migrated index and relink a scratch row.
         let temp = studiofs_test_support::workspace_target_tempdir("test-scratch-stray-link-");
         let db_path = temp.path().join("cache.redb");
         let index = open_index(&db_path);

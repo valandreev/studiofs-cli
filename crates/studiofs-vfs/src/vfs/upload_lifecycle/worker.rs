@@ -3892,7 +3892,7 @@ mod tests {
         );
     }
 
-    /// SFS-922: an upload completing after two size changes still names an
+    /// an upload completing after two size changes still names an
     /// older epoch while its object already backs the current overlay. A
     /// rewrite advanced redb one epoch past the dirty attr of a pending
     /// extension, so the next commit clipped the accepted write to the old EOF.

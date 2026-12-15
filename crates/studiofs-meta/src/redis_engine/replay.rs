@@ -1,5 +1,5 @@
 //! Bounded, ordered event replay and head-state reads for the Redis metadata
-//! engine (SFS-1043).
+//! engine.
 //!
 //! [`read_event_page`](crate::redis_engine::replay::read_event_page) plans the exact batch range it may return from
 //! `events:idx` before any stream payload is read, fetches that range with

@@ -1,4 +1,4 @@
-//! Backend-neutral replication coordinator, event projection, and bounded replay (SFS-1035).
+//! Backend-neutral replication coordinator, event projection, and bounded replay.
 //!
 //! This module contains the storage-agnostic local-first replication machinery
 //! shared across metadata backends:
@@ -11,7 +11,7 @@
 //! - Shared S3 credential refresh and observer delivery (`s3_credentials`).
 //! - Flush orchestration and frozen-target pull/replay state machine (`coordinator`).
 //!
-//! Every remote interaction is expressed solely through the SFS-1034 port traits
+//! Every remote interaction is expressed solely through the port traits
 //! in [`crate::shared_metadata::ports`]; this module has no backend-specific
 //! transport or database driver dependencies.
 

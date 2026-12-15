@@ -15229,7 +15229,7 @@ async fn acl_wildcard_applies_as_fallback_for_specific_principal() {
 }
 
 // =============================================================================
-// SFS-123: completion-aware local read semantics during background upload
+// completion-aware local read semantics during background upload
 // =============================================================================
 
 /// Verify that local reads return correct data through the full upload pipeline
@@ -15358,7 +15358,7 @@ fn local_reads_through_upload_with_partial_tail_block() {
 /// waits for epoch finalization.  Neither task must ever see `RemoteContentPending`
 /// or incorrect data.
 ///
-/// This is part of the offline-S3 / SFS-123 Local-First coverage suite.
+/// This is part of the offline-S3 / Local-First coverage suite.
 #[test]
 #[ignore = "requires live S3 backend; run with --ignored and valid .env"]
 fn concurrent_reads_through_upload_finalization() {

@@ -2406,7 +2406,7 @@ mod tests {
         assert_eq!(out, payload);
         #[cfg(windows)]
         {
-            // Documented SFS-1022 trade-off: the retained buffered writer serves reads
+            // Documented trade-off: the retained buffered writer serves reads
             // until it leaves the cache, because changing its mode needs a new open.
             assert_eq!(store.read_mode_snapshot().unbuffered_read_attempts, 0);
             store.invalidate_cached_read_handle(4299);

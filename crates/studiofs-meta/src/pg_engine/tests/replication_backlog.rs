@@ -4531,7 +4531,7 @@ fn poisoned_hidden_window_cache_falls_back_without_failing_the_mutation() {
     );
 }
 
-/// SFS-929 with real PostgreSQL: the bootstrap checkpoint predates a
+/// With real PostgreSQL: the bootstrap checkpoint predates a
 /// published parent directory, and an uploaded child is unpublished at the
 /// crash. Repair startup must judge the child against head, not the checkpoint.
 #[test]
@@ -4667,7 +4667,7 @@ fn redb_repair_unpublished_child_scenario(tail_batches: usize, expect_restored: 
         .expect("mark child uploaded")
     );
     // The crash happens before the child create reaches PostgreSQL; model the
-    // lost local journal tail the SFS-929 evidence showed.
+    // lost local journal tail observed during recovery.
     let next = pg.local.get_counter(NEXT_EVENT_SEQ).expect("next event");
     pg.local_journal()
         .persist_flushed_event_seq(next)
@@ -4943,7 +4943,7 @@ fn oversized_child_purge_group_total_rejects_the_whole_group() {
     assert_child_purge_group_rejected_whole(&pg, purge);
 }
 
-/// SFS-1172: a failed publication may have committed with its reply lost.
+/// a failed publication may have committed with its reply lost.
 /// One bounded recovery page may not reach it, so the next flush must replay
 /// to the remote head before it publishes, or committed events would go out
 /// again under a new identity.

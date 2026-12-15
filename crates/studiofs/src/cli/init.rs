@@ -513,7 +513,7 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
         println!("✓ Trash keeps native Move to Trash entries for {trash_days} day(s).");
     }
 
-    // Redis volumes cannot open the mounted engine yet (SFS-1168).
+    // Redis volumes cannot open the mounted engine yet.
     if format_info.metadata.backend != studiofs_meta::MetadataBackend::RedisCompatible {
         let primed_engine = open_meta_engine_with_options(
             &db_path,
@@ -924,7 +924,7 @@ mod tests {
             )
             .await
             .expect("insert pre-existing volume");
-            // A pre-0.2.5 database has no `core` registry row (SFS-1005).
+            // A pre-0.2.5 database has no `core` registry row.
             tx.batch_execute(
                 "DROP TABLE file_lock_leases; DELETE FROM studiofs_schema_components WHERE component = 'core'",
             )

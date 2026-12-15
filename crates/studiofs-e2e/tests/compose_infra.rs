@@ -58,7 +58,7 @@ fn compose_file_defines_required_services_healthchecks_and_project_ports() {
         "baseline E2E infra must use the latest RustFS image"
     );
     assert!(!compose.contains("rustfs/rustfs:1.0.0-alpha.94"));
-    // SFS-1174: PostgreSQL serves TLS from the runner's per-run material, with a
+    // PostgreSQL serves TLS from the runner's per-run material, with a
     // private copy of the key and the runner's pg_hba.conf.
     for required in [
         "source: ${STUDIOFS_E2E_POSTGRES_TLS_DIR:-./postgres-tls}",

@@ -1,4 +1,4 @@
-//! Shared PostgreSQL/Valkey backend matrix (SFS-1050).
+//! Shared PostgreSQL/Valkey backend matrix.
 //!
 //! Runs one scenario selection once per metadata backend, each in its own
 //! sandbox and Compose project, and writes `backend-matrix.json` next to the

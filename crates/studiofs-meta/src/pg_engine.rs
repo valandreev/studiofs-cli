@@ -183,7 +183,7 @@ pub struct PgMetaEngine {
     flushed_event_seq: AtomicU64,
     /// Set when a failed publication was not settled by its recovery page, and
     /// on every open; the next flush replays to the remote head before it
-    /// publishes (SFS-1172).
+    /// publishes.
     replay_before_publish: AtomicBool,
     local_event_progress: Mutex<LocalEventProgress>,
     local_position_lock: Mutex<()>,
@@ -424,7 +424,7 @@ impl Default for PgOpenOptions {
 
 #[path = "pg_engine/acl_projection.rs"]
 mod acl_projection;
-/// PostgreSQL implementation of the CLI administration port (SFS-1039).
+/// PostgreSQL implementation of the CLI administration port.
 #[path = "pg_engine/admin.rs"]
 mod admin;
 #[path = "pg_engine/checkpoint_coordinator.rs"]
@@ -460,7 +460,7 @@ mod metadata_io;
 mod metadata_notify;
 #[path = "pg_engine/metadata_sync.rs"]
 mod metadata_sync;
-/// Ordered, checksummed PostgreSQL schema migration registry (SFS-1005).
+/// Ordered, checksummed PostgreSQL schema migration registry.
 pub mod migrations;
 use crate::shared_metadata::replication::remote_apply;
 pub use metadata_io::{read_compatible_checkpoint, validate_checkpoint_replay};
@@ -1768,7 +1768,7 @@ impl PgMetaEngine {
             engine.transition_pg_sync_lifecycle(PgSyncLifecycle::CatchingUp);
         }
 
-        // SFS-698: local serving becomes available before remote event replay.
+        // local serving becomes available before remote event replay.
         // Startup checkpoint import is bounded bootstrap work; event-tail
         // catch-up belongs to the explicit replication/background path.
         let startup_bootstrap_succeeded = if repair_local_graph_recovery_pending {

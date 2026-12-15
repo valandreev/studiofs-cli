@@ -1,4 +1,4 @@
-//! PostgreSQL adapter implementing the backend-neutral SFS-1034 shared metadata ports.
+//! PostgreSQL adapter implementing the backend-neutral shared metadata ports.
 //!
 //! All `tokio_postgres` transport and SQL execution for the common replication
 //! coordinator (`crate::shared_metadata::replication`) lives here and in its
@@ -68,7 +68,7 @@ mod lock_and_notify_port;
 
 const MISSING_REPLAY_STATE: &str = "postgres metadata replay state row missing";
 
-/// PostgreSQL adapter implementing the SFS-1034 shared metadata ports over a [`PgConnectionPool`].
+/// PostgreSQL adapter implementing the shared metadata ports over a [`PgConnectionPool`].
 #[derive(Clone)]
 pub(super) struct PgSharedMetadataAdapter {
     command_pool: Arc<PgConnectionPool>,

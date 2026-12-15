@@ -124,7 +124,7 @@ pub(crate) fn decide_open_cache(
         && generation.reason == OsCacheReason::StableGeneration;
     // Locally dirty bytes were written through this mount, so the kernel's
     // cached size already covers them; the open reply without `keep_cache`
-    // purges older pages (ADR 0011, SFS-901 amendment).
+    // purges older pages (ADR 0011, dirty-read amendment).
     let local_dirty = generation.reason == OsCacheReason::LocalDirty;
 
     match policy {

@@ -1,5 +1,5 @@
 //! Redis implementation of the Snapshot v2 job, catalog, and source ports, and of
-//! the detached [`RemoteSnapshotBackend`] handle (SFS-1047 WU5).
+//! the detached [`RemoteSnapshotBackend`] handle.
 //!
 //! [`RedisSnapshotBackend`] binds one volume of a [`RedisEventLogAdapter`]. The
 //! job, catalog, and source ports are asynchronous and call the wire functions
@@ -10,7 +10,7 @@
 //! from the pinned checkpoint generation (`download_generation`), the event range
 //! from `read_event_page`, and the local apply from `RemoteApplyCoordinator`,
 //! exactly as the PostgreSQL reader does. Cleanup and mount leases are in
-//! `snapshot_leases.rs`, and policies are in `snapshot_policy.rs` (SFS-1047 WU6).
+//! `snapshot_leases.rs`, and policies are in `snapshot_policy.rs`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -71,7 +71,7 @@ const OP_SOURCE: &str = "snapshot_source";
 /// Redis Snapshot v2 backend bound to one volume of a [`RedisEventLogAdapter`].
 ///
 /// Construct with [`RedisSnapshotBackend::new`]. The CLI wiring that selects this
-/// backend is SFS-1048.
+/// backend lives in the CLI adapter.
 pub struct RedisSnapshotBackend {
     adapter: Arc<RedisEventLogAdapter>,
     volume_id: i64,

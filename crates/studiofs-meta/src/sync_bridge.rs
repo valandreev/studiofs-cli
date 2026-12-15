@@ -1,5 +1,5 @@
 //! One-shot sync-to-async bridge shared by synchronous metadata entry points
-//! (PostgreSQL and Redis backends, SFS-1048).
+//! (PostgreSQL and Redis backends).
 //!
 //! On a Tokio multi-thread runtime the caller blocks in place; otherwise the
 //! future runs on a process-wide dedicated runtime thread.

@@ -741,7 +741,7 @@ impl StartupReplayCoordinator<'_> {
             }
         }
         // A per-object removal costs one durable index commit, which kept mounts
-        // from becoming ready for minutes after heavy overwrites (SFS-1029).
+        // from becoming ready for minutes after heavy overwrites.
         let mut removed = Vec::with_capacity(unstaged.len());
         // Chunking here bounds the per-object retry after a failed batch.
         for batch in unstaged.chunks(studiofs_cache::PAYLOAD_REMOVAL_CHUNK_OBJECTS) {

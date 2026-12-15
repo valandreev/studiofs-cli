@@ -1,4 +1,4 @@
-//! Live two-client Redis mount/open/replication integration test (SFS-1168).
+//! Live two-client Redis mount/open/replication integration test.
 //!
 //! Connects to `STUDIOFS_TEST_REDIS_URL` (loaded from env or `.env` without
 //! printing credentials), initializes a fresh volume under an isolated key

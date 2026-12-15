@@ -1,5 +1,4 @@
-//! Redis retained trash authority: load seeding and the lifecycle sweep
-//! (SFS-1047 WU2).
+//! Redis retained trash authority: load seeding and the lifecycle sweep.
 //!
 //! `trash:auth` holds one record per retained receipt. Lua validates every
 //! write: a seed admits records only into an active volume and is idempotent.

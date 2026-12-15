@@ -1,4 +1,4 @@
-//! Mounted Linux FUSE rejection of unsupported POSIX ACL xattrs (SFS-934).
+//! Mounted Linux FUSE rejection of unsupported POSIX ACL xattrs.
 
 use super::*;
 

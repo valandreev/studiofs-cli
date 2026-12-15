@@ -925,7 +925,7 @@ fn path_to_cstring(path: &std::path::Path) -> io::Result<CString> {
     })
 }
 
-/// Ask the kernel to allow shared mmap of `direct_io` handles (SFS-916).
+/// Ask the kernel to allow shared mmap of `direct_io` handles.
 ///
 /// A failure only leaves shared writable mappings of `direct_io` handles
 /// refused with ENODEV, so it is logged rather than failing the mount.
@@ -3522,7 +3522,7 @@ impl SessionState {
     }
 }
 
-/// POSIX ACLs are not offered (SFS-906); acknowledging one would claim a policy
+/// POSIX ACLs are not offered; acknowledging one would claim a policy
 /// that access checks never apply, so the ACL names fail like on a no-ACL fs.
 fn is_posix_acl_xattr(name: &[u8]) -> bool {
     matches!(
@@ -9700,7 +9700,7 @@ mod tests {
     #[ignore = "requires /dev/fuse and fusermount3 on a Linux host"]
     fn mounted_regular_file_io_is_visible_across_reopen() {
         // Adaptive opens writers with `direct_io`, which bypasses the kernel's
-        // `file_remove_privs`; this proves the server-side clearing (SFS-933).
+        // `file_remove_privs`; this proves the server-side clearing.
         mounted_regular_file_io(crate::cache_policy::LinuxFuseCachePolicy::Adaptive);
     }
 
@@ -9922,7 +9922,7 @@ mod tests {
         drop(fixture);
     }
 
-    /// SFS-950: a destination created by an EOF `copy_file_range` must read
+    /// a destination created by an EOF `copy_file_range` must read
     /// as an empty file right after the creating handle closes, while its
     /// deferred create may still be queued.
     #[test]
@@ -10021,7 +10021,7 @@ mod tests {
         assert!(result.unwrap().success());
     }
 
-    /// SFS-936: an unprivileged owner's truncate and successful write must
+    /// an unprivileged owner's truncate and successful write must
     /// clear setuid, and setgid only with group execute, like ext4.
     #[test]
     #[ignore = "requires /dev/fuse and fusermount3 on a Linux host"]
@@ -10279,7 +10279,7 @@ mod tests {
         Ok(())
     }
 
-    /// SFS-916: adaptive opens writable handles with `direct_io`; the kernel
+    /// adaptive opens writable handles with `direct_io`; the kernel
     /// refuses a shared writable mapping of such a file with ENODEV unless the
     /// connection negotiated `FUSE_DIRECT_IO_ALLOW_MMAP`.
     #[test]
@@ -10307,7 +10307,7 @@ mod tests {
         let worker = std::thread::spawn(move || -> std::io::Result<std::process::ExitStatus> {
             let guard = UnmountGuard::new(mount_point_for_worker.clone());
             // The client must have its own mm so page faults cannot hold the
-            // server's mmap_lock while FUSE workers allocate (SFS-948).
+            // server's mmap_lock while FUSE workers allocate.
             let client_status = run_mmap_client(&mount_point_for_worker);
             let status = Command::new("fusermount3")
                 .arg("-u")

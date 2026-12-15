@@ -36,7 +36,7 @@ jiff.workspace = true
 ctrlc = { version = "3", features = ["termination"] }
 
 fs2 = "0.4"
-# Per-run CA and server certificate for the Compose Valkey TLS listener (SFS-1167).
+# Per-run CA and server certificate for the Compose Valkey TLS listener.
 rcgen = "0.14"
 redis.workspace = true
 tokio-util.workspace = true

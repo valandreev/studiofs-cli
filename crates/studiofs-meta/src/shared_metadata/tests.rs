@@ -2988,7 +2988,7 @@ fn apply_shared_s3_format_info_updates_local_and_notifies_observer() {
 }
 
 // ---------------------------------------------------------------------------
-// SFS-1036: backend-neutral checkpoint generation, pruning, and recovery.
+// backend-neutral checkpoint generation, pruning, and recovery.
 // ---------------------------------------------------------------------------
 
 mod checkpoint_state_machine {

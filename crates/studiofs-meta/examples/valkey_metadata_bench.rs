@@ -1,4 +1,4 @@
-//! SFS-1051 metadata workload generator for Valkey 9.2.1 sizing runs.
+//! metadata workload generator for Valkey 9.2.1 sizing runs.
 //!
 //! Drives real Redis-backed StudioFS metadata clients
 //! (`open_meta_engine_with_options` with background workers, the same engine a

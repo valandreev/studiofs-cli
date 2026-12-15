@@ -9,7 +9,7 @@ use crate::engine::MetaResult;
 /// thick snapshot table is intentionally not created.
 ///
 /// The returned SQL creates objects if absent and does not copy or migrate v1
-/// snapshot rows. It is frozen as `core` migration 1 (SFS-1005); add a new
+/// snapshot rows. It is frozen as `core` migration 1; add a new
 /// migration in `pg_engine::migrations` instead of editing it.
 pub const fn studiofs_pg_schema_sql() -> &'static str {
     r#"

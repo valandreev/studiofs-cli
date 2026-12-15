@@ -1,4 +1,4 @@
-//! Backend-neutral volume version policy decisions (SFS-1007, SFS-1016, SFS-1017).
+//! Backend-neutral volume version policy decisions.
 //!
 //! The policy record format, readiness evaluation, and transition rules are
 //! defined in [`crate::volume_protocol`] and [`crate::compat`]. This module

@@ -130,9 +130,9 @@ const RELEASE_GATE_EXCLUDED: [&str; 6] = [
 ];
 
 /// Scenarios that run released `studiofs` binaries. Those predate PostgreSQL
-/// `STUDIOFS_TLS_CA_FILE` support (SFS-1172), so they cannot trust the per-run
+/// `STUDIOFS_TLS_CA_FILE` support, so they cannot trust the per-run
 /// CA: their DSN uses `sslmode=disable` and their run's PostgreSQL also accepts
-/// cleartext TCP (SFS-1174).
+/// cleartext TCP.
 const CLEARTEXT_POSTGRES_SCENARIOS: [&str; 3] = [
     MOUNTED_FORWARD_COMPAT_MATRIX,
     FORWARD_COMPAT_MATRIX_ALIAS,
@@ -145,7 +145,7 @@ pub fn uses_cleartext_postgres(scenario: &str) -> bool {
 }
 
 /// Selector that expands to every registered scenario that runs on all
-/// metadata backends (the shared PostgreSQL/Valkey matrix, SFS-1050).
+/// metadata backends (the shared PostgreSQL/Valkey matrix).
 pub const BACKEND_MATRIX_SELECTOR: &str = "backend-matrix";
 
 /// Returns the registered scenarios that declare support for every metadata

@@ -178,7 +178,7 @@ fn event_codec(tag: u8) -> MetaResult<Option<&'static str>> {
 }
 
 /// Chooses the wire tag publication emits for `event` under the volume's
-/// active protocol (SFS-1010): the oldest tag that represents the whole
+/// active protocol: the oldest tag that represents the whole
 /// mutation, provided every reader the policy admits declares its codec.
 /// The policy row decides; no event history is scanned. A mutation the
 /// oldest faithful tag cannot carry for every reader is refused, never
@@ -327,8 +327,8 @@ pub enum MetaEvent {
         chunk_slices: Vec<(crate::schema::ChunkId, Vec<crate::schema::SliceRecord>)>,
     },
 
-    /// Publish the remote-visible base graph as an authoritative replacement
-    /// (SFS-1175): every peer applies it as complete, so holes read as zeros
+    /// Publish the remote-visible base graph as an authoritative replacement:
+    /// every peer applies it as complete, so holes read as zeros
     /// instead of keeping the receiver's data. Same payload as
     /// [`Self::PublishRegularFileBaseSlices`]; foreign apply still keeps newer
     /// local authority state through the protected-base merge.
@@ -1533,7 +1533,7 @@ mod tests {
         ensure_publishable(&pending, &VolumeProtocol::baseline()).unwrap();
     }
 
-    /// The baseline policy with tag 23 activated for reads (SFS-1175).
+    /// The baseline policy with tag 23 activated for reads.
     pub(crate) fn policy_with_base_replacement() -> VolumeProtocol {
         let mut policy = VolumeProtocol::baseline();
         let sets = &mut policy.requirements;

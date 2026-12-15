@@ -1,4 +1,4 @@
-//! Criterion benchmarks for STFS v3 Zstd compression and entropy probe (SFS-1089).
+//! Criterion benchmarks for STFS v3 Zstd compression and entropy probe.
 
 use bytes::Bytes;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group};

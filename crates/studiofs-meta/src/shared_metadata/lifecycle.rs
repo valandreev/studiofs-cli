@@ -1,6 +1,6 @@
 //! Backend-neutral Snapshot v2, Janitor/GC, recoverable trash authority,
 //! mutable volume settings, ACL projection, and volume identity/crypto
-//! lifecycle policies (SFS-1038).
+//! lifecycle policies.
 //!
 //! Every submodule here is strictly free of PostgreSQL client drivers and SQL.
 //! The PostgreSQL adapter enforces payload watermark monotonicity, deletion-fence

@@ -17344,7 +17344,7 @@ fn test_open_unlink_handle_accepts_followup_write_until_release() {
 
 #[test]
 fn unlink_of_open_hardlink_keeps_inode_for_remaining_name() {
-    // generic/089 (SFS-932): FUSE delivers RELEASE after close(), so the
+    // generic/089: FUSE delivers RELEASE after close(), so the
     // t_mtab pid name can be unlinked while its create handle is still open.
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, _meta) = make_test_vfs(&tmp, "open-hardlink-unlink");
@@ -18800,7 +18800,7 @@ fn deferred_namespace_create_is_visible_before_background_commit() {
     });
 }
 
-/// SFS-950: opening an unwritten deferred create must not treat its admitted
+/// opening an unwritten deferred create must not treat its admitted
 /// attributes as published metadata; reads stay local until the create commits.
 #[test]
 fn deferred_create_without_writes_reads_empty_before_commit() {
@@ -19754,7 +19754,7 @@ fn unlink_one_of_two_links_with_deferred_setattr_reports_committed_ctime() {
 }
 
 /// Create a file, commit its deferred create, queue an attr-only setattr, and
-/// unlink the file before the setattr batch commits (SFS-910).
+/// unlink the file before the setattr batch commits.
 fn assert_unlink_after_deferred_setattr_keeps_mount_writable(
     volume_suffix: &str,
     args: SetattrArgs,
@@ -28984,7 +28984,7 @@ fn fsx_copy_then_shrink_and_sparse_growth_zeroes_old_destination() {
     }
 }
 
-/// SFS-921: once a strict flush clears the dirty attr, local metadata can move
+/// once a strict flush clears the dirty attr, local metadata can move
 /// to a newer epoch than the handle's snapshot; the pending-slice commit
 /// rebases epochs without refreshing open handles. A write based on that stale
 /// snapshot looked older than metadata, so the next commit clipped it to the
@@ -29235,7 +29235,7 @@ fn admit_held_deferred_create(
     attr
 }
 
-// SFS-957: the xattr ctime touch needs the inode row a queued create has not committed.
+// the xattr ctime touch needs the inode row a queued create has not committed.
 #[test]
 fn xattr_mutations_settle_pending_deferred_create() {
     const XATTR_CREATE: u32 = 1;
@@ -29385,7 +29385,7 @@ fn xattr_mutations_reject_runtime_stats_file() {
     }
 }
 
-// SFS-961: a background task aborted at the shutdown join deadline leaves its
+// a background task aborted at the shutdown join deadline leaves its
 // spawn_blocking metadata call running. Shutdown must wait for that owner
 // before the final local metadata barrier instead of handing it to runtime
 // teardown, where it panics on a stopped timer driver and leaves redb dirty.
@@ -29449,7 +29449,7 @@ fn shutdown_waits_for_metadata_call_orphaned_by_background_abort() {
     });
 }
 
-// SFS-961: an orphaned metadata call that outlives the owner limit fails
+// an orphaned metadata call that outlives the owner limit fails
 // shutdown instead of blocking unmount forever.
 #[test]
 fn shutdown_fails_when_orphaned_metadata_call_exceeds_owner_limit() {
@@ -29493,7 +29493,7 @@ fn shutdown_fails_when_orphaned_metadata_call_exceeds_owner_limit() {
     rt.block_on(vfs.meta.wait_for_idle());
 }
 
-// SFS-961: a final local metadata sync that misses its deadline stays owned by
+// a final local metadata sync that misses its deadline stays owned by
 // shutdown until it finishes (within the owner limit) instead of running into
 // runtime teardown with redb still open.
 #[test]
@@ -29550,7 +29550,7 @@ fn shutdown_joins_timed_out_metadata_sync_within_owner_limit() {
 
 #[test]
 fn startup_replay_finishes_for_huge_sparse_file_with_pending_upload() {
-    // SFS-958 (xfstests generic/525): 1 byte at 2^63-2 left pending upload.
+    // xfstests generic/525: 1 byte at 2^63-2 left pending upload.
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let offset = i64::MAX as u64 - 1;
     let ino = {

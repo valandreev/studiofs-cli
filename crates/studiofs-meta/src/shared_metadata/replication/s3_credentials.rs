@@ -1,4 +1,4 @@
-//! Backend-neutral shared S3 format refresh and [`SharedS3CredentialsObserver`] delivery (SFS-1035).
+//! Backend-neutral shared S3 format refresh and [`SharedS3CredentialsObserver`] delivery.
 
 use std::sync::Mutex;
 

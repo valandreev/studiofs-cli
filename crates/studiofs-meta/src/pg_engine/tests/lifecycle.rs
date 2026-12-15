@@ -10309,7 +10309,7 @@ fn test_pg_checkpoint_refuses_to_promote_legacy_format() {
     let legacy_format = (CURRENT_FORMAT_VERSION - 1) as i16;
     run_async(with_pg_test_client(&dsn, |client| async move {
         // Only the format column regresses; the policy row and the session's
-        // epoch stay, so the replica role skips the SFS-1132 downgrade fence.
+        // epoch stay, so the replica role skips the downgrade fence.
         client
             .batch_execute(&format!(
                 "BEGIN; SET LOCAL session_replication_role = replica;
@@ -10366,7 +10366,7 @@ fn test_pg_event_publication_refuses_legacy_format() {
     let legacy_format = (CURRENT_FORMAT_VERSION - 1) as i16;
     run_async(with_pg_test_client(&dsn, |client| async move {
         // Only the format column regresses; the policy row and the session's
-        // epoch stay, so the replica role skips the SFS-1132 downgrade fence.
+        // epoch stay, so the replica role skips the downgrade fence.
         client
             .batch_execute(&format!(
                 "BEGIN; SET LOCAL session_replication_role = replica;
@@ -12809,7 +12809,7 @@ fn retained_losing_restore_published_post_restore_write_survives_replay_before_f
 }
 
 /// Activates base replacement (tag 23) for reads through the feature cutover
-/// before any client of `volume` opens (SFS-1175).
+/// before any client of `volume` opens.
 fn activate_base_replacement(volume: &PgTestVolume) {
     // Model a volume already activated by 0.2.8 before this release.
     let volume_id = volume.volume_id;
@@ -13127,7 +13127,7 @@ fn retained_losing_restore_later_generation_write_survives_replay_before_flush()
                 "{name} loser"
             );
             // Without tag 23 a peer merges the sparse rebased publication as a
-            // partial update and keeps its data in the holes (SFS-1175).
+            // partial update and keeps its data in the holes.
             if !sparse_restore || replace || name == "b" {
                 assert_eq!(
                     lookup_object_ids(engine, file.ino, b_len).unwrap(),

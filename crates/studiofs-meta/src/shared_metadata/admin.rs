@@ -1,4 +1,4 @@
-//! Backend-neutral administration port for the CLI admin commands (SFS-1039).
+//! Backend-neutral administration port for the CLI admin commands.
 //!
 //! `studiofs init`, `discover`, `destroy`, `dump`, `load`, `compatibility`,
 //! `mupdate`, and `status` reach shared metadata only through

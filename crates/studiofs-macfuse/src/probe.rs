@@ -31,7 +31,7 @@ pub struct ProbeConfig {
 }
 
 impl ProbeConfig {
-    /// Validate SFS-479 completion gates that can be checked before mounting.
+    /// Validate completion gates that can be checked before mounting.
     pub fn validate(&self) -> Result<(), ProbeConfigError> {
         const MIN_READ_PASSES: u32 = 3;
         if self.read_passes < MIN_READ_PASSES {
@@ -55,7 +55,7 @@ pub enum ProbeConfigError {
     /// Required probe mode is missing.
     #[error("missing required probe mode: {0:?}")]
     MissingRequiredMode(ProbeMode),
-    /// Repeated-read passes are below the SFS-479 minimum.
+    /// Repeated-read passes are below the minimum.
     #[error("read passes ({actual}) below minimum required ({minimum})")]
     ReadPassesBelowMinimum {
         /// Configured pass count.
@@ -170,7 +170,7 @@ pub enum GoNoGoGuidance {
     Inconclusive,
 }
 
-/// Complete SFS-479 low-level probe report.
+/// Complete low-level probe report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProbeReport {
     /// Per-mode reports.

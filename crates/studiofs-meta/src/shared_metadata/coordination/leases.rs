@@ -1,4 +1,4 @@
-//! Shared lease inventory and pure single-flight fenced lease policy (SFS-1037).
+//! Shared lease inventory and pure single-flight fenced lease policy.
 //!
 //! Every distributed lease family in StudioFS is cataloged here with its
 //! exclusivity model, timing contract, and fencing guarantee so PostgreSQL and
@@ -36,21 +36,21 @@ pub enum LeaseExclusivity {
 /// Complete inventory of distributed lease families in the shared metadata protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LeaseKind {
-    /// `client_sessions`: mount and maintenance sessions (extracted in SFS-1035).
+    /// `client_sessions`: mount and maintenance sessions.
     ClientSession,
-    /// `file_lock_leases`: shared/exclusive per-inode hard locks (extracted in SFS-1037).
+    /// `file_lock_leases`: shared/exclusive per-inode hard locks.
     FileLock,
-    /// `bootstrap_checkpoint_leases`: single-flight checkpoint publication (extracted in SFS-1036).
+    /// `bootstrap_checkpoint_leases`: single-flight checkpoint publication.
     BootstrapCheckpoint,
-    /// `snapshot_creation_leases`: single-flight snapshot creation (deferred to SFS-1038/SFS-1039).
+    /// `snapshot_creation_leases`: single-flight snapshot creation.
     SnapshotCreation,
-    /// `snapshot_cleanup_leases`: single-flight snapshot cleanup (deferred to SFS-1038/SFS-1039).
+    /// `snapshot_cleanup_leases`: single-flight snapshot cleanup.
     SnapshotCleanup,
-    /// `snapshot_policy_evaluator_leases`: single-flight policy evaluation (deferred to SFS-1038/SFS-1039).
+    /// `snapshot_policy_evaluator_leases`: single-flight policy evaluation.
     SnapshotPolicyEvaluator,
-    /// `snapshot_mount_leases`: multi-holder read-mount leases (deferred to SFS-1038/SFS-1039).
+    /// `snapshot_mount_leases`: multi-holder read-mount leases.
     SnapshotMount,
-    /// Per-object payload deletion claim (`reconcile_owner` / `reconcile_fence`, deferred to SFS-1038/SFS-1039).
+    /// Per-object payload deletion claim (`reconcile_owner` / `reconcile_fence`).
     PayloadDeletionClaim,
     /// Global per-volume Janitor lock (`SharedJanitorLockPort`; PG keeps session advisory lock).
     GlobalJanitor,

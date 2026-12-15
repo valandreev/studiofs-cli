@@ -1,5 +1,5 @@
 //! Volume settings, S3 settings, and retained-authority inspection over the
-//! `studiofs_meta_v1` engine (SFS-1043).
+//! `studiofs_meta_v1` engine.
 //!
 //! Settings CAS and S3 updates go through the Lua functions, which fence and
 //! append the `SetVolumeSettings` event (wire tags 19-21) atomically. The Rust

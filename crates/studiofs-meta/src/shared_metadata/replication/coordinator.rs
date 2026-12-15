@@ -1,6 +1,6 @@
 //! Backend-neutral replication coordinator: flush orchestration, policy-epoch
 //! publication negotiation & single-flight retry, frozen-target catch-up, and
-//! bounded replay state machine (SFS-1035).
+//! bounded replay state machine.
 
 use std::borrow::Cow;
 use std::cell::Cell;

@@ -1,4 +1,4 @@
-//! `SharedSessionPort` for the Redis backend (SFS-1045 WU3).
+//! `SharedSessionPort` for the Redis backend.
 //!
 //! Every lease decision runs inside `studiofs_meta_v1` on server `TIME`. This
 //! module maps the typed script replies onto the port contract. When a write
