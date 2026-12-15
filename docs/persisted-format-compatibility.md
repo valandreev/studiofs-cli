@@ -601,6 +601,9 @@ that declares support for 0.2.5 (the compiled test successor of
   newer local authority state. Its read capability
   `event.replace_regular_file_base_slices.v1` is optional. The baseline policy
   does not list it, so new volumes stay mountable by 0.2.5 and 0.2.6 clients.
+  While PostgreSQL clients on 0.2.5 are supported, 0.3.x refuses to migrate
+  this feature regardless of live sessions or `--accept-offline-clients`,
+  and volumes already activated keep working.
   Only the losing retained-restore rebase marks an inode for replacement (in
   the optional local `pending_base_replacement` table). The local journal
   always stores `PublishRegularFileBaseSlices` (tag 8) and binds the marker
@@ -1294,6 +1297,12 @@ Operators drive per-volume Expand–Migrate–Activate–Contract transitions th
 - `expand` (`available`) and `migrate` (`compatible`) must keep supported
   clients writable. Block the phase if its declaration alone would fence
   a reader, as with tag 23 on a mixed PostgreSQL volume.
+- Before `activate` or `contract`, including a dry run, select the payload
+  cache recorded by the last writable live mount. Pass the same `--cache-dir`
+  if needed. If the record is missing or unreadable, mount once with this
+  release and unmount cleanly. Older clients ignore this additive local redb
+  setting. If one used a different cache after the record was written, mount
+  once with this release using that cache and unmount cleanly before cutover.
 - `activate` (`required`) atomically checks readiness under the `volumes` and
   `metadata_state` row locks used by publication, raises `write_requirement`
   when gating a write capability, and fences stale writers.
