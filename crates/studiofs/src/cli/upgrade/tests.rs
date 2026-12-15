@@ -242,7 +242,9 @@ fn verified_release_replaces_only_the_selected_binary() {
                     return Ok(releases(&name));
                 }
                 if url == format!("{base}.sha256") {
-                    return Ok(format!("{:x}  {name}\n", Sha256::digest(&bytes)).into_bytes());
+                    return Ok(
+                        format!("{}  {name}\n", hex::encode(Sha256::digest(&bytes))).into_bytes()
+                    );
                 }
                 assert_eq!(url, base);
                 Ok(bytes.clone())
@@ -280,7 +282,7 @@ fn checksum_and_identity_failures_leave_original_untouched() {
                     return Ok(releases(name));
                 }
                 if url.ends_with(".sha256") {
-                    return Ok(format!("{digest:x}  {name}\n").into_bytes());
+                    return Ok(format!("{}  {name}\n", hex::encode(digest)).into_bytes());
                 }
                 Ok(bytes.clone())
             },
@@ -370,8 +372,8 @@ fn rejects_invalid_manifest_and_archive_members() {
     ] {
         let bytes = fixture(target, target, fault);
         let checksum = format!(
-            "{:x}  {}",
-            Sha256::digest(&bytes),
+            "{}  {}",
+            hex::encode(Sha256::digest(&bytes)),
             package::name(&version, target)
         );
         let error = package::verify(&bytes, checksum.as_bytes(), &version, target).unwrap_err();

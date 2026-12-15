@@ -1720,7 +1720,7 @@ mod tests {
             0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
             0xf2, 0x00, 0x15, 0xad,
         ]);
-        let descriptor = artifact("snapshots/test", cut(1, Utc::now()), bytes, sha);
+        let descriptor = artifact("snapshots/test", cut(1, Timestamp::now()), bytes, sha);
         let downloaded = super::SnapshotArtifactBytes {
             bytes: bytes.to_vec(),
             sha256: sha,
