@@ -723,10 +723,30 @@ fn deferred_mount_admission_checks_policy_before_local_writes() {
                 (case == "read").then_some("read_capability_missing")
             }
         };
+        let counters = [
+            (LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER, 1),
+            (LOCAL_PG_VERSION_COUNTER, 42),
+            (LOCAL_PG_NAMESPACE_VERSION_COUNTER, 41),
+            (LOCAL_PG_PUBLICATION_FENCE_COUNTER, 0),
+            (LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, 0),
+        ];
+        let pending = if case == "read" {
+            let local = RedbMetaEngine::open(&path).unwrap();
+            for (key, value) in counters {
+                local.set_counter(key, value).unwrap();
+            }
+            local.set_remote_namespace_visibility_filter(false).unwrap();
+            let events = local.read_events_range(0, seq).unwrap();
+            assert!(!events.is_empty());
+            Some(events)
+        } else {
+            None
+        };
         let result = open_meta_engine_for_mount(
             &path,
             MetaOpenOptions {
                 background_poll: false,
+                fresh_client: pending.is_some(),
                 defer_remote_startup_probes: true,
                 ..Default::default()
             },
@@ -750,6 +770,37 @@ fn deferred_mount_admission_checks_policy_before_local_writes() {
             let local = RedbMetaEngine::open(&path).unwrap();
             assert_eq!(local.get_counter(NEXT_EVENT_SEQ).unwrap(), seq);
             local.lookup(ROOT_INO, b"pending").unwrap();
+            if let Some(events) = pending {
+                for (key, value) in counters {
+                    assert_eq!(local.get_counter(key).unwrap(), value, "{key}");
+                }
+                assert!(!local.remote_namespace_visibility_filter_enabled().unwrap());
+                assert_eq!(local.read_events_range(0, seq).unwrap(), events);
+                drop(local);
+                sql_i64(
+                    schema.dsn(),
+                    "UPDATE volume_protocol SET requirements = $2::text::jsonb, policy_epoch = policy_epoch + 1 WHERE vol = $1",
+                    vol,
+                    Some(VolumeProtocol::baseline().encode_requirements().unwrap()),
+                );
+                let reopened = open_meta_engine_for_mount(
+                    &path,
+                    MetaOpenOptions {
+                        background_poll: false,
+                        ..Default::default()
+                    },
+                    Arc::new(MountAccess::default()),
+                )
+                .unwrap();
+                assert_eq!(reopened.get_counter(LOCAL_PG_VERSION_COUNTER).unwrap(), 0);
+                assert_eq!(
+                    reopened
+                        .get_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER)
+                        .unwrap(),
+                    0
+                );
+                reopened.prepare_for_close().unwrap();
+            }
         } else {
             let engine = result.unwrap();
             engine.lookup(ROOT_INO, b"pending").unwrap();

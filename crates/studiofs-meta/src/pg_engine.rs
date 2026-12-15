@@ -1467,21 +1467,8 @@ impl PgMetaEngine {
                 "shared metadata engine open requested for local-only volume".to_string(),
             ));
         }
-        if repair_local_graph_recovery_pending {
-            // A crash can persist the durable repair marker before the caller
-            // resets these cursors. Reset them here as well, before any remote
-            // snapshot/catch-up decision can trust the stale positions.
-            local.set_counter(LOCAL_PG_VERSION_COUNTER, 0)?;
-            local.set_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER, 0)?;
-        }
-        local.set_remote_namespace_visibility_filter(true)?;
-        // Every publication from this engine is fenced (`push_projected_event_log_batch_locked`).
-        local.set_counter(LOCAL_PG_PUBLICATION_FENCE_COUNTER, 1)?;
-
-        if options.fresh_client {
-            local.set_counter(LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, 1)?;
-        }
-        let fresh_client_pending = local.get_counter(LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER)? != 0;
+        let fresh_client_pending =
+            options.fresh_client || local.get_counter(LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER)? != 0;
         let defer_remote_startup_probes = options.defer_remote_startup_probes
             && !repair_local_graph_recovery_pending
             && !fresh_client_pending;
@@ -1559,6 +1546,19 @@ impl PgMetaEngine {
         } else {
             None
         };
+        if repair_local_graph_recovery_pending {
+            // Auto-repair records the marker before admission. Reset the cursors
+            // before any remote snapshot/catch-up decision can trust stale positions.
+            local.set_counter(LOCAL_PG_VERSION_COUNTER, 0)?;
+            local.set_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER, 0)?;
+        }
+        local.set_remote_namespace_visibility_filter(true)?;
+        // Every publication from this engine is fenced (`push_projected_event_log_batch_locked`).
+        local.set_counter(LOCAL_PG_PUBLICATION_FENCE_COUNTER, 1)?;
+
+        if options.fresh_client {
+            local.set_counter(LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER, 1)?;
+        }
         let read_only = write_refusal.is_some();
 
         let remote_transport_unavailable = if mount_access.is_some() || defer_remote_startup_probes

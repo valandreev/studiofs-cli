@@ -8,6 +8,7 @@ Refuse unreadable shared volumes before mount, snapshot mount or discovery can w
 
 ## Progress
 
+- [x] (2026-12-15) Moved replay resets, visibility filtering, publication fencing and fresh-client persistence after controller admission and before startup validation or catch-up. The refused repair fixture previously reset cursor 42 to 0.
 - [x] (2026-12-15 02:15Z) Verified the access contract, shared adapters and deferred startup on acc45fe58.
 - [x] (2026-12-15 02:32Z) Gated cold opens and discovery. PostgreSQL and Valkey live refusal tests passed. Added a running outage regression.
 - [x] (2026-12-15 02:33Z) Added readiness and an isolated negative mount probe. The focused CLI filter passed 34 tests.

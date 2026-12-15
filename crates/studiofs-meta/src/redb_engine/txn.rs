@@ -13,6 +13,11 @@ impl RedbMetaEngine {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn remote_namespace_visibility_filter_enabled(&self) -> MetaResult<bool> {
+        Self::remote_namespace_visibility_filter_enabled_in_read_txn(&self.begin_read_txn()?)
+    }
+
     pub(super) fn remote_namespace_visibility_filter_enabled_in_read_txn(
         txn: &redb::ReadTransaction,
     ) -> MetaResult<bool> {

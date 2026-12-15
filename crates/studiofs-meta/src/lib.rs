@@ -797,7 +797,7 @@ fn open_meta_engine_inner(
     access: Option<Arc<MountAccess>>,
 ) -> MetaResult<Arc<dyn MetaEngine>> {
     #[cfg(not(feature = "postgres"))]
-    let _ = (options, access);
+    let _ = options;
     #[cfg(feature = "postgres")]
     let open_shared = || {
         PgMetaEngine::open_inner(
@@ -888,12 +888,12 @@ fn open_meta_engine_inner(
                     // decision now, even in a build that then refuses the
                     // PostgreSQL backend, or it is lost for later clients.
                     MetadataBackend::Postgres => {
-                        mark_unclean_pg_local_graph(&redb)?;
+                        mark_unclean_pg_local_graph(&redb, access.is_some())?;
                         #[cfg(not(feature = "postgres"))]
                         return Err(MetaError::PostgresSupportDisabled);
                     }
                     MetadataBackend::RedisCompatible => {
-                        mark_unclean_pg_local_graph(&redb)?;
+                        mark_unclean_pg_local_graph(&redb, access.is_some())?;
                         #[cfg(not(all(feature = "postgres", feature = "redis")))]
                         return Err(MetaError::RedisMountUnsupported);
                     }
@@ -936,7 +936,7 @@ fn open_meta_engine_inner(
 /// history and serves (and later flushes) its unpublished journal like a clean
 /// reopen. Otherwise the image may predate published local events, and repair
 /// rebuilds it from PostgreSQL before any local authority is trusted.
-fn mark_unclean_pg_local_graph(redb: &RedbMetaEngine) -> MetaResult<()> {
+fn mark_unclean_pg_local_graph(redb: &RedbMetaEngine, admission_pending: bool) -> MetaResult<()> {
     use shared_metadata::replication::local_state::{
         LOCAL_PG_NAMESPACE_VERSION_COUNTER, LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER,
         LOCAL_PG_VERSION_COUNTER, local_graph_survives_unclean_shutdown,
@@ -960,8 +960,12 @@ fn mark_unclean_pg_local_graph(redb: &RedbMetaEngine) -> MetaResult<()> {
         return Ok(());
     }
     redb.set_counter(LOCAL_PG_REPAIR_LOCAL_GRAPH_RECOVERY_COUNTER, 1)?;
-    redb.set_counter(LOCAL_PG_VERSION_COUNTER, 0)?;
-    redb.set_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER, 0)?;
+    // Auto-repair consumed the unclean signal. Persist its marker now, but let
+    // open_inner reset mount cursors only after the controller admits the volume.
+    if !admission_pending {
+        redb.set_counter(LOCAL_PG_VERSION_COUNTER, 0)?;
+        redb.set_counter(LOCAL_PG_NAMESPACE_VERSION_COUNTER, 0)?;
+    }
     Ok(())
 }
 
@@ -1640,7 +1644,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     fn fenced_unclean_pg_image_keeps_local_graph_without_postgres_repair() {
         let (_dir, redb) = unclean_pg_image("fenced.db", 1, 0);
-        mark_unclean_pg_local_graph(&redb).expect("classify unclean image");
+        mark_unclean_pg_local_graph(&redb, false).expect("classify unclean image");
         assert_eq!(
             repair_state(&redb),
             (0, 42, 41),
@@ -1653,7 +1657,9 @@ mod tests {
     fn unfenced_or_repairing_unclean_pg_image_still_requires_repair() {
         for (name, fence, repair) in [("legacy.db", 0, 0), ("repairing.db", 1, 1)] {
             let (_dir, redb) = unclean_pg_image(name, fence, repair);
-            mark_unclean_pg_local_graph(&redb).expect("classify unclean image");
+            mark_unclean_pg_local_graph(&redb, true).expect("classify before mount admission");
+            assert_eq!(repair_state(&redb), (1, 42, 41), "{name}");
+            mark_unclean_pg_local_graph(&redb, false).expect("classify unclean image");
             assert_eq!(repair_state(&redb), (1, 0, 0), "{name}");
         }
     }
