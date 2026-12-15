@@ -3199,7 +3199,7 @@ mod tests {
 
     #[test]
     fn redb_recovery_process_exit_replays_dirty_and_uploading_payloads_from_existing_index() {
-        const CHILD_ROOT: &str = "STUDIOFS_SFS1141_PAYLOAD_CRASH_ROOT";
+        const CHILD_ROOT: &str = "STUDIOFS_TEST_PAYLOAD_CRASH_ROOT";
         const INTERRUPTED: i32 = 41;
         let open = |root: &Path| {
             LocalPayloadBackendRuntime::open_with_reconcile_mode(

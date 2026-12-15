@@ -4172,7 +4172,7 @@ mod tests {
         (stop, sampler)
     }
 
-    /// synthetic listing benchmark: real OpenDAL S3 client and request gate against
+    /// Synthetic listing benchmark: real OpenDAL S3 client and request gate against
     /// a loopback S3 listing, with fake metadata protecting all but every Nth object.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "synthetic listing benchmark; tune with STUDIOFS_JANITOR_SYNTHETIC_* (see docs/perf/sfs-979-janitor-benchmark.md)"]
@@ -5039,7 +5039,7 @@ mod tests {
                 .as_nanos()
                 % u128::try_from(i64::MAX)?,
         )?;
-        let prefix = format!("sfs977-dry-run-{object_id:016x}/objects/");
+        let prefix = format!("janitor-dry-run-{object_id:016x}/objects/");
         let s3 = LiveS3Config {
             endpoint: &endpoint,
             bucket: &bucket,
@@ -5207,7 +5207,7 @@ mod tests {
                 .as_nanos()
                 % u128::try_from(i64::MAX)?,
         )?;
-        let prefix = format!("sfs976-{object_id:016x}/objects/");
+        let prefix = format!("janitor-cancellation-{object_id:016x}/objects/");
         let s3 = LiveS3Config {
             endpoint: &endpoint,
             bucket: &bucket,
@@ -5359,7 +5359,7 @@ mod tests {
         Ok(())
     }
 
-    /// live check: S3 `start_after` resume, partial hex prefixes without a
+    /// Live check: S3 `start_after` resume, partial hex prefixes without a
     /// trailing `/`, and repeated one-entry runs of the resumable listing.
     /// Reads an ignored-test setting from the process environment, then the workspace `.env`.
     fn test_env(key: &str) -> Option<String> {
@@ -5412,7 +5412,7 @@ mod tests {
             .as_nanos();
 
         for strategy in ["start_after"] {
-            let root = format!("sfs973-{run_id}-{strategy}/objects/");
+            let root = format!("janitor-listing-{run_id}-{strategy}/objects/");
             let foreign = format!("{root}not-canonical");
             let mut keys = vec![foreign.clone()];
             for id in ids {

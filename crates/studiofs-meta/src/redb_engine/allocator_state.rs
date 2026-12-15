@@ -1,8 +1,3 @@
-#![allow(
-    dead_code,
-    reason = "This private allocator state is reserved for PostgreSQL-backed local roots."
-)]
-
 use super::*;
 use crate::allocator_state::AllocatorStateV1;
 
@@ -191,7 +186,7 @@ mod tests {
         assert_eq!(engine.immediate_barriers_for_test(), 1);
     }
 
-    /// the pending self-replay row keeps the 0.2.5 postcard layout
+    /// The pending self-replay row keeps the 0.2.5 postcard layout
     /// `(cursor varint, batches: Vec<Vec<event wire bytes>>)` around the
     /// pinned 0.2.5 event bytes, and a truncated row fails closed.
     #[test]

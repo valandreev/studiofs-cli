@@ -47,8 +47,7 @@ domain <- ports <- application <- adapters
   [`snapshot_ports.rs`](../../crates/studiofs-meta/src/snapshot_ports.rs) and
   [`janitor.rs`](../../crates/studiofs-meta/src/janitor.rs) maintenance seams):
   typed, backend-neutral traits, errors, and backend primitive descriptors.
-- **Application** (future `ReplicatedMetaEngine` in session ports and lock/notify
-  workers in lock ports): owns local `RedbMetaEngine`, local replay cursor,
+- **Application** (future `ReplicatedMetaEngine` and lock/notify workers): owns local `RedbMetaEngine`, local replay cursor,
   overlay conflict resolution, flush backlog, checkpoint freshness policy, and
   background worker lifecycle; talks to remote state only through ports.
 - **Adapters** (`pg_engine` today; future Redis/Kvrocks adapter): implement
@@ -386,8 +385,7 @@ traits and files a new backend must implement.
 ## Consequences
 
 - **No foreground regression:** Local `redb` serving and offline write
-  authority are untouched; PostgreSQL implements the new ports in session ports and
-  lock ports without adding remote round trips or exceeding the 14-statement
+  authority are untouched; PostgreSQL implements the session and lock ports without adding remote round trips or exceeding the 14-statement
   publication budget.
 - **No consistency weakening for non-SQL backends:** A Redis/Kvrocks adapter
   cannot weaken publication fencing, maintenance fencing, idempotent trash

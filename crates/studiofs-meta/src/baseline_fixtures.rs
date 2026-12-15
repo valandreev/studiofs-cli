@@ -753,7 +753,7 @@ fn baseline_clean_cache_has_no_unpublished_journal() {
     assert!(engine.read_events_range(0, u64::MAX).unwrap().is_empty());
 }
 
-/// reference measurement: reopen time of disposable copies of the
+/// Reference measurement: reopen time of disposable copies of the
 /// sealed clean and dirty local caches. Reports, never asserts, timings.
 #[test]
 #[ignore = "manual redb reference measurement; see .agent/execplans/SFS-1137-redb-025-baseline.md"]
@@ -886,7 +886,7 @@ fn baseline_caches_round_trip_through_redb_5_compaction() {
     }
 }
 
-/// a damaged redb header fails closed. Neither the metadata engine
+/// A damaged redb header fails closed. Neither the metadata engine
 /// nor the format-upgrade path resets, recreates or rewrites the file.
 #[test]
 fn damaged_local_cache_fails_closed_without_reset() {

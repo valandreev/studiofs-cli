@@ -18800,7 +18800,7 @@ fn deferred_namespace_create_is_visible_before_background_commit() {
     });
 }
 
-/// opening an unwritten deferred create must not treat its admitted
+/// Opening an unwritten deferred create must not treat its admitted
 /// attributes as published metadata; reads stay local until the create commits.
 #[test]
 fn deferred_create_without_writes_reads_empty_before_commit() {
@@ -28984,7 +28984,7 @@ fn fsx_copy_then_shrink_and_sparse_growth_zeroes_old_destination() {
     }
 }
 
-/// once a strict flush clears the dirty attr, local metadata can move
+/// Once a strict flush clears the dirty attr, local metadata can move
 /// to a newer epoch than the handle's snapshot; the pending-slice commit
 /// rebases epochs without refreshing open handles. A write based on that stale
 /// snapshot looked older than metadata, so the next commit clipped it to the
@@ -29235,7 +29235,7 @@ fn admit_held_deferred_create(
     attr
 }
 
-// the xattr ctime touch needs the inode row a queued create has not committed.
+// The xattr ctime touch needs the inode row a queued create has not committed.
 #[test]
 fn xattr_mutations_settle_pending_deferred_create() {
     const XATTR_CREATE: u32 = 1;
@@ -29385,7 +29385,7 @@ fn xattr_mutations_reject_runtime_stats_file() {
     }
 }
 
-// a background task aborted at the shutdown join deadline leaves its
+// A background task aborted at the shutdown join deadline leaves its
 // spawn_blocking metadata call running. Shutdown must wait for that owner
 // before the final local metadata barrier instead of handing it to runtime
 // teardown, where it panics on a stopped timer driver and leaves redb dirty.
@@ -29449,7 +29449,7 @@ fn shutdown_waits_for_metadata_call_orphaned_by_background_abort() {
     });
 }
 
-// an orphaned metadata call that outlives the owner limit fails
+// An orphaned metadata call that outlives the owner limit fails
 // shutdown instead of blocking unmount forever.
 #[test]
 fn shutdown_fails_when_orphaned_metadata_call_exceeds_owner_limit() {
@@ -29493,7 +29493,7 @@ fn shutdown_fails_when_orphaned_metadata_call_exceeds_owner_limit() {
     rt.block_on(vfs.meta.wait_for_idle());
 }
 
-// a final local metadata sync that misses its deadline stays owned by
+// A final local metadata sync that misses its deadline stays owned by
 // shutdown until it finishes (within the owner limit) instead of running into
 // runtime teardown with redb still open.
 #[test]

@@ -41,7 +41,7 @@ if (-not $StudioFsPath) {
 
 if (-not $StatePath) {
     $safeMount = ($MountPoint -replace '[:\\/ ]', '_')
-    $StatePath = Join-Path $env:TEMP "studiofs-aja-investigation-$safeMount.json"
+    $StatePath = Join-Path $env:TEMP "studiofs-benchmark-investigation-$safeMount.json"
 }
 
 if (-not $RunWorkloadIdentity) {

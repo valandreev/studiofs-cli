@@ -191,7 +191,7 @@ fn admit_batch(
     not(test),
     expect(
         dead_code,
-        reason = "the janitor loop calls the sweep through the CLI adapter"
+        reason = "the retained lifecycle sweep is not wired into a production loop yet"
     )
 )]
 pub(crate) async fn run_retained_lifecycle_once<E, S, O>(

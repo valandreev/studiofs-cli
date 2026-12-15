@@ -899,7 +899,7 @@ mod tests {
 
     #[test]
     fn compat_missing_pg_column_maps_to_outdated_schema_component() {
-        // schema validation reports a component whose required
+        // Schema validation reports a component whose required
         // column is missing as below `min_supported`; the evaluator sees only
         // that version, never the column.
         let mut volume = VolumeRequirements::baseline();

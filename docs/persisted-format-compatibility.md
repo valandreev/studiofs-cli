@@ -1193,7 +1193,7 @@ persisted boundary:
 | Additive PostgreSQL table, column or index | a new step in `pg_engine::migrations::MIGRATIONS`, which raises its component (`POSTGRES_CORE_SCHEMA` for `core`); `POSTGRES_PAYLOAD_GC_SCHEMA` only when the Janitor's GC schema changes | every identity above |
 | Payload index, snapshot artifact, dump, STFS, SFEC | the owner constant listed in `version.rs` | every identity above |
 
-The two identities are independent since local formats. The local redb revision
+The two identities are independent. The local redb revision
 comes from its own marker (`read_local_revision`; an unmarked format-6 header
 is revision 6) and is checked against `LOCAL_METADATA_LAYOUT`, which is 6 in
 0.2.5. Shared `FormatInfo`, the descriptor,

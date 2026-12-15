@@ -243,7 +243,7 @@ async fn live_cli_maintenance_refusal_preserves_object_and_cursor() -> anyhow::R
 
     let stack = LiveStack::start()?;
     let id = object_id(0)?;
-    let prefix = format!("sfs1016/{id:016x}/objects/");
+    let prefix = format!("janitor-maintenance/{id:016x}/objects/");
     seed_live_object(&stack, &prefix, id).await?;
     let meta_dir = stack.root.join("meta/janitor-live");
     let (volume, _, _) = create_live_postgres_janitor_fixture(

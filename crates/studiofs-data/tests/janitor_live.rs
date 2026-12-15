@@ -139,7 +139,7 @@ async fn smoke(
         .chain(std::iter::once(protected))
     {
         operator
-            .write(key, b"sfs1065 live janitor smoke".to_vec())
+            .write(key, b"live janitor smoke".to_vec())
             .await
             .map_err(|error| format!("scratch seed failed: {:?}", error.kind()))?;
     }
@@ -176,7 +176,7 @@ async fn smoke(
         .read(protected)
         .await
         .map_err(|error| format!("protected sentinel read failed: {:?}", error.kind()))?;
-    if payload.to_vec() != b"sfs1065 live janitor smoke" {
+    if payload.to_vec() != b"live janitor smoke" {
         return Err("protected sentinel content changed".into());
     }
     Ok((batch_posts, scalar_deletes))
@@ -190,7 +190,7 @@ async fn janitor_live_s3_uses_multi_delete_and_cleans_exact_versions() -> TestRe
     let access_key = require_env("STUDIOFS_S3_ACCESS_KEY")?;
     let secret_key = require_env("STUDIOFS_S3_SECRET_KEY")?;
     let region = test_env("STUDIOFS_S3_REGION").map_or_else(|| b2_region(&endpoint), Ok)?;
-    let prefix = format!("sfs1065-smoke/{}/", Uuid::new_v4());
+    let prefix = format!("janitor-smoke/{}/", Uuid::new_v4());
     let keys: Vec<_> = (0..4)
         .map(|index| format!("{prefix}seed-{index}"))
         .collect();
@@ -223,7 +223,7 @@ async fn janitor_live_s3_uses_multi_delete_and_cleans_exact_versions() -> TestRe
         .unwrap()
         .join("target/janitor-benchmark");
     std::fs::create_dir_all(&artifact_dir)?;
-    let artifact = artifact_dir.join("sfs1065-live-smoke.json");
+    let artifact = artifact_dir.join("janitor-live-smoke.json");
     // Retain the exact scratch scope for recovery even if the provider rejects cleanup.
     std::fs::write(
         &artifact,

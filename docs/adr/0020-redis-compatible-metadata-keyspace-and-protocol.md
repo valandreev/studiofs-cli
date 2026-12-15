@@ -41,8 +41,7 @@ spike (`run 20261206T013205Z-06857d`, 310 probe records) proved:
   with pipeline depth 8 stay within 4.3–6.4 ms max PING stall and 356–357.4
   MiB container RSS in a 700 MiB cgroup (`R8.4`).
 
-Before event publication (event publication/replay) or transport admission (production transport)
-writes production metadata, the logical keyspace, atomic transaction protocol,
+Before the transport or event publisher writes production metadata, the logical keyspace, atomic transaction protocol,
 versioning rules, and memory bounds must be specified and reviewed.
 
 ## Decision
@@ -207,8 +206,8 @@ avoiding `EVALSHA` `NOSCRIPT` churn after restarts; server qualification `R1.7d`
 
 ## Consequences
 
-- **Implementation gate unlocked after review:** transport admission (transport/probing)
-  and event publication (publication/replay) have an exact, unambiguous keyspace,
+- **Implementation gate unlocked after review:** transport probing, event publication,
+  and replay have an exact, unambiguous keyspace,
   encoding, and script contract grounded in server qualification evidence.
 - **No silent data loss or eviction:** `noeviction` verification on every
   connection and poll cycle combined with per-publication `WAITAOF 1 0`

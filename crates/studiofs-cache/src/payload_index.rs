@@ -2624,7 +2624,7 @@ mod tests {
         while db.compact(redb::CompactionMode::Balanced).unwrap() {}
     }
 
-    /// reference measurement: payload-index accounting churn, reopen,
+    /// Reference measurement: payload-index accounting churn, reopen,
     /// file size and redb 4.x compaction (5.x `CompactionMode::Balanced`).
     /// Asserts accounting, reports timings only.
     #[test]
@@ -2888,7 +2888,7 @@ mod tests {
         );
     }
 
-    /// a damaged redb header fails closed; open never recreates,
+    /// A damaged redb header fails closed; open never recreates,
     /// resets or rewrites the index.
     #[test]
     fn damaged_payload_index_fails_closed_without_reset() {

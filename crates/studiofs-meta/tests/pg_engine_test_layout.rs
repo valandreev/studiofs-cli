@@ -237,7 +237,7 @@ fn collect_rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn shared_and_domain_modules_have_no_postgres_dependencies() {
-    // the PostgreSQL driver, SQL adapter types, and adapter module
+    // The PostgreSQL driver, SQL adapter types, and adapter module
     // stay inside `pg_engine` (plus `pg_dsn.rs`/`pg_transport.rs` and the
     // `lib.rs` composition root). Shared ports, policies, and the local engine
     // must not reference those driver or adapter symbols.

@@ -2116,7 +2116,7 @@ async fn upload_ledger_scenario(vol: Arc<LiveVolume>) {
         "confirm completes the object"
     );
 
-    // a client killed after the PUT was confirmed replays its dirty
+    // A client killed after the PUT was confirmed replays its dirty
     // payload on restart and begins the same fragment again. PostgreSQL keeps
     // the object row (`ON CONFLICT DO NOTHING`); Redis must accept the
     // identical replay as a no-op instead of refusing it forever.
@@ -2406,7 +2406,7 @@ async fn upload_ledger_scenario(vol: Arc<LiveVolume>) {
     );
     blocking(|| ledger.begin_fragment_upload(&upload_entry(object_id(9, 150), 0)))
         .expect("an upload at or above the watermark begins");
-    // an exact replay of an uploaded object below the watermark
+    // An exact replay of an uploaded object below the watermark
     // writes nothing, so the fence does not refuse it.
     assert_eq!(
         upload_state(pool, keys, confirmed).await.as_deref(),

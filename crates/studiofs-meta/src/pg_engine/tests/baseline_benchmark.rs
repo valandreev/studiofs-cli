@@ -1,4 +1,4 @@
-//! compact PostgreSQL baseline benchmark (publish/replay throughput and checkpoint latency).
+//! Compact PostgreSQL baseline benchmark (publish/replay throughput and checkpoint latency).
 
 use super::*;
 

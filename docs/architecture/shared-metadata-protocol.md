@@ -55,7 +55,7 @@ method body**, and redacts all backend diagnostics through
 | `SharedSessionPort::close_session` | Atomic lease invalidation. | Matches `(session_id, owner)`. | Increments `fencing_token` and expires lease immediately on server clock. | Server-side commit. | Bounded by `ctx`. | Idempotent. | Fences any in-flight publications carrying the old token. |
 | `SharedSessionPort::list_sessions` | Consistent read of volume sessions. | Evaluates `active` on server clock. | N/A. | Remote read. | Bounded by `ctx`. | Pure read. | Used by cutover/Activate to report sessions that will be fenced. |
 | `SharedSessionPort::prune_expired_sessions` | Bounded delete rechecking expiry on latest row. | Preserves concurrently renewed sessions. | Oldest expired first, capped by `max_sessions`. | Server-side commit. | Bounded by `ctx`. | Idempotent. | Best-effort background hygiene. |
-| `SharedFileLockPort::{read,acquire,renew,release}_file_lock` | Single-inode atomic lease check/update + post-commit lock notification hint. | Shared vs exclusive compatibility; `renew` requires `owner` + `expected_generation`. | `generation` increments monotonically on ownership/mode transitions. | Server-side commit; notification only after commit. | Bounded by `ctx`. | `release` returns `NotHeld` if absent. | Extraction owned by lock ports; reconnect triggers lock cache safety refresh. |
+| `SharedFileLockPort::{read,acquire,renew,release}_file_lock` | Single-inode atomic lease check/update + post-commit lock notification hint. | Shared vs exclusive compatibility; `renew` requires `owner` + `expected_generation`. | `generation` increments monotonically on ownership/mode transitions. | Server-side commit; notification only after commit. | Bounded by `ctx`. | `release` returns `NotHeld` if absent. | The lock adapter handles extraction. Reconnecting triggers lock cache safety refresh. |
 | `SharedChangeNotificationPort::subscribe` / `next_notification` | Best-effort push stream. | None (hints only; never authoritative). | At-least-once, coalescable; no ordering guarantee. | Non-durable hint. | Bounded by `ctx`. | Coalescable. | On disconnect/reconnect, MUST emit `ChangeNotificationKind::Reconnected` so caller runs a safety poll refresh. |
 | `SharedAllocatorPort::reserve_client_slot` | Atomic counter increment. | Volume-scoped. | Strictly monotonic, never reused. | Server-side commit before local `redb` persistence. | Bounded by `ctx`. | Non-idempotent (minting a fresh slot is safe if unpersisted). | Unavailability keeps fresh client read-only (`degraded`). |
 | `SharedAllocatorPort::reserve_allocator_namespaces` | Atomic pair reservation (`+2`). | Distinct 24-bit namespaces (`1..=0x00ff_ffff`). | Strictly monotonic, never reused. | Server-side commit before local `redb` persistence. | Bounded by `ctx`. | Non-idempotent (unused namespace gap is safe). | Unavailability leaves client `allocator-pending`. |
@@ -311,9 +311,9 @@ backward compatible.
 
 7. **Layout gate updates:**
    The port extraction moves no `pg_engine/` files, so `pg_engine_test_layout.rs` stays
-   untouched in this issue. When session ports and lock ports extract backend-neutral
+   unchanged. When extracting backend-neutral
    modules (`checkpoint_freshness.rs`, `local_state.rs`, `remote_apply.rs`,
-   replication flush/sync, lock workers) out of `pg_engine/`, they will update
+   replication flush/sync, lock workers) from `pg_engine/`, update
    `crates/studiofs-meta/tests/pg_engine_test_layout.rs` in lockstep.
 
 ---

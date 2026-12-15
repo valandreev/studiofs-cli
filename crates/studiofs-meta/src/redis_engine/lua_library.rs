@@ -370,7 +370,7 @@ pub struct LuaPayloadWatermark {
 /// Request for `sfs_publish_event_batch` (19 KEYS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaPublishRequest {
-    /// publication fence (format, write requirement, epoch, session).
+    /// Publication fence (format, write requirement, epoch, session).
     pub fence: PublicationFence,
     /// Client slot whose acknowledgement proves idempotency.
     pub client_slot: u64,
@@ -410,7 +410,7 @@ pub struct LuaSettingsEvent {
 /// Request for `sfs_cas_volume_settings` (6 KEYS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaSettingsCasRequest {
-    /// publication fence.
+    /// Publication fence.
     pub fence: PublicationFence,
     /// Revision the caller read; the CAS commits only on an exact match.
     pub expected_revision: u64,
@@ -421,7 +421,7 @@ pub struct LuaSettingsCasRequest {
 /// Request for `sfs_update_s3_settings` (7 KEYS).
 #[derive(Clone, PartialEq, Eq)]
 pub struct LuaS3UpdateRequest {
-    /// publication fence.
+    /// Publication fence.
     pub fence: PublicationFence,
     /// Immutable volume UUID the caller expects.
     pub expected_uuid: String,
@@ -480,7 +480,7 @@ pub struct LuaRenewSession {
 /// Request for `sfs_release_client_ack` (4 KEYS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaReleaseClientAck {
-    /// publication fence of the releasing session.
+    /// Publication fence of the releasing session.
     pub fence: PublicationFence,
     /// Client slot to release.
     pub client_slot: u64,

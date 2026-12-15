@@ -1211,7 +1211,7 @@ fn unicode_query_lowercase_matches_ascii_stored_name() {
     assert_eq!(FOLDED_DENTRY_INDEX_ROWS.get(), 1);
 }
 
-/// a replica whose base holds `dir/draft` from a peer that has not
+/// A replica whose base holds `dir/draft` from a peer that has not
 /// published the draft yet, so the visibility filter hides `draft`. The peer
 /// also creates an empty `src` directory for rename-over-directory cases.
 fn replica_with_hidden_base_child() -> (TestEngine, Ino, Ino) {

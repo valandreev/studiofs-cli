@@ -69,7 +69,7 @@ dashboard, or automation clients in addition to MCP.
 3. As a StudioFS developer, I want to start an investigation case for a specific symptom in a specific environment, so that later runs are grouped under the same problem statement.
 4. As a StudioFS developer, I want to create multiple runs inside one investigation case, so that I can compare behavior before and after code changes.
 5. As a StudioFS developer, I want the agent to place markers around workload phases, so that runtime data can be correlated with the exact test steps I performed.
-6. As a StudioFS developer, I want to place markers manually from a CLI, so that GUI workloads such as AJA can still be correlated with runtime evidence.
+6. As a StudioFS developer, I want to place markers manually from a CLI, so that graphical disk benchmarks can still be correlated with runtime evidence.
 7. As an AI investigation agent, I want structured runtime snapshots from a live daemon, so that I can reason about system behavior without parsing only free-form logs.
 8. As an AI investigation agent, I want recent event and log streams from key subsystems, so that I can understand how the system reached its current state.
 9. As an AI investigation agent, I want on-demand wall-time and blocking-aware profiling windows, so that I can identify where real workload time is being spent.

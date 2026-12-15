@@ -613,7 +613,7 @@ fn pg_sync_contract_contains_required_invariants() {
 
     assert!(
         missing.is_empty(),
-        "PostgreSQL sync contract PostgreSQL sync contract is missing required invariants:\n{}",
+        "PostgreSQL sync contract is missing required invariants:\n{}",
         missing.join("\n")
     );
 
@@ -647,7 +647,7 @@ fn pg_sync_contract_contains_required_invariants() {
 
     assert!(
         missing_statuses.is_empty(),
-        "PostgreSQL sync contract PostgreSQL sync contract is missing implemented behavior statuses:\n{}",
+        "PostgreSQL sync contract is missing implemented behavior statuses:\n{}",
         missing_statuses.join("\n")
     );
 
@@ -662,7 +662,7 @@ fn pg_sync_contract_contains_required_invariants() {
 
     assert!(
         stale_hits.is_empty(),
-        "PostgreSQL sync contract PostgreSQL sync contract contains obsolete catch-up status:\n{}",
+        "PostgreSQL sync contract contains obsolete catch-up status:\n{}",
         stale_hits.join("\n")
     );
 }
@@ -737,8 +737,9 @@ fn active_docs_drop_superseded_pg_startup_wording() {
         "Before starting the filesystem, the client connects to the remote PostgreSQL database and compares the local UUID with the remote one.",
         "The operation is blocked because the identity of the disk cannot be verified.",
         "startup catch-up did not reach the current remote head",
-        "read-only until checkpoint import/rebase recovery owned by Checkpoint recovery is available.",
-        "belong to initial sync.",
+        "read-only until checkpoint import/rebase recovery",
+        // Match the historical wording so the guard catches a verbatim reversion.
+        "belong to SFS-696 through SFS-698.",
     ];
     let legacy_hits: Vec<String> = active_docs
         .iter()
@@ -2321,7 +2322,7 @@ fn deterministic_simulation_architecture_covers_baseline_rebase() {
         missing.join("\n")
     );
     assert!(
-        !doc.contains("Simulation extensions must not be resurrected unchanged"),
+        !doc.contains("must not be resurrected unchanged"),
         "baseline rebase should replace stale canceled-chain wording"
     );
 }

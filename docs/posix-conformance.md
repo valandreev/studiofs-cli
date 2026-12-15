@@ -81,7 +81,7 @@ auto-repair ([shutdown budget](https://linear.app/valandreev/issue/SFS-961)).
 
 `generic/089`, `/127`, `/476`, `/538`, `/551` and `/750` hit the 300-second
 budget in both full-suite runs; /013 hit the 60-second one (see above).
-[evidence](https://linear.app/valandreev/issue/SFS-962) reran the six
+A [follow-up run](https://linear.app/valandreev/issue/SFS-962) repeated the six
 300-second cases alone with an 1800-second budget. None is a proven hang. These
 are supplemental measurements on `f4c77120` on the same VM and profile, not a
 gate rerun. They used one fresh volume pair, reused across the cases. Raw
@@ -294,7 +294,7 @@ TTL causes remain unassigned unless established by the specific evidence.
 | Test | Bucket | Observed limit / failure | Follow-up |
 |---|---|---|---|
 | generic/001 | bug | copy-chain source names remain visible after rename/unlink; ext4 replay passes | [evidence](https://linear.app/valandreev/issue/SFS-927) |
-| generic/003 | environment/harness | nodiratime/strictatime are unavailable through helper (`noatime` is accepted as a no-op since access-time policy; not rerun); a helper change alone would not pass, because the access-time policy defines [automatic strictatime/relatime updates as unsupported](platform-bridges.md#linux-access-time) | [access-time policy](https://linear.app/valandreev/issue/SFS-937) |
+| generic/003 | environment/harness | nodiratime/strictatime are unavailable through helper (`noatime` is accepted as a no-op under the current access-time policy; not rerun); a helper change alone would not pass, because the access-time policy defines [automatic strictatime/relatime updates as unsupported](platform-bridges.md#linux-access-time) | [access-time policy](https://linear.app/valandreev/issue/SFS-937) |
 | generic/011 | bug | final dirstress cleanup leaves nonempty directories; ext4 replay passes | [evidence](https://linear.app/valandreev/issue/SFS-928) |
 | generic/013 | environment/harness | fsstress exceeded initial 60-second budget; no deadlock inferred | — |
 | generic/020 | bug | xattrs remain listed after successful removals | [evidence](https://linear.app/valandreev/issue/SFS-931) |

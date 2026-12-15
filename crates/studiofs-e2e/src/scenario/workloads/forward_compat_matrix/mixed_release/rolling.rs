@@ -681,7 +681,7 @@ fn writer_refusal(
                 // Only a dynamic snapshot proof changes, outside the old fixed key list.
                 let (keys, mut conn) =
                     valkey_connection(format).map_err(|e| valkey_error("probe connection", e))?;
-                let key = keys.snapshot_proofs_key("sfs985-digest-probe");
+                let key = keys.snapshot_proofs_key("snapshot-digest-probe");
                 let inserted: bool = redis::cmd("HSETNX")
                     .arg(&key)
                     .arg("probe")

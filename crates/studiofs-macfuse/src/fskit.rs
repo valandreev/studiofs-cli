@@ -1426,8 +1426,8 @@ impl FsKitDispatcher {
             major: FUSE_KERNEL_VERSION,
             minor: FUSE_KERNEL_MINOR_VERSION.min(input.minor),
             max_readahead: input.max_readahead,
-            // deliberately uses owned message/reply buffers. The
-            // Darwin negotiates direct-buffer flags separately.
+            // This path deliberately uses owned message/reply buffers.
+            // Darwin direct-buffer flags are handled separately during session negotiation.
             flags: input.flags & (FUSE_ASYNC_READ | FUSE_BIG_WRITES),
             max_background: 0,
             congestion_threshold: 0,

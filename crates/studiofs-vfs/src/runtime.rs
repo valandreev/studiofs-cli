@@ -1256,7 +1256,7 @@ mod tests {
         }
     }
 
-    // aborting the awaiting task does not cancel spawn_blocking work,
+    // Aborting the awaiting task does not cancel spawn_blocking work,
     // so shutdown must keep waiting for the orphaned call that still owns redb.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn meta_executor_wait_for_idle_covers_call_orphaned_by_task_abort() {

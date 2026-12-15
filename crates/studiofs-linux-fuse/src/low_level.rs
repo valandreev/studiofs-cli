@@ -9922,7 +9922,7 @@ mod tests {
         drop(fixture);
     }
 
-    /// a destination created by an EOF `copy_file_range` must read
+    /// A destination created by an EOF `copy_file_range` must read
     /// as an empty file right after the creating handle closes, while its
     /// deferred create may still be queued.
     #[test]
@@ -10021,7 +10021,7 @@ mod tests {
         assert!(result.unwrap().success());
     }
 
-    /// an unprivileged owner's truncate and successful write must
+    /// An unprivileged owner's truncate and successful write must
     /// clear setuid, and setgid only with group execute, like ext4.
     #[test]
     #[ignore = "requires /dev/fuse and fusermount3 on a Linux host"]
@@ -10279,7 +10279,7 @@ mod tests {
         Ok(())
     }
 
-    /// adaptive opens writable handles with `direct_io`; the kernel
+    /// Adaptive opens writable handles with `direct_io`; the kernel
     /// refuses a shared writable mapping of such a file with ENODEV unless the
     /// connection negotiated `FUSE_DIRECT_IO_ALLOW_MMAP`.
     #[test]

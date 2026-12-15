@@ -17,7 +17,7 @@ Steps:
    with `--meta-backend valkey`.
 4. `forward`: the forward-compat matrix in its own sandbox, because the
    successor migrates the shared PostgreSQL irreversibly.
-5. `crash`: the same matrix with crash recovery crash/rollback fault injection.
+5. `crash`: the same matrix with crash/rollback fault injection.
 
 Each step gets its own run id `<prefix>-<step>`. Every step runs even when an
 earlier one fails; the gate writes `<root>/<prefix>-summary.json` and exits 1

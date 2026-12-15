@@ -561,8 +561,8 @@ fn redb_access_redb_44_and_50_exclude_each_others_writers() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn redb_44_and_50_handles_conflict_across_processes() {
     // Unix record locks can be per process, so prove the conflicts with the prober in its own process.
-    const CHILD_PROBE: &str = "STUDIOFS_SFS1145_PROBE";
-    const CHILD_PATH: &str = "STUDIOFS_SFS1145_PATH";
+    const CHILD_PROBE: &str = "STUDIOFS_TEST_REDB_FORMAT_PROBE";
+    const CHILD_PATH: &str = "STUDIOFS_TEST_REDB_FORMAT_PATH";
     const PROBED: i32 = 43;
     if let (Some(probe), Some(path)) = (std::env::var_os(CHILD_PROBE), std::env::var_os(CHILD_PATH)) {
         match probe.to_str().unwrap() {
@@ -647,7 +647,7 @@ fn redb_44_and_50_handles_conflict_across_processes() {
 
 #[test]
 fn redb_access_interrupted_writer_requires_repair_from_a_writable_open() {
-    const CHILD_PATH: &str = "STUDIOFS_SFS1140_INTERRUPTED_WRITER_PATH";
+    const CHILD_PATH: &str = "STUDIOFS_TEST_REDB_INTERRUPTED_WRITER_PATH";
     const INTERRUPTED: i32 = 41;
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         let writer = RedbMetaEngine::open(path).unwrap();

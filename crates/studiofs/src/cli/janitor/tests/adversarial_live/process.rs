@@ -64,7 +64,7 @@ async fn live_cli_disposable_kill_restart_and_signal_drain() -> anyhow::Result<(
     let modes: &[bool] = if cfg!(unix) { &[false, true] } else { &[false] };
     for &graceful in modes {
         let id = object_id(u64::from(graceful))?;
-        let prefix = format!("sfs978-process/{id:016x}/objects/");
+        let prefix = format!("janitor-process/{id:016x}/objects/");
         seed_live_object(&stack, &prefix, id).await?;
         let client_root = stack.root.join(format!("process-{graceful}"));
         let (volume_id, _, _) = create_live_postgres_janitor_fixture(
@@ -199,7 +199,7 @@ async fn live_cli_disposable_concurrent_snapshot_cuts_wait_for_janitor() -> anyh
     let stack = LiveStack::start()?;
     let orphan = object_id(0)?;
     let pinned = orphan + 1;
-    let prefix = format!("sfs978-snapshot/{orphan:016x}/objects/");
+    let prefix = format!("janitor-snapshot/{orphan:016x}/objects/");
     for id in [orphan, pinned] {
         seed_live_object(&stack, &prefix, id).await?;
     }
@@ -327,7 +327,7 @@ async fn live_cli_disposable_scan_budget_resumes_checkpoint_across_processes() -
 {
     let stack = LiveStack::start()?;
     let base = object_id(0)?;
-    let prefix = format!("sfs978-resume/{base:016x}/objects/");
+    let prefix = format!("janitor-resume/{base:016x}/objects/");
     let client_root = stack.root.join("resume");
     let (volume_id, _, _) = create_live_postgres_janitor_fixture(
         stack.postgres.dsn(),

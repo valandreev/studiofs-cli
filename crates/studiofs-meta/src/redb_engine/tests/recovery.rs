@@ -592,7 +592,7 @@ fn test_repeated_pending_and_deferred_cycles_do_not_accumulate_undo_logs() {
 
 #[test]
 fn redb_recovery_process_exit_recovers_metadata_barrier_and_consistent_volatile_tail() {
-    const CHILD_PATH: &str = "STUDIOFS_SFS1141_METADATA_CRASH_PATH";
+    const CHILD_PATH: &str = "STUDIOFS_TEST_METADATA_CRASH_PATH";
     const INTERRUPTED: i32 = 41;
     const BEFORE: &[u8] = b"before-rename";
     const AFTER: &[u8] = b"after-rename";

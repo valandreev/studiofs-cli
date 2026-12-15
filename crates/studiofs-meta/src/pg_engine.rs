@@ -1768,7 +1768,7 @@ impl PgMetaEngine {
             engine.transition_pg_sync_lifecycle(PgSyncLifecycle::CatchingUp);
         }
 
-        // local serving becomes available before remote event replay.
+        // Local serving becomes available before remote event replay.
         // Startup checkpoint import is bounded bootstrap work; event-tail
         // catch-up belongs to the explicit replication/background path.
         let startup_bootstrap_succeeded = if repair_local_graph_recovery_pending {

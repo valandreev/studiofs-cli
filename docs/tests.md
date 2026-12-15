@@ -22,7 +22,7 @@ offline/replay, infra-backed, and bridge checks before you jump to the broader
 workspace commands below.
 
 For final encryption-at-rest acceptance, use the
-[final encrypted-at-rest acceptance gate final encrypted-at-rest acceptance gate](local-first-validation-matrix.md#final-encrypted-at-rest-acceptance-gate).
+[final encrypted-at-rest acceptance gate](local-first-validation-matrix.md#final-encrypted-at-rest-acceptance-gate).
 It collects the encrypted-object unit, integration, E2E, platform smoke, and
 performance checks that should be recorded before closing the feature.
 
@@ -1866,7 +1866,7 @@ STUDIOFS_E2E_MOUNT_ROOT="$PWD/target/sfs1039-final/encrypted-mounts" "$runner" r
 
 | Gate | Result | Run ID |
 |---|---|---|
-| compatibility matrix forward matrix | 8/8. Exactly 14 statements in each comparable publication batch, two in the 0.2.4 marker group and one in the 0.2.5 marker group | `sfs1039-forward-final` |
+| Forward compatibility matrix | 8/8. Exactly 14 statements in each comparable publication batch, two in the 0.2.4 marker group and one in the 0.2.5 marker group | `sfs1039-forward-final` |
 | mixed-release published 0.2.5 ↔ workspace 0.2.7 | 4/4 | `sfs1039-mixed-final` |
 | Multi-client mount, crash recovery, cold discover, cache scrub and scratch durability | 8/8 | `sfs1039-macos-e2e-final` |
 | PostgreSQL and RustFS outages, janitor restart recovery and snapshot materializer takeover | 4/4 | `sfs1039-outage-final` |
@@ -1874,7 +1874,7 @@ STUDIOFS_E2E_MOUNT_ROOT="$PWD/target/sfs1039-final/encrypted-mounts" "$runner" r
 | macFUSE mapping and execution | 1/1 | `sfs1039-macos-smoke-final` |
 | Janitor CLI | 1/1. Deleted all 500 orphans. Zero referenced or foreground objects missing | `sfs1039-janitor-final` |
 | SFEC mount | 1/1. Authenticated four remote objects and verified cold peer reads | `sfs1039-encrypted-mount-final` |
-| final encrypted-at-rest acceptance gate encryption checks | 50 passed across 16 focused commands with local RustFS | `sfs1039-encryption-final` |
+| Final encryption checks | 50 passed across 16 focused commands with local RustFS | `sfs1039-encryption-final` |
 
 Mounted reports are under `target/e2e-runs/<run-id>/report.json`. The focused
 [final encrypted-at-rest acceptance gate commands](local-first-validation-matrix.md#final-encrypted-at-rest-acceptance-gate)
@@ -2281,7 +2281,7 @@ cargo test -p studiofs-vfs --lib deferred_write_after_epoch_rebase_ignores_stale
 On a PostgreSQL/S3 mount with `STUDIOFS_FUSE_DIRECT_IO_MMAP=1` (WSL2 6.6,
 libfuse 3.14.0), fsx `small -R` passed 3 of 3 runs after this change, against
 2 to 3 failures in 4 runs before it. fsx `small` with mmap still failed 2 of 10
-runs until writeback ordering below.
+runs until the writeback ordering fix described below.
 
 ### Stale Uploads Already in the Current Overlay Keep the Epoch
 

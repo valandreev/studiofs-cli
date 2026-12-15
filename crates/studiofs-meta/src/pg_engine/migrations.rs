@@ -827,13 +827,13 @@ mod tests {
 
     const fn step(version: i32, phase: MigrationPhase, sql: &'static str) -> Migration {
         Migration {
-            component: "sfs1005",
+            component: "migration_fixture",
             version,
             name: "test",
             phase,
             rolling: false,
             contract_feature: match phase {
-                MigrationPhase::Contract => Some("sfs1005.test.v1"),
+                MigrationPhase::Contract => Some("migration_fixture.test.v1"),
                 MigrationPhase::Additive | MigrationPhase::Backfill => None,
             },
             sql,
@@ -957,11 +957,11 @@ mod tests {
     #[test]
     fn recorded_history_resumes_after_the_last_committed_step() {
         assert_eq!(
-            plan(&[row("sfs1005", 1, TEST)], TEST, false).unwrap(),
+            plan(&[row("migration_fixture", 1, TEST)], TEST, false).unwrap(),
             &TEST[1..]
         );
         assert!(
-            plan(&[row("sfs1005", 3, TEST)], TEST, true)
+            plan(&[row("migration_fixture", 3, TEST)], TEST, true)
                 .unwrap()
                 .is_empty()
         );
@@ -970,7 +970,7 @@ mod tests {
     #[test]
     fn newer_or_unknown_components_require_an_upgrade() {
         for (recorded, known) in [
-            (row("sfs1005", 4, TEST), 3),
+            (row("migration_fixture", 4, TEST), 3),
             (row("future", 1, TEST), 0),
             (row(PAYLOAD_GC_COMPONENT, 3, TEST), 2),
         ] {
@@ -989,17 +989,17 @@ mod tests {
         let mut edited = TEST.to_vec();
         edited[1].sql = "UPDATE t SET b = a + 1";
         assert!(matches!(
-            plan(&[row("sfs1005", 2, TEST)], &edited, false),
+            plan(&[row("migration_fixture", 2, TEST)], &edited, false),
             Err(MetaError::RepairRequired(_))
         ));
         // History below the drifted step still verifies.
         assert_eq!(
-            plan(&[row("sfs1005", 1, TEST)], &edited, false).unwrap(),
+            plan(&[row("migration_fixture", 1, TEST)], &edited, false).unwrap(),
             &edited[1..]
         );
         let legacy = RecordedComponent {
             checksum: None,
-            ..row("sfs1005", 1, TEST)
+            ..row("migration_fixture", 1, TEST)
         };
         assert!(matches!(
             plan(&[legacy], TEST, true),

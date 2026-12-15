@@ -4943,7 +4943,7 @@ fn oversized_child_purge_group_total_rejects_the_whole_group() {
     assert_child_purge_group_rejected_whole(&pg, purge);
 }
 
-/// a failed publication may have committed with its reply lost.
+/// A failed publication may have committed with its reply lost.
 /// One bounded recovery page may not reach it, so the next flush must replay
 /// to the remote head before it publishes, or committed events would go out
 /// again under a new identity.

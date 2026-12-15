@@ -1020,7 +1020,7 @@ mod tests {
     use std::task::{Context, Waker};
     use studiofs_meta::{MetaEngineCore, MetaNamespace, MetaPayloadObjects};
 
-    /// the local ignore-rules cache keeps the postcard bytes 0.2.5
+    /// The local ignore-rules cache keeps the postcard bytes 0.2.5
     /// wrote and read for `RuleSources`; a truncated row does not decode.
     #[test]
     fn persisted_rule_sources_keep_0_2_5_postcard_bytes() {
