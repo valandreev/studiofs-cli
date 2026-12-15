@@ -220,7 +220,7 @@ pub enum DumpLoadError {
         source: anyhow::Error,
     },
     #[error(
-        "dump version {found} was written by StudioFS 0.2.4 or earlier; load it with the 0.2.4 binary, then use a current binary to run `studiofs mupdate`, then dump again with StudioFS 0.2.5 or later"
+        "dump version {found} was written by StudioFS 0.2.4 or earlier; load it with the 0.2.4 binary, then with the 0.2.5 binary, run `studiofs upgrade <volume> --dry-run` and complete adoption before dumping again with StudioFS 0.2.5 or later"
     )]
     LegacyDump { found: u16 },
     #[error(
@@ -232,7 +232,7 @@ pub enum DumpLoadError {
         newest: u16,
     },
     #[error(
-        "dump {identity} {found} is older than this binary supports ({oldest}); upgrade the source volume with `studiofs mupdate` and dump it again"
+        "dump {identity} {found} is older than this binary supports ({oldest}); preview the source migration with `studiofs mupdate <volume> --dry-run`, complete it and dump again"
     )]
     ComponentOlder {
         identity: &'static str,
@@ -908,7 +908,12 @@ mod tests {
             "{error:?}"
         );
         let message = error.to_string();
-        for step in ["0.2.4 binary", "studiofs mupdate", "0.2.5 or later"] {
+        for step in [
+            "0.2.4 binary",
+            "0.2.5 binary",
+            "studiofs upgrade <volume> --dry-run",
+            "0.2.5 or later",
+        ] {
             assert!(message.contains(step), "{message}");
         }
     }

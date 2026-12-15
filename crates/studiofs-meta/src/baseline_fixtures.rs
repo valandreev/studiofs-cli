@@ -941,7 +941,11 @@ fn published_v0_2_4_format6_volume_requires_upgrade() {
     let error =
         crate::decode_format_info(&read_fixture(&dir.join("format-info.json"))).unwrap_err();
     assert!(matches!(error, MetaError::NeedsMigration { found: 6 }));
-    assert!(error.to_string().contains("studiofs mupdate <volume>"));
+    assert!(
+        error
+            .to_string()
+            .contains("studiofs upgrade <volume> --dry-run")
+    );
     let checkpoint = read_fixture(&dir.join("serving-checkpoint.bin"));
     // init publishes the checkpoint at version 0 and its settings as batch 1.
     let checkpoint = ServingCheckpoint::decode(&checkpoint).expect("format-6 checkpoint decodes");
@@ -1043,7 +1047,12 @@ fn published_format6_upgrade_resumes_after_each_local_stage() {
         } else {
             assert!(matches!(error, MetaError::LocalAdoptionPending));
         }
-        assert!(error.to_string().contains("studiofs mupdate <volume>"));
+        let command = if interrupted_stage == 0 {
+            "studiofs upgrade <volume> --dry-run"
+        } else {
+            "studiofs mupdate <volume> --dry-run"
+        };
+        assert!(error.to_string().contains(command));
         let engine = RedbMetaEngine::open_for_format_upgrade(&path).unwrap();
         engine.upgrade_local_format6(&shared).unwrap();
         drop(engine);

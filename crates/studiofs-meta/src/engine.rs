@@ -223,7 +223,9 @@ impl BootstrapCheckpointDescriptor {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UpgradeRequiredReason {
     /// A stopped local redb cache has a staged migration to resume.
-    #[error("local redb upgrade is pending; retry studiofs mupdate --local-only")]
+    #[error(
+        "local redb upgrade is pending; run `studiofs mupdate <volume> --dry-run` before retrying with --local-only in the test-successor build"
+    )]
     LocalRedbUpgradePending,
     /// A metadata event uses an identity this binary cannot interpret.
     #[error(transparent)]
@@ -523,7 +525,7 @@ pub enum MetaError {
 
     /// A published 0.2.x volume needs explicit adoption.
     #[error(
-        "metadata format {found} needs migration; stop mounts and janitors, then run `studiofs mupdate <volume>` on each cache"
+        "metadata format {found} needs migration; stop mounts and janitors, then with the 0.2.5 binary, run `studiofs upgrade <volume> --dry-run` on each cache"
     )]
     NeedsMigration {
         /// Legacy volume format.
@@ -532,7 +534,7 @@ pub enum MetaError {
 
     /// The local part of volume adoption was interrupted.
     #[error(
-        "local volume adoption is pending; rerun `studiofs mupdate <volume>` with the same arguments"
+        "local volume adoption is pending; run `studiofs mupdate <volume> --dry-run` before retrying with the same arguments"
     )]
     LocalAdoptionPending,
 
@@ -561,7 +563,7 @@ pub enum MetaError {
     /// A non-additive PostgreSQL schema migration is pending, so implicit
     /// schema provisioning refuses to run (SFS-1005).
     #[error(
-        "PostgreSQL schema migration {component} {version} ({name}, {phase}) is pending; stop mounts and janitors, then run `studiofs mupdate NAME`"
+        "PostgreSQL schema migration {component} {version} ({name}, {phase}) is pending; stop mounts and janitors, then run `studiofs mupdate <volume> --dry-run`"
     )]
     SchemaMigrationPending {
         /// Component of the pending migration.
@@ -1292,7 +1294,7 @@ impl std::fmt::Display for PgSyncFailure {
                 "unsupported format (found {found}, expected {expected})"
             ),
             Self::NeedsMigration { found } => {
-                write!(formatter, "volume format {found} needs migration via `studiofs mupdate`")
+                write!(formatter, "volume format {found} needs migration; with the 0.2.5 binary, run `studiofs upgrade <volume> --dry-run`")
             }
             Self::StalePolicy => formatter.write_str("volume policy epoch changed"),
             Self::UpgradeRequired => formatter.write_str("upgrade required"),

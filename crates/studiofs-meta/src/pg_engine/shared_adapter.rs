@@ -2180,7 +2180,7 @@ mod tests {
             (
                 "missing_session_schema_storage",
                 MetaError::Storage(
-                    "read volume protocol for session failed: client_sessions schema is missing (SQLSTATE 42P01); stop mounts and janitors, then run `studiofs mupdate NAME` (add `--repair-schema` to restore dropped tables)".to_owned(),
+                    "read volume protocol for session failed: client_sessions schema is missing (SQLSTATE 42P01); stop mounts and janitors, then run `studiofs mupdate <volume> --dry-run` (add `--repair-schema` to restore dropped tables)".to_owned(),
                 ),
                 true,
             ),

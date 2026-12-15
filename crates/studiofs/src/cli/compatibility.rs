@@ -31,7 +31,8 @@ const SESSION_ACTION: &str = "upgrade or unmount that client";
 const UNPUBLISHED_ACTION: &str = "do not reinitialize or clear this cache; mount it with a compatible release so it publishes, or keep it until upgraded";
 const UNKNOWN_ACTION: &str = "check that this cache points at the right PostgreSQL database and volume; run `studiofs discover` to list the volumes there";
 const MISSING_POLICY_ACTION: &str = "mounts refuse this volume; do not reinitialize it or clear any cache; restore the PostgreSQL backup or ask for support";
-const REDIS_SCHEMA_ACTION: &str = "run `studiofs mupdate` to apply the pending schema migrations; nothing else changes on this volume";
+const REDIS_SCHEMA_ACTION: &str =
+    "run `studiofs mupdate <volume> --dry-run` to preview the pending schema migrations";
 const MOUNTED_HERE: &str = "This volume is mounted on this computer, and the mount holds its local metadata lock. The mount already enforces compatibility. Unmount it to run this report, or run the report on another computer. Nothing was changed.";
 
 #[derive(Args, Debug)]
@@ -231,7 +232,7 @@ fn volume_refusal(local: &LocalFacts, shared: &SharedFacts) -> Option<VolumeRefu
         return Some(VolumeRefusal {
             overall: Compatibility::NeedsMigration.as_str(),
             reason: format!("local_format_outdated (format {local_format})"),
-            action: ReasonCode::LocalFormatOutdated.action(),
+            action: ReasonCode::VolumeFormatNeedsMigration.action(),
         });
     }
     None
@@ -371,16 +372,24 @@ pub(crate) fn format_report(
         ),
         SharedPolicy::Missing => "missing".to_owned(),
         SharedPolicy::Newer(_) => "written by a newer StudioFS".to_owned(),
-        SharedPolicy::NotRead if !shared.pending.is_empty() => format!(
-            "not read; {} schema migration(s) pending, run `studiofs mupdate`",
-            shared.pending.len()
-        ),
+        SharedPolicy::NotRead
+            if !shared.pending.is_empty()
+                && shared.shared_format == Some(CURRENT_FORMAT_VERSION) =>
+        {
+            format!(
+                "not read; {} schema migration(s) pending, run `studiofs mupdate <volume> --dry-run`",
+                shared.pending.len()
+            )
+        }
         SharedPolicy::NotRead
             if shared
                 .shared_format
                 .is_some_and(|f| f < CURRENT_FORMAT_VERSION) =>
         {
-            "none yet; `studiofs mupdate` adopts the 0.2.5 baseline".to_owned()
+            format!(
+                "none yet; {}",
+                ReasonCode::VolumeFormatNeedsMigration.action()
+            )
         }
         SharedPolicy::NotRead => "not read".to_owned(),
     };
@@ -842,6 +851,62 @@ mod tests {
         assert!(report.contains("  publication  allowed"), "{report}");
     }
 
+    fn check_recovery_commands(text: &str, historical: bool) {
+        let mut count = 0;
+        for command in text.split('`').skip(1).step_by(2) {
+            let Some(args) = command.strip_prefix("studiofs ") else {
+                continue;
+            };
+            if !args.starts_with("mupdate") && !args.starts_with("upgrade") {
+                continue;
+            }
+            count += 1;
+            let args = args.replace("<volume>", "example");
+            let argv: Vec<_> = args.split_whitespace().collect();
+            let parsed = super::super::parse_for_test(&argv);
+            if historical {
+                assert!(text.contains("0.2.5 binary"), "{text}");
+                assert_eq!(argv, ["upgrade", "example", "--dry-run"]);
+                // The current CLI must reject the published 0.2.5 syntax.
+                assert!(parsed.is_err());
+            } else {
+                let super::super::Commands::Mupdate(args) = parsed.unwrap().command else {
+                    panic!("wrong recovery command: {command}");
+                };
+                assert_eq!(args.name, "example");
+                assert!(args.dry_run);
+            }
+        }
+        assert!(count > 0, "{text}");
+    }
+
+    #[test]
+    fn metadata_recovery_actions_parse_as_dry_runs() {
+        for reason in [
+            ReasonCode::SchemaComponentMissing,
+            ReasonCode::SchemaComponentOutdated,
+            ReasonCode::LocalFormatOutdated,
+        ] {
+            check_recovery_commands(reason.action(), false);
+        }
+        check_recovery_commands(&MetaError::NeedsMigration { found: 6 }.to_string(), true);
+        check_recovery_commands(&MetaError::LocalAdoptionPending.to_string(), false);
+        check_recovery_commands(
+            &MetaError::SchemaMigrationPending {
+                component: "core",
+                version: 2,
+                name: "example",
+                phase: "backfill",
+            }
+            .to_string(),
+            false,
+        );
+        check_recovery_commands(
+            &studiofs_meta::UpgradeRequiredReason::LocalRedbUpgradePending.to_string(),
+            false,
+        );
+    }
+
     #[test]
     fn compatibility_report_keeps_redis_volume_unknown_while_schema_is_pending() {
         let mut local = local_facts(CURRENT_FORMAT_VERSION, CutoverLocalState::default());
@@ -859,6 +924,7 @@ mod tests {
         assert!(!report.contains("compatible_rw"), "{report}");
         assert!(report.contains("  publication  not evaluated"), "{report}");
         assert!(report.contains(REDIS_SCHEMA_ACTION), "{report}");
+        check_recovery_commands(&report, false);
     }
 
     #[test]
@@ -961,10 +1027,12 @@ Actions
             let shared = SharedFacts {
                 recorded: Vec::new(),
                 shared_format: Some(format),
+                pending: vec!["baseline".to_owned()],
                 policy: SharedPolicy::NotRead,
                 ..healthy_shared()
             };
             let text = report(&local_facts(format, CutoverLocalState::default()), &shared);
+            check_recovery_commands(&text, true);
             assert!(
                 text.contains("Overall: needs_migration\n  reason: volume_format_needs_migration"),
                 "{text}"
@@ -987,7 +1055,7 @@ Actions
             "{text}"
         );
         assert!(
-            text.contains(ReasonCode::LocalFormatOutdated.action()),
+            text.contains(ReasonCode::VolumeFormatNeedsMigration.action()),
             "{text}"
         );
     }

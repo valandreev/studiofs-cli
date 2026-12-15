@@ -202,7 +202,7 @@ fn mount_schema_refusal(recorded: &BTreeMap<String, i32>, missing: &[String]) ->
         })
         .collect();
     (!problems.is_empty()).then(|| {
-        let mut repair = "stop mounts and janitors first, then run `studiofs mupdate --repair-schema` to restore dropped objects".to_owned();
+        let mut repair = "stop mounts and janitors first, then run `studiofs mupdate <volume> --dry-run --repair-schema` to preview restoration of dropped objects".to_owned();
         if !repair_requirements.is_empty() {
             repair.push_str(" with a binary that supports ");
             repair.push_str(&repair_requirements.join(" and "));

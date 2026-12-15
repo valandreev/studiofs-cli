@@ -334,7 +334,7 @@ fn plan(
             pending.push(BASELINE);
         } else {
             let remedy = if baseline {
-                "stop mounts and janitors and run `studiofs mupdate NAME` to reconcile the baseline"
+                "stop mounts and janitors and run `studiofs mupdate <volume> --dry-run` to preview reconciliation of the baseline"
             } else {
                 "use the StudioFS release that applied it, or restore the database from backup"
             };
@@ -632,7 +632,7 @@ where
         else {
             blockers.push((
                 name,
-                "has no volume_protocol policy; run `studiofs mupdate` on it first".to_owned(),
+                "has no volume_protocol policy; run `studiofs mupdate <volume> --dry-run` on it first".to_owned(),
             ));
             continue;
         };
