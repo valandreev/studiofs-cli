@@ -679,7 +679,7 @@ Valkey fault runs cover the fix. The other source changes are renames and commen
 - `mounted-logical-quota` on PostgreSQL passed on both platforms. The runner
   does not support this scenario on Valkey.
 - The VFS `storage_full` tests passed on both platforms, as did the WinFSP
-  `storage_full` tests and the Linux FUSE `posix::tests::` tests.
+  `storage_full` tests and, on Linux, the `studiofs-bridge` `posix::tests::` tests.
 - On Linux, these `studiofs-meta` library tests passed:
   `concurrent_mounts_apply_once` (needs `--features test-successor`),
   `cutover_dry_run_blocks_active_and_expired_unsupported_sessions_on_live_postgres`,
@@ -689,7 +689,8 @@ Valkey fault runs cover the fix. The other source changes are renames and commen
   disposable PostgreSQL and `-- --ignored`.
 - On Linux with disposable Valkey,
   `rolling_expansion_valkey_lost_lease_and_lost_reply_preserve_registry` passed
-  (`--features redis --test redis_mount_live`). 0.3.0 ships no Valkey expansion.
+  (`-p studiofs-meta --features redis --test redis_mount_live -- --ignored`).
+  0.3.0 ships no Valkey expansion.
 
 **Daily policy handoff on PostgreSQL.** It passed on Linux. One policy
 generation moved from a 0.2.8 client to the candidate. The two slots were
@@ -700,14 +701,17 @@ libfaketime in its container only. At 08:58:21Z client time the server showed
 
 To repeat the handoff:
 
-1. On 0.2.8, run `snapshot <volume> policy set --daily-at 01:01 --timezone America/Vancouver --retention 14d`
-   a few minutes before that local time. The first mount then catches up
-   yesterday's slot.
-2. While each mount holds the lease, run
-   `python3 tools/test_successor/check_policy_slot.py <container> <postgres|valkey> <mount-pid> 1 <first-UTC> [<second-UTC>]`
-   against a metadata server that holds only this volume.
-3. Stop 0.2.8 after the first slot, mount the candidate, change a file, and wait
-   for the second slot. The first snapshot ID must be the same in both reads.
+1. Create a volume with 0.2.8 on disposable PostgreSQL and RustFS. The
+   PostgreSQL server must hold only this volume.
+2. Choose a Vancouver time a few minutes ahead, and calculate today's and
+   yesterday's slots in UTC under the 2025b rules. Run
+   `snapshot <volume> policy set --daily-at <HH:MM> --timezone America/Vancouver --retention 14d`.
+3. Mount the volume with 0.2.8 before that time. The client catches up
+   yesterday's slot. Then run
+   `python3 tools/test_successor/check_policy_slot.py <container> <mount-pid> 1 <yesterday-UTC>`.
+4. Stop 0.2.8 before today's slot, mount the candidate and change a file. After
+   the slot, run the same command with the new PID and `<yesterday-UTC> <today-UTC>`.
+   The first snapshot ID must be the same in both outputs.
 
 **Time zone rules.** Both releases contain the IANA 2025b rules, which place
 01:01 in Vancouver at 09:01Z in December 2026. The 2026f rules place it at
