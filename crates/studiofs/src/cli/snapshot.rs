@@ -415,9 +415,9 @@ fn delete_snapshot(volume: &ResolvedVolume, snapshot_id: SnapshotId) -> Result<(
 
 /// Mounted clients evaluate daily policies only on PostgreSQL volumes.
 fn ensure_daily_policy_runs(backend: MetadataBackend) -> Result<()> {
-    if backend == MetadataBackend::RedisCompatible {
+    if backend != MetadataBackend::Postgres {
         return Err(anyhow!(
-            "daily snapshot policies do not run on Valkey or Redis volumes yet, so the policy was not changed; create snapshots with `studiofs snapshot <VOLUME_NAME> create` instead"
+            "daily snapshot policies run only on PostgreSQL volumes, so the policy was not changed; create snapshots with `studiofs snapshot <VOLUME_NAME> create` instead"
         ));
     }
     Ok(())
