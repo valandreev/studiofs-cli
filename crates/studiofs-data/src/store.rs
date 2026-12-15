@@ -4538,6 +4538,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rustcrypto_upload_ledger_hashes_stfs_before_encryption() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw).unwrap();
+        let prepared = store
+            .prepare_payload_with_policy(
+                "objects/kat",
+                Bytes::from_static(b"abc"),
+                CompressionPolicy::off(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.stfs_sha256(),
+            [
+                0xef, 0x5c, 0x62, 0xa1, 0x0c, 0x4c, 0x55, 0x18, 0xf7, 0x92, 0x54, 0x78, 0x5c, 0x61,
+                0x9b, 0x85, 0x85, 0xc9, 0xf6, 0xd1, 0x2c, 0x58, 0xd0, 0x68, 0x22, 0xc5, 0x4f, 0xed,
+                0xca, 0x31, 0xa1, 0x89
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn prepare_payload_policy_off_writes_v2_and_zstd_writes_v3_or_v2_for_random() {
         use crate::compression::decode_object_with_checksum;
         use crate::envelope::{DEFAULT_SFEC_FRAME_SIZE, SMALL_SFEC_FRAME_SIZE, SfecEnvelope};

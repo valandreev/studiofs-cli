@@ -807,6 +807,14 @@ mod tests {
     use std::ffi::OsString;
 
     #[test]
+    fn rustcrypto_mount_record_suffix() {
+        let stem = "a".repeat(300);
+        let path =
+            super::mount_record_path_in_mounts_dir(std::path::Path::new("mounts"), &stem, "pid");
+        assert!(path.to_str().unwrap().ends_with("-9835fa6bf4e20a9b.pid"));
+    }
+
+    #[test]
     fn volume_name_rejects_control_characters() {
         for name in [
             "line\nbreak",

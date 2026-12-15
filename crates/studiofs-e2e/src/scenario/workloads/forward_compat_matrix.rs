@@ -3964,6 +3964,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rustcrypto_file_checksum() {
+        let temp = studiofs_test_support::workspace_target_tempdir("sha256-");
+        let file = temp.path().join("sample");
+        std::fs::write(&file, b"abc").unwrap();
+        assert_eq!(
+            super::sha256_file(&file).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
     fn epoch_regression_allows_creation_and_advance_but_rejects_decrease_or_loss() {
         let epochs = |policy, publication| ProtocolEpochs {
             policy,

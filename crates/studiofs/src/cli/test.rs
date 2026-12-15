@@ -3,7 +3,7 @@
 use crate::cli::operator_test::run_operator_test;
 use anyhow::{Context, anyhow};
 use clap::Args;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
@@ -38,11 +38,7 @@ fn sha256_hex_str(data: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-/// Format current timestamp as AWS SigV4 datetime (`YYYYMMDDTHHmmssZ`) and date (`YYYYMMDD`).
-fn fmt_datetime_now() -> (String, String) {
-    sigv4_datetime(jiff::Timestamp::now())
-}
-
+/// Format a timestamp as AWS SigV4 datetime (`YYYYMMDDTHHmmssZ`) and date (`YYYYMMDD`).
 fn sigv4_datetime(dt: jiff::Timestamp) -> (String, String) {
     let datetime = dt.strftime("%Y%m%dT%H%M%SZ").to_string();
     let date = dt.strftime("%Y%m%d").to_string();
@@ -67,6 +63,14 @@ fn build_signed_headers(
     request: SignedRequest<'_>,
     credentials: SigningCredentials<'_>,
 ) -> anyhow::Result<Vec<(String, String)>> {
+    build_signed_headers_at(request, credentials, jiff::Timestamp::now())
+}
+
+fn build_signed_headers_at(
+    request: SignedRequest<'_>,
+    credentials: SigningCredentials<'_>,
+    now: jiff::Timestamp,
+) -> anyhow::Result<Vec<(String, String)>> {
     let url = reqwest::Url::parse(request.endpoint_url).context("invalid endpoint URL")?;
     let host = url
         .host_str()
@@ -76,7 +80,7 @@ fn build_signed_headers(
         None => host.to_string(),
     };
 
-    let (datetime, date) = fmt_datetime_now();
+    let (datetime, date) = sigv4_datetime(now);
     let payload_hash = sha256_hex_str(request.body);
     let content_len = request.body.len().to_string();
 
@@ -206,4 +210,43 @@ fn timestamp_contract_sigv4() {
         sigv4_datetime(instant),
         ("20240229T230001Z".into(), "20240229".into())
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rustcrypto_sigv4_bucket_request() {
+        let headers = build_signed_headers_at(
+            SignedRequest {
+                method: "PUT",
+                endpoint_url: "https://storage.example:9000",
+                path: "/test-bucket",
+                query: "",
+                body: b"abc",
+            },
+            SigningCredentials {
+                access_key: "example",
+                secret_key: "example-secret",
+                region: "us-east-1",
+            },
+            "2026-01-02T03:04:05Z".parse().unwrap(),
+        )
+        .unwrap()
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(
+            headers["X-Amz-Content-Sha256"],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            headers["Authorization"],
+            concat!(
+                "AWS4-HMAC-SHA256 Credential=example/20260102/us-east-1/s3/aws4_request,",
+                "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date,",
+                "Signature=429c5f342ba2b6c6a27a1c747bb733ae67874735e4c12c070838478f0a2de4b4"
+            )
+        );
+    }
 }

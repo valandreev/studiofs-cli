@@ -61,7 +61,9 @@ fn pinned_fixtures_match_manifest_checksums() {
         let path = fixture["path"].as_str().unwrap();
         let bytes = std::fs::read(root.join(path))
             .unwrap_or_else(|err| panic!("read pinned fixture {path}: {err}"));
-        let actual = format!("{:x}", Sha256::digest(&bytes));
+        let actual =
+            studiofs_meta::snapshot::SnapshotSha256::from_bytes(Sha256::digest(&bytes).into())
+                .to_hex();
         if actual != fixture["sha256"].as_str().unwrap() {
             drift.push(format!(
                 "{path}: manifest {} actual {actual}",

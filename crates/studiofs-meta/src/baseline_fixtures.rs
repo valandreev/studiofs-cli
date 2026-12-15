@@ -987,7 +987,8 @@ fn assert_published_upgrade(dir: &Path, engine: RedbMetaEngine) {
     let state: serde_json::Value =
         serde_json::from_slice(&read_fixture(&dir.join("metadata-state.json"))).unwrap();
     let checkpoint = read_fixture(&dir.join("serving-checkpoint.bin"));
-    let checksum = format!("{:x}", Sha256::digest(&checkpoint));
+    let checksum =
+        crate::snapshot::SnapshotSha256::from_bytes(Sha256::digest(&checkpoint).into()).to_hex();
     assert_eq!(state["checkpoint_sha256"].as_str(), Some(checksum.as_str()));
 
     let mut shared: FormatInfo =

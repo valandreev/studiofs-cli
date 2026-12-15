@@ -4310,7 +4310,35 @@ mod tests {
             fencing_token: 1,
         };
         let shutdown = CancellationToken::new();
-        let (_, outcome) = prove_reconciliation_claim(&data_store, &shutdown, 1, claim).await;
+        let (mut claim, outcome) =
+            prove_reconciliation_claim(&data_store, &shutdown, 1, claim).await;
+        assert_eq!(
+            outcome,
+            UploadedFragmentReconciliationOutcome::RemoteConfirmed
+        );
+
+        // The ledger hashes complete STFS bytes, excluding the randomized SFEC envelope.
+        let key = "reconcile/objects/000a/000000000000000a/0";
+        let v2 = studiofs_data::object::create_object_buffer(Bytes::from_static(b"abc")).unwrap();
+        claim.entry.object_id = 10;
+        claim.entry.object_key = key.to_owned();
+        claim.entry.expected_byte_length = v2.len() as u64;
+        claim.entry.expected_sha256 = [
+            0xef, 0x5c, 0x62, 0xa1, 0x0c, 0x4c, 0x55, 0x18, 0xf7, 0x92, 0x54, 0x78, 0x5c, 0x61,
+            0x9b, 0x85, 0x85, 0xc9, 0xf6, 0xd1, 0x2c, 0x58, 0xd0, 0x68, 0x22, 0xc5, 0x4f, 0xed,
+            0xca, 0x31, 0xa1, 0x89,
+        ];
+        let sealed = cipher
+            .encrypt_object(
+                v2,
+                key,
+                config.crypto.encryption.active_key_id,
+                studiofs_data::envelope::DEFAULT_SFEC_FRAME_SIZE as u32,
+                1,
+            )
+            .unwrap();
+        raw.write(key, sealed).await.unwrap();
+        let (_, outcome) = prove_reconciliation_claim(&data_store, &shutdown, 2, claim).await;
         assert_eq!(
             outcome,
             UploadedFragmentReconciliationOutcome::RemoteConfirmed

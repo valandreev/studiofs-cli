@@ -979,6 +979,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rustcrypto_fixture_checkpoint_checksum() {
+        assert_eq!(
+            crate::mounted_tree::hex_lower(&super::sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
     fn fixture_has_many_visible_files_and_multiple_batches() {
         let (checkpoint_events, replay_events, file_count) =
             build_fixture_events("fixture-root").expect("fixture events");

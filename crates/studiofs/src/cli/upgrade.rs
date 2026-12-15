@@ -135,7 +135,14 @@ struct Asset {
 fn fingerprint(mut file: &std::fs::File) -> Result<[u8; 32]> {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
-    std::io::copy(&mut file, &mut digest)?;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
     Ok(digest.finalize().into())
 }
 

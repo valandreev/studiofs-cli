@@ -1812,6 +1812,14 @@ mod tests {
 
     const VOLUME_UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
 
+    #[test]
+    fn rustcrypto_snapshot_artifact_checksum() {
+        assert_eq!(
+            super::digest(b"abc").to_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
     #[tokio::test]
     async fn evaluator_cancellation_releases_or_expires_lease() {
         let volume = SnapshotVolumeContext::new(7, "projectfs", VOLUME_UUID).expect("volume");

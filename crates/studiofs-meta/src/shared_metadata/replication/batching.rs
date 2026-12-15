@@ -307,3 +307,26 @@ pub(crate) fn lost_terminal_records_in_txn(
     }
     Ok(lost)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rustcrypto_retained_publication_digest() {
+        let event = MetaEvent::SetXattr {
+            ino: 7,
+            name: RETAINED_RECEIPT_XATTR.to_vec(),
+            value: b"receipt".to_vec(),
+            flags: 1,
+        };
+        assert_eq!(
+            publication_digest("client", &[event]).unwrap(),
+            Some([
+                0x80, 0x23, 0xae, 0xd0, 0x87, 0x75, 0xdf, 0x66, 0x84, 0x78, 0x39, 0x32, 0x09, 0x70,
+                0x3f, 0x3e, 0x1c, 0x92, 0x73, 0x2c, 0x7b, 0x2d, 0x01, 0xa6, 0xa1, 0xd1, 0xa4, 0x7a,
+                0xfa, 0xea, 0x84, 0x12
+            ])
+        );
+    }
+}

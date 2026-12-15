@@ -40,7 +40,7 @@ pub(super) fn verify(
     target: &str,
 ) -> Result<Vec<u8>> {
     let filename = name(version, target);
-    let expected = format!("{:x}  {filename}", Sha256::digest(archive));
+    let expected = format!("{}  {filename}", hex::encode(Sha256::digest(archive)));
     ensure!(
         std::str::from_utf8(checksum)?.trim_end() == expected,
         "SHA-256 checksum or package name mismatch"

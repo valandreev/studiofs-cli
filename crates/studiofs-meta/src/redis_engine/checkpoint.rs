@@ -1911,7 +1911,12 @@ mod tests {
     #[tokio::test]
     async fn publish_checkpoint_reconciles_unknown_commit_from_chk_index() {
         let bytes = three_chunk_payload();
-        let sha = digest(&bytes);
+        // Original SHA-256 of the three-chunk fixture, independent of the publisher.
+        let sha = [
+            0x87, 0xb5, 0xe9, 0x7c, 0x23, 0x33, 0x58, 0x9d, 0xf9, 0x96, 0xd3, 0xe2, 0x54, 0xab,
+            0x9c, 0x13, 0xf5, 0xf9, 0xb8, 0x19, 0x0c, 0x40, 0x53, 0x99, 0x85, 0x21, 0xb9, 0x69,
+            0xd6, 0xbb, 0x0f, 0xa2,
+        ];
         let mut steps = staged_three_chunks();
         steps.push(Step::Fcall {
             function: FN_COMMIT_CHECKPOINT,

@@ -3098,6 +3098,14 @@ mod tests {
     }
 
     #[test]
+    fn rustcrypto_storage_principal_fingerprint() {
+        assert_eq!(
+            super::storage_principal_fingerprint("example"),
+            "a6734423a1cf98f4f224b02bc69f488f7d43cd6fd17315bfa66054866cd88150"
+        );
+    }
+
+    #[test]
     fn read_live_mount_format_info_uses_local_format_without_remote_validation() {
         let expected = postgres_format_info("demo");
         let meta = LocalFormatMeta {
