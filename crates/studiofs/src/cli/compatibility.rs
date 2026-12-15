@@ -335,7 +335,8 @@ fn rolling_upgrade(
 ) -> (&'static str, String, &'static str) {
     let blocked = |reason: &str, action| ("blocked", reason.to_owned(), action);
     let unknown = |reason: &str, action| ("unknown", reason.to_owned(), action);
-    if !shared.pending.is_empty() {
+    // A pre-baseline volume is adopted by 0.2.5 first; mupdate cannot do it.
+    if !shared.pending.is_empty() && overall != Compatibility::NeedsMigration.as_str() {
         return blocked("schema_migrations_pending", SCHEMA_ACTION);
     }
     if overall == "unknown" {

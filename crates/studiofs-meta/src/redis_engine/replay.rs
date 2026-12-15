@@ -1570,7 +1570,9 @@ mod tests {
                 unreachable!()
             };
             let pair = entries
-                .chunks_exact_mut(2)
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
                 .find(|kv| kv[0] == bulk(field))
                 .unwrap();
             pair[1] = bulk(value);
