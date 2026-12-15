@@ -18,3 +18,5 @@ identical SHA-256 hashes for Serde’s `LICENSE-APACHE` and `LICENSE-MIT` and
 Tokio’s `LICENSE`. Notice evidence is unchanged. The
 [reviewed inventory](rust-dependency-inventory.json) records the new archive
 checksums.
+
+After #1195, only `studiofs-e2e` depends directly on `fs2`, which is outside all selected product targets.
