@@ -22261,6 +22261,13 @@ fn deferred_namespace_barrier_resumes_background_drain_after_its_cutoff() {
         let late = InodeAttr::new_file(9_000_052, ROOT_INO, 0, 0, 0o644);
         enqueue_deferred_namespace_create(&vfs, &early, b"early.txt");
 
+        // Hold the drain so the barrier cannot finish before the late admission.
+        vfs.state
+            .namespace
+            .deferred
+            .draining
+            .store(true, AtomicOrdering::Release);
+
         let barrier_vfs = Arc::clone(&vfs);
         let barrier = tokio::spawn(async move {
             barrier_vfs
@@ -22283,6 +22290,12 @@ fn deferred_namespace_barrier_resumes_background_drain_after_its_cutoff() {
         .expect("barrier should capture the first admission before the late admission");
 
         enqueue_deferred_namespace_create(&vfs, &late, b"late.txt");
+        vfs.state
+            .namespace
+            .deferred
+            .draining
+            .store(false, AtomicOrdering::Release);
+        vfs.state.namespace.deferred.notify.notify_waiters();
 
         tokio::time::timeout(Duration::from_secs(1), barrier)
             .await
