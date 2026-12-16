@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::io;
-use std::mem::{MaybeUninit, size_of};
+use std::mem::{ManuallyDrop, MaybeUninit, size_of};
 use std::os::raw::{c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -534,6 +534,17 @@ impl FsKitChannelRef {
         Self(channel)
     }
 
+    /// Retains a channel from `MFChannelCreate` until `MFMount` activates it.
+    ///
+    /// macFUSE 5.5.0 creates the channel's signal dispatch sources inactive and
+    /// resumes them only once `MFMount` attaches a transport. libdispatch traps
+    /// when an inactive source is destroyed, and `MFChannelClose` does not
+    /// resume them. Dropping this reference therefore leaks the closed channel;
+    /// take the inner value only when activation is certain.
+    fn retain_until_activated(channel: NonNull<c_void>) -> ManuallyDrop<Self> {
+        ManuallyDrop::new(Self::retain(channel))
+    }
+
     fn as_ptr(&self) -> *mut c_void {
         self.0.as_ptr()
     }
@@ -836,6 +847,24 @@ impl FsKitSession {
         let mount_point = CString::new(mount_point.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mount point contains NUL"))?;
         let options = mount_options(volume_name, read_only)?;
+        Self::start(mount_point.clone(), move |channel| {
+            // SAFETY: both C strings and the channel remain owned by this
+            // worker for the complete MFMount call.
+            unsafe {
+                MFMount(
+                    channel.as_ptr(),
+                    mount_point.as_ptr(),
+                    options.as_ptr(),
+                    true,
+                )
+            }
+        })
+    }
+
+    fn start(
+        mount_point: CString,
+        mount: impl FnOnce(&FsKitChannelRef) -> i32 + Send + 'static,
+    ) -> io::Result<Self> {
         // SAFETY: MFChannelCreate returns an owned channel or NULL.
         let channel = NonNull::new(unsafe { MFChannelCreate() }).ok_or_else(|| {
             io::Error::other(format!(
@@ -843,23 +872,20 @@ impl FsKitSession {
                 io::Error::last_os_error()
             ))
         })?;
-        let control = FsKitControl::new(channel, Some(mount_point.clone()));
-        let mount_channel = FsKitChannelRef::retain(channel);
+        let control = FsKitControl::new(channel, Some(mount_point));
+        let mount_channel = FsKitChannelRef::retain_until_activated(channel);
         let (mount_sender, mount_result) = mpsc::channel();
         let mount_control = Arc::clone(&control);
         let mount_thread = std::thread::Builder::new()
             .name("macfuse-fskit-mount".into())
             .spawn(move || {
-                // SAFETY: both C strings and the channel remain owned by this
-                // worker/control state for the complete MFMount call.
-                let result = unsafe {
-                    MFMount(
-                        mount_channel.as_ptr(),
-                        mount_point.as_ptr(),
-                        options.as_ptr(),
-                        true,
-                    )
-                };
+                let result = mount(&mount_channel);
+                // A failed mount, or a close that beat MFMount to the channel,
+                // may have left it inactive. Only an open channel after a
+                // successful mount is known to be safe to destroy.
+                if result == 0 && mount_control.channel.lock().is_some() {
+                    drop(ManuallyDrop::into_inner(mount_channel));
+                }
                 let _ = mount_sender.send(if result == 0 { Ok(()) } else { Err(result) });
                 if result != 0 {
                     mount_control.close();
@@ -3299,12 +3325,33 @@ mod tests {
     }
 
     #[test]
+    fn fskit_session_drop_survives_mount_failure_before_channel_activation() {
+        let session = FsKitSession::start(
+            CString::new("/Volumes/studiofs-fskit-never-mounted/missing").unwrap(),
+            |_| MF_MOUNT_RESULT_EXTENSION_NOT_FOUND,
+        )
+        .unwrap();
+        assert_eq!(
+            session.mount_result.recv_timeout(Duration::from_secs(5)),
+            Ok(Err(MF_MOUNT_RESULT_EXTENSION_NOT_FOUND))
+        );
+        let control = Arc::clone(&session.control);
+
+        // Releasing the last reference to a never-activated channel traps.
+        drop(session);
+
+        assert!(control.retained_channel().is_none());
+    }
+
+    #[test]
     fn fskit_invalidation_close_wakes_pending_mount_send_and_discards_backlog() {
         for unwind in [false, true] {
             // An unopened MFChannel waits for its transport in SendMessage.
             // Close must resolve that wait even when no mount ever starts.
             // SAFETY: MFChannelCreate returns an owned channel or NULL.
             let channel = NonNull::new(unsafe { MFChannelCreate() }).unwrap();
+            // No mount activates this channel, so it must never be destroyed.
+            let _inactive_channel = FsKitChannelRef::retain_until_activated(channel);
             let control = FsKitControl::new(channel, None);
             let (started, entered) = mpsc::channel();
             let worker =
