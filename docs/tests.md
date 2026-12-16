@@ -761,8 +761,16 @@ skipped one needs another operating system.
 
 **Deviations.** Linux ran in a container on a Debian 12 host, not on the virtual
 machine used for the gate. `libfuse3.so.3` was aliased to the host's
-`libfuse3.so.4`, so the archive was not run on Ubuntu 24.04. On macOS, the archive
+`libfuse3.so.4`. The alias is a test workaround, not an installation method: the two
+libraries have different ABIs, and these runs cover only the calls they exercised.
+On Ubuntu 24.04.5 with its own `libfuse3.so.3` (3.14.0), the same executable passed
+a mount, write, read, unmount and remount check. On macOS, the archive
 was extracted in a terminal; a browser download under Gatekeeper was not tested.
+
+**Defect found.** On Linux, `rename` into a directory created less than about 20 ms
+earlier returned `ENOENT` in every attempt. A retry after 20 ms succeeded, and the
+source stayed in place. The published 0.2.8 also returned `ENOENT` on Ubuntu 24.04.
+No registered scenario caught this. Windows and macOS were not checked for it.
 
 **Snapshot details.** The policy slots were `2026-12-15T23:13:00Z` and
 `2026-12-16T23:13:00Z`, each with one completed job and one ready snapshot. The first
