@@ -711,7 +711,16 @@ archives, but does not compare their executables with the tested binaries above.
 5. If the hash differs, also run the `release-gate`, Valkey access and fault
    scenarios with `--studiofs-bin` set to the extracted executable. Use disposable
    services. If it matches, the release-build results above already apply.
-6. Windows ARM64 and Linux ARM64 have no tested build above, so treat them as
+6. If the native Linux x86-64 hash differs, also repeat both snapshot checks on that
+   system with the extracted executable. The scenarios in step 5 do not cover them.
+   Record the executable hash with each result:
+   - On PostgreSQL, run the
+     [policy handoff](#snapshot-policy-handoff-release-check-required-for-030) from
+     the published 0.2.8 binary to the extracted executable.
+   - On Valkey 9.2.1, confirm that `policy set` fails and leaves the stored policy
+     unchanged. Then create a manual snapshot, change the volume, and read the
+     original files back from the snapshot.
+7. Windows ARM64 and Linux ARM64 have no tested build above, so treat them as
    different. If no such host is available, record the target as not tested and
    say so in the release notes.
 
@@ -722,6 +731,11 @@ archives, but does not compare their executables with the tested binaries above.
 | `x86_64-unknown-linux-gnu` | pending | pending | pending | pending | pending |
 | `aarch64-unknown-linux-gnu` | pending | pending | pending | no tested build | pending |
 | `aarch64-apple-darwin` | pending | pending | pending | pending | pending |
+
+| Snapshot check on native Linux x86-64 | Executable SHA-256 | Result |
+| --- | --- | --- |
+| PostgreSQL policy handoff from 0.2.8 | pending | pending |
+| Valkey `policy set` refusal and manual snapshot readback | pending | pending |
 
 The mixed-version, forward and crash rows used debug builds. They stay evidence for
 the source code, not for the packages, unless those runs are repeated with the
