@@ -72,13 +72,13 @@ impl CallbackCounter {
                     .position(|event| *event == name)
                     .map(|index| CALLBACKS.len() + index);
             }
-            if let Some(index) = DIRECTORY_SNAPSHOT_CACHE_EVENTS
+            return None;
+        }
+        if let Some(name) = target.strip_prefix("studiofs_bridge::") {
+            return DIRECTORY_SNAPSHOT_CACHE_EVENTS
                 .iter()
                 .position(|event| *event == name)
-            {
-                return Some(CALLBACKS.len() + HOT_PATH_EVENTS.len() + index);
-            }
-            return None;
+                .map(|index| CALLBACKS.len() + HOT_PATH_EVENTS.len() + index);
         }
         if let Some(name) = target.strip_prefix("studiofs_vfs::metadata_baseline::")
             && VFS_HOT_PATH_EVENTS.contains(&name)
@@ -133,9 +133,7 @@ mod tests {
             Some(12)
         );
         assert_eq!(
-            CallbackCounter::event_index(
-                "studiofs_winfsp::metadata_baseline::directory_snapshot_cache_hit"
-            ),
+            CallbackCounter::event_index("studiofs_bridge::directory_snapshot_cache_hit"),
             Some(13)
         );
         assert_eq!(
@@ -404,11 +402,11 @@ fn winfsp_metadata_baseline() {
                 "directory-buffer instrumentation must be active"
             );
             assert!(
-                count("studiofs_winfsp::metadata_baseline::directory_snapshot_cache_hit") > 0,
+                count("studiofs_bridge::directory_snapshot_cache_hit") > 0,
                 "directory snapshot cache hit instrumentation must be active"
             );
             assert!(
-                count("studiofs_winfsp::metadata_baseline::directory_snapshot_cache_miss") > 0,
+                count("studiofs_bridge::directory_snapshot_cache_miss") > 0,
                 "directory snapshot cache miss instrumentation must be active"
             );
         }

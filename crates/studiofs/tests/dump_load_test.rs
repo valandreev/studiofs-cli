@@ -90,6 +90,11 @@ fn random_name(prefix: &str) -> String {
 }
 
 fn set_home_env(cmd: &mut Command, home: &Path) {
+    // ProjectDirs resolves both known folders under the isolated Windows profile.
+    #[cfg(windows)]
+    for folder in ["AppData/Roaming", "AppData/Local"] {
+        std::fs::create_dir_all(home.join(folder)).expect("create isolated AppData folder");
+    }
     cmd.env("HOME", home);
     cmd.env("USERPROFILE", home);
     cmd.env_remove("STUDIOFS_CLIENT_ROOT");

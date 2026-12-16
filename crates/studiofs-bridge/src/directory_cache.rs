@@ -7,15 +7,24 @@ use tracing::trace;
 const DEFAULT_ENTRY_BUDGET: usize = 64;
 const DEFAULT_BYTE_BUDGET: usize = 4 * 1024 * 1024;
 
+/// Counters, occupancy, and budgets of a [`DirectorySnapshotCache`] at one instant.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DirectorySnapshotCacheSnapshot {
+    /// Lookups served from the cache.
     pub hits: u64,
+    /// Lookups that found no usable snapshot.
     pub misses: u64,
+    /// Snapshots dropped to stay within the entry or byte budget.
     pub evictions: u64,
+    /// Cached snapshots dropped as stale, plus builds rejected as stale.
     pub invalidations: u64,
+    /// Snapshots currently cached.
     pub occupancy_entries: usize,
+    /// Sum of the caller-reported sizes of the cached snapshots.
     pub occupancy_bytes: usize,
+    /// Maximum number of cached snapshots; zero disables admission.
     pub entry_budget: usize,
+    /// Maximum total of caller-reported snapshot sizes.
     pub byte_budget: usize,
 }
 
@@ -51,6 +60,10 @@ impl<T: ?Sized, O> DirectorySnapshotCacheState<T, O> {
     }
 }
 
+/// LRU cache of directory snapshots keyed by inode.
+///
+/// An entry is served only for the namespace epoch and the observation `O` it
+/// was built from.
 pub struct DirectorySnapshotCache<T: ?Sized, O> {
     state: Mutex<DirectorySnapshotCacheState<T, O>>,
     entry_budget: usize,
@@ -64,6 +77,7 @@ impl<T: ?Sized, O: Eq> Default for DirectorySnapshotCache<T, O> {
 }
 
 impl<T: ?Sized, O: Eq> DirectorySnapshotCache<T, O> {
+    /// Create an empty cache; an `entry_budget` of zero disables admission.
     pub fn new(entry_budget: usize, byte_budget: usize) -> Self {
         Self {
             state: Mutex::new(DirectorySnapshotCacheState::new()),
@@ -72,10 +86,15 @@ impl<T: ?Sized, O: Eq> DirectorySnapshotCache<T, O> {
         }
     }
 
+    /// Return the byte budget, or `None` when a zero entry budget disables admission.
     pub fn byte_budget_if_enabled(&self) -> Option<usize> {
         (self.entry_budget != 0).then_some(self.byte_budget)
     }
 
+    /// Return the snapshot cached for `key` if it matches `epoch` and `observation`.
+    ///
+    /// A newer `epoch` clears the whole cache, an older one always misses, and a
+    /// differing `observation` drops the entry.
     pub fn lookup(&self, key: &u64, epoch: u64, observation: O) -> Option<Arc<T>> {
         let mut state = self.state.lock();
         if !Self::prepare_namespace_epoch(&mut state, epoch) {
@@ -123,6 +142,11 @@ impl<T: ?Sized, O: Eq> DirectorySnapshotCache<T, O> {
         None
     }
 
+    /// Cache `snapshot` for `key`, evicting the oldest entries to fit the budgets.
+    ///
+    /// `byte_size` is the size charged to the byte budget. Returns `false` without
+    /// caching when `epoch` is stale, admission is disabled, or `byte_size` alone
+    /// exceeds the byte budget.
     pub fn insert(
         &self,
         key: u64,
@@ -197,6 +221,7 @@ impl<T: ?Sized, O: Eq> DirectorySnapshotCache<T, O> {
         true
     }
 
+    /// Count a snapshot build that crossed an invalidation and was not cached.
     pub fn note_stale_build(&self) {
         let mut state = self.state.lock();
         state.invalidations = state.invalidations.saturating_add(1);
@@ -206,6 +231,7 @@ impl<T: ?Sized, O: Eq> DirectorySnapshotCache<T, O> {
         );
     }
 
+    /// Return the current counters, occupancy, and budgets.
     pub fn snapshot(&self) -> DirectorySnapshotCacheSnapshot {
         let state = self.state.lock();
         DirectorySnapshotCacheSnapshot {

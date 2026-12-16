@@ -1,3 +1,5 @@
+//! Background sampling of host memory statistics for native bridges.
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -201,6 +203,9 @@ impl SystemMemorySampler {
         }
     }
 
+    /// Return whether the sampling thread is owned and not yet shut down.
+    ///
+    /// Always `false` for fixed telemetry, which has no thread.
     pub fn is_running(&self) -> bool {
         match &self.telemetry {
             Telemetry::Sampled { worker, .. } => worker
