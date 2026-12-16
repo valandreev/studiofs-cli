@@ -7,6 +7,9 @@ license.workspace = true
 build = "build.rs"
 
 [features]
+# Unit tests for the deferred FSKit backend. They call the installed
+# MFMount.framework, so they stay opt-in until FSKit work resumes.
+fskit-tests = []
 fskit-mount-sanity = []
 foreign-user-mount-sanity = []
 

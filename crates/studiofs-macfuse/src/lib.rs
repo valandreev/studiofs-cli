@@ -4041,7 +4041,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(studiofs_fskit)]
+    #[cfg(all(studiofs_fskit, feature = "fskit-tests"))]
     fn fskit_directory_handle_tracks_parent_inode() {
         let fixture = studiofs_vfs::contract_harness::ContractVfsFixture::new(
             "macfuse-fskit-directory-parent",

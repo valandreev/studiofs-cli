@@ -61,7 +61,7 @@ jobs:
             echo "::error::The native FSKit tests require MFMount.framework"
             exit 1
           }
-          cargo test -p studiofs-macfuse --lib -- fskit_invalid rejected_runtime_stats_open_releases_snapshot \
+          cargo test -p studiofs-macfuse --features fskit-tests --lib -- fskit_invalid rejected_runtime_stats_open_releases_snapshot \
             | tee "$RUNNER_TEMP/fskit-tests.log"
           test "$(grep -cE '^test .*::fskit_invalid.* \.\.\. ok$' "$RUNNER_TEMP/fskit-tests.log")" -ge 4
           grep -qE '^test .*::rejected_runtime_stats_open_releases_snapshot \.\.\. ok$' "$RUNNER_TEMP/fskit-tests.log"
