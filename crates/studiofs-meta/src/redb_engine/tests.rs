@@ -1274,7 +1274,7 @@ fn local_storage_compaction_skips_when_read_transaction_is_active() {
 
 #[test]
 fn local_storage_compaction_records_active_transaction_skip_reason() {
-    let engine = temp_engine();
+    let engine = temp_engine_without_periodic_barrier();
     let _read_txn = engine.begin_read_txn().unwrap();
 
     assert_eq!(
@@ -1491,7 +1491,7 @@ fn local_storage_diagnostics_recovers_poisoned_page_stats_cache() {
 
 #[test]
 fn local_storage_compaction_errors_are_counted() {
-    let engine = temp_engine();
+    let engine = temp_engine_without_periodic_barrier();
     let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _database_lock = engine.db.as_ref().unwrap().write().unwrap();
         panic!("poison database lock for compaction error coverage");
@@ -1547,8 +1547,7 @@ fn local_storage_diagnostics_keeps_exclusive_end_after_retained_event_tail() {
 
 #[test]
 fn local_storage_compaction_records_no_work_after_compaction() {
-    let dir = studiofs_test_support::workspace_target_tempdir("test-");
-    let engine = RedbMetaEngine::open(dir.path().join("metadata.redb")).unwrap();
+    let engine = temp_engine_without_periodic_barrier();
 
     assert_eq!(
         engine.compact_local_storage().unwrap(),
@@ -1576,7 +1575,7 @@ fn local_storage_compaction_records_no_work_after_compaction() {
 fn local_storage_diagnostics_track_delete_and_compaction() {
     const CHURN_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("sfs732_churn");
 
-    let engine = temp_engine();
+    let engine = temp_engine_without_periodic_barrier();
     let initial = engine
         .local_storage_diagnostics()
         .unwrap()

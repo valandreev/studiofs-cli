@@ -39,6 +39,22 @@ pub(super) fn temp_engine() -> TestEngine {
     let dir = studiofs_test_support::workspace_target_tempdir("test-");
     let path = dir.path().join("test.db");
     let engine = RedbMetaEngine::open(&path).unwrap();
+    initialize_temp_engine(engine, dir)
+}
+
+/// Like [`temp_engine`], but no periodic durability barrier comes due during a
+/// test. A barrier shares the database lock, so one that overlaps an explicit
+/// compaction turns its result into `SkippedBusy`.
+pub(super) fn temp_engine_without_periodic_barrier() -> TestEngine {
+    let dir = studiofs_test_support::workspace_target_tempdir("test-");
+    let engine = RedbMetaEngine::open_relaxed_with_interval_for_test(
+        dir.path().join("test.db"),
+        Duration::from_secs(3600),
+    );
+    initialize_temp_engine(engine, dir)
+}
+
+fn initialize_temp_engine(engine: RedbMetaEngine, dir: tempfile::TempDir) -> TestEngine {
     engine.init_root(1000, 1000).unwrap();
     engine
         .set_format_info(&test_format_info("test-vol"))
