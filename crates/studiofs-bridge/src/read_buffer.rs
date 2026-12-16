@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use parking_lot::Mutex as ParkingMutex;
 
 const MACFUSE_READ_BUFFER_POOL_MAX_BUFFERS: usize = 32;
+/// Maximum total capacity of idle buffers retained by a [`ReadBufferPool`].
 pub const MACFUSE_READ_BUFFER_POOL_MAX_RETAINED_BYTES: usize = 32 * 1024 * 1024;
+/// Largest buffer capacity a [`ReadBufferPool`] retains for reuse.
 pub const MACFUSE_READ_BUFFER_POOL_MAX_CAPACITY: usize = 8 * 1024 * 1024;
 /// Debug and test builds overwrite lent storage with this byte so a VFS path
 /// that under-fills its reported prefix fails visibly instead of replying with
@@ -29,8 +31,11 @@ pub const MACFUSE_READ_BUFFER_POISON: u8 = 0xdb;
 /// Bookkeeping snapshot of a [`ReadBufferPool`], reported through runtime stats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadBufferPoolStats {
+    /// Acquisitions served from an idle buffer.
     pub hits: u64,
+    /// Acquisitions that found no reusable idle buffer.
     pub misses: u64,
+    /// Total capacity of the idle buffers.
     pub retained_bytes: usize,
 }
 
@@ -43,6 +48,7 @@ struct PoolState {
     misses: u64,
 }
 
+/// Bounded pool of initialized read buffers; see the module docs for reply safety.
 #[derive(Default)]
 pub struct ReadBufferPool {
     state: ParkingMutex<PoolState>,
@@ -168,6 +174,7 @@ impl ReadBufferPool {
         drop(evicted);
     }
 
+    /// Return the current pool counters and retained capacity.
     pub fn snapshot(&self) -> ReadBufferPoolStats {
         let state = self.state.lock();
         ReadBufferPoolStats {
@@ -177,14 +184,17 @@ impl ReadBufferPool {
         }
     }
 
+    /// Return the number of idle buffers.
     pub fn available_count(&self) -> usize {
         self.state.lock().buffers.len()
     }
 
+    /// Return the capacity of the most recently recycled idle buffer, if any.
     pub fn last_available_capacity(&self) -> Option<usize> {
         self.state.lock().buffers.last().map(Vec::capacity)
     }
 
+    /// Return the total bytes zero-allocated by [`Self::acquire`] on pool misses.
     pub fn freshly_zeroed_bytes(&self) -> usize {
         self.freshly_zeroed_bytes.load(Ordering::Relaxed)
     }
@@ -201,6 +211,7 @@ pub struct PooledReadBuffer {
 }
 
 impl PooledReadBuffer {
+    /// `Vec`-style alias for [`Self::limit_reply_len`].
     pub fn truncate(&mut self, len: usize) {
         self.limit_reply_len(len);
     }
