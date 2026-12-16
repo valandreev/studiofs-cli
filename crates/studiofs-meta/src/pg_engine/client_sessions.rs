@@ -736,6 +736,8 @@ impl PgMetaEngine {
 
 /// Observe the active and inactive sessions for one volume in one MVCC
 /// snapshot. All rows use the same PostgreSQL clock reading for expiry.
+/// A closed session has an empty owner and stays inactive even if that clock
+/// steps back before its recorded close time.
 ///
 /// # Errors
 ///
@@ -748,7 +750,8 @@ pub async fn read_client_sessions<C: GenericClient + Sync>(
         .query(
             "WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS as_of)
          SELECT session_id, build, capabilities::TEXT, policy_epoch, fencing_token,
-                heartbeat_at, lease_expires_at, lease_expires_at > observed.as_of
+                heartbeat_at, lease_expires_at,
+                owner <> '' AND lease_expires_at > observed.as_of
          FROM client_sessions CROSS JOIN observed WHERE vol = $1 ORDER BY session_id",
             &[&volume],
         )

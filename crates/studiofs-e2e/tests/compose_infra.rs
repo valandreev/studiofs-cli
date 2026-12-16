@@ -7,11 +7,12 @@
 //! fakes to record and inspect the generated `CommandSpec`s rather than invoking
 //! Docker on the host.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use studiofs_e2e::infra::{
-    CommandExecutor, CommandOutput, ComposeConfig, DockerComposeStack, InfraError,
+    CommandExecutor, CommandOutput, ComposeConfig, ComposeServiceControl, DockerComposeStack,
+    InfraError,
 };
 
 #[test]
@@ -562,6 +563,25 @@ fn compose_service_start_preserves_both_command_output_streams_on_failure() {
     }
 }
 
+/// Docker can list a container as running after `kill`/`stop` returned, and an
+/// `up` that reads that list starts nothing.
+#[test]
+fn compose_service_kill_and_stop_wait_until_the_service_is_not_listed_running() {
+    let control = ComposeServiceControl::for_project("studiofs-e2e-stale-list".into()).unwrap();
+
+    for action in ["kill", "stop"] {
+        let executor = StaleRunningListExecutor {
+            stale_listings: Cell::new(2),
+            calls: RefCell::default(),
+        };
+        match action {
+            "kill" => control.kill_service("postgres", &executor).unwrap(),
+            _ => control.stop_service("postgres", &executor).unwrap(),
+        }
+        assert_eq!(*executor.calls.borrow(), [action, "ps", "ps", "ps"]);
+    }
+}
+
 #[test]
 fn compose_stack_rejects_port_ranges_smaller_than_required_service_ports() {
     let temp = studiofs_test_support::workspace_target_tempdir("test-");
@@ -895,6 +915,8 @@ impl CommandExecutor for RecordingExecutor {
             .contains(&"find /data -mindepth 1 -maxdepth 8 -print | sort".to_string())
         {
             "/data/studiofs-e2e/object\n"
+        } else if command.args.contains(&"ps".to_string()) {
+            ""
         } else {
             "postgres ready\nrustfs ready\n"
         };
@@ -922,6 +944,32 @@ impl CommandExecutor for FailingDiagnosticsExecutor {
         Ok(CommandOutput {
             status: 0,
             stdout: "/data/studiofs-e2e/object\n".to_string(),
+            stderr: String::new(),
+        })
+    }
+}
+
+/// Lists the service as running for the first `stale_listings` `ps` calls.
+struct StaleRunningListExecutor {
+    stale_listings: Cell<usize>,
+    calls: RefCell<Vec<&'static str>>,
+}
+
+impl CommandExecutor for StaleRunningListExecutor {
+    fn run(&self, command: &studiofs_e2e::infra::CommandSpec) -> std::io::Result<CommandOutput> {
+        let action = ["kill", "stop", "ps"]
+            .into_iter()
+            .find(|action| command.args.iter().any(|arg| arg == action))
+            .expect("only kill, stop and ps are expected");
+        self.calls.borrow_mut().push(action);
+        let mut stdout = String::new();
+        if action == "ps" && self.stale_listings.get() > 0 {
+            self.stale_listings.set(self.stale_listings.get() - 1);
+            stdout.push_str("0123456789ab\n");
+        }
+        Ok(CommandOutput {
+            status: 0,
+            stdout,
             stderr: String::new(),
         })
     }

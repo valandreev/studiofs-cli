@@ -2541,6 +2541,7 @@ impl AsyncFileSystemContext for StudioFsContext {
         marker: DirMarker<'_>,
         buffer: &mut [u8],
     ) -> winfsp::Result<u32> {
+        trace!(target: "studiofs_winfsp::metadata_baseline::read_directory", "callback entry");
         let _callback = self.async_callback_tracker.try_enter()?;
         let _ = pattern;
         if marker.is_none() {

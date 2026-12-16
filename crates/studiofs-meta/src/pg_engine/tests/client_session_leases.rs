@@ -273,6 +273,42 @@ fn client_session_leases_fence_expired_generations_on_live_postgres() {
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL instance"]
+fn client_session_leases_keep_closed_session_inactive_after_server_clock_steps_back() {
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+    let schema = IsolatedPgSchema::new(&dsn);
+    let volume = PgTestVolume::new(schema.dsn(), "session-clock-step");
+    run_async(async {
+        let (client, connection) = tokio_postgres::connect(schema.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        let _connection = tokio::spawn(connection);
+        let vol = volume.volume_id;
+        insert_initial_volume_protocol(&client, vol, "session-test").await?;
+
+        let owner = SessionOwner::new();
+        owner
+            .heartbeat(&client, vol, None, SessionRole::Mount)
+            .await
+            .map_err(HeartbeatError::into_meta_error)?;
+        assert!(read_client_sessions(&client, vol).await?[0].active);
+        owner.close(&client, vol).await?;
+
+        // A backward clock step leaves the recorded close time in the future.
+        client
+            .execute(
+                "UPDATE client_sessions SET lease_expires_at = clock_timestamp() + interval '1 minute' WHERE vol = $1",
+                &[&vol],
+            )
+            .await
+            .expect("move close time ahead of the server clock");
+        assert!(!read_client_sessions(&client, vol).await?[0].active);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL instance"]
 fn client_session_leases_validate_policy_epoch_and_role_capabilities() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
