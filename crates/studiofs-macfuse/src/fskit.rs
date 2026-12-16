@@ -107,7 +107,7 @@ unsafe extern "C" {
     fn MFRetain(reference: *mut c_void) -> *mut c_void;
     fn MFRelease(reference: *mut c_void);
     fn MFChannelCreate() -> *mut c_void;
-    #[cfg(test)]
+    #[cfg(all(test, feature = "fskit-tests"))]
     fn MFChannelCreateWithDeviceFileDescriptor(fd: i32) -> *mut c_void;
     fn MFChannelCopyNextMessage(channel: *mut c_void) -> *mut c_void;
     fn MFChannelInterrupt(channel: *mut c_void) -> bool;
@@ -649,7 +649,7 @@ struct FsKitControl {
     mount_point: Option<CString>,
     unmount_started: AtomicBool,
     unmount_error: Mutex<Option<io::Error>>,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "fskit-tests"))]
     unmount_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -669,12 +669,12 @@ impl FsKitControl {
             mount_point,
             unmount_started: AtomicBool::new(false),
             unmount_error: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "fskit-tests"))]
             unmount_hook: None,
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "fskit-tests"))]
     fn new_with_unmount_hook(
         channel: NonNull<c_void>,
         mount_point: Option<CString>,
@@ -722,7 +722,7 @@ impl FsKitControl {
         if self.unmount_started.swap(true, Ordering::AcqRel) {
             return;
         }
-        #[cfg(test)]
+        #[cfg(all(test, feature = "fskit-tests"))]
         if let Some(hook) = &self.unmount_hook {
             hook();
             return;
@@ -2724,7 +2724,7 @@ pub(crate) fn mount_with_request(request: MacFuseMountRequest) -> io::Result<()>
     result.and(unmount_result)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fskit-tests"))]
 mod tests {
     use super::*;
     use studiofs_vfs::KernelInvalidator;

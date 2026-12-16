@@ -11,6 +11,14 @@ Rust CI with `fskit_only` enabled. This runs the focused macOS tests with
 MFMount.framework and skips the workspace and Windows jobs. It requires no
 mounted filesystem. Leave the option off for the usual verification matrix.
 
+FSKit work is [deferred](roadmap.md), so its unit tests are excluded from the
+default `studiofs-macfuse` test run. All-features Clippy still compiles them.
+Run them on macOS with `MFMount.framework` installed:
+
+```bash
+cargo test -p studiofs-macfuse --features fskit-tests --lib fskit
+```
+
 The authoritative matrix — what each job checks, what is not covered
 automatically, and the compile/unit/smoke distinctions — lives in
 [docs/contributing.md](contributing.md#verification-matrix).

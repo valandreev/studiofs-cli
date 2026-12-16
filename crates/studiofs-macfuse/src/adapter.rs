@@ -2651,7 +2651,7 @@ impl CallbackState {
         self.adapter.available_memory.shutdown();
     }
 
-    #[cfg(all(test, studiofs_fskit))]
+    #[cfg(all(test, studiofs_fskit, feature = "fskit-tests"))]
     pub(crate) fn poison_reply_tracker_for_test(&self) {
         poison_reply_tracker(&self.adapter.reply_tasks);
     }
