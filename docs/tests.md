@@ -631,9 +631,17 @@ services. Never change a host or shared service clock. Record both binary hashes
 ### 0.3.0 release gate
 
 Run on 2026-12-15 on commit `3b0680521b66a8f104602164e59bea65a6d5d9be` from clean
-checkouts. Every step passed on the first attempt on this commit. Later commits
-before the release change only documentation. Reports stay under `target/e2e-runs/`
-on each test host and are not committed.
+checkouts. Every step passed on the first attempt on this commit. Reports stay under
+`target/e2e-runs/` on each test host and are not committed.
+
+**Later product changes.** These runs do not cover two changes merged afterwards:
+
+- `47f58772a`: on PostgreSQL, `read_client_sessions` reports a closed session as
+  inactive even if the server clock steps back. Compatibility and activation checks
+  use this result.
+- `8c454ad21`: the WinFSP directory read callback emits one more trace event.
+
+The other later commits change only tests, test tools and documentation.
 
 | | Windows | Native Linux | macOS |
 | --- | --- | --- | --- |
@@ -681,8 +689,46 @@ that access.
 and eight warnings. The license check passed, with notices for all 668 third-party
 packages.
 
-**Not covered:** the downloadable archives, a physically full disk and the November
-2026 Vancouver transition.
+**Not covered:** the later product changes above, the downloadable archives, a
+physically full disk and the November 2026 Vancouver transition.
+
+### 0.3.0 packaged archive check
+
+Status: pending. Complete it on the draft release before publishing. The release
+workflow builds new executables from the tag. Its checksum step verifies the
+archives, but does not compare their executables with the tested binaries above.
+
+1. Record the tag commit, and the ID and attempt of the workflow run that created
+   the draft. If the run is retried, start this check again.
+2. Download each archive from the draft and verify its `.sha256` file. Extract it
+   and hash the executable. The hash and the tag commit must match `binary_sha256`
+   and `source_commit` in `BUILD-INFO.json`.
+3. Compare the executable hash with the release build for the same target in the
+   table above. Expect a difference: a tag build reports version `0.3.0`, while the
+   tested builds contain a development version and the commit `3b068052`.
+4. Install each package on a matching system and run `studiofs --version`. Mount a
+   disposable volume, write and read a file, and unmount.
+5. If the hash differs, also run the `release-gate`, Valkey access and fault
+   scenarios with `--studiofs-bin` set to the extracted executable. Use disposable
+   services. If it matches, the release-build results above already apply.
+6. Windows ARM64 and Linux ARM64 have no tested build above, so treat them as
+   different. If no such host is available, record the target as not tested and
+   say so in the release notes.
+
+| Target | Run ID / attempt | Archive SHA-256 | Executable SHA-256 | Matches tested build | Result |
+| --- | --- | --- | --- | --- | --- |
+| `x86_64-pc-windows-msvc` | pending | pending | pending | pending | pending |
+| `aarch64-pc-windows-msvc` | pending | pending | pending | no tested build | pending |
+| `x86_64-unknown-linux-gnu` | pending | pending | pending | pending | pending |
+| `aarch64-unknown-linux-gnu` | pending | pending | pending | no tested build | pending |
+| `aarch64-apple-darwin` | pending | pending | pending | pending | pending |
+
+The mixed-version, forward and crash rows used debug builds. They stay evidence for
+the source code, not for the packages, unless those runs are repeated with the
+extracted executable as the candidate.
+
+Update the draft release notes with the results before publishing, and record them
+in this table on `main`. Do not move the tag.
 
 ### Rolling release verification on Windows and WSL2
 
