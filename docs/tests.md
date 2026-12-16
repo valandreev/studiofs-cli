@@ -702,7 +702,8 @@ physically full disk and the November 2026 Vancouver transition.
 
 ### 0.3.0 packaged archive check
 
-Status: pending. Complete it on the draft release before publishing. The release
+Status: passed on 2026-12-17 for Windows x86-64, Linux x86-64 and macOS ARM64. The
+ARM64 archives for Windows and Linux were not tested. The release
 workflow builds new executables from the tag. Its checksum step verifies the
 archives, but does not compare their executables with the tested binaries above.
 
@@ -734,16 +735,38 @@ archives, but does not compare their executables with the tested binaries above.
 
 | Target | Run ID / attempt | Archive SHA-256 | Executable SHA-256 | Matches tested build | Result |
 | --- | --- | --- | --- | --- | --- |
-| `x86_64-pc-windows-msvc` | pending | pending | pending | pending | pending |
-| `aarch64-pc-windows-msvc` | pending | pending | pending | no tested build | pending |
-| `x86_64-unknown-linux-gnu` | pending | pending | pending | pending | pending |
-| `aarch64-unknown-linux-gnu` | pending | pending | pending | no tested build | pending |
-| `aarch64-apple-darwin` | pending | pending | pending | pending | pending |
+| `x86_64-pc-windows-msvc` | 49916446819 / 1 | `02d2905251ad7b86340e666a03a99f3ad12cc715e97901eb8df1de219659411c` | `9149f3d4fd6733cb9a8e2ec1dbc725a0a70fd446c87d5ba209f3ebc79deb6b76` | no | passed |
+| `aarch64-pc-windows-msvc` | 49916446819 / 1 | `142bc29339163540cef83f510888d80391329427b189d16d51cad6ced68aa446` | `5985d22ab5435d6350b69d2a64e64aeabb5a5a01b3cefaab71006c53bce70f1b` | no tested build | not tested, experimental |
+| `x86_64-unknown-linux-gnu` | 49916446819 / 1 | `2948461c87825fb64e3108dc08911ba78b67abb0ff703637375b2d473089964e` | `22edb6aa1dadc5c01d0ed98789c478577b02fee3c96ec861e4d8f6413c517647` | no | passed |
+| `aarch64-unknown-linux-gnu` | 49916446819 / 1 | `30a55bbe81d7d8c2fe69f682ead53e1e3846fb5b8f546603687273d4a41626a8` | `9d852412fd56c6148f3595b7466f61564122c43346fac0c4d1946406a3ef88a1` | no tested build | not tested, experimental |
+| `aarch64-apple-darwin` | 49916446819 / 1 | `3ffea1c6d33becaa045793cbcf7469f0a42e6c708e9de4b0c1b0e4bb88d6d69c` | `050043d781f7056b394e8266fb697aa79258431a2f98b694ff1341671ed6ac8a` | no | passed |
 
 | Snapshot check on native Linux x86-64 | Executable SHA-256 | Result |
 | --- | --- | --- |
-| PostgreSQL policy handoff from 0.2.8 | pending | pending |
-| Valkey `policy set` refusal and manual snapshot readback | pending | pending |
+| PostgreSQL policy handoff from 0.2.8 | `22edb6aa1dadc5c01d0ed98789c478577b02fee3c96ec861e4d8f6413c517647` | passed |
+| Valkey `policy set` refusal and manual snapshot readback | `22edb6aa1dadc5c01d0ed98789c478577b02fee3c96ec861e4d8f6413c517647` | passed |
+
+All archives come from commit `8e3519ba37f77c5f1f14ded9413e674c16f75e3a`. Every
+checksum, `binary_sha256` and `source_commit` matched. No scenario failed, and every
+skipped one needs another operating system.
+
+| Extracted executable | Windows x86-64 | Linux x86-64 | macOS ARM64 |
+| --- | --- | --- | --- |
+| System | Windows 11 26300, WinFSP 2.2.26286 | Ubuntu 26.04.1 container, kernel 6.18.15, FUSE 3.18.2 | macOS 27.3 (26C62) |
+| Run ID prefix `P` | `g30a` | `g30a` | `g30v` |
+| `release-gate`, `P-scenarios` | 44 passed, 8 skipped | 50 passed, 2 skipped | 46 passed, 6 skipped |
+| Valkey access revocation, `P-valkey` | 1/1 | 1/1 | 1/1 |
+| Three faults, `Pf-postgres` | 3/3 | 3/3 | 3/3 |
+| Three faults, `Pf-valkey` | 3/3 | 3/3 | 3/3 |
+
+**Deviations.** Linux ran in a container on a Debian 12 host, not on the virtual
+machine used for the gate. `libfuse3.so.3` was aliased to the host's
+`libfuse3.so.4`, so the archive was not run on Ubuntu 24.04. On macOS, the archive
+was extracted in a terminal; a browser download under Gatekeeper was not tested.
+
+**Snapshot details.** The policy slots were `2026-12-15T23:13:00Z` and
+`2026-12-16T23:13:00Z`, each with one completed job and one ready snapshot. The first
+snapshot ID stayed the same, and 0.2.8 read the snapshot created by 0.3.0.
 
 The mixed-version, forward and crash rows used debug builds. They stay evidence for
 the source code, not for the packages, unless those runs are repeated with the
