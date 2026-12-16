@@ -628,17 +628,126 @@ slot selection and controller time for lease fencing. Moving only the
 controller clock cannot advance a daily slot. Use disposable runner-owned
 services. Never change a host or shared service clock. Record both binary hashes.
 
+### 0.3.0 release gate
+
+Run on 2026-12-15 on commit `3b0680521b66a8f104602164e59bea65a6d5d9be` from clean
+checkouts. Every step passed on the first attempt on this commit. Reports stay under
+`target/e2e-runs/` on each test host and are not committed.
+
+**Later product changes.** These runs do not cover two changes merged afterwards:
+
+- `47f58772a`: on PostgreSQL, `read_client_sessions` reports a closed session as
+  inactive even if the server clock steps back. Compatibility and activation checks
+  use this result.
+- `8c454ad21`: the WinFSP directory read callback emits one more trace event.
+
+The other later commits change only tests, test tools and documentation.
+
+| | Windows | Native Linux | macOS |
+| --- | --- | --- | --- |
+| System | Windows 11 26300, WinFSP 2.2.26286 | Ubuntu 26.04.1 (KVM), kernel 7.0.0-48, ext4, FUSE 3.18.2 | macOS 27.3 (26C62), Apple M5, macFUSE 5.5.0 |
+| Docker, Compose | 29.10.1, 5.8.1 | 29.10.1, 5.8.1 | 29.8.2, 5.5.0 |
+| Python | 3.13.7 | 3.14.4 | 3.14.3 |
+| Run ID prefix `P` | `g31w` | `g31l` | `g30n` |
+| `release-gate` scenarios, `P-scenarios` | 44 passed, 8 skipped | 50 passed, 2 skipped | 46 passed, 6 skipped |
+| Valkey access revocation, `P-valkey` | 1/1 | 1/1 | 1/1 |
+| Forward compatibility, `P-forward` | 8/8 | 8/8 | 8/8 |
+| Crash and rollback, `P-crash` | 9/9 | 9/9 | 9/9 |
+| Mixed 0.2.5 and candidate, PostgreSQL, `Pm` | 4/4 | 4/4 | 4/4 |
+| Mixed 0.2.8 and candidate, PostgreSQL, `Pm-028-postgres` | 4/4 | 4/4 | 4/4 |
+| Mixed 0.2.8 and candidate, Valkey, `Pm-028-valkey` | 3/3 | 3/3 | 3/3 |
+| Client crash, metadata server and S3 outages, `Pf-postgres` | 3/3 | 3/3 | 3/3 |
+| The same three faults, `Pf-valkey` | 3/3 | 3/3 | 3/3 |
+
+Every skipped scenario needs another operating system. The scenario, Valkey access
+and fault rows used the release build. The mixed-version rows used the debug build
+listed below. The forward and crash rows used the debug binaries that
+`tools/test_successor/build.py` builds from the same commit.
+
+| Candidate SHA-256 | Release build | Debug build, mixed-version runs |
+| --- | --- | --- |
+| Windows | `75021bcefd2af83d2897afb4625b526ac5b915f4f55650b21dab85976a052c37` | `8a62cf41c3b933323f9e4ec932219b9703e9193645b7c6abf44873257112b062` |
+| Native Linux | `74f7a41e4cb124902271ea6daf14a0d30a0212ddae1c0e849c1febed9ffe705f` | `64f9db53767b043c8aeeded26b10463de096cac44c1eca5071092ca73b2eabd0` |
+| macOS | `36686b871fc2b7bda9f0d17ddfebb4a1e1e61f11944351862f35f345ed315a1a` | `2fd4f87900ba3f946a7a53aa0af87616177a63208b1f8510044666506cae43ce` |
+
+**Snapshot policies.** These checks used the release build on native Linux. On
+PostgreSQL, one policy generation moved from 0.2.8 to the candidate. The slots
+`2026-12-14T14:39:00Z` and `2026-12-15T14:39:00Z` each have one completed job and
+one ready snapshot. On Valkey, `policy set` returned an error and left the policy
+stored by 0.2.8 unchanged, and `policy cancel` removed it. A manual snapshot
+reached `Ready` and returned the original files after the volume changed.
+
+**Earlier attempt.** On commit `ccc732187`, the forward and crash steps failed on
+all three systems. The test mounted a client with its own `--cache-dir` but ran the
+activation without it, so the cache guard refused first. Commit `5935c6160` fixed
+the test; product code is the same in both commits. On macOS, the recoverable trash
+scenario also failed, and two later scenarios were skipped, because the app that
+started the runner had no Full Disk Access. All three passed from Terminal with
+that access.
+
+**Dependencies.** On the release lockfile, `cargo audit` found no vulnerabilities
+and eight warnings. The license check passed, with notices for all 668 third-party
+packages.
+
+**Not covered:** the later product changes above, the downloadable archives, a
+physically full disk and the November 2026 Vancouver transition.
+
+### 0.3.0 packaged archive check
+
+Status: pending. Complete it on the draft release before publishing. The release
+workflow builds new executables from the tag. Its checksum step verifies the
+archives, but does not compare their executables with the tested binaries above.
+
+1. Record the tag commit, and the ID and attempt of the workflow run that created
+   the draft. If the run is retried, start this check again.
+2. Download each archive from the draft and verify its `.sha256` file. Extract it
+   and hash the executable. The hash and the tag commit must match `binary_sha256`
+   and `source_commit` in `BUILD-INFO.json`.
+3. Compare the executable hash with the release build for the same target in the
+   table above. Expect a difference: a tag build reports version `0.3.0`, while the
+   tested builds contain a development version and the commit `3b068052`.
+4. Install each package on a matching system and run `studiofs --version`. Mount a
+   disposable volume, write and read a file, and unmount.
+5. If the hash differs, also run the `release-gate`, Valkey access and fault
+   scenarios with `--studiofs-bin` set to the extracted executable. Use disposable
+   services. If it matches, the release-build results above already apply.
+6. If the native Linux x86-64 hash differs, also repeat both snapshot checks on that
+   system with the extracted executable. The scenarios in step 5 do not cover them.
+   Record the executable hash with each result:
+   - On PostgreSQL, run the
+     [policy handoff](#snapshot-policy-handoff-release-check-required-for-030) from
+     the published 0.2.8 binary to the extracted executable.
+   - On Valkey 9.2.1, confirm that `policy set` fails and leaves the stored policy
+     unchanged. Then create a manual snapshot, change the volume, and read the
+     original files back from the snapshot.
+7. Windows ARM64 and Linux ARM64 have no tested build above, so treat them as
+   different. If no such host is available, record the target as not tested and
+   say so in the release notes.
+
+| Target | Run ID / attempt | Archive SHA-256 | Executable SHA-256 | Matches tested build | Result |
+| --- | --- | --- | --- | --- | --- |
+| `x86_64-pc-windows-msvc` | pending | pending | pending | pending | pending |
+| `aarch64-pc-windows-msvc` | pending | pending | pending | no tested build | pending |
+| `x86_64-unknown-linux-gnu` | pending | pending | pending | pending | pending |
+| `aarch64-unknown-linux-gnu` | pending | pending | pending | no tested build | pending |
+| `aarch64-apple-darwin` | pending | pending | pending | pending | pending |
+
+| Snapshot check on native Linux x86-64 | Executable SHA-256 | Result |
+| --- | --- | --- |
+| PostgreSQL policy handoff from 0.2.8 | pending | pending |
+| Valkey `policy set` refusal and manual snapshot readback | pending | pending |
+
+The mixed-version, forward and crash rows used debug builds. They stay evidence for
+the source code, not for the packages, unless those runs are repeated with the
+extracted executable as the candidate.
+
+Update the draft release notes with the results before publishing, and record them
+in this table on `main`. Do not move the tag.
+
 ### Rolling release verification on Windows and WSL2
 
-These are passing development runs. They do not qualify the final 0.3.0 release.
-The release gate still needs these runs on the exact release commit:
-
-| Pending for the final release | Status |
-| --- | --- |
-| Mixed-version and fault checks on Windows/WinFSP | pending; passed on an earlier commit |
-| Mixed-version and fault checks on native Linux/FUSE | pending; passed on [`2fe741eb7`](#rolling-release-rehearsal-on-native-linux) |
-| Policy handoff on PostgreSQL, policy refusal and snapshot readback on Valkey | pending; passed under WSL2 on `2fe741eb7`, handoff also on macOS |
-| Mixed-version and fault checks on macOS/macFUSE | pending; passed on [`2fe741eb7`](#rolling-release-verification-on-macos) |
+These are passing development runs. The [0.3.0 release gate](#030-release-gate)
+records the runs on the release commit.
 
 Every check recorded below passed. Some focused checks and the policy handoff ran
 under WSL2 only. The cases under "Not covered" were not run.
