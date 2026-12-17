@@ -61,9 +61,9 @@ persisted-format change, and the
 dependency updates cover lru, postcard,
 winfsp, rand, sysinfo, serde-saphyr and compatible crates.
 
-## 0.3.0 — rolling upgrades (candidate)
+## 0.3.0 — rolling upgrades
 
-The [candidate](release-notes/v0.3.0.md) checks mixed-version access and
+The [release](release-notes/v0.3.0.md) checks mixed-version access and
 rollback to 0.2.8 on PostgreSQL and Valkey. It separates program updates
 (`upgrade`) from metadata changes (`mupdate`). Jiff replaces chrono and
 chrono-tz while retaining the same daily snapshot times.

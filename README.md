@@ -11,7 +11,7 @@ access and edit heavy source assets (4K, RAW, proxies, geometry, caches)
 through a local mount, fetching remote payloads on demand and publishing local
 changes in the background.
 
-The [0.3.0 candidate](docs/release-notes/v0.3.0.md) adds rolling upgrade
+[StudioFS 0.3.0](docs/release-notes/v0.3.0.md) adds rolling upgrade
 and rollback checks for PostgreSQL and Valkey, plus a verified program updater.
 See [chapter 32](docs/user-guide/en/32-upgrades-and-version-compatibility.md)
 before changing a client. The [roadmap](docs/roadmap.md) proposes StudioFS

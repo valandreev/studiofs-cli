@@ -1,6 +1,8 @@
 # StudioFS release downloads and builds
 
 Published releases are
+[v0.3.0](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.0)
+(19 assets, published 2026-12-17),
 [v0.2.8](https://github.com/valandreev/studiofs-cli/releases/tag/v0.2.8)
 (19 assets, published 2026-12-14),
 [v0.2.7](https://github.com/valandreev/studiofs-cli/releases/tag/v0.2.7)
@@ -18,9 +20,10 @@ Published releases are
 [v0.2.1](https://github.com/valandreev/studiofs-cli/releases/tag/v0.2.1)
 (19 assets, published 2026-11-08), and
 [v0.2.0](https://github.com/valandreev/studiofs-cli/releases/tag/v0.2.0).
-The platform instructions below describe the published v0.2.8 packages.
+The platform instructions below describe the published v0.3.0 packages.
 
-StudioFS 0.2.8 targets these five native platforms:
+StudioFS 0.3.0 targets these five native platforms. The Windows ARM64 and Linux
+ARM64 packages are experimental and were not tested on ARM64 computers.
 
 | Download suffix from v0.2.3 | Suffix up to v0.2.2 | Rust target triple | System | GitHub builder |
 | --- | --- | --- | --- | --- |
@@ -46,7 +49,8 @@ build command, executable hash and lockfile hash. These builds use default
 features and release optimization. They are unsigned; macOS notarization and
 Windows code signing are not provided by this workflow. Linux builds use
 Ubuntu 24.04's system libraries and are not portable to every older distribution
-or to musl/Alpine Linux. No 32-bit x86 or Intel macOS package is produced.
+or to musl/Alpine Linux. They require `libfuse3.so.3` and do not support systems
+that ship only `libfuse3.so.4`, such as Ubuntu 26.04. No 32-bit x86 or Intel macOS package is produced.
 
 ## Update the installed binary
 
@@ -150,9 +154,9 @@ avoids building unrelated workspace test/scenario tools. Exact byte reproduction
 also depends on the native toolchain and library versions; this workflow records
 identity and linkage evidence, not a promise of bit-for-bit reproducible builds.
 
-The release's `studiofs-v0.2.8-source.tar.gz` contains the exact tracked project
+The release's `studiofs-v0.3.0-source.tar.gz` contains the exact tracked project
 source and build scripts. GitHub also supplies source archives for the tag.
-`studiofs-v0.2.8-dependency-source.tar.gz` contains `cargo vendor --locked`
+`studiofs-v0.3.0-dependency-source.tar.gz` contains `cargo vendor --locked`
 output for every locked Rust dependency, plus `Cargo.lock` and the Cargo source
 replacement configuration needed to build offline from it. Separately installed
 platform components (WinFsp, macFUSE, libfuse3 and desktop libraries) are not
