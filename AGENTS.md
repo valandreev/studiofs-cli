@@ -103,6 +103,10 @@ Read these entry points as needed:
   may be dropped from 0.(N+1) on. Pre-0.2.5 and
   out-of-window releases get no compatibility code or tests. The full rule is
   in `docs/persisted-format-compatibility.md`.
+- After 0.3.0, downgrading a client to an earlier release is not guaranteed.
+  Do not promise it or mention it in release notes or upgrade instructions. The
+  published 0.3.0 text about returning to 0.2.8 stays as it is. This does not
+  change the client support window above.
 - Credentials, full DSNs, tokens, and secret-bearing configuration must not
   appear in `Debug`, rendered errors, logs, plans, commits, or final reports.
 
