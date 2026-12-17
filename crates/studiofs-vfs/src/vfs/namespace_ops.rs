@@ -4568,7 +4568,7 @@ impl StudioVfs {
         Ok(())
     }
 
-    async fn rename_inner(
+    pub(super) async fn rename_inner(
         &self,
         parent: Ino,
         name: &[u8],
@@ -4678,6 +4678,10 @@ impl StudioVfs {
         if parent >= super::FIRST_IGNORED_INO && source_ignored.is_none() {
             return Err(Self::ignored_entry_not_found(parent, name));
         }
+        // Metadata rename only knows committed inodes: settle a pending create
+        // of the target parent, as `link` and `symlink` do. A pending source
+        // entry is settled below, and its parent commits before it.
+        self.wait_for_deferred_namespace_create(new_parent).await?;
         let target_is_ignored = target_is_ignored_trash_root
             || self.should_ignore_regular_file_path(new_parent, new_name);
         let target_is_ignored_trash = self.ignored_dir_attr(new_parent).is_some()

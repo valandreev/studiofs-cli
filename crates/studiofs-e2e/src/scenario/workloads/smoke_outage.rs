@@ -4,6 +4,9 @@ use super::*;
 
 const SMOKE_FILE_NAME: &str = "studiofs-e2e-smoke.txt";
 const SMOKE_FILE_PAYLOAD: &[u8] = b"studiofs e2e mounted multi-client smoke\n";
+const RENAME_INTO_FRESH_DIR_SOURCE: &str = "studiofs-e2e-fresh-dir-source.txt";
+const RENAME_INTO_FRESH_DIR: &str = "studiofs-e2e-fresh-dir";
+const RENAME_INTO_FRESH_DIR_TARGET: &str = "moved.txt";
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::scenario) struct BasicMultiClientSmoke;
@@ -613,6 +616,7 @@ pub(in crate::scenario) fn run_mounted_smoke_body(
             format!("smoke write {}", smoke_file.display()),
             MOUNTED_WRITE_READBACK_TIMEOUT,
         )?;
+        rename_into_fresh_directory(&writer.mount_point, &volume.volume_name)?;
         driver.after_smoke_file_written(&volume.volume_name, &smoke_file)?;
         let mounts = clients
             .iter()
@@ -642,6 +646,32 @@ pub(in crate::scenario) fn run_mounted_smoke_body(
     };
     write_smoke_summary(context, &summary)?;
     Ok(summary)
+}
+
+/// Run `echo x > f; mkdir d; mv f d/` with no pause, as a script would.
+///
+/// The directory's metadata commit may still be queued when the rename arrives;
+/// the rename must wait for it instead of failing with `ENOENT` (SFS-1229).
+/// Wait-free convergence then checks the moved file on every client.
+fn rename_into_fresh_directory(mount_point: &Path, volume_name: &str) -> Result<(), ScenarioError> {
+    let source = mount_point.join(format!("{volume_name}-{RENAME_INTO_FRESH_DIR_SOURCE}"));
+    let directory = mount_point.join(format!("{volume_name}-{RENAME_INTO_FRESH_DIR}"));
+    let target = directory.join(RENAME_INTO_FRESH_DIR_TARGET);
+    let label = format!("smoke rename into fresh directory {}", directory.display());
+    run_bounded_mounted_io(label, MOUNTED_WRITE_READBACK_TIMEOUT, move || {
+        fs::write(&source, SMOKE_FILE_PAYLOAD)?;
+        fs::create_dir(&directory)?;
+        fs::rename(&source, &target)?;
+        let moved = fs::read(&target)?;
+        if moved != SMOKE_FILE_PAYLOAD {
+            return Err(io::Error::other(format!(
+                "{} holds {} bytes after rename, expected the smoke payload",
+                target.display(),
+                moved.len()
+            )));
+        }
+        Ok(())
+    })
 }
 
 pub(in crate::scenario) fn mounted_smoke_volume_validation(
