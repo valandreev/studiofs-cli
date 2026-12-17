@@ -7,6 +7,8 @@ const SMOKE_FILE_PAYLOAD: &[u8] = b"studiofs e2e mounted multi-client smoke\n";
 const RENAME_INTO_FRESH_DIR_SOURCE: &str = "studiofs-e2e-fresh-dir-source.txt";
 const RENAME_INTO_FRESH_DIR: &str = "studiofs-e2e-fresh-dir";
 const RENAME_INTO_FRESH_DIR_TARGET: &str = "moved.txt";
+/// Rounds of each rename shape; the 0.3.0 report used eight attempts per case.
+const RENAME_INTO_FRESH_DIR_ROUNDS: usize = 8;
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::scenario) struct BasicMultiClientSmoke;
@@ -648,30 +650,59 @@ pub(in crate::scenario) fn run_mounted_smoke_body(
     Ok(summary)
 }
 
-/// Run `echo x > f; mkdir d; mv f d/` with no pause, as a script would.
+/// Move entries into directories created a moment earlier, as a script would.
 ///
-/// The directory's metadata commit may still be queued when the rename arrives;
-/// the rename must wait for it instead of failing with `ENOENT` (SFS-1229).
-/// Wait-free convergence then checks the moved file on every client.
+/// A new directory's metadata commit may still be queued when the rename
+/// arrives; the rename must wait for it instead of failing with `ENOENT`
+/// (SFS-1229). One attempt reproduced the bug on Linux every time, but the
+/// queue drains at a platform-specific pace, so each shape runs several rounds
+/// to catch it on WinFSP and macFUSE too. Convergence then checks the moved
+/// entries on every client.
 fn rename_into_fresh_directory(mount_point: &Path, volume_name: &str) -> Result<(), ScenarioError> {
-    let source = mount_point.join(format!("{volume_name}-{RENAME_INTO_FRESH_DIR_SOURCE}"));
-    let directory = mount_point.join(format!("{volume_name}-{RENAME_INTO_FRESH_DIR}"));
-    let target = directory.join(RENAME_INTO_FRESH_DIR_TARGET);
-    let label = format!("smoke rename into fresh directory {}", directory.display());
+    let root = mount_point.join(format!("{volume_name}-{RENAME_INTO_FRESH_DIR}"));
+    let label = format!(
+        "smoke renames into fresh directories under {}",
+        root.display()
+    );
     run_bounded_mounted_io(label, MOUNTED_WRITE_READBACK_TIMEOUT, move || {
-        fs::write(&source, SMOKE_FILE_PAYLOAD)?;
-        fs::create_dir(&directory)?;
-        fs::rename(&source, &target)?;
-        let moved = fs::read(&target)?;
-        if moved != SMOKE_FILE_PAYLOAD {
-            return Err(io::Error::other(format!(
-                "{} holds {} bytes after rename, expected the smoke payload",
-                target.display(),
-                moved.len()
-            )));
+        fs::create_dir(&root)?;
+        for round in 0..RENAME_INTO_FRESH_DIR_ROUNDS {
+            // `echo x > f; mkdir d; mv f d/b.txt`
+            let source = root.join(format!("{round}-{RENAME_INTO_FRESH_DIR_SOURCE}"));
+            let directory = root.join(format!("{round}-file-target"));
+            let target = directory.join(RENAME_INTO_FRESH_DIR_TARGET);
+            fs::write(&source, SMOKE_FILE_PAYLOAD)?;
+            fs::create_dir(&directory)?;
+            fs::rename(&source, &target)?;
+            expect_moved_payload(&target)?;
+
+            // `mkdir src; echo x > src/f; mkdir -p a/b; mv src a/b/`
+            let source_dir = root.join(format!("{round}-dir-source"));
+            fs::create_dir(&source_dir)?;
+            fs::write(
+                source_dir.join(RENAME_INTO_FRESH_DIR_TARGET),
+                SMOKE_FILE_PAYLOAD,
+            )?;
+            let nested = root.join(format!("{round}-nested")).join("inner");
+            fs::create_dir_all(&nested)?;
+            let moved_dir = nested.join("moved-dir");
+            fs::rename(&source_dir, &moved_dir)?;
+            expect_moved_payload(&moved_dir.join(RENAME_INTO_FRESH_DIR_TARGET))?;
         }
         Ok(())
     })
+}
+
+fn expect_moved_payload(path: &Path) -> io::Result<()> {
+    let moved = fs::read(path)?;
+    if moved != SMOKE_FILE_PAYLOAD {
+        return Err(io::Error::other(format!(
+            "{} holds {} bytes after rename, expected the smoke payload",
+            path.display(),
+            moved.len()
+        )));
+    }
+    Ok(())
 }
 
 pub(in crate::scenario) fn mounted_smoke_volume_validation(
