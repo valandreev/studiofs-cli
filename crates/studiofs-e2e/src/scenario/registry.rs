@@ -399,4 +399,14 @@ mod tests {
         );
         assert!(gate.iter().all(|name| resolve_scenario(name).is_some()));
     }
+
+    /// The smoke scenario carries the rename-into-fresh-directory check
+    /// (SFS-1229), which must run on every platform before a release.
+    #[test]
+    fn release_gate_runs_basic_smoke_on_every_platform() {
+        let smoke = super::super::workloads::BASIC_MULTI_CLIENT_SMOKE;
+        assert!(super::release_gate_scenarios().contains(&smoke));
+        let scenario = resolve_scenario(smoke).expect("smoke scenario resolves");
+        assert_eq!(scenario.unsupported_platform(), None);
+    }
 }

@@ -31673,3 +31673,69 @@ fn trash_view_remote_only_directory_triggers_background_fetch_for_all_missing_fi
         vfs.shutdown(Duration::ZERO).await.unwrap();
     });
 }
+
+fn assert_rename_into_pending_deferred_dir_waits_for_parent_commit(replace_if_exists: bool) {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "rename-into-pending-dir");
+    let _guard = rt.enter();
+    rt.block_on(async {
+        let file = vfs
+            .create_with_deferred_metadata_admission(ROOT_INO, b"f.txt", 0, 0, 0o644, rt.handle())
+            .expect("admit deferred file");
+        vfs.schedule_deferred_namespace_metadata_drain(rt.handle());
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            vfs.wait_for_deferred_namespace_metadata(file.ino),
+        )
+        .await
+        .expect("bounded source commit")
+        .expect("commit source file");
+
+        hold_deferred_namespace_drain(&vfs, true);
+        let dir = vfs
+            .mkdir_with_deferred_metadata_admission(ROOT_INO, b"d", 0, 0, 0o755, rt.handle())
+            .expect("admit deferred dir");
+        assert!(matches!(
+            meta.get_attr(dir.ino),
+            Err(MetaError::InodeNotFound(_))
+        ));
+
+        let mut rename = std::pin::pin!(vfs.rename_inner(
+            ROOT_INO,
+            b"f.txt",
+            dir.ino,
+            b"b.txt",
+            replace_if_exists,
+        ));
+        assert!(
+            futures::poll!(rename.as_mut()).is_pending(),
+            "rename must wait for the pending target parent instead of failing with ENOENT"
+        );
+
+        hold_deferred_namespace_drain(&vfs, false);
+        vfs.schedule_deferred_namespace_metadata_drain(rt.handle());
+        tokio::time::timeout(Duration::from_secs(3), rename)
+            .await
+            .expect("bounded rename after parent commit")
+            .expect("rename into committed parent");
+
+        assert_eq!(
+            meta.lookup(dir.ino, b"b.txt").expect("renamed entry").ino,
+            file.ino
+        );
+        assert!(matches!(
+            meta.lookup(ROOT_INO, b"f.txt"),
+            Err(MetaError::EntryNotFound { .. })
+        ));
+    });
+}
+
+#[test]
+fn rename_into_pending_deferred_dir_waits_for_parent_commit() {
+    assert_rename_into_pending_deferred_dir_waits_for_parent_commit(true);
+}
+
+#[test]
+fn rename_noreplace_into_pending_deferred_dir_waits_for_parent_commit() {
+    assert_rename_into_pending_deferred_dir_waits_for_parent_commit(false);
+}

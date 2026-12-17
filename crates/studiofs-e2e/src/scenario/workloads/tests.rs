@@ -193,12 +193,15 @@ impl MountedSmokeDriver for RecordingSmokeDriver {
         _volume_name: &str,
         smoke_file: &Path,
     ) -> Result<(), ClientControllerError> {
-        let file_name = smoke_file.file_name().ok_or_else(|| {
-            ClientControllerError::Io(io::Error::other("missing smoke file name"))
+        // Model replication of everything the writer created, including the
+        // directory the smoke workload renames into.
+        let writer_root = smoke_file.parent().ok_or_else(|| {
+            ClientControllerError::Io(io::Error::other("missing smoke file parent"))
         })?;
-        let payload = fs::read(smoke_file)?;
         for client in &self.clients {
-            fs::write(client.mount_point.join(file_name), &payload)?;
+            if client.mount_point != writer_root {
+                mirror_tree(writer_root, &client.mount_point)?;
+            }
         }
         Ok(())
     }
@@ -210,6 +213,20 @@ impl MountedSmokeDriver for RecordingSmokeDriver {
         }
         Ok(())
     }
+}
+
+fn mirror_tree(source: &Path, target: &Path) -> io::Result<()> {
+    fs::create_dir_all(target)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let destination = target.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            mirror_tree(&entry.path(), &destination)?;
+        } else {
+            fs::copy(entry.path(), destination)?;
+        }
+    }
+    Ok(())
 }
 
 struct RecordingOutageDriver {
