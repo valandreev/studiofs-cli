@@ -176,6 +176,12 @@ user can check, and contain none of the following:
   documentation with absolute URLs pinned to the tag, for example
   `https://github.com/valandreev/studiofs-cli/blob/v<version>/docs/tests.md`.
 
+After 0.3.0, downgrading to an earlier release is not guaranteed. Leave it out
+of release notes and upgrade instructions: no rollback steps and no promises.
+The 0.3.0 text about returning to 0.2.8 stays as it is. Older and newer clients
+still work together within the
+[client support window](persisted-format-compatibility.md).
+
 Commit hashes, public command lines and public pull request links are fine.
 Keep detailed internal evidence in the tracker or the exec plan instead, and
 check the notes before merging:
