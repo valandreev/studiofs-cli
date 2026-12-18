@@ -33,12 +33,9 @@ pub(super) fn replace(exe: &Path, binary: &[u8], version: &semver::Version) -> R
     replace_checked(exe, binary, version, |_| Ok(()))
 }
 
-pub(super) fn replace_checked(
-    exe: &Path,
-    binary: &[u8],
-    version: &semver::Version,
-    validate: impl FnOnce(&Path) -> Result<()>,
-) -> Result<()> {
+const INSTALL_HINT: &str = "Cannot install StudioFS. Check write permissions in the executable directory and close other StudioFS processes";
+
+fn stage_replacement(exe: &Path, binary: &[u8]) -> Result<tempfile::TempPath> {
     let dir = exe.parent().context("Missing installation directory")?;
     // Use an ordinary file: Windows must not retain FILE_ATTRIBUTE_TEMPORARY after rename.
     let mut stage = tempfile::Builder::new().make_in(dir, |path| File::create_new(path))?;
@@ -52,7 +49,16 @@ pub(super) fn replace_checked(
             .set_permissions(fs::Permissions::from_mode(mode))?;
     }
     stage.as_file().sync_all()?;
-    let stage = stage.into_temp_path();
+    Ok(stage.into_temp_path())
+}
+
+pub(super) fn replace_checked(
+    exe: &Path,
+    binary: &[u8],
+    version: &semver::Version,
+    validate: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let stage = stage_replacement(exe, binary).context(INSTALL_HINT)?;
     validate(&stage)?;
     #[cfg(windows)]
     {
@@ -62,7 +68,7 @@ pub(super) fn replace_checked(
     {
         let _ = version;
         // Same-directory rename is atomic. A failure leaves the original in place.
-        fs::rename(&stage, exe)?;
+        fs::rename(&stage, exe).context(INSTALL_HINT)?;
     }
     Ok(())
 }
@@ -85,7 +91,8 @@ fn swap(exe: &Path, stage: tempfile::TempPath, version: &semver::Version) -> Res
     }
     if let Err(error) = fs::rename(&stage, exe) {
         let _ = fs::remove_file(old);
-        return Err(error).context("Installation failed. The previous executable is unchanged");
+        return Err(error)
+            .with_context(|| format!("{INSTALL_HINT}. The previous executable is unchanged"));
     }
     Ok(())
 }
@@ -141,6 +148,25 @@ mod tests {
             fs::metadata(exe).unwrap().permissions().mode() & 0o7777,
             0o755
         );
+    }
+
+    #[test]
+    fn installation_errors_keep_guidance_without_masking_probe_failures() {
+        let dir = studiofs_test_support::workspace_target_tempdir("upgrade-guidance-");
+        let version = semver::Version::new(1, 2, 3);
+        let exe = dir.path().join("studiofs");
+        fs::write(&exe, b"installed").unwrap();
+        let probe = replace_checked(&exe, b"new", &version, |_| {
+            anyhow::bail!("Wrong libfuse3 ABI")
+        })
+        .unwrap_err();
+        assert_eq!(probe.to_string(), "Wrong libfuse3 ABI");
+        assert_eq!(fs::read(&exe).unwrap(), b"installed");
+
+        // A file in place of the staging directory fails even when run as root.
+        let stage = replace(&exe.join("child"), b"new", &version).unwrap_err();
+        assert!(stage.to_string().contains("write permissions"), "{stage:#}");
+        assert_eq!(fs::read(exe).unwrap(), b"installed");
     }
 
     #[test]
