@@ -19,6 +19,13 @@ mod tests;
 
 const PROTECT: &str = "Preserve metadata and cache for unpublished work. Check the original owner before any recovery or restart.";
 
+#[derive(Debug)]
+struct Inventory {
+    volume: String,
+    owner: Mount,
+    paths: Vec<PathBuf>,
+}
+
 #[derive(Default)]
 pub(super) struct Checks {
     dir: OnceCell<PathBuf>,
@@ -26,7 +33,7 @@ pub(super) struct Checks {
     disk: OnceCell<PathBuf>,
     // For destination exclusion only. Never probe this unverified path.
     recorded: OnceCell<PathBuf>,
-    mount_paths: OnceCell<Vec<PathBuf>>,
+    inventory: OnceCell<Inventory>,
     scan: Cell<bool>,
 }
 impl Checks {
@@ -34,8 +41,33 @@ impl Checks {
         self.dir.get()?.parent()?.parent()
     }
 
+    pub(super) fn inventory_unchanged(&self) -> Option<()> {
+        let initial = self.inventory.get()?;
+        let root = self.client_root()?.to_owned();
+        let volume = initial.volume.clone();
+        // The runtime has shut down. A late reader must never be able to stage a file.
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = sender.send(mount::discover(&root, &volume));
+            })
+            .ok()?;
+        let (owner, mut paths) = receiver
+            .recv_timeout(super::DEFAULT_LIMITS.per_check)
+            .ok()?;
+        let mut expected = initial.paths.clone();
+        expected.sort_unstable();
+        paths.sort_unstable();
+        (owner != Mount::Uncertain && owner == initial.owner && paths == expected).then_some(())
+    }
+
     pub(super) fn recorded_paths(&self) -> Option<impl Iterator<Item = &Path>> {
-        let paths = self.mount_paths.get()?.iter().chain(self.recorded.get());
+        let paths = self
+            .inventory
+            .get()?
+            .paths
+            .iter()
+            .chain(self.recorded.get());
         // The writer's cwd and the original meaning of ".." across links
         // are unknown. Never resolve record paths in the Doctor process.
         if paths.clone().any(|path| {
@@ -99,7 +131,7 @@ impl Checks {
             disk,
             recorded,
             scan,
-        } = probe(root, volume, base, &self.mount_paths).await;
+        } = probe(root, volume, base, &self.inventory).await;
         if let Some(path) = recorded {
             let _ = self.recorded.set(path);
         }
@@ -344,7 +376,7 @@ async fn probe(
     root: &Path,
     volume: &str,
     base: Option<&Path>,
-    mount_paths: &OnceCell<Vec<PathBuf>>,
+    inventory: &OnceCell<Inventory>,
 ) -> Evidence {
     let path = root.to_owned();
     let name = volume.to_owned();
@@ -352,7 +384,11 @@ async fn probe(
         .await
         .map(|(owner, paths)| {
             if !matches!(owner, Mount::Uncertain) {
-                let _ = mount_paths.set(paths);
+                let _ = inventory.set(Inventory {
+                    volume: volume.to_owned(),
+                    owner: owner.clone(),
+                    paths,
+                });
             }
             owner
         })

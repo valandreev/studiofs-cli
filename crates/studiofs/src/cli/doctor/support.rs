@@ -176,6 +176,7 @@ pub(super) fn destination(
             return Err(invalid());
         }
     }
+    local.inventory_unchanged().ok_or_else(invalid)?;
     Ok(destination)
 }
 

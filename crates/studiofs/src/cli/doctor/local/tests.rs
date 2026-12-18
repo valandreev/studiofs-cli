@@ -203,7 +203,14 @@ fn support_report_recorded_roots() {
     let allowed = |record: &str| {
         let checks = Checks::default();
         checks.dir.set(tmp.path().join("root/meta/demo")).unwrap();
-        checks.mount_paths.set(vec![]).unwrap();
+        checks
+            .inventory
+            .set(Inventory {
+                volume: "demo".into(),
+                owner: Mount::Absent,
+                paths: vec![],
+            })
+            .unwrap();
         checks.recorded.set(record.into()).unwrap();
         super::super::support::destination(&tmp.path().join("out"), &checks, None).is_ok()
     };
@@ -211,4 +218,56 @@ fn support_report_recorded_roots() {
     assert!(!allowed("/"));
     assert!(!allowed(""));
     assert!(!allowed("relative-cache"));
+}
+
+#[tokio::test]
+async fn support_report_revalidates_inventory_before_staging() {
+    use std::fs;
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let root = tmp.path().join("root");
+    let mounts = root.join("mounts");
+    let output = tmp.path().join("output");
+    fs::create_dir_all(&mounts).unwrap();
+    fs::create_dir(&output).unwrap();
+    let mut checks = Checks::default();
+    checks.dir.set(root.join("meta/demo")).unwrap();
+    let original = mounts.join("original.json");
+    let snapshot = serde_json::json!({
+        "snapshot_id": "old", "mount_point": root.join("z"), "cache_path": root.join("a")
+    });
+    fs::write(original, snapshot.to_string()).unwrap();
+    checks.sample("demo", None).await;
+    // Directory enumeration order is unspecified.
+    checks.inventory.get_mut().unwrap().paths.reverse();
+    let report = super::super::Report {
+        schema_version: 1,
+        observed_at_unix_ms: 0,
+        local_only: true,
+        elapsed_ms: 0,
+        result: Status::Pass,
+        checks: vec![],
+    };
+    let path = output.join("report");
+    let save = || {
+        super::super::support::destination(&path, &checks, None)
+            .and_then(|destination| report.save(&destination))
+    };
+    save().unwrap();
+    fs::remove_file(&path).unwrap();
+    let record = mounts.join("snapshot.json");
+    fs::write(
+        &record,
+        serde_json::json!({"snapshot_id":"s","mount_point":output}).to_string(),
+    )
+    .unwrap();
+    assert!(save().is_err());
+    fs::write(
+        &record,
+        serde_json::json!({"snapshot_id":"s","mount_point":root.join("elsewhere")}).to_string(),
+    )
+    .unwrap();
+    assert!(save().is_err());
+    fs::write(&record, "{").unwrap();
+    assert!(save().is_err());
+    assert_eq!(fs::read_dir(output).unwrap().count(), 0);
 }
