@@ -215,7 +215,8 @@ fn findings_preserve_pending_work_and_limit_examples() {
 #[test]
 fn unavailable_metadata_is_incomplete() {
     let f = Fixture::new(false);
-    let writer = RedbMetaEngine::open(&f.db).unwrap();
+    // Hold the lock without the metadata engine’s periodic durability writes.
+    let writer = redb::Database::open(&f.db).unwrap();
     let report = f.check(3);
     assert_eq!(report["reason"], "metadata_busy");
     assert_eq!(report["coverage"]["metadata"], false);
@@ -277,6 +278,10 @@ fn unsupported_index_is_incomplete() {
     drop(db);
     let report = f.check(3);
     assert_eq!(report["reason"], "index_incompatible");
+    assert_eq!(
+        f.doctor(false)["local.storage"]["reason"],
+        "index_incompatible"
+    );
     assert_eq!(report["coverage"]["payload"], false);
 }
 
@@ -526,7 +531,8 @@ fn doctor_dirty_and_clean_stopped_index() {
 #[test]
 fn doctor_busy_and_recovery_do_not_claim_clean_shutdown() {
     let f = Fixture::new(false);
-    let writer = RedbMetaEngine::open(&f.db).unwrap();
+    // Hold the lock without the metadata engine’s periodic durability writes.
+    let writer = redb::Database::open(&f.db).unwrap();
     let rows = f.doctor(true);
     assert_eq!(rows["local.storage"]["reason"], "metadata_busy");
     assert!(rows["local.storage"]["storage"]["dirty_bytes"].is_null());
@@ -590,4 +596,21 @@ fn doctor_rejects_record_disagreeing_with_readable_header() {
         f.doctor(false)["local.storage"]["reason"],
         "identity_mismatch"
     );
+}
+
+#[test]
+fn doctor_skips_unverified_cache() {
+    let f = Fixture::new(false);
+    let db = redb::Database::open(&f.db).unwrap();
+    let tx = db.begin_write().unwrap();
+    tx.open_table(redb::TableDefinition::<&str, &[u8]>::new("settings"))
+        .unwrap()
+        .insert("last_payload_root", b"another-cache".as_slice())
+        .unwrap();
+    tx.commit().unwrap();
+    drop(db);
+    let rows = f.doctor(true);
+    assert_eq!(rows["local.storage"]["reason"], "cache_mismatch");
+    assert_eq!(rows["local.space"]["reason"], "space_unknown");
+    assert_eq!(rows["local.consistency"]["reason"], "scan_busy");
 }
