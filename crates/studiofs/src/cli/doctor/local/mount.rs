@@ -74,6 +74,13 @@ fn inspect(root: &Path, volume: &str, excluded: &mut Vec<PathBuf>) -> Option<Mou
         }
         let record: utils::MountRecordInfo = serde_json::from_value(raw).ok()?;
         if record.volume != volume {
+            // An uncertain sibling lock affects saving only, never this
+            // volume's diagnostic verdict.
+            if record.cache_path.as_deref().is_none_or(str::is_empty)
+                && lock_held(&path) != Some(false)
+            {
+                excluded.push(PathBuf::new());
+            }
             continue;
         }
         if record.mount_point.is_empty()
@@ -81,23 +88,9 @@ fn inspect(root: &Path, volume: &str, excluded: &mut Vec<PathBuf>) -> Option<Mou
         {
             return None;
         }
-        let lock = path.with_extension("lock");
-        match fs::symlink_metadata(&lock) {
-            Ok(meta) if meta.is_file() => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                stale = true;
-                continue;
-            }
-            _ => return None,
-        }
-        let file = fs::File::open(lock).ok()?;
-        match file.try_lock_shared() {
-            Ok(()) => {
-                stale = true;
-                continue;
-            }
-            Err(fs::TryLockError::WouldBlock) => {}
-            Err(fs::TryLockError::Error(_)) => return None,
+        if !lock_held(&path)? {
+            stale = true;
+            continue;
         }
         if active.is_some() {
             return None;
@@ -114,4 +107,19 @@ fn inspect(root: &Path, volume: &str, excluded: &mut Vec<PathBuf>) -> Option<Mou
         });
     }
     Some(active.unwrap_or(if stale { Mount::Stale } else { Mount::Absent }))
+}
+
+fn lock_held(record: &Path) -> Option<bool> {
+    let lock = record.with_extension("lock");
+    match fs::symlink_metadata(&lock) {
+        Ok(meta) if meta.is_file() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        _ => return None,
+    }
+    let file = fs::File::open(lock).ok()?;
+    match file.try_lock_shared() {
+        Ok(()) => Some(false),
+        Err(fs::TryLockError::WouldBlock) => Some(true),
+        Err(fs::TryLockError::Error(_)) => None,
+    }
 }

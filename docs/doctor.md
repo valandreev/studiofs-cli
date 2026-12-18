@@ -54,6 +54,9 @@ existing file or symlink. The immediate parent directory cannot be a symlink.
 Doctor rejects destinations under known mounts and caches even when Health
 is unavailable. It also refuses to save if it cannot determine the client root
 or complete mount discovery, or if a recorded payload root cannot be verified.
+This includes relative paths, paths containing `..` and missing cache paths
+for any locked volume. To guard against cache base aliases, Doctor also
+rejects directories named after a recorded UUID and their descendants.
 If saving fails, Doctor still prints the checks,
 reports the failure on stderr and exits 2. Check permissions and free space,
 then choose an unused name in a writable directory outside mounts, the client

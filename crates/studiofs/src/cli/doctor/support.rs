@@ -118,6 +118,18 @@ pub(super) fn destination(
     // Compare whole ancestors, including Windows drive roots, without
     // resolving or probing any path supplied by a mount or cache record.
     for recorded in local.recorded_paths().ok_or_else(invalid)? {
+        // Mount appends the volume UUID after choosing the cache base.
+        // A base alias can hide every component except that final UUID.
+        if let Some(id) = recorded.file_name().and_then(|n| n.to_str())
+            && uuid::Uuid::parse_str(id).is_ok()
+            && parent.ancestors().any(|dir| {
+                dir.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(id))
+            })
+        {
+            return Err(invalid());
+        }
         let recorded = normalize_path_for_compare(&recorded.components().collect::<PathBuf>())
             .ok_or_else(invalid)?;
         if absolute

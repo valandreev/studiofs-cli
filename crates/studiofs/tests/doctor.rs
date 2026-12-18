@@ -1068,6 +1068,59 @@ fn support_report_protects_locked_mount_and_cache_without_health() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn support_report_physical_cache_and_unknown_sibling() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let home = tmp.path().canonicalize().unwrap();
+    let root = home.join("client");
+    let records = root.join("mounts");
+    let mount = home.join("mount");
+    let uuid = "6f348fb3-2b88-4c92-9318-bfa513fecfd9";
+    let physical = home.join("physical");
+    let payload = physical.join(uuid).join("payload");
+    let alias = home.join("alias");
+    for dir in [&records, &root.join("meta/demo"), &mount, &payload] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    std::os::unix::fs::symlink(&physical, &alias).unwrap();
+    let stem = mount
+        .to_str()
+        .unwrap()
+        .replace('/', "_")
+        .trim_matches('_')
+        .to_lowercase();
+    let lock = fs::File::create(records.join(format!("{stem}.lock"))).unwrap();
+    lock.lock().unwrap();
+    let save = |volume: &str, status: &str, cache: Option<&Path>, dir: &Path| {
+        fs::write(records.join(format!("{stem}.json")), serde_json::json!({
+            "volume":volume,"mount_point":mount,"cache_path":cache,"pid":std::process::id(),"status":status
+        }).to_string()).unwrap();
+        let dest = dir.join(format!("{status}-{volume}.json"));
+        let out = run(
+            &root,
+            &[
+                "demo",
+                "--local-only",
+                "--json",
+                "--report",
+                dest.to_str().unwrap(),
+            ],
+        );
+        (out.status.code() == Some(2), dest.exists())
+    };
+    let cache = alias.join(uuid);
+    assert_eq!(save("demo", "live", Some(&cache), &physical), (false, true));
+    let denied = [
+        save("demo", "live", Some(&cache), &payload),
+        save("other", "starting", None, &payload),
+        save("other", "failed", None, &payload),
+    ];
+    drop(lock);
+    assert_eq!(save("other", "failed", None, &physical), (false, true));
+    assert_eq!(denied, [(true, false); 3]);
+}
+
 #[test]
 fn support_report_rejects_incomplete_mount_discovery() {
     let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
