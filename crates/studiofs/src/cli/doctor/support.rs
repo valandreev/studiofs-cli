@@ -74,15 +74,17 @@ impl Report {
     }
 
     pub(super) fn save(&self, destination: &Destination) -> io::Result<()> {
-        self.save_with(destination, || {})
+        self.save_with(destination, || {}, || {})
     }
 
     pub(super) fn save_with(
         &self,
         destination: &Destination,
+        before_stage: impl FnOnce(),
         before_publish: impl FnOnce(),
     ) -> io::Result<()> {
         destination.verify()?;
+        before_stage();
         #[cfg(unix)]
         let (mut staged, stage) = pinned::create(&destination.directory)?;
         #[cfg(not(unix))]

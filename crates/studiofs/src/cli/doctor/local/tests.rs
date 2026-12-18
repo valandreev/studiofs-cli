@@ -311,16 +311,20 @@ async fn swapped_output(during_save: bool) {
         fs::create_dir(&output).unwrap();
     };
     let result = if during_save {
-        report.save_with(&destination, || {
-            swap();
-            let name = fs::read_dir(&moved)
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .file_name();
-            fs::write(output.join(name), "sentinel").unwrap();
-        })
+        report.save_with(
+            &destination,
+            || {},
+            || {
+                swap();
+                let name = fs::read_dir(&moved)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .file_name();
+                fs::write(output.join(name), "sentinel").unwrap();
+            },
+        )
     } else {
         swap();
         report.save(&destination)
@@ -336,4 +340,59 @@ async fn swapped_output(during_save: bool) {
     for entry in entries {
         assert_eq!(fs::read(entry.path()).unwrap(), b"sentinel");
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn support_report_windows_ancestor_swapped_before_staging() {
+    use std::fs;
+
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let root = tmp.path().join("root");
+    let ancestor = tmp.path().join("ancestor");
+    let moved = tmp.path().join("moved");
+    let replacement = tmp.path().join("replacement/output");
+    fs::create_dir_all(root.join("mounts")).unwrap();
+    fs::create_dir_all(ancestor.join("output")).unwrap();
+    fs::create_dir_all(&replacement).unwrap();
+    let checks = Checks::default();
+    checks.dir.set(root.join("meta/demo")).unwrap();
+    checks.sample("demo", None).await;
+    let report = super::super::Report {
+        schema_version: 1,
+        observed_at_unix_ms: 0,
+        local_only: true,
+        elapsed_ms: 0,
+        result: Status::Pass,
+        checks: vec![],
+    };
+    let destination =
+        super::super::support::destination(&ancestor.join("output/report"), &checks, None).unwrap();
+    let mut staged_in_replacement = false;
+    let result = report.save_with(
+        &destination,
+        || {
+            // Replace a real ancestor of the canonical parent after verification.
+            fs::rename(&ancestor, &moved).unwrap();
+            assert!(
+                std::process::Command::new("cmd.exe")
+                    .current_dir(tmp.path())
+                    .args(["/D", "/C", "mklink", "/J", "ancestor", "replacement"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        },
+        || {
+            staged_in_replacement = fs::read_dir(&replacement).unwrap().next().is_some();
+        },
+    );
+    fs::remove_dir(&ancestor).unwrap();
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(moved.join("output")).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(replacement).unwrap().count(), 0);
+    assert!(
+        !staged_in_replacement,
+        "report staged in replacement directory"
+    );
 }
