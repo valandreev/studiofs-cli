@@ -8,14 +8,7 @@ pub(super) async fn driver() -> Finding {
 
 #[cfg(target_os = "linux")]
 fn inspect() -> Finding {
-    use std::{
-        ffi::CString,
-        fs,
-        os::unix::{
-            ffi::OsStrExt,
-            fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
-        },
-    };
+    use studiofs_linux_fuse::AllowOtherPermission;
     unsafe extern "C" {
         fn fuse_version() -> libc::c_int;
     }
@@ -29,17 +22,10 @@ fn inspect() -> Finding {
             "Check the archive ABI and clear the worker override. Explicit limits require a 3.12+ build.",
         );
     }
-    match crate::cli::settings::doctor_allow_other() {
+    let permission = match crate::cli::settings::doctor_allow_other() {
+        Ok(false) => AllowOtherPermission::Permitted,
         Ok(true) => match studiofs_linux_fuse::inspect_allow_other() {
-            Ok(studiofs_linux_fuse::AllowOtherPermission::Permitted) => {}
-            Ok(studiofs_linux_fuse::AllowOtherPermission::Deferred) => {
-                return Finding::new(
-                    Status::Unknown,
-                    "allow_other_unknown",
-                    "Only fusermount3 may be able to read the FUSE configuration.",
-                    "Ask the administrator to verify user_allow_other in /etc/fuse.conf.",
-                );
-            }
+            Ok(permission) => permission,
             Err(_) => {
                 return Finding::new(
                     Status::Fail,
@@ -57,9 +43,24 @@ fn inspect() -> Finding {
                 "Check HOME, XDG_CONFIG_HOME and the StudioFS configuration file.",
             );
         }
-        _ => {}
-    }
-    let helper = std::env::var_os("PATH").and_then(|paths| {
+    };
+    linux_runtime(permission, std::env::var_os("PATH"))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_runtime(
+    permission: studiofs_linux_fuse::AllowOtherPermission,
+    paths: Option<std::ffi::OsString>,
+) -> Finding {
+    use std::{
+        ffi::CString,
+        fs,
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+        },
+    };
+    let helper = paths.and_then(|paths| {
         std::env::split_paths(&paths).find_map(|dir| {
             let path = dir.join("fusermount3");
             let meta = fs::metadata(&path).ok()?;
@@ -120,6 +121,15 @@ fn inspect() -> Finding {
             "mount_permission_unknown",
             "Linux FUSE is present but helper privileges are unconfirmed.",
             "Review fusermount3 packaging and container mount policy.",
+        );
+    }
+    // Deferred configuration cannot rule out a definite helper or device failure.
+    if permission == studiofs_linux_fuse::AllowOtherPermission::Deferred {
+        return Finding::new(
+            Status::Unknown,
+            "allow_other_unknown",
+            "Only fusermount3 may be able to read the FUSE configuration.",
+            "Ask the administrator to verify user_allow_other in /etc/fuse.conf.",
         );
     }
     Finding::new(
@@ -322,4 +332,12 @@ fn doctor_helper_privileges() {
         ));
     }
     assert!(!mount_privileges(base, 0, 0o4755));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn doctor_deferred_allow_other_does_not_hide_missing_helper() {
+    let result = linux_runtime(studiofs_linux_fuse::AllowOtherPermission::Deferred, None);
+    assert_eq!(result.status, Status::Fail);
+    assert_eq!(result.reason, "mount_helper_missing");
 }
