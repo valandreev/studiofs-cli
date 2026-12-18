@@ -181,7 +181,8 @@ async fn blocked_resolver_respects_directory_deadline() {
     let (started, ready) = tokio::sync::oneshot::channel();
     let (finished, done) = tokio::sync::oneshot::channel();
     let bound = Duration::from_secs(3);
-    let probe = local::directory_with(move || {
+    let checks = local::Checks::default();
+    let probe = checks.directory_with(move || {
         started.send(()).unwrap();
         let released = blocked.recv_timeout(bound).is_ok();
         finished.send(released).unwrap();

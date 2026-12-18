@@ -138,7 +138,7 @@ impl LocalEvidenceReader {
             .flatten()
     }
 }
-fn is_snapshot(value: &Value) -> bool {
+pub(crate) fn is_snapshot(value: &Value) -> bool {
     if !value["snapshot_id"].is_null() {
         return true;
     }

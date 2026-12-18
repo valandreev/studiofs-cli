@@ -5,14 +5,15 @@ use serde_json::Value;
 use studiofs_meta::schema::MetadataBackend;
 use studiofs_vfs::RuntimeStatsSnapshot;
 mod transport;
+pub(crate) use transport::is_snapshot;
 #[cfg(test)]
 use transport::{exchange, frame};
 
 pub(super) const DEADLINE: Duration = Duration::from_secs(1);
 pub(super) const FRAME_LIMIT: usize = 256 * 1024;
 pub(super) const EVENT_LIMIT: usize = 16;
-const RECORD_LIMIT: u64 = 64 * 1024;
-const ENTRY_LIMIT: usize = 256;
+pub(crate) const RECORD_LIMIT: u64 = 64 * 1024;
+pub(crate) const ENTRY_LIMIT: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Counters {
@@ -50,6 +51,18 @@ impl Counters {
             completed_bytes: subtract(self.completed_bytes, prior.completed_bytes)?,
         })
     }
+}
+
+/// Optional gauges from the same authenticated Health frame. Read before
+/// serde defaults can turn an absent field into a measured zero.
+pub(crate) struct HealthGauges {
+    pub cache_path: PathBuf,
+    pub pending_uploads: Option<u64>,
+    pub pending_bytes: Option<u64>,
+    pub complete: Option<bool>,
+    pub dirty_bytes: Option<u64>,
+    pub rebootstrap: bool,
+    pub blocked: bool,
 }
 
 pub(crate) struct Observation {
@@ -106,6 +119,23 @@ impl LocalEvidenceReader {
 
     pub(crate) async fn health(&mut self) -> SyncHealth {
         self.poll().await.health
+    }
+
+    pub(crate) async fn health_with_gauges(&mut self) -> Option<(SyncHealth, HealthGauges)> {
+        let (d, value) = self.request(None).await?;
+        let upload = &value["upload"];
+        let pg = &value["synchronization"]["state"]["pg_sync"];
+        let gauges = HealthGauges {
+            cache_path: PathBuf::from(&d.cache_path),
+            pending_uploads: upload["pending_uploads"].as_u64(),
+            pending_bytes: upload["pending_upload_bytes"].as_u64(),
+            complete: upload["pending_upload_bytes_complete"].as_bool(),
+            dirty_bytes: value["write_path"]["dirty_pressure"]["total_dirty_bytes"].as_u64(),
+            rebootstrap: pg["rebootstrap_required"] == true,
+            blocked: pg["lifecycle"] == "fatal",
+        };
+        let health = self.observe(&d, value, now_unix_millis()).health;
+        (health.source == Source::Live).then_some((health, gauges))
     }
 
     pub(crate) async fn poll(&mut self) -> Observation {

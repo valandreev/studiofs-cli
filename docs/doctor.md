@@ -3,10 +3,10 @@
 Run `studiofs doctor myvolume --local-only` to inspect local evidence without
 DNS or service probes. Add `--json` for a single JSON object on stdout.
 Without `--local-only`, network checks currently report unavailable. Use a local client root.
-Doctor does not initialize a volume, open its database, acquire a controller
-lease, start a mount, attempt recovery, write logs or save a report.
+Doctor reads existing local files only. It never initializes a volume, takes a
+controller lease, starts a mount, attempts recovery, writes logs or saves a report.
 
-This first version checks for the volume directory under the client root.
+Doctor checks for the volume directory under the client root.
 With `--local-only`, doctor uses a nonempty `STUDIOFS_CLIENT_ROOT` or, when
 that variable is unset, `.studiofs` under a nonempty `HOME` (`USERPROFILE` on
 Windows). An empty override or missing home yields `unknown` with reason
@@ -14,8 +14,38 @@ Windows). An empty override or missing home yields `unknown` with reason
 path because filesystem access can still follow a network mount.
 Normal mode uses the standard client root and platform home lookup.
 An existing directory alone says nothing about database health or publication.
-Until the collector and probes are connected, expect incomplete coverage.
 No check certifies write access.
+
+## Local evidence
+
+For a running mount, doctor uses the [authenticated Health reader](diagnostics-sync-health.md#local-evidence-reader).
+A verified mount normally owns the database lock. Doctor uses a single reply for
+publication status and queue gauges. Check the sample source, age and validity
+before relying on these numbers. An unreachable owner, an unlocked record or a
+failed mount record alone cannot prove a failed shutdown or an orphaned launcher.
+Leave locks in place and check the original process before starting another owner.
+
+For a stopped volume, doctor reads the metadata header and the default payload
+index under `meta/<volume>/cache/<uuid>`. A different recorded cache location
+makes this check incomplete. A clean index cannot confirm publication. Keep
+metadata and cache together until unpublished work is safe. Seek recovery help
+before any reset, rebootstrap or repair.
+
+`storage` uses bytes and counts. Null means unknown. Stopped `dirty_bytes` and
+`dirty_objects` are index counters. Live `dirty_bytes` measures write-path dirty
+pressure. `pending_uploads` counts queued operations. `pending_bytes` reports
+complete queue lengths and `pending_bytes_lower_bound` reports partial Health
+lengths. Runtime pins are absent from the stopped index and bounded Health
+sample. Doctor leaves `pinned_bytes` unknown instead of estimating from dirty
+or non-evictable data. The space check warns below the 10% reserve. It uses
+the default cache path only when the live session or stopped header identifies
+that cache. An unverified or custom location leaves space unknown. Free space
+outside StudioFS if necessary.
+
+Use `studiofs doctor myvolume --local-only --deep` to request the read-only
+consistency scan on a stopped volume. The default skips this walk. Busy or
+incomplete scans cannot establish consistency. Inspect coverage and any findings
+already returned. No scan prompts for repairs.
 
 ## Schema version 1
 
@@ -36,6 +66,9 @@ Treat reason codes as extensible. Do not parse the human-readable messages.
 | `network.metadata` | Selected metadata service, currently unavailable |
 | `network.s3` | Object storage, currently unavailable |
 | `platform.driver` | Local driver, currently unavailable |
+| `local.storage` | Mount or stopped index evidence and nullable `storage` counters |
+| `local.space` | Available and total filesystem bytes under `space` |
+| `local.consistency` | Optional check-only `scan` with coverage and findings |
 
 The first matching row determines the aggregate result and process exit.
 

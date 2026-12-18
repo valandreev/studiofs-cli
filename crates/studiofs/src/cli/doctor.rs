@@ -23,6 +23,9 @@ pub(super) struct DoctorArgs {
     /// Skip all network checks, including DNS
     #[arg(long)]
     local_only: bool,
+    /// Scan stopped metadata and payload consistency without repair
+    #[arg(long)]
+    deep: bool,
     /// Print a versioned JSON report to stdout
     #[arg(long)]
     json: bool,
@@ -50,15 +53,22 @@ impl DoctorArgs {
             let _ = writeln!(io::stderr(), "doctor: cannot start runtime");
             return 2;
         };
+        let local = local::Checks::default();
         let checks = vec![
             Check::local(
                 "local.volume_directory",
-                local::directory(&self.volume, self.local_only),
+                local.directory(&self.volume, self.local_only),
             ),
-            Check::local("sync.outbound", async { local::sync(None) }),
+            Check::local("sync.outbound", local.sample(&self.volume)),
             Check::network("network.metadata", network::metadata()),
             Check::network("network.s3", network::s3()),
             Check::local("platform.driver", platform::driver()),
+            Check::local("local.storage", local.storage()),
+            Check::local("local.space", local.space()),
+            Check::local(
+                "local.consistency",
+                local.consistency(&self.volume, self.deep),
+            ),
         ];
         let report = runtime.block_on(run(
             checks,
@@ -99,6 +109,12 @@ struct Finding {
     action: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     sync_health: Option<SyncHealth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage: Option<local::Storage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    space: Option<local::Space>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan: Option<super::fsck::check::CheckReport>,
 }
 
 impl Finding {
@@ -121,6 +137,9 @@ impl Finding {
             evidence,
             action,
             sync_health: None,
+            storage: None,
+            space: None,
+            scan: None,
         }
     }
 
