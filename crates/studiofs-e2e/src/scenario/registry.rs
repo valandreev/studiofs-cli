@@ -109,6 +109,8 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
             SnapshotV2Scenario::new(SnapshotV2Kind::SharedRoot).definition(),
             SnapshotV2Scenario::new(SnapshotV2Kind::Daily).definition(),
             SnapshotV2Scenario::new(SnapshotV2Kind::Mixed).definition(),
+            SnapshotV2Scenario::new(SnapshotV2Kind::OldFirst).definition(),
+            SnapshotV2Scenario::new(SnapshotV2Kind::NewFirst).definition(),
         ]
     })
 }
@@ -118,12 +120,17 @@ pub const RELEASE_GATE_SELECTOR: &str = "release-gate";
 
 const PUBLISHED_VOLUME_FIXTURE_CAPTURE: &str = "published-volume-fixture-capture";
 
+const TZDB_HANDOFF: [&str; 2] = ["snapshot-tzdb-old-first", "snapshot-tzdb-new-first"];
+
 /// Fixture capture and the Janitor benchmark are opt-in. The release gate
 /// runs the forward-compat matrix in its own sandbox because it migrates
 /// PostgreSQL irreversibly. Redis scenarios need separate Valkey runs.
 /// Both Valkey snapshot scenarios require a debug clock and a 0.2.8 writer,
 /// so they also stay outside the release gate's Valkey step.
-const RELEASE_GATE_EXCLUDED: [&str; 8] = [
+/// The timezone handoffs require a separate pre-update debug CLI.
+const RELEASE_GATE_EXCLUDED: [&str; 10] = [
+    TZDB_HANDOFF[0],
+    TZDB_HANDOFF[1],
     "snapshot-valkey-daily",
     "snapshot-valkey-mixed",
     PUBLISHED_VOLUME_FIXTURE_CAPTURE,
@@ -149,16 +156,18 @@ pub fn uses_cleartext_postgres(scenario: &str) -> bool {
     CLEARTEXT_POSTGRES_SCENARIOS.contains(&scenario)
 }
 
-/// Selector that expands to every registered scenario that runs on all
+/// Selector that expands to every non-fixture scenario that runs on all
 /// metadata backends (the shared PostgreSQL/Valkey matrix).
 pub const BACKEND_MATRIX_SELECTOR: &str = "backend-matrix";
 
-/// Returns the registered scenarios that declare support for every metadata
+/// Returns the shared scenarios that need no external binary fixtures and support every metadata
 /// backend, in registry order.
 pub fn backend_matrix_scenarios() -> Vec<&'static str> {
     available_scenarios()
         .iter()
-        .filter(|scenario| scenario.name != MOUNTED_FORWARD_COMPAT_MATRIX)
+        .filter(|scenario| {
+            scenario.name != MOUNTED_FORWARD_COMPAT_MATRIX && !TZDB_HANDOFF.contains(&scenario.name)
+        })
         .map(|scenario| scenario.name)
         .filter(|name| {
             resolve_scenario(name).is_some_and(|scenario| {
@@ -318,6 +327,12 @@ pub(crate) fn resolve_scenario(name: &str) -> Option<Box<dyn Scenario>> {
         | "large-history-catchup" => Some(Box::new(AdvancedMountedScenario::new(
             AdvancedMountedKind::LargeHistoryColdBootstrap,
         ))),
+        "snapshot-tzdb-old-first" => {
+            Some(Box::new(SnapshotV2Scenario::new(SnapshotV2Kind::OldFirst)))
+        }
+        "snapshot-tzdb-new-first" => {
+            Some(Box::new(SnapshotV2Scenario::new(SnapshotV2Kind::NewFirst)))
+        }
         "snapshot-valkey-daily" => Some(Box::new(SnapshotV2Scenario::new(SnapshotV2Kind::Daily))),
         "snapshot-valkey-mixed" => Some(Box::new(SnapshotV2Scenario::new(SnapshotV2Kind::Mixed))),
         "snapshot-shared-root" => Some(Box::new(SnapshotV2Scenario::new(

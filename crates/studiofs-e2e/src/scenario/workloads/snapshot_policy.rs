@@ -2,6 +2,9 @@
 //! The clock marker identifies a completed evaluation by lease token and time.
 //! The server clock continues to fence leases and timestamp actual captures.
 
+#[path = "tzdb_handoff.rs"]
+pub(super) mod handoff;
+
 use super::*;
 use redis::Commands;
 use studiofs_meta::{
@@ -43,6 +46,29 @@ fn wait_with_timeout(
     Ok(())
 }
 
+fn valkey_connection(client: &ClientSpec) -> io::Result<(VolumeKeys, redis::Connection)> {
+    let info = RedbMetaEngine::open_read_only(&client.local_metadata_db)
+        .and_then(|db| db.get_format_info())
+        .map_err(|_| io::Error::other("read test volume"))?;
+    let redis = info
+        .metadata
+        .redis
+        .ok_or_else(|| io::Error::other("missing Valkey configuration"))?;
+    let keys = VolumeKeys::new(
+        &RedisKeyPrefix::new(redis.key_prefix).map_err(io::Error::other)?,
+        redis.volume_id,
+    )
+    .map_err(io::Error::other)?;
+    let timeout = Duration::from_secs(15);
+    let conn = redis::Client::open(redis.url)
+        .map_err(db)?
+        .get_connection_with_timeout(timeout)
+        .map_err(db)?;
+    conn.set_read_timeout(Some(timeout)).map_err(db)?;
+    conn.set_write_timeout(Some(timeout)).map_err(db)?;
+    Ok((keys, conn))
+}
+
 pub(super) fn run(
     context: &ScenarioContext,
     config: &ClientControllerConfig,
@@ -59,25 +85,7 @@ pub(super) fn run(
     let a = c.client_at(0)?.clone();
     let b = c.client_at(1)?.clone();
     let legacy = c.client_at(2)?.clone();
-    let info = RedbMetaEngine::open_read_only(&a.local_metadata_db)
-        .and_then(|db| db.get_format_info())
-        .map_err(|_| io::Error::other("read test volume"))?;
-    let redis = info
-        .metadata
-        .redis
-        .ok_or_else(|| io::Error::other("missing Valkey configuration"))?;
-    let keys = VolumeKeys::new(
-        &RedisKeyPrefix::new(redis.key_prefix).map_err(io::Error::other)?,
-        redis.volume_id,
-    )
-    .map_err(io::Error::other)?;
-    let timeout = Duration::from_secs(15);
-    let mut conn = redis::Client::open(redis.url)
-        .map_err(db)?
-        .get_connection_with_timeout(timeout)
-        .map_err(db)?;
-    conn.set_read_timeout(Some(timeout)).map_err(db)?;
-    conn.set_write_timeout(Some(timeout)).map_err(db)?;
+    let (keys, mut conn) = valkey_connection(&a)?;
     let clock = context.scenario_dir.canonicalize()?.join("policy-clock");
     let mut config = config.clone();
     for client in [&a, &b] {
