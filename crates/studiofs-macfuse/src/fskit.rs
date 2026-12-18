@@ -3685,10 +3685,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn fskit_blocking_reply_can_drive_sync_work_on_current_thread_runtime() {
+    async fn fskit_blocking_reply_has_blocking_pool_context_on_current_thread_runtime() {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         spawn_blocking_reply_task(&Handle::current(), (), move || {
-            // link and rmdir use this context to drive synchronous VFS work.
+            // Context probe only. VFS tests exercise the synchronous bridge.
             assert!(tokio::task::try_id().is_some());
             assert!(tokio::runtime::worker_index().is_none());
             Handle::current().block_on(async {

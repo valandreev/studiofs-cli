@@ -3542,6 +3542,68 @@ fn current_thread_blocking_pool_renames_file() {
 }
 
 #[test]
+fn current_thread_blocking_pool_nested_handle_links_file() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "nested-link");
+    let file = vfs.create(ROOT_INO, b"before", 0, 0, 0o644).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    runtime.spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(async {
+            tx.send(vfs.link(file.ino, ROOT_INO, b"alias")).unwrap();
+        });
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+    runtime.shutdown_background();
+    result.unwrap().unwrap();
+}
+
+#[test]
+fn current_thread_blocking_pool_drives_timer_without_scheduler() {
+    for enable_time in [true, false] {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "undriven-timer");
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        if enable_time {
+            builder.enable_time();
+        }
+        let runtime = builder.build().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || {
+            tx.send(vfs.run_sync_future(async {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                Ok(())
+            }))
+            .unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        runtime.shutdown_background();
+        result.unwrap().unwrap();
+    }
+}
+
+#[test]
+fn current_thread_blocking_pool_uses_registered_multithread_mount() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (mount, vfs, _meta) = make_test_vfs(&tmp, "pool-mount-runtime");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = vfs.clone();
+    runtime.spawn_blocking(move || {
+        tx.send(worker.run_sync_future(async { Ok(tokio::runtime::Handle::current().id()) }))
+            .unwrap();
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+    runtime.shutdown_background();
+    assert_eq!(result.unwrap().unwrap(), mount.handle().id());
+}
+
+#[test]
 fn current_thread_scheduler_task_rejects_sync_link() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "scheduler-link");

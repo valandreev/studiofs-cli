@@ -1154,6 +1154,11 @@ mod tests {
         })
         .await
         .expect("checkpoint transaction timed out");
+        let error = result.as_ref().expect_err("expected transaction failure");
+        for rendered in [format!("{error}"), format!("{error:?}")] {
+            assert!(!rendered.contains("redaction.invalid"));
+            assert!(!rendered.contains("postgresql://"));
+        }
         let Err(MetaError::RemoteUnavailable(detail)) = result else {
             panic!("expected an outer remote-unavailable error");
         };

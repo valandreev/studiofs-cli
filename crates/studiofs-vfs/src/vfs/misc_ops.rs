@@ -222,18 +222,18 @@ impl StudioVfs {
         })
     }
 
-    pub(super) fn run_sync_future<T>(
+    pub(super) fn run_sync_future<T: Send>(
         &self,
-        future: impl std::future::Future<Output = VfsResult<T>>,
+        future: impl std::future::Future<Output = VfsResult<T>> + Send,
     ) -> VfsResult<T> {
         let operation = self.try_mutating_operation_admission()?;
         self.run_sync_future_with_admission(&operation, future)
     }
 
-    pub(super) fn run_sync_future_with_admission<T>(
+    pub(super) fn run_sync_future_with_admission<T: Send>(
         &self,
         _operation: &MutatingOperationAdmission<'_>,
-        future: impl std::future::Future<Output = VfsResult<T>>,
+        future: impl std::future::Future<Output = VfsResult<T>> + Send,
     ) -> VfsResult<T> {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             use tokio::runtime::RuntimeFlavor;
@@ -249,7 +249,31 @@ impl StudioVfs {
                     if tokio::runtime::worker_index().is_none()
                         && tokio::task::try_id().is_some() =>
                 {
-                    handle.block_on(future)
+                    // A blocking task may already be inside Handle::block_on.
+                    // Poll on a fresh stack and use a runtime with its own drivers
+                    // even when nobody is driving the caller's scheduler.
+                    static BRIDGE: std::sync::LazyLock<std::io::Result<tokio::runtime::Runtime>> =
+                        std::sync::LazyLock::new(|| {
+                            tokio::runtime::Builder::new_multi_thread()
+                                .worker_threads(1)
+                                .enable_all()
+                                .build()
+                        });
+                    let driver = match self.state.mount_runtime.get() {
+                        Some(mount) if mount.runtime_flavor() == RuntimeFlavor::MultiThread => {
+                            mount
+                        }
+                        _ => BRIDGE
+                            .as_ref()
+                            .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))?
+                            .handle(),
+                    };
+                    std::thread::scope(|scope| {
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, move || driver.block_on(future))?
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
                 }
                 _ => Err(VfsError::OperationNotSupported),
             }
