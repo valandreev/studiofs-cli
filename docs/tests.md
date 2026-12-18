@@ -446,6 +446,9 @@ Linux full E2E, the release gate and the shared backend matrix.
 
 ### Daily snapshot timezone handoff (SFS-1227)
 
+Scenarios 62 and 63 are opt-in. Linux full E2E, `release-gate` and
+`backend-matrix` exclude both by default.
+
 Use Linux FUSE, Docker Compose and two debug CLIs. Build the pre-update
 fixture from `a9fe8ce5d` in a separate checkout. It supports the controlled
 policy clock and Valkey activation with IANA 2025b. Released 0.2.8 lacks
@@ -1990,7 +1993,8 @@ target/debug/studiofs-e2e backend-matrix --studiofs-bin target/debug/studiofs \
 ```
 
 Without `--scenario` it runs the `backend-matrix` selector, which includes
-dual-backend scenarios except the opt-in forward-compatibility matrix.
+dual-backend scenarios except the opt-in forward-compatibility matrix and
+the two [timezone handoffs](#daily-snapshot-timezone-handoff-sfs-1227).
 Scenarios that read or stop PostgreSQL directly (Snapshot v2 recovery, the
 large-history fixture, Recoverable Trash durability, the Janitor CLI
 scenarios) stay PostgreSQL-only, and so do the
