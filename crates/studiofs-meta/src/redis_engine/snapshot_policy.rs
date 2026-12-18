@@ -727,6 +727,33 @@ mod tests {
     }
 
     #[test]
+    fn policy_writes_assemble_the_activation_script_with_declared_key_counts() {
+        let set = policy_set_cmd(["meta", "policy"], "", "09:00:00", "UTC", 86400);
+        let evaluate = evaluate_cmd(
+            ["key"; 11],
+            &EvaluateRequest {
+                owner: "evaluator",
+                token: 1,
+                generation: 2,
+                slot_field: "2:2026-12-18:09:00:00",
+                kind: "skipped",
+                due_ms: "",
+                candidate: "",
+                retention_secs: 86400,
+            },
+        );
+        for (command, count) in [(set, "2"), (evaluate, "11")] {
+            let mut args = command.args_iter();
+            assert!(matches!(args.next(), Some(redis::Arg::Simple(b"EVAL"))));
+            let Some(redis::Arg::Simple(script)) = args.next() else {
+                panic!("missing policy script");
+            };
+            assert!(script.ends_with(include_bytes!("lua/snapshot_activation.lua")));
+            assert!(matches!(args.next(), Some(redis::Arg::Simple(n)) if n == count.as_bytes()));
+        }
+    }
+
+    #[test]
     fn unknown_enabled_flag_is_malformed_not_disabled() {
         assert!(policy_state_of(reply(&["ok", "yes", "", "", "", "", ""])).is_err());
         assert!(policy_state_of(reply(&["ok", "2", "", "", "", "", ""])).is_err());

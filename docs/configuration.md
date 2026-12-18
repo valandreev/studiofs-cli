@@ -824,8 +824,8 @@ retains:
 ### Snapshot v2 operator workflow
 
 Snapshot commands require an explicit volume name and validate that volume's
-name, immutable UUID, and numeric volume ID in PostgreSQL before reading or
-changing snapshot state. They never infer a current volume from the client root
+name, immutable UUID, and numeric volume ID against the configured shared
+metadata backend before reading or changing snapshot state. They never infer a current volume from the client root
 or use local redb as catalog authority, and do not accept a directory root or
 caller-selected snapshot ID for creation. Unknown or invalid volume names
 produce an actionable error without falling back to another volume.
