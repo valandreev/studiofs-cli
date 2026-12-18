@@ -70,7 +70,6 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
             AdvancedMountedScenario::new(AdvancedMountedKind::SymlinkAttribute).definition(),
             AdvancedMountedScenario::new(AdvancedMountedKind::LargeHistoryColdBootstrap)
                 .definition(),
-            SnapshotV2Scenario::new(SnapshotV2Kind::SharedRoot).definition(),
             SnapshotV2Scenario::new(SnapshotV2Kind::ManualRecovery).definition(),
             SnapshotV2Scenario::new(SnapshotV2Kind::MaterializerTakeover).definition(),
             WorkerConcurrency.definition(),
@@ -107,6 +106,7 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
             RedisTransportFailureHandling.definition(),
             MetadataAccessRevocation::Postgres.definition(),
             MetadataAccessRevocation::Valkey.definition(),
+            SnapshotV2Scenario::new(SnapshotV2Kind::SharedRoot).definition(),
         ]
     })
 }
