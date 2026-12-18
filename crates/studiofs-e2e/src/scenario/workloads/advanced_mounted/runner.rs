@@ -919,15 +919,110 @@ fn update_checkpoint_performance(
     *total_duration_us = (*total_duration_us).or(sample.checkpoint_total_duration_us);
 }
 
+// A busy local database alone is insufficient. Only the CLI's explicit missing
+// diagnostics response represents a gap in mounted lifecycle observations.
+fn large_history_status_unavailable(error: &ClientControllerError, expected_client: &str) -> bool {
+    let ClientControllerError::CommandFailed {
+        client,
+        action,
+        status: 1,
+        stdout,
+        stderr,
+    } = error
+    else {
+        return false;
+    };
+    client == expected_client
+        && action == "status"
+        && stderr.trim() == "Error: local redb database is already open; unmount the volume or close the process using this cache"
+        && stdout.lines().eq([
+            "Local durability: unknown (accepted writes: unknown)",
+            "Shared publication (unknown): unknown",
+            "Next: metadata busy and diagnostics unavailable, keep the cache and check the mount",
+            "Sample: missing, age unknown, missing",
+            "Staging: unknown, upload: unknown, S3 completion: unknown, metadata publication: unknown",
+            "Metadata service: unknown, this mount's catch-up: unknown",
+            "Observed activity does not confirm individual writes or delivery to peers.",
+        ])
+}
+
+const LARGE_HISTORY_STATUS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn observe_large_history_status(
+    path: &Path,
+    client: &str,
+    volume: &str,
+    deadline: Instant,
+    mut read: impl FnMut(Duration) -> Result<crate::client::ClientCommandOutput, ClientControllerError>,
+    mut now: impl FnMut() -> Instant,
+    mut wait: impl FnMut(Duration),
+) -> Result<LargeHistoryStatusSample, ScenarioError> {
+    let timeout = || {
+        ScenarioError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("large-history status deadline elapsed for {client}"),
+        ))
+    };
+    let mut budget = deadline.saturating_duration_since(now());
+    loop {
+        match read(budget.min(LARGE_HISTORY_STATUS_ATTEMPT_TIMEOUT)) {
+            Ok(output) => {
+                let sample = parse_large_history_status(&output.stdout)?;
+                let mut names = output
+                    .stdout
+                    .lines()
+                    .filter_map(|line| line.trim().strip_prefix("Name:").map(str::trim));
+                if names.next() != Some(volume)
+                    || names.next().is_some()
+                    || sample.lifecycle.is_empty()
+                {
+                    return Err(ScenarioError::Io(io::Error::other(format!(
+                        "invalid large-history status identity or lifecycle for {client}"
+                    ))));
+                }
+                append_large_history_status(path, client, &sample)?;
+                return Ok(sample);
+            }
+            Err(error) if large_history_status_unavailable(&error, client) => {
+                append_large_history_record(
+                    path,
+                    json!({"client": client, "gap": "diagnostics_unavailable", "exit_status": 1}),
+                )?;
+                let remaining = deadline.saturating_duration_since(now());
+                if remaining.is_zero() {
+                    break;
+                }
+                wait(remaining.min(LARGE_HISTORY_POLL_INTERVAL));
+                budget = deadline.saturating_duration_since(now());
+                if budget.is_zero() {
+                    break;
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(timeout())
+}
+
 fn append_large_history_status(
     path: &Path,
     client: &str,
     sample: &LargeHistoryStatusSample,
 ) -> Result<(), ScenarioError> {
-    let mut line = serde_json::to_vec(&json!({
-        "client": client,
-        "sample": sample,
-    }))?;
+    append_large_history_record(
+        path,
+        json!({
+            "client": client,
+            "sample": sample,
+        }),
+    )
+}
+
+fn append_large_history_record(
+    path: &Path,
+    record: serde_json::Value,
+) -> Result<(), ScenarioError> {
+    let mut line = serde_json::to_vec(&record)?;
     line.push(b'\n');
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(&line)?;
@@ -1035,10 +1130,22 @@ pub(in crate::scenario) fn run_large_history_cold_bootstrap_body(
     fs::write(&status_path, [])?;
     let mut pages = Vec::new();
     let mut seen_pages = HashSet::new();
+    let observe_status = |controller: &MultiClientController<SystemClientProcessExecutor>,
+                          client: &str,
+                          deadline| {
+        observe_large_history_status(
+            &status_path,
+            client,
+            &volume_name,
+            deadline,
+            |timeout| controller.status_with_timeout(client, timeout),
+            Instant::now,
+            thread::sleep,
+        )
+    };
     let warm_deadline = Instant::now() + LARGE_HISTORY_CONVERGENCE_TIMEOUT;
     let initial_warm_status = loop {
-        let sample = parse_large_history_status(&controller.status("client-a")?.stdout)?;
-        append_large_history_status(&status_path, "client-a", &sample)?;
+        let sample = observe_status(controller, "client-a", warm_deadline)?;
         update_large_history_page_totals(&mut pages, &mut seen_pages, &sample);
         let caught_up = sample
             .remote_head_version
@@ -1121,8 +1228,7 @@ pub(in crate::scenario) fn run_large_history_cold_bootstrap_body(
     let monitor_result = (|| {
         loop {
             let sample =
-                parse_large_history_status(&controller.status(LARGE_HISTORY_COLD_CLIENT)?.stdout)?;
-            append_large_history_status(&status_path, LARGE_HISTORY_COLD_CLIENT, &sample)?;
+                observe_status(controller, LARGE_HISTORY_COLD_CLIENT, cold_catchup_deadline)?;
             update_cold_checkpoint_version(&mut checkpoint_version, &sample);
             update_checkpoint_performance(
                 &mut checkpoint_payload_bytes,
@@ -1152,14 +1258,8 @@ pub(in crate::scenario) fn run_large_history_cold_bootstrap_body(
                     &isolation.root,
                     Ok(()),
                 ));
-                let pre_restart_sample = parse_large_history_status(
-                    &controller.status(LARGE_HISTORY_COLD_CLIENT)?.stdout,
-                )?;
-                append_large_history_status(
-                    &status_path,
-                    LARGE_HISTORY_COLD_CLIENT,
-                    &pre_restart_sample,
-                )?;
+                let pre_restart_sample =
+                    observe_status(controller, LARGE_HISTORY_COLD_CLIENT, cold_catchup_deadline)?;
                 if let Some(applied) = pre_restart_sample.local_applied_version {
                     applied_version_progression.push(applied);
                 }
@@ -1243,11 +1343,9 @@ pub(in crate::scenario) fn run_large_history_cold_bootstrap_body(
             .or(initial_remote_head);
         let mut previous_remote_head = None;
         while Instant::now() < final_deadline {
-            let warm_status = parse_large_history_status(&controller.status("client-a")?.stdout)?;
-            append_large_history_status(&status_path, "client-a", &warm_status)?;
+            let warm_status = observe_status(controller, "client-a", final_deadline)?;
             let cold_status =
-                parse_large_history_status(&controller.status(LARGE_HISTORY_COLD_CLIENT)?.stdout)?;
-            append_large_history_status(&status_path, LARGE_HISTORY_COLD_CLIENT, &cold_status)?;
+                observe_status(controller, LARGE_HISTORY_COLD_CLIENT, final_deadline)?;
             update_cold_checkpoint_version(&mut checkpoint_version, &cold_status);
             update_checkpoint_performance(
                 &mut checkpoint_payload_bytes,
@@ -2012,6 +2110,222 @@ pub(in crate::scenario) fn write_mounted_initial_file_sync_only(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn busy_status() -> ClientControllerError {
+        ClientControllerError::CommandFailed {
+            client: "a".into(),
+            action: "status".into(),
+            status: 1,
+            stdout: concat!(
+                "Local durability: unknown (accepted writes: unknown)\n",
+                "Shared publication (unknown): unknown\n",
+                "Next: metadata busy and diagnostics unavailable, keep the cache and check the mount\n",
+                "Sample: missing, age unknown, missing\n",
+                "Staging: unknown, upload: unknown, S3 completion: unknown, metadata publication: unknown\n",
+                "Metadata service: unknown, this mount's catch-up: unknown\n",
+                "Observed activity does not confirm individual writes or delivery to peers.\n",
+            ).into(),
+            stderr: "Error: local redb database is already open; unmount the volume or close the process using this cache\n".into(),
+        }
+    }
+
+    fn status_output(stdout: &str) -> crate::client::ClientCommandOutput {
+        crate::client::ClientCommandOutput {
+            status: 0,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+
+    #[test]
+    fn large_history_status_gap_requires_fresh_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status");
+        let start = Instant::now();
+        let mut reads = [
+            Err(busy_status()),
+            Ok(status_output("Name: vol\nLifecycle: CatchingUp")),
+        ]
+        .into_iter();
+        let sample = observe_large_history_status(
+            &path,
+            "a",
+            "vol",
+            start + Duration::from_secs(60),
+            |timeout| {
+                assert_eq!(timeout, Duration::from_secs(15));
+                reads.next().unwrap()
+            },
+            || start,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(sample.lifecycle, "CatchingUp");
+        let log = fs::read_to_string(path).unwrap();
+        let mut lines = log.lines();
+        assert!(lines.next().unwrap().contains("diagnostics_unavailable"));
+        assert!(lines.next().unwrap().contains("CatchingUp"));
+        assert!(lines.next().is_none());
+    }
+
+    #[test]
+    fn large_history_status_records_read_finishing_at_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status");
+        let clock = std::cell::Cell::new(Instant::now());
+        let deadline = clock.get() + Duration::from_millis(1);
+        let sample = observe_large_history_status(
+            &path,
+            "a",
+            "vol",
+            deadline,
+            |timeout| {
+                assert_eq!(timeout, Duration::from_millis(1));
+                clock.set(deadline);
+                Ok(status_output("Name: vol\nLifecycle: Live"))
+            },
+            || clock.get(),
+            |_| panic!("successful read must not retry"),
+        )
+        .unwrap();
+        assert_eq!(sample.lifecycle, "Live");
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(record, json!({"client": "a", "sample": sample}));
+    }
+
+    #[test]
+    fn large_history_status_expired_deadline_accepts_first_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status");
+        let deadline = Instant::now();
+        let sample = observe_large_history_status(
+            &path,
+            "a",
+            "vol",
+            deadline,
+            |timeout| {
+                assert!(timeout.is_zero());
+                Ok(status_output("Name: vol\nLifecycle: Live"))
+            },
+            || deadline + Duration::from_millis(1),
+            |_| panic!("expired observation must not wait"),
+        )
+        .unwrap();
+        assert_eq!(sample.lifecycle, "Live");
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(record, json!({"client": "a", "sample": sample}));
+    }
+
+    #[test]
+    fn large_history_status_expired_deadline_records_one_busy_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status");
+        let deadline = Instant::now();
+        let mut reads = 0;
+        let checked = std::cell::Cell::new(false);
+        let result = observe_large_history_status(
+            &path,
+            "a",
+            "vol",
+            deadline,
+            |timeout| {
+                assert!(timeout.is_zero());
+                assert!(checked.get(), "compute remaining budget before first read");
+                reads += 1;
+                assert_eq!(reads, 1);
+                Err(busy_status())
+            },
+            || {
+                checked.set(true);
+                deadline + Duration::from_millis(1)
+            },
+            |_| panic!("expired observation must not wait"),
+        );
+        assert_eq!(reads, 1);
+        assert!(matches!(result, Err(ScenarioError::Io(e)) if e.kind()==io::ErrorKind::TimedOut));
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            record,
+            json!({"client": "a", "gap": "diagnostics_unavailable", "exit_status": 1})
+        );
+    }
+
+    #[test]
+    fn large_history_status_gap_expires_at_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status");
+        let start = Instant::now();
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let budget = LARGE_HISTORY_POLL_INTERVAL + Duration::from_millis(1);
+        let result = observe_large_history_status(
+            &path,
+            "a",
+            "vol",
+            start + budget,
+            |timeout| {
+                assert_eq!(timeout, budget - elapsed.get());
+                Err(busy_status())
+            },
+            || start + elapsed.get(),
+            |d| {
+                assert!(!d.is_zero());
+                elapsed.set(elapsed.get() + d);
+                assert!(elapsed.get() <= budget);
+            },
+        );
+        assert_eq!(elapsed.get(), budget);
+        assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 2);
+        assert!(matches!(result, Err(ScenarioError::Io(e)) if e.kind()==io::ErrorKind::TimedOut));
+    }
+
+    #[test]
+    fn large_history_status_rejects_invalid_or_failed_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status");
+        let mut failure = busy_status();
+        if let ClientControllerError::CommandFailed { stderr, .. } = &mut failure {
+            *stderr = "unexpected failure".into();
+        }
+        let mut wrong_output = busy_status();
+        if let ClientControllerError::CommandFailed { stdout, .. } = &mut wrong_output {
+            stdout.clear();
+        }
+        let mut wrong_client = busy_status();
+        if let ClientControllerError::CommandFailed { client, .. } = &mut wrong_client {
+            *client = "b".into();
+        }
+        let mut wrong_code = busy_status();
+        if let ClientControllerError::CommandFailed { status, .. } = &mut wrong_code {
+            *status = 2;
+        }
+        for read in [
+            Err(wrong_output),
+            Err(wrong_client),
+            Err(wrong_code),
+            Ok(status_output("Name: vol")),
+            Ok(status_output(
+                "Name: vol\nLifecycle: Live\nLocal applied/target: invalid",
+            )),
+            Ok(status_output("Name: other\nLifecycle: Live")),
+            Err(failure),
+            Err(io::Error::other("spawn failed").into()),
+        ] {
+            let mut read = Some(read);
+            assert!(
+                observe_large_history_status(
+                    &path,
+                    "a",
+                    "vol",
+                    Instant::now() + Duration::from_secs(10),
+                    |_| read.take().unwrap(),
+                    Instant::now,
+                    |_| panic!("hard failure")
+                )
+                .is_err()
+            );
+            assert!(!path.exists());
+        }
+    }
 
     #[test]
     fn parses_large_history_status_page_and_versions() {
