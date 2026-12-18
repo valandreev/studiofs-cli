@@ -154,6 +154,14 @@ mod evidence;
 mod host;
 mod lease;
 mod live_source;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "shared model consumed by the upcoming status and Doctor collectors"
+    )
+)]
+pub(crate) mod model;
 mod profiling;
 mod protocol;
 mod types;

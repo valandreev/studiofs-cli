@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "source": "live",
+  "generated_unix_ms": 1000,
+  "age_ms": 250,
+  "validity": "fresh",
+  "backend": "redis_compatible",
+  "generation": 4,
+  "verdict": "syncing",
+  "reasons": ["publishing_metadata"],
+  "outbound": "pending",
+  "phases": {
+    "accepted_writes": "unknown",
+    "local_durability": "unknown",
+    "staging": "unknown",
+    "upload": "unknown",
+    "s3_completion": "observed",
+    "metadata_publication": "pending"
+  },
+  "inbound": "caught_up",
+  "metadata_service": "connected",
+  "actions": ["wait_for_publication"]
+}

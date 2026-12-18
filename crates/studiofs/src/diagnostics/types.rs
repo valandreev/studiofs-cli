@@ -61,6 +61,33 @@ pub(crate) struct DiagnosticsSessionInfo {
     pub controller: Option<ControllerLease>,
 }
 
+// The VFS wire defaults conflate an absent generation with an explicit zero.
+// Require all three fields for a positive verdict, retaining negative evidence.
+fn decode_sync_safety<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<studiofs_vfs::VfsSyncSafetySnapshot, D::Error> {
+    use studiofs_vfs::{VfsSyncSafetyReason, VfsSyncSafetySnapshot, VfsSyncSafetyState};
+
+    #[derive(Deserialize)]
+    struct Proof {
+        state: Option<VfsSyncSafetyState>,
+        generation: Option<u64>,
+        reasons: Option<Vec<VfsSyncSafetyReason>>,
+    }
+
+    let proof = Proof::deserialize(deserializer)?;
+    let mut state = proof.state.unwrap_or_default();
+    if state == VfsSyncSafetyState::Safe && (proof.generation.is_none() || proof.reasons.is_none())
+    {
+        state = VfsSyncSafetyState::Unknown;
+    }
+    Ok(VfsSyncSafetySnapshot {
+        state,
+        generation: proof.generation.unwrap_or_default(),
+        reasons: proof.reasons.unwrap_or_default(),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct DiagnosticsHealthSnapshot {
     pub generated_unix_ms: u64,
@@ -73,7 +100,7 @@ pub(crate) struct DiagnosticsHealthSnapshot {
     #[serde(default)]
     pub synchronization: DiagnosticsSynchronizationSnapshot,
     /// Missing legacy telemetry cannot certify synchronization completion.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "decode_sync_safety")]
     pub sync_safety: studiofs_vfs::VfsSyncSafetySnapshot,
     /// Mount-local replication and invalidation coherence health.
     #[serde(default)]
@@ -118,7 +145,7 @@ pub(crate) struct DiagnosticsRuntimeSnapshot {
     pub cache: DiagnosticsCacheSnapshot,
     pub synchronization: DiagnosticsSynchronizationSnapshot,
     /// Mount-owned proof of outbound remote durability; absent legacy telemetry is unknown.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "decode_sync_safety")]
     pub sync_safety: studiofs_vfs::VfsSyncSafetySnapshot,
     /// Canonical mount-local replication and invalidation coherence health.
     ///
