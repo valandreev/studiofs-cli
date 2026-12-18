@@ -38,6 +38,8 @@ pub mod checkpoints;
 pub mod coordination;
 /// Backend-neutral aliases for synchronization lifecycle and diagnostics.
 pub mod diagnostics;
+#[cfg(any(feature = "postgres", feature = "redis"))]
+pub mod doctor;
 /// Typed, redacted error surface (`SharedMetadataError`).
 pub mod error;
 /// Backend-neutral Snapshot v2, Janitor/GC, trash authority, volume settings, ACL, and crypto policies.

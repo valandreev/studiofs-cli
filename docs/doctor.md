@@ -2,11 +2,11 @@
 
 Run `studiofs doctor myvolume --local-only` to inspect local evidence without
 DNS or service probes. Add `--json` for a single JSON object on stdout.
-Without `--local-only`, network checks currently report unavailable. Use a local client root.
-Doctor does not initialize a volume, open its database, acquire a controller
+Use a local client root.
+Doctor does not initialize a volume, start a metadata engine, acquire a controller
 lease, start a mount, attempt recovery, write logs or save a report.
 
-This first version checks for the volume directory under the client root.
+Doctor checks for the volume directory under the client root.
 With `--local-only`, doctor uses a nonempty `STUDIOFS_CLIENT_ROOT` or, when
 that variable is unset, `.studiofs` under a nonempty `HOME` (`USERPROFILE` on
 Windows). An empty override or missing home yields `unknown` with reason
@@ -14,8 +14,40 @@ Windows). An empty override or missing home yields `unknown` with reason
 path because filesystem access can still follow a network mount.
 Normal mode uses the standard client root and platform home lookup.
 An existing directory alone says nothing about database health or publication.
-Until the collector and probes are connected, expect incomplete coverage.
+The outbound sync sample is still unavailable. Expect incomplete coverage.
 No check certifies write access.
+
+## Service checks
+
+Normal mode reads the named volume’s saved configuration once from local
+redb in read-only mode. Missing, locked, unreadable or mismatched configuration
+can leave the service checks unknown. Doctor uses the saved endpoints, which
+can differ from transient mount overrides. Local-only mode skips this read and
+both network checks, including name resolution.
+
+* PostgreSQL uses the StudioFS database and a read-only transaction to check
+  volume identity, format and the schema component registry. Doctor does not
+  provision a database, apply migrations or register a client.
+* Redis-compatible volumes use the configured server’s admission facts, layout
+  registry and volume hash. No PostgreSQL connection is needed. A local-only
+  metadata backend skips the metadata service check.
+* S3 receives at most two signed HEAD requests, for the bucket and the
+  `<volume>/.studiofs-volume` marker. Doctor follows no redirects, lists no
+  objects and reads no object bodies. Bucket inspection can be denied while
+  marker headers remain readable. A denied marker request cannot establish
+  existence. A missing marker can be normal on older volumes.
+
+## Platform checks
+
+Linux checks the linked libfuse3 runtime, worker override, executable
+`fusermount3`, helper privileges and access to the FUSE device. The dynamic
+loader must first start StudioFS. See [Linux archive selection](releases.md)
+for ABI requirements. Windows checks the architecture-specific WinFsp runtime
+and its file version against the 2.1 interface. macOS follows
+`STUDIOFS_MOUNT_BACKEND`, checking the legacy helper and `allow_other` policy
+or FSKit build support and access to `/Volumes`. Extension approval can remain
+unknown. No check mounts, installs software, elevates privileges or proves
+access to a particular mount directory.
 
 ## Schema version 1
 
@@ -33,9 +65,9 @@ Treat reason codes as extensible. Do not parse the human-readable messages.
 | --- | --- |
 | `local.volume_directory` | Whether the selected local metadata directory exists |
 | `sync.outbound` | [Sync health](diagnostics-sync-health.md) under `sync_health` when available. Pending work warns and failed publication fails. |
-| `network.metadata` | Selected metadata service, currently unavailable |
-| `network.s3` | Object storage, currently unavailable |
-| `platform.driver` | Local driver, currently unavailable |
+| `network.metadata` | Selected PostgreSQL or Redis-compatible metadata service |
+| `network.s3` | Signed bucket and ownership marker HEAD requests |
+| `platform.driver` | Local platform and driver prerequisites |
 
 The first matching row determines the aggregate result and process exit.
 

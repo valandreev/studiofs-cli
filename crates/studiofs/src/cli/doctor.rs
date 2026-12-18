@@ -50,14 +50,15 @@ impl DoctorArgs {
             let _ = writeln!(io::stderr(), "doctor: cannot start runtime");
             return 2;
         };
+        let config = network::Config::new(&self.volume);
         let checks = vec![
             Check::local(
                 "local.volume_directory",
                 local::directory(&self.volume, self.local_only),
             ),
             Check::local("sync.outbound", async { local::sync(None) }),
-            Check::network("network.metadata", network::metadata()),
-            Check::network("network.s3", network::s3()),
+            Check::network("network.metadata", config.metadata()),
+            Check::network("network.s3", config.s3()),
             Check::local("platform.driver", platform::driver()),
         ];
         let report = runtime.block_on(run(

@@ -220,6 +220,16 @@ pub fn mount_with_request(request: LinuxFuseMountRequest) -> io::Result<()> {
     session.run()
 }
 
+/// Validate the worker override against the linked bridge without starting a mount.
+pub fn check_worker_configuration() -> io::Result<()> {
+    resolve_worker_threads(
+        LinuxFuseConnectionConfig::default(),
+        std::env::var_os("STUDIOFS_LINUX_FUSE_WORKER_THREADS"),
+    )?
+    .validate(low_level::has_worker_limit())
+    .map(|_| ())
+}
+
 fn ensure_fusermount3_available() -> io::Result<()> {
     check_fusermount3_in_path(std::env::var_os("PATH"))
 }
