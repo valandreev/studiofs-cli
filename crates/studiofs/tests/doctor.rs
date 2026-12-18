@@ -735,7 +735,7 @@ async fn doctor_valkey_read_evidence() {
 }
 
 #[tokio::test]
-async fn doctor_postgres_refusal_and_locked_configuration() {
+async fn doctor_postgres_startup_disconnect_and_locked_configuration() {
     use studiofs_meta::{MetadataBackend, PostgresConfig, RedbMetaEngine};
     let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

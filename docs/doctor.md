@@ -196,7 +196,11 @@ or inability to run or emit the report. Help exits 0.
 
 Each check gets up to two seconds within a ten-second total budget. Service
 work has a 1.8-second deadline from the start of its check, shared by all
-requests in that check. A silent service yields `service_timeout`.
+requests in that check. If the operating system reports a refused connection
+before the deadline, Doctor returns `connection_failed`. If the deadline
+expires first, Doctor returns `service_timeout`. A timeout alone cannot tell
+you whether a service is listening. Check the host, port and service state
+before investigating network latency.
 After a `check_timeout`, Doctor continues with the next check. On `overall_timeout` or Ctrl-C
 (`cancelled`), unfinished requested checks become unknown. Completed findings
 retain their original status. The deadlines require cooperative asynchronous
