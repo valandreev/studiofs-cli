@@ -271,3 +271,69 @@ async fn support_report_revalidates_inventory_before_staging() {
     assert!(save().is_err());
     assert_eq!(fs::read_dir(output).unwrap().count(), 0);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn support_report_swapped_before_save() {
+    swapped_output(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn support_report_swapped_before_publish() {
+    swapped_output(true).await;
+}
+
+#[cfg(unix)]
+async fn swapped_output(during_save: bool) {
+    use std::fs;
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let root = tmp.path().join("root");
+    let output = tmp.path().join("output");
+    let moved = tmp.path().join("moved");
+    fs::create_dir_all(root.join("mounts")).unwrap();
+    fs::create_dir(&output).unwrap();
+    let checks = Checks::default();
+    checks.dir.set(root.join("meta/demo")).unwrap();
+    checks.sample("demo", None).await;
+    let report = super::super::Report {
+        schema_version: 1,
+        observed_at_unix_ms: 0,
+        local_only: true,
+        elapsed_ms: 0,
+        result: Status::Pass,
+        checks: vec![],
+    };
+    let destination =
+        super::super::support::destination(&output.join("report"), &checks, None).unwrap();
+    let swap = || {
+        fs::rename(&output, &moved).unwrap();
+        fs::create_dir(&output).unwrap();
+    };
+    let result = if during_save {
+        report.save_with(&destination, || {
+            swap();
+            let name = fs::read_dir(&moved)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .file_name();
+            fs::write(output.join(name), "sentinel").unwrap();
+        })
+    } else {
+        swap();
+        report.save(&destination)
+    };
+    assert!(result.is_err());
+    assert!(!output.join("report").exists());
+    assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
+    let entries = fs::read_dir(output)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(entries.len(), usize::from(during_save));
+    for entry in entries {
+        assert_eq!(fs::read(entry.path()).unwrap(), b"sentinel");
+    }
+}

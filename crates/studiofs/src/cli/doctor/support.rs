@@ -73,29 +73,77 @@ impl Report {
         )
     }
 
-    pub(super) fn save(&self, destination: &Path) -> io::Result<()> {
-        // The final no-clobber operation also protects dangling links and
-        // destinations created by another writer during serialization.
-        let mut staged = tempfile::NamedTempFile::new_in(
-            destination.parent().ok_or(io::ErrorKind::InvalidInput)?,
-        )?;
+    pub(super) fn save(&self, destination: &Destination) -> io::Result<()> {
+        self.save_with(destination, || {})
+    }
+
+    pub(super) fn save_with(
+        &self,
+        destination: &Destination,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<()> {
+        destination.verify()?;
+        #[cfg(unix)]
+        let (mut staged, stage) = pinned::create(&destination.directory)?;
+        #[cfg(not(unix))]
+        let mut staged = tempfile::NamedTempFile::new_in(&destination.parent)?;
         serde_json::to_writer_pretty(&mut staged, &self.support_json())?;
         writeln!(staged)?;
+        #[cfg(unix)]
+        staged.sync_all()?;
+        #[cfg(not(unix))]
         staged.as_file().sync_all()?;
+        before_publish();
+        destination.verify()?;
+        #[cfg(unix)]
+        stage.publish(&destination.name)?;
+        #[cfg(not(unix))]
         #[expect(
             clippy::disallowed_methods,
             reason = "std rename can replace files. Both names use a canonical directory and Windows path failures are reported"
         )]
-        staged.persist_noclobber(destination)?;
+        staged.persist_noclobber(destination.parent.join(&destination.name))?;
+        destination.verify()
+    }
+}
+
+pub(super) struct Destination {
+    parent: PathBuf,
+    requested: PathBuf,
+    name: std::ffi::OsString,
+    #[cfg(unix)]
+    directory: std::fs::File,
+    #[cfg(not(unix))]
+    directory: same_file::Handle,
+}
+
+impl Destination {
+    fn verify(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        let expected = {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = self.directory.metadata()?;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(not(unix))]
+        let expected = &self.directory;
+        for path in [&self.requested, &self.parent] {
+            if !path.symlink_metadata()?.is_dir() || !expected.eq(&identity(path)?) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+        }
         Ok(())
     }
 }
+
+#[cfg(unix)]
+mod pinned;
 
 pub(super) fn destination(
     path: &Path,
     local: &Checks,
     cache: Option<&Path>,
-) -> io::Result<PathBuf> {
+) -> io::Result<Destination> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
     let name = path.file_name().ok_or_else(invalid)?;
     // Do not silently turn a trailing separator or "." into a file name.
@@ -112,8 +160,19 @@ pub(super) fn destination(
     if !directory.symlink_metadata()?.is_dir() {
         return Err(invalid());
     }
+    #[cfg(unix)]
+    let pinned = pinned::open(directory)?;
+    #[cfg(not(unix))]
+    let pinned = identity(directory)?;
     let parent = directory.canonicalize()?;
     let destination = parent.join(name);
+    let output = Destination {
+        requested: directory.to_owned(),
+        name: name.to_owned(),
+        parent: parent.clone(),
+        directory: pinned,
+    };
+    output.verify()?;
 
     // Compare whole ancestors, including Windows drive roots, without
     // resolving or probing any path supplied by a mount or cache record.
@@ -177,7 +236,8 @@ pub(super) fn destination(
         }
     }
     local.inventory_unchanged().ok_or_else(invalid)?;
-    Ok(destination)
+    output.verify()?;
+    Ok(output)
 }
 
 #[cfg(unix)]
