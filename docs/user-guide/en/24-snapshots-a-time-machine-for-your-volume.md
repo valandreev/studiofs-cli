@@ -83,7 +83,7 @@ If you interrupt `create` with Ctrl+C, its registration remains in PostgreSQL. C
 
 ## Opening the past as a separate drive
 
-Unmount the live volume first. If it is mounted with the same client root, `studiofs smount` fails with `local redb database is already open`. This also happens in 0.2.8.
+You can keep the live volume mounted with the same client root. Choose a separate mount point for the snapshot. Either view can be unmounted first. If the live mount’s diagnostics are unavailable, restart the live mount with a current client or unmount it and retry.
 
 Use `smount` for a ready snapshot. This is where the volume name **is required**, followed by the snapshot identifier and a separate mount point.
 
@@ -99,11 +99,11 @@ On Linux or macOS, use a separate directory you have prepared, for example:
 studiofs smount projectfs projectfs.2026-08-12T14-07-09.482Z /mnt/snapshot
 ```
 
-Choose a path your user can access; do not mount the snapshot over the working volume. If needed, you can set a separate cache with `--cache-dir <path>`.
+Choose a path your user can access; do not mount the snapshot over the working volume. If needed, you can set a separate cache with `--cache-dir <path>`. Add `--detach` to run the snapshot mount in the background.
 
 `smount` always opens the snapshot **read-only**. You can browse files on this drive and copy them elsewhere, but you cannot modify, rename, or delete them.
 
-To recover a file, copy it from the snapshot to a separate folder on an ordinary drive. Unmount the snapshot before remounting the working volume with this client root. Check that it is the version you need before replacing the current file. For a project with multiple files, copy the required set together and check it in the appropriate application. There is no separate command here to roll back the entire volume.
+To recover a file, copy it from the snapshot to a separate folder on the live volume or another drive. Check that it is the version you need before replacing the current file. For a project with multiple files, copy the required set together and check it in the appropriate application. There is no separate command here to roll back the entire volume.
 
 ## Daily snapshots without calendar reminders
 

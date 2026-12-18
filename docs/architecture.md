@@ -60,8 +60,12 @@ offline administrative opens retain their existing behavior.
 After admission, a controller outage leaves local serving in place. The
 replication worker checks access with a fresh connection on its session
 heartbeat so pooled connections cannot indefinitely hide account changes.
-Only a rejected login on that connection or an explicit denial of the volume
-UUID read triggers graceful unmount. If the controller denies a subscription,
+For live mounts, only a rejected login on that connection or an explicit
+denial of the volume UUID read triggers graceful unmount. A snapshot mount
+repeats admission on its own heartbeat and also unmounts if the controller
+successfully reports a different or missing volume UUID.
+
+If the controller denies a subscription,
 the listener retries and polling continues. Denials of individual commands or
 publications remain operation errors. Shutdown preserves unpublished metadata
 and payloads for replay after an authorized remount.

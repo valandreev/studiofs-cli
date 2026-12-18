@@ -114,6 +114,23 @@ fn run_scenario_selection_expands_numeric_ranges() {
 }
 
 #[test]
+fn snapshot_registration_preserves_numbered_scenarios() {
+    let cli = Cli::try_parse_from(["studiofs-e2e", "run", "--scenario", "25-28"]).unwrap();
+    let Commands::Run(args) = cli.command else {
+        panic!("expected run command");
+    };
+    assert_eq!(
+        args.scenario_names(),
+        [
+            "snapshot-manual-recovery",
+            "snapshot-materializer-takeover",
+            "mounted-worker-concurrency",
+            "mounted-concurrent-mkdir-merge-convergence",
+        ]
+    );
+}
+
+#[test]
 fn run_scenario_selection_expands_comma_separated_numbers() {
     let cli = Cli::try_parse_from(["studiofs-e2e", "run", "--scenario", "2,5,10"]).unwrap();
     let Commands::Run(args) = cli.command else {
