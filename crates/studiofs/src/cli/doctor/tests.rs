@@ -178,7 +178,7 @@ fn shutdown_returns_while_read_is_blocked() {
 #[tokio::test]
 async fn blocked_resolver_respects_directory_deadline() {
     let (release, blocked) = std::sync::mpsc::channel();
-    let (started, mut ready) = tokio::sync::oneshot::channel();
+    let (started, ready) = tokio::sync::oneshot::channel();
     let (finished, done) = tokio::sync::oneshot::channel();
     let bound = Duration::from_secs(3);
     let probe = local::directory_with(move || {
@@ -187,6 +187,12 @@ async fn blocked_resolver_respects_directory_deadline() {
         finished.send(released).unwrap();
         anyhow::bail!("unavailable")
     });
+    // Start the check budget only once the resolver is waiting for release.
+    tokio::pin!(probe);
+    tokio::select! {
+        started = tokio::time::timeout(bound, ready) => started.unwrap().unwrap(),
+        _ = &mut probe => panic!("resolver completed before release"),
+    }
     let limits = Limits {
         per_check: Duration::from_millis(200),
         overall: bound,
@@ -198,10 +204,9 @@ async fn blocked_resolver_respects_directory_deadline() {
         pending(),
     )
     .await;
-    let was_running = ready.try_recv().is_ok();
     let _ = release.send(());
 
     let released = tokio::time::timeout(bound, done).await.unwrap().unwrap();
     assert_eq!(report.checks[0].finding.reason, "check_timeout");
-    assert!(was_running && released);
+    assert!(released);
 }
