@@ -554,18 +554,67 @@ Each cycle stops admitting new work at the first limit it meets and reports an
 
 ### `fsck`
 
-Checks local metadata for namespace inconsistencies (dangling dentries,
-orphan inodes, `nlink` mismatches, and pending/deferred undo state. For
-PostgreSQL-backed volumes, StudioFS first syncs metadata from PostgreSQL and
-then scans.
+For a local inspection, unmount the volume and close other clients using
+these files. Pass the same cache base directory you used to mount it.
 
 ```bash
-studiofs fsck <name>
-studiofs fsck <name> --repair
+studiofs fsck myvolume --check-only
+studiofs fsck myvolume --check-only --cache-dir /data/cache --json
 ```
 
-Notes:
-- default mode is read-only report.
+Check-only reads existing local metadata and the payload index without
+synchronizing, recovering, prompting or repairing. A scan may take time and
+memory proportional to the volume. It checks namespace reachability, link
+counts, pending operations, scratch records and scratch payload references.
+It does not verify remote state or payload contents.
+
+| Exit | JSON outcome | Meaning |
+| --- | --- | --- |
+| 0 | `clean` | All checks ran and found no issues. |
+| 1 | `findings` | All checks ran and found issues. |
+| 3 | `incomplete` or no valid report | If evidence was unavailable, review findings in the completed report. If writing the report failed, discard partial output. |
+
+A missing, locked, incompatible or recovery-required store gives incomplete
+coverage. Check the selected paths and close writers before retrying.
+`--json` requires `--check-only`, which conflicts with `--repair`.
+Invalid arguments exit 2.
+
+JSON version 1 contains `version`, `outcome`, boolean `coverage` fields
+(`metadata`, `scratch`, `payload`), a `findings` array and a `reason` code
+(`null` for complete scans). For example, `index_repair_required` means
+the local index needs recovery before it can be inspected. Each nonzero
+kind has a full `count` and at most eight numeric `sample_ids`. Samples are
+inode numbers for namespace and scratch metadata, object IDs for payloads,
+and empty for pending and undo counts. An empty array only indicates a
+clean scan when all coverage fields are true.
+
+A copied database whose stored name differs from the requested volume
+returns `volume_name_mismatch` before any checks receive coverage.
+`metadata_needs_migration` and `metadata_local_adoption_pending` identify
+a required migration and unfinished local adoption, respectively.
+`metadata_incompatible` and `index_incompatible` indicate unsupported formats.
+`metadata_busy` and `index_busy` indicate lock contention that may clear on
+retry. For `metadata_lock_protocol_mismatch` or `index_lock_protocol_mismatch`,
+check that the clients use compatible redb locking protocols.
+
+If payload comparison fails (`payload_unreadable`) or reaches its `deadline`,
+the report retains completed metadata and scratch findings and omits both
+payload categories.
+
+| Check | Finding kinds |
+| --- | --- |
+| Metadata | `dangling_dentry`, `orphan_inode`, `nlink_mismatch`, `pending_create`, `deferred_delete`, `undo_pending_create`, `undo_deferred_delete` |
+| Scratch metadata | `scratch_dangling_dentry`, `scratch_orphan_inode`, `scratch_orphan_aux_row` |
+| Scratch payloads | `scratch_payload_without_entry`, `scratch_entry_without_payload` |
+
+Regular fsck opens writable stores and synchronizes shared metadata before
+scanning. This can change local state even if you decline repairs.
+
+```bash
+studiofs fsck myvolume
+studiofs fsck myvolume --repair
+```
+
 - if findings exist, interactive mode asks for confirmation before repair.
 - `--repair` applies repairs immediately:
   - undo replay (`recover_undo_logs`)

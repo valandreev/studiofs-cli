@@ -116,6 +116,7 @@ EXAMPLES:
     studiofs janitor myvolume --dry-run
 
   Run metadata fsck:
+    studiofs fsck myvolume --check-only --json
     studiofs fsck myvolume
     studiofs fsck myvolume --repair
 
@@ -144,6 +145,13 @@ pub(crate) struct Cli {
 }
 
 impl Cli {
+    pub(crate) fn local_fsck_exit(&self) -> anyhow::Result<Option<i32>> {
+        match &self.command {
+            Commands::Fsck(args) if args.check_only => args.check().map(Some),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn log_level(&self) -> &str {
         match &self.command {
             Commands::Snapshot(args) => args.log_level_override().unwrap_or(&self.log_level),

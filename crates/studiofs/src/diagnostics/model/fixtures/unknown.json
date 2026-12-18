@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "source": "missing",
+  "generated_unix_ms": null,
+  "age_ms": null,
+  "validity": "missing",
+  "backend": null,
+  "generation": null,
+  "verdict": "unknown",
+  "reasons": [],
+  "outbound": "unknown",
+  "phases": {
+    "accepted_writes": "unknown",
+    "local_durability": "unknown",
+    "staging": "unknown",
+    "upload": "unknown",
+    "s3_completion": "unknown",
+    "metadata_publication": "unknown"
+  },
+  "inbound": "unknown",
+  "metadata_service": "unknown",
+  "actions": ["refresh"]
+}
