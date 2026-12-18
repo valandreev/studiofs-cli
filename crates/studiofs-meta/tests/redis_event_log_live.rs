@@ -8624,6 +8624,124 @@ mod wu6 {
         .expect("policy is valid")
     }
 
+    async fn policy_admission_scenario(vol: Arc<LiveVolume>) {
+        use studiofs_meta::redis_engine::snapshot_policy::{EvaluateRequest, evaluate_cmd};
+        let (adapter, _, _) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let policy = daily_policy((9, 0, 0));
+        backend.set_policy(&policy, None).await.unwrap();
+        let context =
+            SnapshotVolumeContext::new(VOLUME_ID, "t1043-volume", vol.uuid.clone()).unwrap();
+        let owner = SnapshotPolicyEvaluatorId::new("evaluator-a").unwrap();
+        let lease = backend
+            .claim_evaluator_lease(&context, &owner, Duration::from_secs(60))
+            .await
+            .unwrap();
+        let key = &vol.keys.snap_policy;
+        let pool = vol.pool.as_ref();
+        let slot = "2026-12-17T09:00:00Z".parse::<Timestamp>().unwrap();
+        let due = slot.as_millisecond().to_string();
+        let candidate =
+            studiofs_meta::snapshot::SnapshotId::from_cut("t1043-volume", slot).unwrap();
+        let request = EvaluateRequest {
+            owner: &lease.owner,
+            token: lease.fencing_token,
+            generation: 1,
+            slot_field: "1:2026-12-17:09:00:00",
+            kind: "due",
+            due_ms: &due,
+            candidate: candidate.as_str(),
+            retention_secs: 86400,
+        };
+        let command = evaluate_cmd(vol.keys.snapshot_policy_evaluate_keys(), &request);
+        for (confirmed, cutoff, completed) in [
+            ("", "", ""),
+            ("2", "1", ""),
+            ("1", &due, ""),
+            ("1", "1", &due),
+        ] {
+            hset(
+                pool,
+                key,
+                &[
+                    ("activation_generation", confirmed),
+                    ("activation_ms", cutoff),
+                    ("latest_completed_ms", completed),
+                ],
+            )
+            .await;
+            let reply: Vec<String> = query(pool, &command).await;
+            assert_eq!(reply, ["err", "SNAP_POLICY_STALE"]);
+            assert_eq!(hash_len(pool, &vol.keys.snap_jobs).await, 0);
+        }
+        backend.cancel_policy(1).await.unwrap();
+        assert!(!backend.policy_is_confirmed(1).await.unwrap());
+        backend.set_policy(&policy, None).await.unwrap();
+        assert!(backend.policy_is_confirmed(2).await.unwrap());
+        assert!(!backend.policy_is_confirmed(1).await.unwrap());
+        let reply: Vec<String> = query(pool, &command).await;
+        assert_eq!(reply, ["err", "SNAP_POLICY_STALE"]);
+        assert_eq!(hash_len(pool, &vol.keys.snap_jobs).await, 0);
+
+        // Reproduce the precise clock boundary, including the next morning's
+        // yesterday candidate and catch-up after an outage spanning 09:00.
+        for cutoff in ["2026-12-17T09:00:00Z", "2026-12-17T12:00:00Z"] {
+            let ms = cutoff
+                .parse::<Timestamp>()
+                .unwrap()
+                .as_millisecond()
+                .to_string();
+            hset(pool, key, &[("activation_ms", &ms)]).await;
+            for now in [cutoff, "2026-12-18T08:59:59Z"] {
+                let result = backend
+                    .evaluate_due_slot(&context, &lease, now.parse().unwrap())
+                    .await
+                    .unwrap();
+                assert!(matches!(result, SnapshotPolicyEvaluation::NoPolicy { .. }));
+            }
+        }
+        let before = "2026-12-17T08:59:59Z".parse::<Timestamp>().unwrap();
+        hset(
+            pool,
+            key,
+            &[("activation_ms", &before.as_millisecond().to_string())],
+        )
+        .await;
+        assert!(matches!(
+            backend
+                .evaluate_due_slot(&context, &lease, before)
+                .await
+                .unwrap(),
+            SnapshotPolicyEvaluation::NoPolicy { .. }
+        ));
+        let after = "2026-12-18T08:59:59Z".parse::<Timestamp>().unwrap();
+        assert!(matches!(
+            backend
+                .evaluate_due_slot(&context, &lease, after)
+                .await
+                .unwrap(),
+            SnapshotPolicyEvaluation::Created { .. }
+        ));
+        assert!(matches!(
+            backend
+                .evaluate_due_slot(&context, &lease, after)
+                .await
+                .unwrap(),
+            SnapshotPolicyEvaluation::Followed { .. }
+        ));
+        assert_eq!(hash_len(pool, &vol.keys.snap_jobs).await, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
+    async fn snapshot_v2_redis_policy_admission_rechecks_activation_and_history() {
+        let Some(server) = DisposableRedisServer::start("snapshot_v2_redis_policy_admission")
+        else {
+            return;
+        };
+        run_live(server.url(), policy_admission_scenario).await;
+    }
+
     async fn policy_cas_scenario(vol: Arc<LiveVolume>) {
         let (adapter, _session, _lease) = snapshot_source(&vol).await;
         let backend = snapshot_backend(&adapter);
@@ -8834,7 +8952,15 @@ mod wu6 {
         )
         .await
         .expect("evaluator claims the lease");
-        let now = Timestamp::now();
+        let before = Timestamp::now();
+        let inactive = SnapshotPolicyStore::evaluate_due_slot(&backend, &context, &lease, before)
+            .await
+            .unwrap();
+        assert!(
+            matches!(inactive, SnapshotPolicyEvaluation::NoPolicy { .. }),
+            "confirmation must not backfill midnight"
+        );
+        let now = before.checked_add(Duration::from_secs(86400)).unwrap();
         let created = SnapshotPolicyStore::evaluate_due_slot(&backend, &context, &lease, now)
             .await
             .expect("generation 1 evaluation");
@@ -8988,7 +9114,15 @@ mod wu6 {
         .await
         .expect("evaluator claims the lease");
 
-        let now = Timestamp::now();
+        let before = Timestamp::now();
+        let inactive = SnapshotPolicyStore::evaluate_due_slot(&backend, &context, &lease, before)
+            .await
+            .unwrap();
+        assert!(
+            matches!(inactive, SnapshotPolicyEvaluation::NoPolicy { .. }),
+            "confirmation must not backfill midnight"
+        );
+        let now = before.checked_add(Duration::from_secs(86400)).unwrap();
         let created = SnapshotPolicyStore::evaluate_due_slot(&backend, &context, &lease, now)
             .await
             .expect("first evaluation");

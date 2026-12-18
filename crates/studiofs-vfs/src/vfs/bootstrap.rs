@@ -668,9 +668,7 @@ impl VfsBootstrap {
 fn build_snapshot_policy_evaluator(meta: &dyn VfsMeta) -> Option<Arc<SnapshotPolicyEvaluator>> {
     let policies = meta.snapshot_policy_store()?;
     let format_info = meta.get_format_info().ok()?;
-    let postgres = format_info.metadata.postgres?;
-    let volume =
-        SnapshotVolumeContext::new(postgres.volume_id, format_info.name, format_info.uuid).ok()?;
+    let volume = snapshot_volume_context(format_info)?;
     let evaluator = SnapshotPolicyEvaluatorId::new(format!(
         "vfs-policy-{}-{}",
         std::process::id(),
@@ -693,9 +691,7 @@ fn build_snapshot_worker(
     let jobs = meta.snapshot_job_store()?;
     let sources = meta.snapshot_source_reader()?;
     let format_info = meta.get_format_info().ok()?;
-    let postgres = format_info.metadata.postgres?;
-    let volume =
-        SnapshotVolumeContext::new(postgres.volume_id, format_info.name, format_info.uuid).ok()?;
+    let volume = snapshot_volume_context(format_info)?;
     let payloads: Arc<dyn SnapshotPayloadReader> =
         Arc::new(DataStoreSnapshotPayloadReader::new(data_store.clone(), volume.clone()).ok()?);
     let artifacts: Arc<dyn SnapshotArtifactStore> =
@@ -720,15 +716,22 @@ fn build_snapshot_worker(
     .map(Arc::new)
 }
 
+fn snapshot_volume_context(format_info: FormatInfo) -> Option<SnapshotVolumeContext> {
+    SnapshotVolumeContext::new(
+        format_info.metadata.shared_volume_id()?,
+        format_info.name,
+        format_info.uuid,
+    )
+    .ok()
+}
+
 fn build_snapshot_cleanup_worker(
     meta: &dyn VfsMeta,
     data_store: Arc<DataStore>,
 ) -> Option<Arc<SnapshotCleanupWorker>> {
     let cleanup = meta.snapshot_cleanup_store()?;
     let format_info = meta.get_format_info().ok()?;
-    let postgres = format_info.metadata.postgres?;
-    let volume =
-        SnapshotVolumeContext::new(postgres.volume_id, format_info.name, format_info.uuid).ok()?;
+    let volume = snapshot_volume_context(format_info)?;
     let artifacts: Arc<dyn SnapshotArtifactStore> =
         Arc::new(DataStoreSnapshotArtifactStore::new(data_store, volume.clone()).ok()?);
     let worker_id = SnapshotWorkerId::new(format!(
@@ -973,6 +976,20 @@ mod tests {
                 [0xA5; studiofs_meta::ENCRYPTION_KEY_LENGTH],
             ),
             block_size: 4 * 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn snapshot_cleanup_volume_uses_selected_shared_backend() {
+        let mut info = test_format_info("cleanup");
+        info.uuid = uuid::Uuid::new_v4().to_string();
+        assert!(snapshot_volume_context(info.clone()).is_none());
+        for url in ["postgres://localhost", "redis://localhost"] {
+            info.metadata = studiofs_meta::schema::shared_metadata_config(url, 42);
+            let volume = snapshot_volume_context(info.clone()).expect("shared cleanup volume");
+            assert_eq!(volume.volume_id, 42);
+            assert_eq!(volume.volume_name, info.name);
+            assert_eq!(volume.volume_uuid, info.uuid);
         }
     }
 

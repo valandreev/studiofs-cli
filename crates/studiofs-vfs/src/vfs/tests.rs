@@ -4756,6 +4756,15 @@ fn local_metadata_compaction_worker_observes_sticky_shutdown() {
 }
 
 #[test]
+fn snapshot_cleanup_is_disabled_on_read_only_mounts() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_unstarted_read_only_test_vfs(&tmp, "cleanup-read-only");
+    assert!(vfs.snapshot_cleanup_worker.is_none());
+    assert!(vfs.snapshot_worker.is_none());
+    assert!(vfs.snapshot_policy_evaluator.is_none());
+}
+
+#[test]
 fn startup_compaction_skips_read_only_mounts() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (_rt, vfs, _meta) = make_unstarted_read_only_test_vfs(&tmp, "startup-compaction-read-only");
