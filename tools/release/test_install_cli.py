@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import multiprocessing
 import os
 import platform
 import shutil
@@ -39,12 +40,12 @@ class PackageFixture(unittest.TestCase):
         self.dest.chmod(0o755)
 
     def package(self, abi="4", arch="x86_64", binary=b"#!/bin/sh\necho studiofs 0.3.1\n",
-                system="Linux", duplicate=False, **changes):
+                system="Linux", duplicate=False, release="0.3.1", **changes):
         suffix = {"Linux": "unknown-linux-gnu", "Darwin": "apple-darwin",
                   "Windows": "pc-windows-msvc"}[system]
         target = arch + "-" + suffix
-        root = "studiofs-0.3.1-" + target.replace("-unknown-", "-").removesuffix("-msvc")
-        info = dict(version="0.3.1", target=target, binary_sha256=digest(binary))
+        root = f"studiofs-{release}-" + target.replace("-unknown-", "-").removesuffix("-msvc")
+        info = dict(version=release, target=target, binary_sha256=digest(binary))
         if system == "Linux":
             root += MATRIX[abi]["suffix"]
             info["linux"] = MATRIX[abi]["linux"]
@@ -66,7 +67,55 @@ class PackageFixture(unittest.TestCase):
         return path
 
 
+def concurrent_install(root, approved, version, ready, resume):
+    replace = os.replace
+
+    def pause_before_replace(stage, destination):
+        ready.set()
+        if not resume.wait(20):
+            raise TimeoutError("activation was never released")
+        replace(stage, destination)
+
+    with patch.object(cli.platform, "system", return_value="Linux"), \
+            patch.object(cli, "host", return_value=("Linux", "x86_64", "4")), \
+            patch.object(cli, "check_image"), \
+            patch.object(cli, "output", side_effect=["studiofs 0.3.0", "studiofs " + version]), \
+            patch.object(os, "replace", pause_before_replace if ready else replace):
+        try:
+            cli.install(root, approved, root, version)
+        except ValueError as error:
+            if ready or "another installer" not in str(error):
+                raise
+            raise SystemExit(2) from None
+
+
 class Installer(PackageFixture):
+    def test_concurrent_approved_replacements(self):
+        self.package(binary=b"older")
+        self.package(binary=b"newer", release="0.3.2")
+        ctx = multiprocessing.get_context("spawn")
+        ready, resume = ctx.Event(), ctx.Event()
+        args = (self.root, digest(self.old))
+        older = ctx.Process(target=concurrent_install, args=(*args, "0.3.1", ready, resume))
+        newer = ctx.Process(target=concurrent_install, args=(*args, "0.3.2", None, None))
+        older.start()
+        try:
+            self.assertTrue(ready.wait(10))
+            newer.start()
+            newer.join(10)
+        finally:
+            resume.set()
+            for child in (older, newer):
+                if child.pid:
+                    child.join(5)
+                    if child.is_alive():
+                        child.kill()
+                        child.join(5)
+        self.assertEqual(older.exitcode, 0)
+        self.assertEqual(newer.exitcode, 2, "both installers replaced the same approved file")
+        self.assertEqual(self.dest.read_bytes(), b"older")
+        self.assertFalse(list(self.root.glob(".studiofs-install-*")))
+
     @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
     def test_refuse_downgrade_and_unknown_executable(self):
         self.package()

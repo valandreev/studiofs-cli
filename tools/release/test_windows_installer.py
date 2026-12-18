@@ -26,15 +26,17 @@ class WindowsInstaller(fixtures.PackageFixture):
             result = subprocess.run(command, capture_output=True, text=True, timeout=45, env=env)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(reason, result.stderr)
+            self.assertFalse(list(directory.glob(".studiofs-install-*")))
 
         # Hide WinFsp only from the child process. Leave system libraries intact.
         hidden = dict(os.environ)
         for key in ("ProgramFiles", "ProgramFiles(x86)"):
             hidden[key] = str(self.root)
         reject("Install WinFsp", hidden)
-        self.assertFalse(installed.exists())
+        self.assertFalse(directory.exists())
         for _ in range(2):
             subprocess.run(command, check=True, timeout=45)
+            self.assertFalse(list(directory.glob(".studiofs-install-*")))
             self.assertEqual(installed.read_bytes(), binary)
             self.assertEqual(subprocess.check_output([installed, "--version"], text=True).strip(),
                              "studiofs 0.3.1")

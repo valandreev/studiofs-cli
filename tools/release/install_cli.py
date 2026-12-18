@@ -16,6 +16,7 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 if __package__:
@@ -230,6 +231,50 @@ def current(path):
     return None
 
 
+@contextmanager
+def activation_lock(directory):
+    # Lock the stable directory identity. Replacement changes the executable's inode.
+    busy = "Cannot activate while another installer is running. Please retry."
+    if os.name != "nt":
+        import fcntl
+
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ValueError(busy) from error
+            yield
+        finally:
+            os.close(fd)
+        return
+
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel.CreateMutexW.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.ReleaseMutex.argtypes = kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    info = directory.stat()
+    name = rf"Global\StudioFS-Install-{info.st_dev}-{info.st_ino}"
+    handle = kernel.CreateMutexW(None, False, name)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        result = kernel.WaitForSingleObject(handle, 0)
+        if result == 0xFFFFFFFF:  # WAIT_FAILED
+            raise ctypes.WinError(ctypes.get_last_error())
+        require(result in (0, 0x80), busy)  # Acquired or abandoned by a dead owner.
+        try:
+            yield
+        finally:
+            kernel.ReleaseMutex(handle)
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def install(directory, expected, assets, version):
     exe = "studiofs.exe" if platform.system() == "Windows" else "studiofs"
     destination = directory / exe
@@ -287,18 +332,19 @@ def install(directory, expected, assets, version):
         stage.chmod(0o755)
         check_image(stage, system, arch, abi)
         require(output(stage, "--version") == "studiofs " + version, "wrong executable version")
-        require(current(stage) == wanted["binary_sha256"] and current(destination) == old,
-                "Executable changed during installation")
-        if old is None:
-            os.link(stage, destination)  # Exclusive creation, even with concurrent installers.
-        elif old != wanted["binary_sha256"] or not os.access(destination, os.X_OK):
-            try:
-                os.replace(stage, destination)
-            except OSError as error:
-                raise ValueError(f"Cannot replace {destination}. Please unmount volumes, close StudioFS "
-                                 f"and check folder permissions: {error}") from error
-        require(current(destination) == wanted["binary_sha256"], "Installed executable hash mismatch")
-        activated = True
+        with activation_lock(directory):
+            require(current(stage) == wanted["binary_sha256"] and current(destination) == old,
+                    "Executable changed during installation")
+            if old is None:
+                os.link(stage, destination)  # Exclusive creation, even with concurrent installers.
+            elif old != wanted["binary_sha256"] or not os.access(destination, os.X_OK):
+                try:
+                    os.replace(stage, destination)
+                except OSError as error:
+                    raise ValueError(f"Cannot replace {destination}. Please unmount volumes, close StudioFS "
+                                     f"and check folder permissions: {error}") from error
+            require(current(destination) == wanted["binary_sha256"], "Installed executable hash mismatch")
+            activated = True
     finally:
         try:
             staging.cleanup()
