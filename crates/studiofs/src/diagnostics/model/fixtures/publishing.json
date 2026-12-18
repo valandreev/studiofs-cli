@@ -14,7 +14,7 @@
     "local_durability": "unknown",
     "staging": "unknown",
     "upload": "unknown",
-    "s3_completion": "observed",
+    "s3_completion": "unknown",
     "metadata_publication": "pending"
   },
   "inbound": "caught_up",

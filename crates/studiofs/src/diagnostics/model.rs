@@ -1,7 +1,7 @@
 //! Point-in-time mount evidence shared by status and Doctor.
 use super::DiagnosticsHealthSnapshot;
 use serde::{Deserialize, Serialize};
-use studiofs_meta::schema::MetadataBackend;
+use studiofs_meta::{PgSyncLifecycle, schema::MetadataBackend};
 use studiofs_vfs::{VfsSyncSafetyReason as Reason, VfsSyncSafetyState as State};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -145,6 +145,7 @@ impl Phases {
             stats.pending_uploads != 0
                 || stats.pending_upload_bytes != 0
                 || stats.active_uploads != 0
+                || stats.active_upload_workers != 0
                 || stats.pending_retry_count != 0
         }) || h.write_path.pending_uploads != 0
             || dirty.pending_upload_bytes != 0
@@ -153,7 +154,8 @@ impl Phases {
             phases.upload = Phase::Pending;
         }
         let publishing = reasons.contains(&Reason::PublishingMetadata);
-        if uploads.iter().any(|stats| stats.completed_uploads != 0) || publishing {
+        // Replay can queue finalization while sibling uploads are still pending.
+        if uploads.iter().any(|stats| stats.completed_uploads != 0) {
             phases.s3_completion = Phase::Observed;
         }
         if publishing
@@ -177,9 +179,7 @@ impl Sample<'_> {
         let Some(h) = self.health else {
             return Validity::Missing;
         };
-        if self.source == Source::Missing {
-            Validity::Missing
-        } else if !self.compatible {
+        if !self.compatible {
             Validity::Incompatible
         } else if self.restarted {
             Validity::Restarted
@@ -207,27 +207,35 @@ impl Sample<'_> {
 
 fn inbound(pg: &studiofs_meta::PgSyncDiagnostics) -> Inbound {
     let versions = pg.local_applied_version.zip(pg.remote_head_version);
-    if pg.lifecycle == studiofs_meta::PgSyncLifecycle::CatchingUp
+    if pg.lifecycle == PgSyncLifecycle::CatchingUp
         || pg.remaining_version_distance.is_some_and(|n| n > 0)
         || versions.is_some_and(|(local, head)| local < head)
     {
         Inbound::CatchingUp
-    } else if versions.is_some() {
+    } else if versions.is_some()
+        && pg.lifecycle == PgSyncLifecycle::Live
+        && pg.source_connected
+        && !pg.rebootstrap_required
+        && pg.last_sync_error.is_none()
+    {
         Inbound::CaughtUp
     } else {
         Inbound::Unknown
     }
 }
 
-pub(crate) fn classify(sample: Sample<'_>, now_unix_ms: u64) -> SyncHealth {
+pub(crate) fn classify(mut sample: Sample<'_>, now_unix_ms: u64) -> SyncHealth {
     let h = sample.health;
+    sample.source = match (h, sample.source) {
+        (None, _) => Source::Missing,
+        (Some(_), Source::Missing) => Source::Retained,
+        (_, source) => source,
+    };
     let generated_unix_ms = h.map(|h| h.generated_unix_ms).filter(|time| *time != 0);
     let age_ms = generated_unix_ms.and_then(|time| now_unix_ms.checked_sub(time));
     let proof = h.map(|h| &h.sync_safety);
     let verdict = proof.map(|p| p.state).unwrap_or_default();
-    let generation = proof
-        .map(|p| p.generation)
-        .filter(|g| *g != 0 || verdict != State::Unknown);
+    let generation = proof.and_then(|p| p.generation);
     let reasons = proof.map(|p| p.reasons.clone()).unwrap_or_default();
     let phases = h.map(Phases::from_health).unwrap_or_default();
     let pg = h.map(|h| &h.synchronization.state.pg_sync);
@@ -241,7 +249,7 @@ pub(crate) fn classify(sample: Sample<'_>, now_unix_ms: u64) -> SyncHealth {
         Outbound::Failed
     } else if verdict == State::Syncing || phases.outbound_pending() {
         Outbound::Pending
-    } else if fresh && verdict == State::Safe {
+    } else if fresh && verdict == State::Safe && backend != Some(MetadataBackend::RedbLocal) {
         Outbound::Synchronized
     } else {
         Outbound::Unknown
@@ -270,16 +278,30 @@ pub(crate) fn classify(sample: Sample<'_>, now_unix_ms: u64) -> SyncHealth {
     if metadata_service == Service::Disconnected {
         actions.push(Action::CheckConnection);
     }
-    if inbound == Inbound::CatchingUp {
-        actions.push(Action::WaitForCatchUp);
+    if let Some(pg) = pg.filter(|_| metadata_service != Service::Unknown) {
+        if pg.rebootstrap_required
+            || pg.last_sync_error.is_some()
+            || matches!(
+                pg.lifecycle,
+                PgSyncLifecycle::Fatal | PgSyncLifecycle::Degraded
+            )
+        {
+            if !actions.contains(&Action::InvestigateFailure) {
+                actions.push(Action::InvestigateFailure);
+            }
+        } else if pg.source_connected {
+            match inbound {
+                Inbound::CatchingUp => actions.push(Action::WaitForCatchUp),
+                Inbound::Unknown if !actions.contains(&Action::Refresh) => {
+                    actions.push(Action::Refresh)
+                }
+                _ => {}
+            }
+        }
     }
     SyncHealth {
         schema_version: 1,
-        source: if h.is_some() {
-            sample.source
-        } else {
-            Source::Missing
-        },
+        source: sample.source,
         generated_unix_ms,
         age_ms,
         validity,

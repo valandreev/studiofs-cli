@@ -16,6 +16,7 @@ and [missing](../crates/studiofs/src/diagnostics/model/fixtures/unknown.json) re
 
 - `source` is `live` for a reply from the selected mount, `retained` for an
   earlier observation (including after a lost reply), or `missing` for no sample.
+  A missing source with a supplied sample counts as retained evidence.
   The collector verifies the volume and mount session, checks protocol support,
   and supplies restart and counter-reset evidence. Never reuse another mount's
   successful reply. After a restart or reset, establish a new baseline before
@@ -26,7 +27,8 @@ and [missing](../crates/studiofs/src/diagnostics/model/fixtures/unknown.json) re
   “unknown”. Never substitute zero, idle, healthy or a default backend.
 - `verdict`, `generation` and `reasons` describe the VFS proof. Generation is
   the local metadata event end, scoped to this mount. An explicit zero can be
-  valid. Missing proof cannot certify completion. `status_unavailable` blocks
+  valid. An omitted generation remains absent on the wire and null in the
+  report. It cannot establish a generation regression. Missing proof cannot certify completion. `status_unavailable` blocks
   confirmation even when all queues appear empty.
 - `backend` identifies the selected metadata service. The legacy field
   `synchronization.state.pg_sync` covers both `postgres` and
@@ -36,7 +38,9 @@ and [missing](../crates/studiofs/src/diagnostics/model/fixtures/unknown.json) re
   work. `inbound` describes this mount applying shared changes. A remaining
   startup distance or a newer observed head means `catching_up`. Only a
   known applied version reaching the observed head can show `caught_up`.
-  A frozen startup target alone cannot establish that.
+  This requires a connected, live lifecycle without a current sync error
+  or a rebootstrap requirement. Older heads cannot override these conditions.
+  Positive lag remains visible even when progress is blocked.
 
 ## Precedence and actions
 
@@ -55,12 +59,16 @@ limit includes the boundary and matches the tray.
    `pending`. For `wait_for_publication`, keep the mount running and check
    again. Even if the sample expired, show the last known pending or failed
    evidence with its age and validity.
-3. Only a fresh, consistent `safe` verdict yields `synchronized`. Otherwise
-   show `unknown`. For `refresh`, check the mount and clock and request
+3. A fresh, consistent `safe` verdict can yield `synchronized`. With
+   `redb_local`, local safety cannot prove shared metadata publication,
+   so outbound remains `unknown` unless pending or failed. All other
+   unconfirmed samples also show `unknown`. For `refresh`, check the mount and clock and request
    another sample. Avoid deleting local data while confirmation is missing.
 4. Actions can coexist. For `check_connection`, check access to the selected
    metadata service. For `wait_for_catch_up`, let this mount apply changes
-   and refresh before relying on peer updates.
+   and refresh before relying on peer updates. Investigate degraded or fatal
+   lifecycles, sync errors and required rebootstrap before waiting for progress.
+   Refresh incomplete startup observations before relying on their heads.
 
 ## Phase evidence
 
@@ -74,8 +82,8 @@ files. Historical counters cannot establish completion for a particular write.
 | `accepted_writes` | Foreground write bytes or dirty writer memory |
 | `local_durability` | Unsynced local bytes or observed payload sync bytes. A flush alone cannot certify durability. |
 | `staging` | Local dirty slices or `pending_writes`, which can include deferred work |
-| `upload` | Queued, active or retrying uploads or `uploading` |
-| `s3_completion` | Completed uploads or `publishing_metadata`, which follows upload |
+| `upload` | Queued, active or retrying uploads, active workers in either sample or `uploading` |
+| `s3_completion` | A positive completed upload count in either sample. Startup replay can queue metadata finalization while uploads remain. |
 | `metadata_publication` | Pending or in-flight metadata operations, `publishing_metadata` or `metadata_sync_pending` |
 
 See the [local-first contract](local-first-rust-contract.md) for the distinct

@@ -8,7 +8,8 @@ fn health() -> DiagnosticsHealthSnapshot {
             state: State::Safe,
             generation: 4,
             reasons: vec![],
-        },
+        }
+        .into(),
         ..Default::default()
     }
 }
@@ -179,7 +180,7 @@ fn contradictions_preserve_work() {
 #[test]
 fn local_work_and_flush_are_not_remote_proof() {
     let mut h = health();
-    h.sync_safety = VfsSyncSafetySnapshot::default();
+    h.sync_safety = Default::default();
     h.write_path.flush_barrier_calls = 1;
     assert_eq!(classify(live(&h), 1000).outbound, Outbound::Unknown);
     h.ingress.dirty_mem_bytes = 5;
@@ -211,6 +212,7 @@ fn golden_reports_round_trip() {
     let pg = &mut h.synchronization.state.pg_sync;
     pg.backend = Some(MetadataBackend::RedisCompatible);
     pg.source_connected = true;
+    pg.lifecycle = studiofs_meta::PgSyncLifecycle::Live;
     pg.local_applied_version = Some(7);
     pg.remote_head_version = Some(7);
     for (sample, fixture) in [
@@ -275,7 +277,7 @@ fn lost_reply_retains_pending_but_no_current_service_claim() {
 #[test]
 fn zero_generation_is_valid_only_with_explicit_confirmation() {
     let mut h = health();
-    h.sync_safety.generation = 0;
+    h.sync_safety.generation = Some(0);
     let report = classify(live(&h), 1000);
     assert_eq!(report.generation, Some(0));
     assert_eq!(report.outbound, Outbound::Synchronized);
@@ -297,7 +299,7 @@ fn zero_generation_is_valid_only_with_explicit_confirmation() {
 #[test]
 fn historical_activity_is_never_a_barrier() {
     let mut h = health();
-    h.sync_safety = VfsSyncSafetySnapshot::default();
+    h.sync_safety = Default::default();
     h.write_path.vfs_write_path.write_bytes = 1024;
     h.write_path.payload_store_sync_data.synced_bytes = 1024;
     h.upload.completed_uploads = 1;
@@ -343,4 +345,129 @@ fn later_write_path_sample_can_contradict_earlier_empty_queues() {
     h.write_path.upload.active_uploads = 0;
     h.write_path.dirty_pressure.total_dirty_bytes = 1;
     assert_eq!(classify(live(&h), 1000).outbound, Outbound::Pending);
+}
+
+#[test]
+fn old_heads_do_not_certify_blocked_sync() {
+    use studiofs_meta::PgSyncLifecycle::*;
+    for lifecycle in [
+        Fatal,
+        Degraded,
+        LocalReady,
+        TargetReached,
+        AllocatorPending,
+        ReadOnlyCompatible,
+        Live,
+    ] {
+        for cause in 0..4 {
+            let mut h = health();
+            let pg = &mut h.synchronization.state.pg_sync;
+            pg.backend = Some(MetadataBackend::Postgres);
+            pg.lifecycle = lifecycle;
+            pg.source_connected = cause != 1;
+            pg.rebootstrap_required = cause == 2;
+            pg.last_sync_error = (cause == 3).then_some(studiofs_meta::PgSyncFailure::Timeout);
+            pg.local_applied_version = Some(7);
+            pg.remote_head_version = Some(7);
+            let r = classify(live(&h), 1000);
+            assert_eq!(r.outbound, Outbound::Synchronized);
+            if lifecycle == Live && cause == 0 {
+                assert_eq!(r.inbound, Inbound::CaughtUp);
+            } else {
+                assert_eq!(r.inbound, Inbound::Unknown);
+                let expected = if cause == 1 {
+                    Action::CheckConnection
+                } else if cause >= 2 || matches!(lifecycle, Fatal | Degraded) {
+                    Action::InvestigateFailure
+                } else {
+                    Action::Refresh
+                };
+                assert!(r.actions.contains(&expected));
+            }
+            h.synchronization.state.pg_sync.remote_head_version = Some(8);
+            assert_eq!(classify(live(&h), 1000).inbound, Inbound::CatchingUp);
+        }
+    }
+}
+
+#[test]
+fn worker_in_either_sample_blocks_success() {
+    for later in [false, true] {
+        let mut h = health();
+        let stats = if later {
+            &mut h.write_path.upload
+        } else {
+            &mut h.upload
+        };
+        stats.active_upload_workers = 1;
+        let r = classify(live(&h), 1000);
+        assert_eq!(r.phases.upload, Phase::Pending);
+        assert_eq!(r.outbound, Outbound::Pending);
+    }
+}
+
+#[test]
+fn missing_source_retains_negative_evidence() {
+    let mut h = health();
+    h.sync_safety.reasons = vec![Reason::SyncFailed];
+    let r = classify(
+        Sample {
+            source: Source::Missing,
+            ..live(&h)
+        },
+        1000,
+    );
+    assert_eq!(r.source, Source::Retained);
+    assert_eq!(r.validity, Validity::Retained);
+    assert_eq!(r.outbound, Outbound::Failed);
+}
+
+#[test]
+fn local_backend_has_no_shared_confirmation() {
+    let mut h = health();
+    h.synchronization.state.pg_sync.backend = Some(MetadataBackend::RedbLocal);
+    let r = classify(live(&h), 1000);
+    assert_eq!(r.metadata_service, Service::Unknown);
+    assert_eq!(r.inbound, Inbound::Unknown);
+    assert_eq!(r.outbound, Outbound::Unknown);
+}
+
+#[test]
+fn partial_syncing_generation_survives_both_wire_formats() {
+    use crate::diagnostics::DiagnosticsRuntimeSnapshot;
+    for generation in [None, Some(0_u64)] {
+        let mut wire = serde_json::to_value(health()).unwrap();
+        let mut proof = serde_json::json!({"state":"syncing","reasons":["pending_writes"]});
+        if let Some(g) = generation {
+            proof["generation"] = g.into();
+        }
+        wire["sync_safety"] = proof.clone();
+        let h: DiagnosticsHealthSnapshot = serde_json::from_value(wire).unwrap();
+        let r = classify(
+            Sample {
+                previous_generation: Some(5),
+                ..live(&h)
+            },
+            1000,
+        );
+        assert_eq!(r.generation, generation);
+        assert_eq!(
+            r.validity,
+            if generation.is_some() {
+                Validity::Reset
+            } else {
+                Validity::Fresh
+            }
+        );
+        assert_eq!(r.reasons, [Reason::PendingWrites]);
+        assert_eq!(
+            serde_json::to_value(&r).unwrap()["generation"],
+            serde_json::json!(generation)
+        );
+        assert_eq!(serde_json::to_value(&h).unwrap()["sync_safety"], proof);
+        let mut runtime = serde_json::to_value(DiagnosticsRuntimeSnapshot::default()).unwrap();
+        runtime["sync_safety"] = proof.clone();
+        let decoded: DiagnosticsRuntimeSnapshot = serde_json::from_value(runtime).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap()["sync_safety"], proof);
+    }
 }

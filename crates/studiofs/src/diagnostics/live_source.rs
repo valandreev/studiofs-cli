@@ -112,7 +112,7 @@ impl DiagnosticsDataSource for LiveMountDiagnosticsSource {
             synchronization: DiagnosticsSynchronizationSnapshot {
                 state: synchronization,
             },
-            sync_safety: self.vfs.sync_safety_snapshot(),
+            sync_safety: self.vfs.sync_safety_snapshot().into(),
         }
     }
 
