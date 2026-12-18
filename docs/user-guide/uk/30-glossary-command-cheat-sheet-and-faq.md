@@ -56,7 +56,7 @@
 | Перевести scratch-шлях у відстежувані | `studiofs scratch promote --volume projectfs -- renders/tmp` | Та сама глава |
 | Відновити осиротілий scratch-запис | `studiofs scratch restore --volume projectfs <orphan>` | Та сама глава |
 
-[Відмонтуйте робочий том](24-snapshots-a-time-machine-for-your-volume.md), якщо використовуєте той самий кореневий каталог клієнта. Для роботи зі знімком скопіюйте справжній ідентифікатор зі списку. Наприклад, якщо це `projectfs.2026-08-12T14-07-09.482Z`:
+Можна [змонтувати знімок](24-snapshots-a-time-machine-for-your-volume.md) поруч із робочим томом у тому самому кореневому каталозі клієнта. Для роботи зі знімком скопіюйте справжній ідентифікатор зі списку. Наприклад, якщо це `projectfs.2026-08-12T14-07-09.482Z`:
 
 ```powershell
 studiofs snapshot projectfs inspect projectfs.2026-08-12T14-07-09.482Z

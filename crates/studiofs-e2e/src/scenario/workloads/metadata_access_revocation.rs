@@ -98,13 +98,13 @@ impl MetadataAccessRevocation {
         Ok(())
     }
 
-    fn revoke(self, compose: &ComposeServiceControl) -> Result<(), ScenarioError> {
+    pub(super) fn revoke(self, compose: &ComposeServiceControl) -> Result<(), ScenarioError> {
         self.set_secret(compose, FIXTURE_SECRET, REVOKED_SECRET)
     }
 
     /// Restores the fixture secret. Valkey's ACL lives only in memory and comes
     /// from the container command, so a restart is the fallback.
-    fn restore(self, compose: &ComposeServiceControl) -> Result<(), ScenarioError> {
+    pub(super) fn restore(self, compose: &ComposeServiceControl) -> Result<(), ScenarioError> {
         match self.set_secret(compose, REVOKED_SECRET, FIXTURE_SECRET) {
             Ok(()) => Ok(()),
             Err(error) if self == Self::Valkey => {

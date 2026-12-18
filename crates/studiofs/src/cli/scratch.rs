@@ -562,11 +562,24 @@ fn resolve_scratch_target(
         p.has_root() || matches!(p.components().next(), Some(Component::Prefix(_)))
     });
 
+    let live: Vec<_> = sessions
+        .iter()
+        .filter(|session| super::utils::is_live_session(session))
+        .collect();
+    if !rooted
+        && let Some(name) = volume
+        && sessions.iter().any(|s| s.volume == name)
+        && !live.iter().any(|s| s.volume == name)
+    {
+        bail!("volume '{name}' has no identifiable live mount; specify a full mounted path");
+    }
     if let Some(volume_name) = volume {
-        let matching: Vec<&LocalDiagnosticsDiscovery> = sessions
-            .iter()
-            .filter(|session| session.volume == volume_name)
-            .collect();
+        let matching: Vec<&LocalDiagnosticsDiscovery> =
+            (if rooted { &all_sessions } else { &live })
+                .iter()
+                .copied()
+                .filter(|session| session.volume == volume_name)
+                .collect();
         if !matching.is_empty() {
             if let Some(raw) = raw_path {
                 let path = Path::new(raw);
@@ -650,12 +663,12 @@ fn resolve_scratch_target(
         if rooted {
             bail!("path `{raw}` is outside the active StudioFS mounts");
         }
-        match sessions {
+        match live.as_slice() {
             [] => bail!(
                 "no active mounted StudioFS volume found for '{raw}'; pass `--volume <VOLUME_NAME>` for offline mode"
             ),
             [only] => Ok(ScratchTarget::Mounted {
-                discovery: only.clone(),
+                discovery: (*only).clone(),
                 relative_path: path_to_volume_relative(path, require_non_empty_path)?,
             }),
             many => {
@@ -670,12 +683,12 @@ fn resolve_scratch_target(
         if require_non_empty_path {
             bail!("scratch promote path must name a file or directory inside the volume");
         }
-        match sessions {
+        match live.as_slice() {
             [] => bail!(
                 "no active mounted StudioFS volume found; pass `--volume <VOLUME_NAME>` for offline mode"
             ),
             [only] => Ok(ScratchTarget::Mounted {
-                discovery: only.clone(),
+                discovery: (*only).clone(),
                 relative_path: None,
             }),
             many => {
@@ -803,7 +816,7 @@ mod tests {
             bridge: "test".to_string(),
             mount_point: mount_point.to_string(),
             pid: 42,
-            cache_path: "/tmp/cache".to_string(),
+            cache_path: format!("/tmp/cache/uuid-{volume}"),
             read_only: false,
             started_unix_ms: 0,
             endpoint,
@@ -825,6 +838,44 @@ mod tests {
             } => Ok((discovery, relative_path.unwrap())),
             ScratchTarget::Offline { .. } => bail!("expected mounted target"),
         }
+    }
+
+    #[test]
+    fn snapshot_selection_rejects_missing_or_wrong_live_identity() {
+        for uuid in ["", "different"] {
+            let mut session = test_session("vol", MOUNT_A);
+            session.volume_uuid = uuid.into();
+            assert!(resolve_promote_target(&[session], "file", Some("vol"), None).is_err());
+        }
+    }
+
+    #[test]
+    fn snapshot_first_relative_selection() {
+        let mut snapshot = test_session("vol", MOUNT_A);
+        snapshot.cache_path = "/cache/snapshot-v2/mount-runtime/smount-owner".into();
+        snapshot.read_only = true;
+        let mut live = test_session("vol", MOUNT_B);
+        live.read_only = true;
+        let mut sessions = vec![snapshot, live.clone()];
+        for volume in [Some("vol"), None] {
+            assert_eq!(
+                resolve_promote_target(&sessions, "file", volume, None)
+                    .unwrap()
+                    .0
+                    .mount_point,
+                MOUNT_B
+            );
+            assert_eq!(
+                resolve_promote_target(&sessions, &format!("{MOUNT_A}/file"), volume, None)
+                    .unwrap()
+                    .0
+                    .mount_point,
+                MOUNT_A
+            );
+            assert!(resolve_promote_target(&sessions[..1], "file", volume, None).is_err());
+        }
+        sessions.push(live);
+        assert!(resolve_promote_target(&sessions, "file", Some("vol"), None).is_err());
     }
 
     #[test]

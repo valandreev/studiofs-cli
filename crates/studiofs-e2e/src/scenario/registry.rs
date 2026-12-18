@@ -106,6 +106,7 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
             RedisTransportFailureHandling.definition(),
             MetadataAccessRevocation::Postgres.definition(),
             MetadataAccessRevocation::Valkey.definition(),
+            SnapshotV2Scenario::new(SnapshotV2Kind::SharedRoot).definition(),
         ]
     })
 }
@@ -312,6 +313,9 @@ pub(crate) fn resolve_scenario(name: &str) -> Option<Box<dyn Scenario>> {
         | "large-history-cold-bootstrap"
         | "large-history-catchup" => Some(Box::new(AdvancedMountedScenario::new(
             AdvancedMountedKind::LargeHistoryColdBootstrap,
+        ))),
+        "snapshot-shared-root" => Some(Box::new(SnapshotV2Scenario::new(
+            SnapshotV2Kind::SharedRoot,
         ))),
         SNAPSHOT_MANUAL_RECOVERY => Some(Box::new(SnapshotV2Scenario::new(
             SnapshotV2Kind::ManualRecovery,

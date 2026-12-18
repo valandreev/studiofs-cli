@@ -253,6 +253,20 @@ fn pg_maintenance_policy_preserves_snapshot_and_replay_history() {
 
 #[test]
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
+fn snapshot_access_detects_removed_volume_identity() {
+    let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
+    let volume = PgTestVolume::new(&dsn, "snapshot-access");
+    let info = volume.format_info();
+    PgMetaEngine::check_snapshot_access(&info).expect("initial snapshot admission");
+    drop(volume); // Remove only this fixture's controller row.
+    assert!(matches!(
+        PgMetaEngine::check_snapshot_access(&info),
+        Err(MetaError::UuidMismatch { local, remote }) if local == info.uuid && remote.is_empty()
+    ));
+}
+
+#[test]
+#[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
 fn missing_snapshot_does_not_discard_healthy_pool_connection() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);

@@ -248,7 +248,15 @@ Notes:
 - If mount still fails after the registry setup, especially immediately after a WinFSP install or upgrade, refresh the WinFSP runtime state before retrying. Restart the WinFSP service stack or reboot Windows if needed.
 - On Windows, WinFSP uses the adaptive metadata-cache policy by default. `STUDIOFS_WINFSP_METADATA_CACHE_POLICY=conservative` is the rollback/benchmark mode; unknown values also fail safe to conservative. Adaptive mounts use `FileInfoTimeout=max` and 60-second directory, volume, security/name, stream, and extended-attribute timeouts. The individual `STUDIOFS_WINFSP_*_TIMEOUT_MS` variables override those defaults. These timeout fields are mount-time settings; coherence health gates new read-only file-cache admission through `Create.Opened.DisableCache`, while unsafe transitions retire known state and enqueue root/inode invalidations. Queue acceptance and native delivery remain observable and bounded, so directory/name cache retirement is not claimed to be instantaneous. Write-capable file handles always disable the WinFSP/Windows file cache. Regular-file cache-manager identity includes the committed content epoch so remote same-inode overwrites do not reuse stale cached file data. On Windows, WinFSP `FlushAndPurgeOnCleanup` is disabled by default so clean read-only handles can survive close/reopen cycles; enable it only for targeted stale-cache regression experiments.
 - `STUDIOFS_DAEMON_MOUNT_POINT` is not used for Windows mounts.
-- `--detach` runs the mount as a background daemon. It returns once the daemon reports `live` (write authority granted) or `degraded`, waiting up to 10 seconds after the native mount attaches. A fresh client rejects new files and writes with `EACCES` until startup sync reaches `live`; if that takes longer, `--detach` returns with `status: mounted`. Whenever it returns without `live` on a writable mount, it prints that write access is not granted yet.
+- `--detach` starts a background daemon. If the daemon is still running but has
+  not reported attachment within 60 seconds, the command exits with an error.
+  The mount may still complete. Check the reported PID, mount point and daemon
+  log before retrying.
+- After attachment, `--detach` waits up to 10 seconds for `live` (write authority
+  granted) or `degraded`. If the wait expires, it returns with `status: mounted`.
+  A fresh client rejects new files and writes with `EACCES` until startup sync
+  reaches `live`. For a writable mount, the command warns when write access
+  is still pending.
 - `--foreground` and `--detach` are mutually exclusive; providing both returns a CLI argument conflict error.
 - `--cache-size` uses the shared size parser and accepts fractional values (for example `1.5GB`); the value must be greater than `0`.
 - `--read-buffer` uses the same size parser and is rounded up to MiB units for VFS config.
@@ -830,7 +838,7 @@ studiofs snapshot <volume-name> delete <snapshot-id>
 studiofs snapshot <volume-name> policy set --daily-at <HH:MM> [--timezone <IANA zone>] --retention <duration>
 studiofs snapshot <volume-name> policy show
 studiofs snapshot <volume-name> policy cancel
-studiofs smount <volume-name> <snapshot-id> <mount-point>
+studiofs smount [--cache-dir <path>] [--detach] <volume-name> <snapshot-id> <mount-point>
 ```
 
 Manual creation waits for the shared materializer to publish `Ready`; a
@@ -838,6 +846,10 @@ terminal failure is returned as a nonzero command result. `list` and `inspect`
 show origin, captured cut, lifecycle, creation state, Ready time, expiry,
 artifact checksum, and the latest redacted failure. `smount` is the only public
 snapshot mount form and is always read-only; unmount it with ordinary `umount`.
+If `smount --detach` reports that startup is still pending, the command has
+exited with an error but the background process may still mount the snapshot.
+Check the reported PID, mount point and daemon log before retrying.
+
 An omitted policy timezone is persisted as `UTC`. Retention durations use
 integer values with `s`, `m`, `h`, `d`, or `w` suffixes (for example `7d`).
 

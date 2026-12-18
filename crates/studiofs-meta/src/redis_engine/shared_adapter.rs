@@ -1181,17 +1181,29 @@ impl RedisEventLogAdapter {
         volume_id: i64,
         ctx: &RemoteCallContext,
     ) -> SharedMetadataResult<String> {
+        self.lookup_volume_uuid(volume_id, ctx)
+            .await?
+            .ok_or(SharedMetadataError::NotFound {
+                resource: "redis volume metadata",
+            })
+    }
+    pub(crate) async fn lookup_volume_uuid(
+        &self,
+        volume_id: i64,
+        ctx: &RemoteCallContext,
+    ) -> SharedMetadataResult<Option<String>> {
         const OP: &str = "fetch_volume_uuid";
         let keys = self.volume_keys(volume_id)?;
         let mut cmd = redis::cmd("HGET");
         cmd.arg(&keys.meta).arg("uuid");
         let value = query(self.transport.as_ref(), &cmd, OP, ctx).await?;
-        let Some(bytes) = bytes_of(&value) else {
-            return Err(SharedMetadataError::NotFound {
-                resource: "redis volume metadata",
-            });
-        };
-        String::from_utf8(bytes).map_err(|_| integrity(OP, "volume uuid is not valid UTF-8"))
+        if matches!(value, redis::Value::Nil) {
+            return Ok(None);
+        }
+        let bytes = bytes_of(&value).ok_or_else(|| integrity(OP, "invalid volume uuid reply"))?;
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| integrity(OP, "volume uuid is not valid UTF-8"))
     }
 
     /// Reads the authoritative `last_acked_slot_seq` from `client:ack[client_slot]`.
@@ -2394,6 +2406,31 @@ mod tests {
         assert_eq!(transport.remaining(), 0);
     }
 
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn snapshot_uuid_absence_redis() {
+        let transport = Scripted::new(vec![
+            Step::Query("HGET", Ok(Value::Int(1))),
+            Step::Query("HGET", Ok(Value::Nil)),
+            Step::Query("HGET", Ok(Value::Nil)),
+        ]);
+        let adapter = RedisEventLogAdapter::new(transport, RedisKeyPrefix::default_v1());
+        let malformed = adapter.lookup_volume_uuid(1, &ctx()).await.unwrap_err();
+        assert!(matches!(
+            crate::mount_access::admit_snapshot("original", Err(malformed.into_meta_error())),
+            Err(crate::engine::MetaError::Serialization(_))
+        ));
+        assert!(matches!(
+            adapter.fetch_volume_uuid(1, &ctx()).await,
+            Err(SharedMetadataError::NotFound { .. })
+        ));
+        crate::mount_access::assert_snapshot_absence(
+            adapter
+                .lookup_volume_uuid(1, &ctx())
+                .await
+                .map_err(SharedMetadataError::into_meta_error),
+        );
+    }
     #[tokio::test]
     async fn fetch_volume_uuid_and_read_client_ack_seq_decode_redis_replies() {
         let transport = Scripted::new(vec![
