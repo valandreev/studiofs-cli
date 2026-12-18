@@ -3,7 +3,8 @@
 Run `studiofs doctor myvolume --local-only` to inspect local evidence without
 DNS or service probes. Add `--json` for a single JSON object on stdout.
 Without `--local-only`, network checks currently report unavailable. Use a local client root.
-Doctor reads existing local files only. It never initializes a volume, takes a
+Doctor reads existing local files and can request Health over authenticated
+local IPC from a running mount. It never initializes a volume, takes a
 controller lease, starts a mount, attempts recovery, writes logs or saves a report.
 
 Doctor checks for the volume directory under the client root.
@@ -45,7 +46,10 @@ outside StudioFS if necessary.
 Use `studiofs doctor myvolume --local-only --deep` to request the read-only
 consistency scan on a stopped volume. The default skips this walk. Busy or
 incomplete scans cannot establish consistency. Inspect coverage and any findings
-already returned. No scan prompts for repairs.
+already returned. The scanner stops early to leave time to report completed
+phases. A cooperative timeout returns `scan_incomplete` with scan reason
+`deadline`. If blocked I/O outlasts the outer timeout, partial coverage may
+be unavailable. No scan prompts for repairs.
 
 ## Schema version 1
 

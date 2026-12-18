@@ -65,10 +65,9 @@ impl DoctorArgs {
             Check::local("platform.driver", platform::driver()),
             Check::local("local.storage", local.storage()),
             Check::local("local.space", local.space()),
-            Check::local(
-                "local.consistency",
-                local.consistency(&self.volume, self.deep),
-            ),
+            Check::timed("local.consistency", |end| {
+                local.consistency(&self.volume, self.deep, end.into_std())
+            }),
         ];
         let report = runtime.block_on(run(
             checks,
@@ -153,18 +152,27 @@ impl Finding {
     }
 }
 
+type Probe<'a> = Pin<Box<dyn Future<Output = Finding> + 'a>>;
+
 struct Check<'a> {
     id: &'static str,
     network: bool,
-    probe: Pin<Box<dyn Future<Output = Finding> + 'a>>,
+    probe: Box<dyn FnOnce(Instant) -> Probe<'a> + 'a>,
 }
 
 impl<'a> Check<'a> {
     fn local(id: &'static str, probe: impl Future<Output = Finding> + 'a) -> Self {
+        Self::timed(id, move |_| probe)
+    }
+
+    fn timed<F: Future<Output = Finding> + 'a>(
+        id: &'static str,
+        probe: impl FnOnce(Instant) -> F + 'a,
+    ) -> Self {
         Self {
             id,
             network: false,
-            probe: Box::pin(probe),
+            probe: Box::new(move |end| Box::pin(probe(end))),
         }
     }
     fn network(id: &'static str, probe: impl Future<Output = Finding> + 'a) -> Self {
@@ -235,6 +243,10 @@ async fn run(
         } else if began >= deadline {
             stopped("overall_timeout")
         } else {
+            // Reserve the last tenth of the remaining budget for the scanner
+            // to return partial findings before either hard timeout wins.
+            let budget = limits.per_check.min(deadline - began);
+            let cooperative_end = began + (budget - budget / 10);
             // Poll in place. Blocking filesystem calls may survive cancellation.
             tokio::select! {
                 biased;
@@ -244,7 +256,7 @@ async fn run(
                 }
                 () = sleep_until(deadline) => stopped("overall_timeout"),
                 () = sleep_until(began + limits.per_check) => stopped("check_timeout"),
-                finding = check.probe => finding,
+                finding = (check.probe)(cooperative_end) => finding,
             }
         };
         rows.push(Row {

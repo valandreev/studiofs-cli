@@ -51,7 +51,6 @@ rustls.workspace = true
 webpki-roots.workspace = true
 semver = "1"
 same-file = "1"
-fs2 = "0.4"
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 tar = { version = "0.4", default-features = false }
 hex = "0.4"

@@ -61,6 +61,7 @@ pub(crate) struct HealthGauges {
     pub pending_bytes: Option<u64>,
     pub complete: Option<bool>,
     pub dirty_bytes: Option<u64>,
+    pub backend_matches: bool,
     pub rebootstrap: bool,
     pub blocked: bool,
 }
@@ -131,6 +132,9 @@ impl LocalEvidenceReader {
             pending_bytes: upload["pending_upload_bytes"].as_u64(),
             complete: upload["pending_upload_bytes_complete"].as_bool(),
             dirty_bytes: value["write_path"]["dirty_pressure"]["total_dirty_bytes"].as_u64(),
+            backend_matches: self.backend.is_none_or(|selected| {
+                pg["backend"].is_null() || pg["backend"] == serde_json::json!(selected)
+            }),
             rebootstrap: pg["rebootstrap_required"] == true,
             blocked: pg["lifecycle"] == "fatal",
         };

@@ -37,13 +37,17 @@ async fn same_authenticated_health_drives_storage_and_sync() {
     fs::write(mounts.join("demo.json"), record.to_string()).unwrap();
     let lock = fs::File::create(mounts.join("demo.lock")).unwrap();
     lock.try_lock().unwrap();
-    for expected in [
-        "sample_not_fresh",
-        "rebootstrap_required",
-        "sync_blocked",
-        "live_mount",
+    use studiofs_meta::schema::MetadataBackend;
+    for (expected, stale, partial, dirty, mismatch) in [
+        ("sample_not_fresh", true, true, Some(5), false),
+        ("rebootstrap_required", false, true, Some(7), false),
+        ("sync_blocked", false, true, None, false),
+        ("sample_not_fresh", false, true, None, false),
+        ("rebootstrap_required", false, false, Some(0), false),
+        ("sync_blocked", false, false, Some(0), false),
+        ("live_mount", false, false, Some(0), false),
+        ("sample_not_fresh", false, true, Some(1), true),
     ] {
-        let stale = expected == "sample_not_fresh";
         let server = async {
             let mut peer = BufReader::new(socket.accept().await.unwrap().0);
             let generated_unix_ms = if stale {
@@ -60,12 +64,20 @@ async fn same_authenticated_health_drives_storage_and_sync() {
             };
             health.upload.pending_uploads = 2;
             health.upload.pending_upload_bytes = 17;
-            health.upload.pending_upload_bytes_complete = Some(!stale);
+            health.upload.pending_upload_bytes_complete = Some(!partial);
             health.synchronization.state.pg_sync.rebootstrap_required =
-                stale || expected == "rebootstrap_required";
+                stale || mismatch || expected == "rebootstrap_required";
+            health.synchronization.state.pg_sync.backend = Some(MetadataBackend::Postgres);
             if expected == "sync_blocked" {
                 health.synchronization.state.pg_sync.lifecycle =
                     studiofs_meta::PgSyncLifecycle::Fatal;
+            }
+            let mut health = json!(health);
+            let write = &mut health["write_path"];
+            if let Some(bytes) = dirty {
+                write["dirty_pressure"]["total_dirty_bytes"] = json!(bytes);
+            } else {
+                write.as_object_mut().unwrap().remove("dirty_pressure");
             }
             for (kind, reply) in [
                 (
@@ -85,7 +97,17 @@ async fn same_authenticated_health_drives_storage_and_sync() {
             }
         };
         let client = async {
-            let evidence = probe(&relative, "demo").await;
+            let evidence = if mismatch {
+                let reader = LocalEvidenceReader::new(
+                    &relative,
+                    "demo",
+                    &uuid,
+                    Some(MetadataBackend::RedbLocal),
+                );
+                live_sample(reader, &relative.join("meta/demo"), &uuid).await
+            } else {
+                probe(&relative, "demo").await
+            };
             assert!(
                 evidence.outbound.sync_health.is_some(),
                 "missing authenticated Health sample"
@@ -115,7 +137,11 @@ async fn same_authenticated_health_drives_storage_and_sync() {
         assert_eq!(storage.reason, expected);
         let row = serde_json::to_value(storage).unwrap();
         assert_eq!(row["storage"]["pending_uploads"], 2);
-        if stale {
+        assert_eq!(row["storage"]["dirty_bytes"], json!(dirty));
+        if partial {
+            if !stale {
+                assert_eq!(sample.validity, Validity::Conflict);
+            }
             assert_eq!(row["storage"]["pending_bytes_lower_bound"], 17);
             assert!(row["storage"]["pending_bytes"].is_null());
         } else {
@@ -151,4 +177,19 @@ fn snapshot_owner_does_not_hide_regular_mount() {
         mount::discover(root.path(), "demo"),
         Mount::Active(None)
     ));
+}
+
+#[tokio::test]
+async fn expired_scanner_preserves_deadline_and_incomplete_coverage() {
+    let local = Checks::default();
+    local.dir.set(PathBuf::new()).unwrap();
+    local.scan.set(true);
+    let finding = local
+        .consistency("../invalid", true, std::time::Instant::now())
+        .await;
+    assert_eq!(finding.status, Status::Unknown);
+    assert_eq!(finding.reason, "scan_incomplete");
+    let scan = finding.scan.unwrap();
+    assert_eq!(scan.reason, Some("deadline"));
+    assert!(!scan.coverage.metadata && !scan.coverage.scratch && !scan.coverage.payload);
 }

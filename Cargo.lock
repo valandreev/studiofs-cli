@@ -5020,7 +5020,6 @@ dependencies = [
  "directories",
  "dotenvy",
  "flate2",
- "fs2",
  "hex",
  "hmac",
  "home",

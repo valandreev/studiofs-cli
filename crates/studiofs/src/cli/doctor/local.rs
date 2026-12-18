@@ -93,14 +93,22 @@ impl Checks {
 
     pub(super) async fn space(&self) -> Finding {
         if let Some(path) = self.disk.get().cloned()
-            && let Ok(Ok(stats)) = tokio::task::spawn_blocking(move || fs2::statvfs(path)).await
+            && let Ok(Ok((available, total))) = tokio::task::spawn_blocking(move || {
+                studiofs_cache::runtime::filesystem_space(&path)
+            })
+            .await
         {
-            return classify_space(stats.available_space(), stats.total_space());
+            return classify_space(available, total);
         }
         unknown("space_unknown", "Cache filesystem space unavailable.")
     }
 
-    pub(super) async fn consistency(&self, volume: &str, deep: bool) -> Finding {
+    pub(super) async fn consistency(
+        &self,
+        volume: &str,
+        deep: bool,
+        deadline: std::time::Instant,
+    ) -> Finding {
         if !deep {
             return Finding::new(
                 Status::Skipped,
@@ -116,7 +124,6 @@ impl Checks {
             );
         };
         let volume = volume.to_owned();
-        let deadline = std::time::Instant::now() + super::DEFAULT_LIMITS.per_check;
         let Ok(scan) = tokio::task::spawn_blocking(move || {
             check::inspect_local(&volume, &dir, None, Some(deadline))
         })
@@ -373,19 +380,30 @@ async fn live(root: &Path, dir: &Path, volume: &str, uuid: &str) -> Evidence {
         }
         _ => None,
     };
-    let mut reader = LocalEvidenceReader::new(root, volume, uuid, backend);
+    live_sample(
+        LocalEvidenceReader::new(root, volume, uuid, backend),
+        dir,
+        uuid,
+    )
+    .await
+}
+
+async fn live_sample(mut reader: LocalEvidenceReader, dir: &Path, uuid: &str) -> Evidence {
     let Some((sample, g)) = reader.health_with_gauges().await else {
         return unreachable_mount();
     };
     let fresh = sample.validity == Validity::Fresh;
-    let mut f = if fresh && g.rebootstrap {
+    // Age, identity and protocol checks precede Conflict in the classifier.
+    // Partial queue measurements do not invalidate explicit PG failures.
+    let current = fresh || (sample.validity == Validity::Conflict && g.backend_matches);
+    let mut f = if current && g.rebootstrap {
         Finding::new(
             Status::Fail,
             "rebootstrap_required",
             "Mount reports metadata rebootstrap required.",
             PROTECT,
         )
-    } else if fresh && g.blocked {
+    } else if current && g.blocked {
         Finding::new(
             Status::Fail,
             "sync_blocked",

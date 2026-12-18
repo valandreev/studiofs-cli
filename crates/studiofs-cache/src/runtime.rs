@@ -47,6 +47,13 @@ pub mod layout;
 /// Platform-specific helpers used by the local payload runtime.
 #[path = "payload_platform.rs"]
 pub mod platform;
+
+/// Read (available bytes, total bytes) for the filesystem containing an
+/// existing cache path without opening or provisioning a payload runtime.
+pub fn filesystem_space(path: &Path) -> io::Result<(u64, u64)> {
+    let space = platform::filesystem_space(path)?;
+    Ok((space.available_bytes, space.total_bytes))
+}
 /// Startup reconciliation logic for repairing on-disk cache artifacts.
 #[path = "startup_recovery.rs"]
 pub mod reconcile;
@@ -2319,6 +2326,16 @@ mod tests {
     use crate::local::contract_tests::assert_local_payload_backend_contract;
     use crate::local::{LocalPayloadBackend, LocalPayloadBackendError, LocalPayloadLifecycleState};
     use crate::local::{LocalPayloadOrigin, LocalPayloadUploadState};
+
+    #[test]
+    fn filesystem_space_reads_existing_path_without_creating_missing_path() {
+        let root = studiofs_test_support::workspace_target_tempdir("cache-space-");
+        let (available, total) = filesystem_space(root.path()).unwrap();
+        assert!(total > 0 && available <= total);
+        let missing = root.path().join("missing");
+        assert!(filesystem_space(&missing).is_err());
+        assert!(!missing.exists());
+    }
 
     fn create_v3_marker(layout: &LocalPayloadLayout) {
         layout.provision().unwrap();
