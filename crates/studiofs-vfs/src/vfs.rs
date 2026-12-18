@@ -4214,8 +4214,8 @@ type RetainedRestoreHook = Arc<
 /// where in-place blocking is allowed. Direct calls from a Tokio `LocalSet`
 /// can panic even on a multi-thread runtime. From a local task, move the
 /// entire synchronous call into `tokio::task::spawn_blocking` and await it.
-/// The synchronous bridge returns `VfsError::OperationNotSupported` on a
-/// current-thread runtime.
+/// On a current-thread runtime, use the same blocking-pool dispatch.
+/// Calling directly on its scheduler returns `VfsError::OperationNotSupported`.
 pub struct StudioVfs {
     ignore_rules: ignore_rules::IgnoreRules,
     /// Preferred metadata execution boundary for hot-path call sites.
