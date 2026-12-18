@@ -200,3 +200,62 @@ async fn status_busy_volume_reads_only_authenticated_health() {
             .is_none()
     );
 }
+
+#[test]
+fn mounted_status_preserves_replay_and_checkpoint_fields() {
+    for (lifecycle, target, cursor) in [
+        (PgSyncLifecycle::Live, None, "Local applied version: 7"),
+        (
+            PgSyncLifecycle::CatchingUp,
+            Some(9),
+            "Local applied/target: 7/9",
+        ),
+    ] {
+        let mut h = DiagnosticsHealthSnapshot::default();
+        let pg = &mut h.synchronization.state.pg_sync;
+        pg.lifecycle = lifecycle;
+        pg.local_applied_version = Some(7);
+        pg.startup_target_version = target;
+        pg.remote_head_version = Some(10);
+        pg.source_connected = true;
+        pg.checkpoint.checkpoint_version = Some(5);
+        pg.checkpoint.last_checkpoint_payload_bytes = Some(42);
+        pg.checkpoint.last_checkpoint_build_duration_us = Some(1000);
+        pg.checkpoint.last_checkpoint_publish_duration_us = Some(2000);
+        pg.checkpoint.last_checkpoint_total_duration_us = Some(3000);
+        pg.current_page = Some(super::super::PgSyncPageDiagnostics {
+            first_batch_version: Some(8),
+            last_batch_version: Some(9),
+            ..Default::default()
+        });
+        pg.last_page = Some(super::super::PgSyncPageDiagnostics {
+            first_batch_version: Some(6),
+            last_batch_version: Some(7),
+            ..Default::default()
+        });
+        let report = render(&classify(Some(&h), None, 0), Some(&h), None);
+        assert!(report.starts_with("Local durability:"));
+        let lines: Vec<_> = report
+            .lines()
+            .skip(3)
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        for field in [
+            &format!("Lifecycle: {lifecycle:?}"),
+            cursor,
+            "Remote head: 10",
+            "Source connected: yes",
+            "Checkpoint version: 5",
+            "Checkpoint payload: 42B",
+            "Checkpoint timings: build=1.000ms, publish=2.000ms, total=3.000ms",
+            "Current page: 8..9 (",
+            "Last page: 6..7 (",
+        ] {
+            assert_eq!(
+                lines.iter().filter(|line| line.starts_with(field)).count(),
+                1,
+                "{field} in {report}"
+            );
+        }
+    }
+}

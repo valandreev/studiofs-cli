@@ -122,7 +122,7 @@ pub(super) fn render(
         }
         _ => "",
     };
-    format!(
+    let mut report = format!(
         "Local durability: {historical}{} (accepted writes: {})\n\
         Shared publication ({backend}): {historical}{publication}\n\
         Next: {next}\n\
@@ -136,5 +136,12 @@ pub(super) fn render(
         phase(p.upload),
         phase(p.s3_completion),
         phase(p.metadata_publication)
-    )
+    );
+    if let Some(h) = raw {
+        report.push_str("\n\n");
+        report.push_str(&super::format_sync_progress(
+            &h.synchronization.state.pg_sync,
+        ));
+    }
+    report
 }

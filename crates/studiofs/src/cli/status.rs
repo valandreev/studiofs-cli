@@ -309,6 +309,7 @@ fn mounted_runtime_snapshot(
         tokio::time::timeout(Duration::from_secs(2), client.runtime_snapshot()).await?
     })
     .ok()?;
+    // Legacy Health may omit the PID, but runtime details require a matching publisher.
     (snapshot.write_path.publisher_pid == discovery.pid
         && snapshot.generated_unix_ms >= discovery.started_unix_ms
         && snapshot.generated_unix_ms <= current_unix_ms())
@@ -340,11 +341,6 @@ fn print_summary(
         let pg = &h.synchronization.state.pg_sync;
         if verbosity.is_verbose() {
             print_pg_sync_diagnostics(pg);
-        } else {
-            println!(
-                "  Local applied version:  {}",
-                format_version(pg.local_applied_version)
-            );
         }
         println!("  {}", format_payload_limit_status(&h.upload));
     }
@@ -414,34 +410,52 @@ fn format_sync_backend(backend: Option<MetadataBackend>) -> &'static str {
     }
 }
 
-fn print_pg_sync_diagnostics(diagnostics: &PgSyncDiagnostics) {
-    println!("\n{} Sync", format_sync_backend(diagnostics.backend));
-    println!("────────────────");
-    println!("  Lifecycle:              {:?}", diagnostics.lifecycle);
-    if let Some(target) = diagnostics.startup_target_version {
-        println!(
-            "  Local applied/target:   {}/{}",
-            format_version(diagnostics.local_applied_version),
-            target
-        );
-        println!(
-            "  Target remaining:       {}",
+fn format_sync_progress(diagnostics: &PgSyncDiagnostics) -> String {
+    let applied = format_version(diagnostics.local_applied_version);
+    let cursor = match diagnostics.startup_target_version {
+        Some(target) => format!(
+            "  Local applied/target:   {applied}/{target}\n  Target remaining:       {}",
             format_version(diagnostics.remaining_version_distance)
-        );
-    } else {
-        println!(
-            "  Local applied version:  {}",
-            format_version(diagnostics.local_applied_version)
-        );
-    }
-    println!(
-        "  Remote head:            {}",
-        format_version(diagnostics.remote_head_version)
-    );
-    println!(
-        "  Checkpoint version:     {}",
-        format_version(diagnostics.checkpoint.checkpoint_version)
-    );
+        ),
+        None => format!("  Local applied version:  {applied}"),
+    };
+    let checkpoint = &diagnostics.checkpoint;
+    format!(
+        concat!(
+            "{} Sync\n────────────────\n",
+            "  Lifecycle:              {:?}\n",
+            "{}\n",
+            "  Remote head:            {}\n",
+            "  Checkpoint version:     {}\n",
+            "  Checkpoint payload:     {}\n",
+            "  Checkpoint timings:     build={}, publish={}, total={}\n",
+            "  Current page:           {}\n",
+            "  Last page:              {}\n",
+            "  Source connected:       {}"
+        ),
+        format_sync_backend(diagnostics.backend),
+        diagnostics.lifecycle,
+        cursor,
+        format_version(diagnostics.remote_head_version),
+        format_version(checkpoint.checkpoint_version),
+        checkpoint
+            .last_checkpoint_payload_bytes
+            .map(format_bytes)
+            .unwrap_or_else(|| "unknown".to_string()),
+        format_optional_duration_us(checkpoint.last_checkpoint_build_duration_us),
+        format_optional_duration_us(checkpoint.last_checkpoint_publish_duration_us),
+        format_optional_duration_us(checkpoint.last_checkpoint_total_duration_us),
+        format_page(diagnostics.current_page.as_ref()),
+        format_page(diagnostics.last_page.as_ref()),
+        if diagnostics.source_connected {
+            "yes"
+        } else {
+            "no"
+        },
+    )
+}
+
+fn print_pg_sync_diagnostics(diagnostics: &PgSyncDiagnostics) {
     let refresh_state = if diagnostics.checkpoint.refresh_needed {
         "needed"
     } else {
@@ -452,28 +466,6 @@ fn print_pg_sync_diagnostics(diagnostics: &PgSyncDiagnostics) {
     } else {
         println!("  Checkpoint refresh:     {refresh_state}");
     }
-    println!(
-        "  Checkpoint payload:     {}",
-        diagnostics
-            .checkpoint
-            .last_checkpoint_payload_bytes
-            .map(format_bytes)
-            .unwrap_or_else(|| "unknown".to_string())
-    );
-    println!(
-        "  Checkpoint timings:     build={}, publish={}, total={}",
-        format_optional_duration_us(diagnostics.checkpoint.last_checkpoint_build_duration_us),
-        format_optional_duration_us(diagnostics.checkpoint.last_checkpoint_publish_duration_us),
-        format_optional_duration_us(diagnostics.checkpoint.last_checkpoint_total_duration_us),
-    );
-    println!(
-        "  Current page:           {}",
-        format_page(diagnostics.current_page.as_ref())
-    );
-    println!(
-        "  Last page:              {}",
-        format_page(diagnostics.last_page.as_ref())
-    );
     println!(
         "  Write authority:        {}",
         if diagnostics.write_authority {
@@ -488,14 +480,6 @@ fn print_pg_sync_diagnostics(diagnostics: &PgSyncDiagnostics) {
     println!(
         "  Metadata backend:       {}",
         format_sync_backend(diagnostics.backend)
-    );
-    println!(
-        "  Source connected:       {}",
-        if diagnostics.source_connected {
-            "yes"
-        } else {
-            "no"
-        }
     );
     println!("  Sync errors:            {}", diagnostics.sync_errors);
     println!(

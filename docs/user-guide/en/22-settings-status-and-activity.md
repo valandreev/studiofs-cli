@@ -73,6 +73,8 @@ An accepted write can still be in memory. `observed` records activity and gives 
 
 Depending on the availability of the local database and diagnostics from the mounted process, the command shows information about the volume, metadata, cache, and synchronization. `--verbose` adds detailed write-path metrics when available. The mounted process may keep the local database open; in that case, the command may report a lock warning and show the available diagnostics from that process instead of a full report. That warning alone does not prove database corruption.
 
+If metadata is busy and mount diagnostics are unavailable, StudioFS cannot verify the volume UUID. Even with `--verbose`, it skips cached details to avoid showing another volume’s data.
+
 If you use a custom cache directory, pass **the same base directory** you used when mounting:
 
 ```powershell
