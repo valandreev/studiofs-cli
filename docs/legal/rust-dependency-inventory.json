@@ -52291,12 +52291,12 @@
       "repository": "https://github.com/valandreev/studiofs-cli",
       "manifest": {
         "path": "crates/studiofs/Cargo.toml",
-        "sha256": "88597ff5d9cad3804fbeefd4a3db63046cdf00e284da78fbf251aadb4fbbffe2"
+        "sha256": "144506eac31817dc13ea9b9aab79488c3f27afa469d54b897c56ce4a4ec3a4e3"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "88597ff5d9cad3804fbeefd4a3db63046cdf00e284da78fbf251aadb4fbbffe2"
+          "sha256": "144506eac31817dc13ea9b9aab79488c3f27afa469d54b897c56ce4a4ec3a4e3"
         }
       ],
       "cargo_cache_checksum_evidence": null,
@@ -65021,6 +65021,9 @@
           ],
           "enabled_features": [
             "Wdk",
+            "Wdk_Foundation",
+            "Wdk_Storage",
+            "Wdk_Storage_FileSystem",
             "Wdk_System",
             "Wdk_System_SystemInformation",
             "Wdk_System_SystemServices",
@@ -65035,6 +65038,7 @@
             "Win32_System_Diagnostics",
             "Win32_System_Diagnostics_Debug",
             "Win32_System_Diagnostics_ToolHelp",
+            "Win32_System_IO",
             "Win32_System_Kernel",
             "Win32_System_LibraryLoader",
             "Win32_System_Memory",

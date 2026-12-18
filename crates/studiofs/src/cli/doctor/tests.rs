@@ -228,3 +228,62 @@ async fn cooperative_deadline_precedes_both_hard_limits() {
         assert_eq!(report.result, Status::Pass);
     }
 }
+
+#[tokio::test]
+async fn support_report_keeps_age_and_counts_without_identifiers() {
+    use crate::cli::fsck::check;
+    let mut sample: SyncHealth = serde_json::from_str(include_str!(
+        "../../diagnostics/model/fixtures/publishing.json"
+    ))
+    .unwrap();
+    sample.generation = Some(987654321);
+    let calls = Cell::new(0);
+    let report = run(
+        vec![
+            Check::local("sync.outbound", async {
+                calls.set(calls.get() + 1);
+                local::sync(Some(sample))
+            }),
+            Check::local("local.consistency", async {
+                let mut f =
+                    Finding::new(Status::Unknown, "scan_incomplete", "Incomplete.", "Retry.");
+                f.scan = Some(check::CheckReport {
+                    version: 1,
+                    outcome: check::Outcome::Incomplete,
+                    coverage: check::Coverage {
+                        metadata: true,
+                        ..Default::default()
+                    },
+                    findings: vec![check::Finding {
+                        kind: "orphan_inode",
+                        count: 1,
+                        sample_ids: vec![876543210],
+                    }],
+                    reason: Some("deadline"),
+                });
+                f
+            }),
+        ],
+        false,
+        DEFAULT_LIMITS,
+        pending(),
+    )
+    .await;
+    let bytes = serde_json::to_vec(&report.support_json()).unwrap();
+    let mut readable = Vec::new();
+    report.write(&mut readable, false).unwrap();
+    for stream in [&bytes, &readable] {
+        let text = String::from_utf8_lossy(stream);
+        for marker in ["sample_ids", "generation", "987654321", "876543210"] {
+            assert!(!text.contains(marker));
+        }
+    }
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(doc["coverage"], "incomplete");
+    assert_eq!(doc["checks"][0]["sync_health"]["age_ms"], 250);
+    let scan = &doc["checks"][1]["scan"];
+    assert_eq!(scan["coverage"]["metadata"], true);
+    assert_eq!(scan["reason"], "deadline");
+    assert_eq!(scan["findings"][0]["count"], 1);
+    assert_eq!(calls.get(), 1);
+}

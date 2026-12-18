@@ -337,14 +337,17 @@ async fn check_heads(bare: bool) {
 #[test]
 fn doctor_reports_missing_mount_helper() {
     let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let reports = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let path = reports.path().join("private-file.json");
     let out = studiofs_test_support::output_within(
         Command::new(env!("CARGO_BIN_EXE_studiofs"))
-            .args(["doctor", "demo", "--local-only", "--json"])
+            .args(["doctor", "demo", "--local-only", "--report"])
+            .arg(&path)
             .env("STUDIOFS_CLIENT_ROOT", tmp.path())
             .env("PATH", tmp.path()),
         std::time::Duration::from_secs(15),
     );
-    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let doc: serde_json::Value = read_support(&out, &path);
     assert_eq!(doc["checks"][4]["reason"], "mount_helper_missing");
 }
 
@@ -372,6 +375,9 @@ async fn doctor_only_contacts_selected_metadata_and_redacts_rejection() {
         ),
     ] {
         let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+        let reports = studiofs_test_support::workspace_target_tempdir("doctor-");
+        let path = reports.path().join("private-file.json");
+        let destination = path.clone();
         let selected = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         other.set_nonblocking(true).unwrap();
@@ -420,7 +426,9 @@ async fn doctor_only_contacts_selected_metadata_and_redacts_rejection() {
                     stream.write_all(b"N").await.unwrap();
                     return;
                 }
-                let fields = format!("SFATAL\0C{code}\0Mprivate-error\0\0");
+                let fields = format!(
+                    "SFATAL\0C{code}\0Mprivate-error {{\"events\":[{{\"token\":\"secret_marker\",\"path\":\"/private-user/private-file\"}}]}}\0\0"
+                );
                 stream.write_u8(b'E').await.unwrap();
                 stream.write_u32((fields.len() + 4) as u32).await.unwrap();
                 stream.write_all(fields.as_bytes()).await.unwrap();
@@ -432,15 +440,20 @@ async fn doctor_only_contacts_selected_metadata_and_redacts_rejection() {
             }
         };
         let (out, served) = tokio::join!(
-            tokio::task::spawn_blocking(move || run(&root, &["demo", "--json"])),
+            tokio::task::spawn_blocking(move || run(
+                &root,
+                &["demo", "--report", destination.to_str().unwrap()]
+            )),
             tokio::time::timeout(std::time::Duration::from_secs(4), server)
         );
         served.unwrap();
         let out = out.unwrap();
         assert!(out.stderr.is_empty());
-        let body = String::from_utf8(out.stdout).unwrap();
-        assert!(!body.contains("private-") && !body.contains("127.0.0.1"));
-        let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let doc = read_support(&out, &path);
+        assert_eq!(
+            selected.into_std().unwrap().accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         if doc["checks"][2]["reason"] != reason {
             mismatches.push((code, doc["checks"][2]["reason"].clone()));
         }
@@ -512,6 +525,9 @@ async fn doctor_proxy_head_never_follows_redirects() {
         (403, "object_denied"),
     ] {
         let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+        let reports = studiofs_test_support::workspace_target_tempdir("doctor-");
+        let path = reports.path().join("private-file.json");
+        let destination = path.clone();
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = proxy.local_addr().unwrap();
         let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -522,7 +538,8 @@ async fn doctor_proxy_head_never_follows_redirects() {
         let process = tokio::task::spawn_blocking(move || {
             studiofs_test_support::output_within(
                 Command::new(env!("CARGO_BIN_EXE_studiofs"))
-                    .args(["doctor", "demo", "--json"])
+                    .args(["doctor", "demo", "--report"])
+                    .arg(destination)
                     .env("STUDIOFS_CLIENT_ROOT", root)
                     .env("HTTP_PROXY", format!("http://{addr}"))
                     .env("http_proxy", format!("http://{addr}"))
@@ -547,7 +564,7 @@ async fn doctor_proxy_head_never_follows_redirects() {
                 );
                 while !lines.next_line().await.unwrap().unwrap().is_empty() {}
                 let response = format!(
-                    "HTTP/1.1 {status} Error\r\nLocation: {endpoint}/other\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    "HTTP/1.1 {status} Error\r\nLocation: {endpoint}/private-file?X-Amz-Signature=secret_marker\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
@@ -556,7 +573,7 @@ async fn doctor_proxy_head_never_follows_redirects() {
             process,
             tokio::time::timeout(std::time::Duration::from_secs(4), server)
         );
-        let doc: serde_json::Value = serde_json::from_slice(&out.unwrap().stdout).unwrap();
+        let doc: serde_json::Value = read_support(&out.unwrap(), &path);
         assert_eq!(doc["checks"][3]["reason"], reason);
         served.unwrap();
         assert_eq!(
@@ -744,4 +761,463 @@ async fn doctor_postgres_refusal_and_locked_configuration() {
     }
     drop(writer);
     assert_eq!(report()["checks"][2]["reason"], "connection_failed");
+}
+
+#[test]
+fn support_report_is_explicit_and_uses_the_same_collection() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let root = tmp.path().join("secret_marker");
+    let path = tmp.path().join("secret_marker.json");
+    let ordinary = run(&root, &["secret_marker", "--local-only"]);
+    assert_eq!(ordinary.status.code(), Some(1));
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    let out = run(
+        &root,
+        &[
+            "secret_marker",
+            "--local-only",
+            "--json",
+            "--report",
+            path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stdout: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let bytes = fs::read(path).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for field in [
+        "schema_version",
+        "observed_at_unix_ms",
+        "elapsed_ms",
+        "local_only",
+        "result",
+    ] {
+        assert_eq!(saved[field], stdout[field]);
+    }
+    for (i, row) in stdout["checks"].as_array().unwrap().iter().enumerate() {
+        for field in ["id", "status", "severity", "reason", "action", "elapsed_ms"] {
+            assert_eq!(saved["checks"][i][field], row[field]);
+        }
+    }
+    assert_eq!(saved["coverage"], "incomplete");
+    assert!(
+        saved["sanitization"]
+            .as_str()
+            .unwrap()
+            .contains("credentials")
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Nothing was sent"));
+    assert_private(&out, &bytes);
+    assert!(!root.exists());
+}
+
+fn assert_private(out: &Output, file: &[u8]) {
+    for stream in [&out.stdout[..], &out.stderr, file] {
+        let text = String::from_utf8_lossy(stream);
+        for marker in [
+            "private-",
+            "secret_marker",
+            "127.0.0.1",
+            "postgres://",
+            "redis://",
+            "X-Amz-Signature",
+            "sample_ids",
+        ] {
+            assert!(!text.contains(marker));
+        }
+    }
+}
+
+#[test]
+fn support_report_readable_with_incomplete_scan() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let root = tmp.path().join("private-root");
+    let path = tmp.path().join("private-file.json");
+    let info = sample("https://private-host/private-file?X-Amz-Signature=secret_marker".into());
+    fixture(&root, &info);
+    let out = run(
+        &root,
+        &[
+            "demo",
+            "--local-only",
+            "--deep",
+            "--report",
+            path.to_str().unwrap(),
+        ],
+    );
+    let file = fs::read(path).unwrap();
+    assert_private(&out, &file);
+    assert!(!String::from_utf8_lossy(&file).contains(&info.uuid));
+    let doc: serde_json::Value = serde_json::from_slice(&file).unwrap();
+    assert_eq!(doc["checks"][5]["reason"], "index_missing");
+    assert_eq!(doc["checks"][7]["scan"]["coverage"]["payload"], false);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("incomplete")
+            && text.contains("credentials")
+            && text.contains("Nothing was sent")
+    );
+    for row in doc["checks"].as_array().unwrap() {
+        for field in ["reason", "action"] {
+            assert!(text.contains(row[field].as_str().unwrap()));
+        }
+    }
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn support_report_rejects_unsafe_destinations() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let root = tmp.path().join("private-root");
+    let cache = tmp.path().join("private-cache");
+    fs::create_dir_all(root.join("meta")).unwrap();
+    fs::create_dir(&cache).unwrap();
+    let file = tmp.path().join("private-existing");
+    fs::write(&file, "original").unwrap();
+    let reject = |path: &Path| {
+        let out = run(
+            &root,
+            &[
+                "demo",
+                "--local-only",
+                "--cache-dir",
+                cache.to_str().unwrap(),
+                "--report",
+                path.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(2));
+        assert_private(&out, &[]);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("cannot save report"));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("local.volume_directory"));
+    };
+    reject(&file);
+    // Refusing to replace the existing file must also remove the staged report.
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 3);
+    reject(tmp.path());
+    reject(&tmp.path().join("private-missing/report"));
+    reject(&root.join("meta/report"));
+    reject(&cache.join("report"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link = tmp.path().join("private-link");
+        symlink(&root, &link).unwrap();
+        reject(&link.join("report"));
+        let dangling = tmp.path().join("private-dangling");
+        symlink(root.join("report"), &dangling).unwrap();
+        reject(&dangling);
+        assert!(dangling.is_symlink());
+    }
+    assert_eq!(fs::read(file).unwrap(), b"original");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root.join("meta")).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn support_report_mid_write_failure_leaves_no_file() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    // Force a short write followed by EFBIG, with stdout/stderr still on pipes.
+    let out = studiofs_test_support::output_within(
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"trap '' XFSZ && ulimit -f 1 && exec "$@" "#,
+                "sh",
+                env!("CARGO_BIN_EXE_studiofs"),
+                "doctor",
+                "demo",
+                "--local-only",
+                "--report",
+                "private-output",
+            ])
+            .current_dir(tmp.path())
+            .env("STUDIOFS_CLIENT_ROOT", tmp.path().join("private-root")),
+        std::time::Duration::from_secs(15),
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_private(&out, &[]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot save report"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("Check the original directory for a complete report before retrying")
+    );
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+fn read_support(out: &Output, path: &Path) -> serde_json::Value {
+    let file = fs::read(path).unwrap();
+    assert_private(out, &file);
+    let doc: serde_json::Value = serde_json::from_slice(&file).unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for check in doc["checks"].as_array().unwrap() {
+        assert!(text.contains(check["reason"].as_str().unwrap()));
+        assert!(text.contains(check["action"].as_str().unwrap()));
+    }
+    doc
+}
+
+#[test]
+fn support_report_protects_recorded_cache_without_override() {
+    use studiofs_meta::engine::MetaEngineCore;
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let root = tmp.path().join("private-root");
+    let info = sample(String::new());
+    fixture(&root, &info);
+    let cache = tmp.path().join("private-cache").join(&info.uuid);
+    fs::create_dir_all(cache.join("payload")).unwrap();
+    let db = studiofs_meta::RedbMetaEngine::open(root.join("meta/demo/demo.db")).unwrap();
+    db.record_payload_root(cache.canonicalize().unwrap().to_str().unwrap())
+        .unwrap();
+    drop(db);
+    let path = cache.join("payload/private-output");
+    let out = run(
+        &root,
+        &["demo", "--local-only", "--report", path.to_str().unwrap()],
+    );
+    assert_private(&out, &[]);
+    assert!(!path.exists());
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn support_report_rejects_redirected_parent() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let root = tmp.path().join("private-root");
+    let link = tmp.path().join("private-link");
+    std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
+    let path = link.join("private-output");
+    let out = run(
+        &root,
+        &["demo", "--local-only", "--report", path.to_str().unwrap()],
+    );
+    assert_private(&out, &[]);
+    assert!(!path.exists());
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn support_report_protects_locked_mount_and_cache_without_health() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let home = tmp.path().canonicalize().unwrap();
+    let root = home.join("client");
+    let records = root.join("mounts");
+    let mount = home.join("volume");
+    let cache = home.join("custom");
+    let safe = home.join("volume-other");
+    for dir in [
+        &records,
+        &root.join("meta/demo"),
+        &mount.join("docs"),
+        &cache.join("data"),
+        &safe,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let stem = mount
+        .to_str()
+        .unwrap()
+        .trim_start_matches(r"\\?\")
+        .replace(['/', '\\', ':'], "_")
+        .trim_matches('_')
+        .to_lowercase();
+    let lock = fs::File::create(records.join(format!("{stem}.lock"))).unwrap();
+    lock.lock().unwrap();
+    fs::write(records.join(format!("{stem}.json")), serde_json::json!({
+        "volume":"demo","mount_point":mount,"cache_path":cache,"pid":std::process::id(),"status":"live"
+    }).to_string()).unwrap();
+    let save = |dir: &Path| {
+        let dest = dir.join("report.json");
+        let out = run(
+            &root,
+            &[
+                "demo",
+                "--local-only",
+                "--json",
+                "--report",
+                dest.to_str().unwrap(),
+            ],
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("mount_unreachable"));
+        (out.status.code() == Some(2), dest.exists())
+    };
+    assert_eq!(save(&safe), (false, true));
+    assert_eq!(
+        [save(&mount.join("docs")), save(&cache.join("data"))],
+        [(true, false); 2]
+    );
+    let check = |record: Option<&Path>, dir: &Path| {
+        fs::write(records.join(format!("{stem}.json")), serde_json::json!({
+            "volume":"demo","mount_point":mount,"cache_path":record,"pid":std::process::id(),"status":"live"
+        }).to_string()).unwrap();
+        let result = save(dir);
+        if result.1 {
+            fs::remove_file(dir.join("report.json")).unwrap();
+        }
+        result
+    };
+    let ambiguous = [
+        check(Some(Path::new("custom")), &cache.join("data")),
+        check(Some(&safe.join("../custom")), &cache.join("data")),
+        check(None, &cache.join("data")),
+    ];
+    assert_eq!(ambiguous, [(true, false); 3]);
+    #[cfg(unix)]
+    {
+        let alias = home.join("alias");
+        std::os::unix::fs::symlink(&cache, &alias).unwrap();
+        assert_eq!(check(Some(&alias), &alias.join("data")), (true, false));
+        assert_eq!(check(Some(&cache), &alias.join("data")), (true, false));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn support_report_physical_cache_and_unknown_sibling() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let home = tmp.path().canonicalize().unwrap();
+    let root = home.join("client");
+    let records = root.join("mounts");
+    let mount = home.join("mount");
+    let uuid = "6f348fb3-2b88-4c92-9318-bfa513fecfd9";
+    let physical = home.join("physical");
+    let payload = physical.join(uuid).join("payload");
+    let alias = home.join("alias");
+    for dir in [&records, &root.join("meta/demo"), &mount, &payload] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    std::os::unix::fs::symlink(&physical, &alias).unwrap();
+    let stem = mount
+        .to_str()
+        .unwrap()
+        .replace('/', "_")
+        .trim_matches('_')
+        .to_lowercase();
+    let lock = fs::File::create(records.join(format!("{stem}.lock"))).unwrap();
+    lock.lock().unwrap();
+    let save = |volume: &str, status: &str, cache: Option<&Path>, dir: &Path| {
+        fs::write(records.join(format!("{stem}.json")), serde_json::json!({
+            "volume":volume,"mount_point":mount,"cache_path":cache,"pid":std::process::id(),"status":status
+        }).to_string()).unwrap();
+        let dest = dir.join(format!("{status}-{volume}.json"));
+        let out = run(
+            &root,
+            &[
+                "demo",
+                "--local-only",
+                "--json",
+                "--report",
+                dest.to_str().unwrap(),
+            ],
+        );
+        (out.status.code() == Some(2), dest.exists())
+    };
+    let cache = alias.join(uuid);
+    assert_eq!(save("demo", "live", Some(&cache), &physical), (false, true));
+    let denied = [
+        save("demo", "live", Some(&cache), &payload),
+        save("other", "starting", None, &payload),
+        save("other", "failed", None, &payload),
+    ];
+    drop(lock);
+    assert_eq!(save("other", "failed", None, &physical), (false, true));
+    assert_eq!(denied, [(true, false); 3]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn support_report_rejects_redirected_uuid_cache() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let home = tmp.path().canonicalize().unwrap();
+    let root = home.join("client");
+    let physical = home.join("physical");
+    let alias = home.join("base").join(uuid::Uuid::new_v4().to_string());
+    for dir in [
+        root.join("meta/demo"),
+        home.join("base"),
+        physical.join("index"),
+        physical.join("payload"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    std::os::unix::fs::symlink(&physical, &alias).unwrap();
+    let index = physical.join("index/cache.redb");
+    fs::write(&index, b"sentinel").unwrap();
+    let save = |path: &Path| {
+        let out = run(
+            &root,
+            &["demo", "--local-only", "--report", path.to_str().unwrap()],
+        );
+        (out.status.code(), path.exists())
+    };
+    assert!(save(&home.join("outside.json")).1);
+    assert_eq!(
+        save(&physical.join("payload/report.json")),
+        (Some(2), false)
+    );
+    assert_eq!(fs::read(index).unwrap(), b"sentinel");
+    let mount = home.join("mount");
+    let records = root.join("mounts");
+    fs::create_dir_all(&mount).unwrap();
+    fs::create_dir_all(&records).unwrap();
+    let stem = mount
+        .to_str()
+        .unwrap()
+        .replace('/', "_")
+        .trim_matches('_')
+        .to_lowercase();
+    let lock = fs::File::create(records.join(format!("{stem}.lock"))).unwrap();
+    lock.lock().unwrap();
+    fs::write(records.join(format!("{stem}.json")), serde_json::json!({
+        "volume":"demo","mount_point":mount,"cache_path":alias,"pid":std::process::id(),"status":"live"
+    }).to_string()).unwrap();
+    let real_index = home.join("real-index");
+    fs::rename(physical.join("index"), &real_index).unwrap();
+    std::os::unix::fs::symlink(real_index, physical.join("index")).unwrap();
+    assert!(save(&home.join("clean.json")).1);
+    assert_eq!(
+        save(&physical.join("payload/report.json")),
+        (Some(2), false)
+    );
+}
+
+#[test]
+fn support_report_rejects_incomplete_mount_discovery() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let root = tmp.path().join("client");
+    fs::create_dir_all(root.join("mounts")).unwrap();
+    fs::write(root.join("mounts/invalid.json"), "{").unwrap();
+    let path = tmp.path().join("report.json");
+    let out = run(
+        &root,
+        &["demo", "--local-only", "--report", path.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn support_report_searchable_ancestor() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let root = tmp.path().join("root");
+    fs::create_dir_all(root.join("meta/demo")).unwrap();
+    let top = tmp.path().join("parent");
+    let dir = top.join("private");
+    fs::create_dir_all(&dir).unwrap();
+    let ordinary = run(&root, &["demo", "--local-only"]);
+    let file = dir.join("CON.json");
+    fs::set_permissions(&top, fs::Permissions::from_mode(0o111)).unwrap();
+    let out = run(
+        &root,
+        &["demo", "--local-only", "--report", file.to_str().unwrap()],
+    );
+    fs::set_permissions(&top, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(out.status, ordinary.status);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("cannot save report"));
+    assert!(file.is_file());
 }

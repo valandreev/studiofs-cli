@@ -94,6 +94,12 @@ In the `Local Cache` section, distinguish these fields:
 
 If the volume is stopped, diagnostics are unreachable, or the sample is stale, keep the cache and check the mount and clock before refreshing status. Cached write metrics show their own age under `--verbose`. Neither those metrics nor a zero queue prove publication. An unavailable cache index gives unknown counts. Use `--verbose` for detailed sync and cache information. For PostgreSQL this also requests the remote metadata size with a timeout.
 
+## When status cannot explain a warning
+
+Use `studiofs status projectfs` to check the age of the sample, local durability and shared publication. For a broader check, run `studiofs doctor projectfs`. Doctor checks the driver, local storage, free space and synchronization evidence. It also checks the configured metadata service and S3 when it can read the configuration.
+
+Use `studiofs doctor projectfs --local-only` to skip service probes and DNS. Read the suggested action for each check. A skipped check gives no evidence, and an unknown result leaves a question open. Neither command repairs the volume. Doctor saves a file only with `--report`. See [how to review a support report](29-logs-diagnostics-and-asking-for-help.md).
+
 ## Activity: what is changing right now
 
 `perf` takes a **mount point**, rather than a volume name. On Windows:
@@ -134,7 +140,7 @@ Even `safe to shut down` describes the moment of the check. An open application 
 
 While copying large media files, a growing queue and a red pulse are expected. After writing finishes, and with the network available, work should gradually progress. Look at several observations: a single number does not show which way things are moving.
 
-If the queue does not shrink for a long time after writing stops, errors keep recurring, or space runs short, check free space on the cache disk, network and VPN access, and the availability of S3 and PostgreSQL. Record when the problem occurred and the action that triggered it, and save an available `status --verbose` report or a short `perf` recording. Before sharing reports, check them for private addresses and paths.
+If the queue does not shrink for a long time after writing stops, errors keep recurring, or space runs short, check free space on the cache disk, network and VPN access, and the availability of S3 and your metadata service (PostgreSQL or Valkey). Record when the problem occurred and the action that triggered it, and save an available `status --verbose` report or a short `perf` recording. Before sharing reports, check them for private addresses and paths.
 
 Do not try to cure an unexplained state by deleting the cache or recreating the volume. First determine what has stalled: reading, uploading data, or synchronizing metadata. That is much more useful than immediately increasing every number in the settings.
 
