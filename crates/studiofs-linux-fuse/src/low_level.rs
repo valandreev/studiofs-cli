@@ -4448,15 +4448,23 @@ fn register_async_write_metrics(
 ) -> u64 {
     let ledger = Arc::downgrade(ledger);
     let enabled = linux_fuse_async_write_enabled();
-    vfs.set_fuse_async_write_snapshot_source(move || {
-        ledger
-            .upgrade()
-            .map(|ledger| async_write_metrics_snapshot(&ledger, cache_policy, enabled))
+    vfs.set_fuse_async_write_sampler(move |detailed| {
+        ledger.upgrade().map(|ledger| {
+            convert_async_write_metrics(ledger.sample_metrics(detailed), cache_policy, enabled)
+        })
     })
 }
 
 fn async_write_metrics_snapshot(
     ledger: &AsyncWriteLedger,
+    cache_policy: LinuxFuseCachePolicy,
+    enabled: bool,
+) -> VfsFuseAsyncWriteSnapshot {
+    convert_async_write_metrics(ledger.metrics_snapshot(), cache_policy, enabled)
+}
+
+fn convert_async_write_metrics(
+    metrics: AsyncWriteMetricsSnapshot,
     cache_policy: LinuxFuseCachePolicy,
     enabled: bool,
 ) -> VfsFuseAsyncWriteSnapshot {
@@ -4479,7 +4487,7 @@ fn async_write_metrics_snapshot(
         inode_barrier_waits,
         handle_barrier_waits,
         barrier_wait_total_nanos,
-    } = ledger.metrics_snapshot();
+    } = metrics;
     let profile = match cache_policy {
         LinuxFuseCachePolicy::Direct => "direct",
         LinuxFuseCachePolicy::Adaptive => "adaptive",
@@ -6164,6 +6172,9 @@ mod tests {
             &ledger,
             crate::cache_policy::LinuxFuseCachePolicy::Adaptive,
         );
+        let health = fixture.vfs().health_write_path();
+        assert_eq!(health.fuse_async_write.pending_writes, 1);
+        assert!(health.fuse_async_write.pending_writes_per_inode.is_empty());
         let pending = fixture.vfs().write_path_observability_snapshot();
         assert_eq!(pending.fuse_async_write.pending_writes, 1);
         assert_eq!(pending.fuse_async_write.barrier_timeouts, 1);

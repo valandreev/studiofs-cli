@@ -94,3 +94,61 @@ files. Historical counters cannot establish completion for a particular write.
 
 See the [local-first contract](local-first-rust-contract.md) for the distinct
 write, flush, fsync and publication guarantees.
+
+## Local evidence reader
+
+Construct [LocalEvidenceReader](../crates/studiofs/src/diagnostics/collector.rs)
+with the existing client root, volume name, volume UUID and optional known
+metadata backend. Reuse one reader per selected volume. Call `health().await`
+for a classified `SyncHealth` or `poll().await` for the same result with optional
+counter readings and deltas. These calls never open a metadata writer, read
+through the mount, contact a service, acquire a controller or start publication.
+
+The reader checks existing records and locks under `mounts` before and after
+a request. It requires one active matching session. A live read-only mount
+qualifies. Snapshot runtime caches under `snapshot-v2/mount-runtime/smount-*`
+are excluded. The reader sends authenticated SessionInfo and Health requests
+over the same local connection and checks the session identity, start time
+and volume against discovery. Discarding the future closes the connection.
+The one-second deadline covers discovery, connection and all replies. Each
+discovery pass allows 256 directory entries and 64 KiB per record. Each reply
+is limited to 256 KiB including the newline.
+
+Counter fields distinguish missing readings from zero. The reader tracks
+accepted write bytes, completed upload count and completed upload bytes.
+Only successive compatible observations from the same mount can produce
+deltas. A decrease invalidates the interval. Upload queue length and bytes
+are gauges. Health counts every pending operation, with pending bytes limited
+to recorded lengths. When `pending_upload_bytes_complete` is false, the
+health byte count is a lower bound. The same queue sample supplies `upload`,
+`write_path.upload`, and the pending bytes in the dirty-pressure gauge. Linux FUSE
+supplies aggregate write gauges without enumerating inodes. When
+`write_path.fuse_async_write_available` is false, ignore the placeholder
+write gauges. Either explicit limitation prevents a synchronized verdict.
+Older v5 producers can omit both markers. Full runtime diagnostics include
+per-inode bridge state and look up missing lengths in the payload index.
+If a lookup fails, the full runtime count uses the block size as an estimate.
+When `pending_upload_bytes_complete` is false, that count can exceed the
+actual pending bytes.
+
+### Explicit detail
+
+Use `details(limit).await` for a bounded runtime v2 summary and up to 16
+recent event headers. The additive IPC v5 `runtime_summary` request uses a
+distinct tag because an older server would silently ignore an optional
+limit on `runtime_snapshot` and enumerate the entire volume. Unsupported
+servers leave detail unavailable. Existing expert RuntimeSnapshot and
+RecentEvents requests keep their full diagnostic behavior. The summary
+omits scratch and ZeroIO walks, arbitrary event fields and titles. The reader
+requires a snapshot timestamp within the session and a matching publisher
+PID. It discards headers from before the session began. Historic
+events and supplied stats v1 text provide context only. They cannot prove
+current synchronization or replace a lost Health response.
+
+The caller can pass already collected data to `retained_runtime` (snapshot
+JSON), `retained_events` (event array JSON) or `retained_stats` (stats text).
+Supply the observation time in Unix milliseconds. Each parser accepts at most
+256 KiB. Event headers include sequence, generation time, subsystem and kind,
+with a 128-byte limit on each string. Missing fields or unsupported versions
+leave evidence unavailable. A stats counter needs its canonical unit and an
+explicit schema gauge. None of these parsers opens a file.

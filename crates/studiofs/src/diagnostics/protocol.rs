@@ -15,6 +15,12 @@ pub(super) enum DiagnosticsRequest {
     Health {
         auth_token: String,
     },
+    // A distinct tag makes old v5 hosts fail closed instead of ignoring a
+    // projection flag and starting the expert RuntimeSnapshot scans.
+    RuntimeSummary {
+        auth_token: String,
+        limit: usize,
+    },
     RuntimeSnapshot {
         auth_token: String,
     },
@@ -190,6 +196,10 @@ pub(super) enum DiagnosticsResponse {
     },
     Health {
         health: Box<DiagnosticsHealthSnapshot>,
+    },
+    RuntimeSummary {
+        snapshot: Box<RuntimeSummary>,
+        events: Vec<EventHeader>,
     },
     RuntimeSnapshot {
         snapshot: Box<DiagnosticsRuntimeSnapshot>,
