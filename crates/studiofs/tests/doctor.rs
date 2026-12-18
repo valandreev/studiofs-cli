@@ -938,6 +938,10 @@ fn support_report_mid_write_failure_leaves_no_file() {
     assert_eq!(out.status.code(), Some(2));
     assert_private(&out, &[]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot save report"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("Check the original directory for a complete report before retrying")
+    );
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
 }
 

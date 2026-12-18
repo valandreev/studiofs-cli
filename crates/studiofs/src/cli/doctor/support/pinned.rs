@@ -89,10 +89,7 @@ impl Stage<'_> {
                 return Ok(());
             }
             let error = io::Error::last_os_error();
-            if !matches!(
-                error.raw_os_error(),
-                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
-            ) {
+            if !rename_unsupported(error.raw_os_error()) {
                 return Err(error);
             }
         }
@@ -118,5 +115,23 @@ impl Drop for Stage<'_> {
         if self.cleanup {
             let _ = self.remove();
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_unsupported(errno: Option<i32>) -> bool {
+    // ENOTSUP aliases EOPNOTSUPP on Linux but is distinct on macOS.
+    matches!(errno, Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP))
+        || errno == Some(libc::ENOTSUP)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn support_report_exclusive_rename_fallback() {
+    for errno in [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP, libc::ENOTSUP] {
+        assert!(rename_unsupported(Some(errno)), "{errno}");
+    }
+    for errno in [libc::EEXIST, libc::EACCES, libc::EPERM] {
+        assert!(!rename_unsupported(Some(errno)), "{errno}");
     }
 }
