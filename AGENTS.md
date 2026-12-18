@@ -26,9 +26,17 @@ publication.
 2. Use an ExecPlan for a significant feature, refactor, or multi-crate change;
    follow `.agent/PLANS.md` and keep the plan living. Small documentation or
    one-file fixes can use the same loop without a new plan.
-3. Make the smallest behaviorally complete change. Preserve existing commits,
-   public contracts, security boundaries, and platform-specific behavior.
-4. Validate the changed behavior with focused, nonzero tests and inspect the
+3. Use test-driven development (TDD) for each behavior change, including
+   review fixes. First add or select a focused test and run it against the
+   current code. Confirm it fails for the expected reason (red). A broken
+   environment or a filter that selects no tests cannot establish red.
+4. Make the smallest change that passes the same test (green). Refactor with
+   the test passing, then rerun it and relevant regression controls. Preserve
+   existing commits, public contracts, security boundaries, and platform behavior.
+5. Record the test commands, observed failure and passing counts in the handoff.
+   For a behavior-preserving refactor, establish passing characterization tests
+   first. For documentation-only edits, check the affected examples and links.
+6. Validate the changed behavior with focused, nonzero tests and inspect the
    final diff. Report exactly what was run and what remains environment-gated.
 
 ## Discovery and external references
@@ -112,9 +120,8 @@ Read these entry points as needed:
 
 ## Rust, concurrency, and platform work
 
-- Use the `rust-best-practices` skill for Rust changes and review. Keep workspace
-  lints in the root `Cargo.toml`; use `#[expect(..., reason = "...")]` for
-  justified production exceptions.
+- Keep workspace lints in the root `Cargo.toml`. Use
+  `#[expect(..., reason = "...")]` for justified production exceptions.
 - Prefer typed `Result` errors, narrow ownership, and explicit async lifecycle.
   Join or otherwise own background tasks before releasing resources they retain.
 - Follow the lock order implemented and documented by
@@ -146,8 +153,8 @@ Read these entry points as needed:
 ## Code Review Rules
 
 - Verify every recommendation against the current code and contract. For a
-  confirmed race or lifecycle claim, add a focused red regression before the
-  minimal correction when practical.
+  confirmed race or lifecycle defect, reproduce it in the TDD loop using
+  observable state and bounded waits.
 - Comment on behavior, correctness, security, lifecycle, determinism, and
   missing validation. Reject incorrect suggestions with concrete evidence and
   call purely cosmetic or out-of-scope suggestions skipped.
