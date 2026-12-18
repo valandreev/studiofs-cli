@@ -144,12 +144,18 @@ pub(super) fn destination(
     // Probe only the chosen destination's ancestors, without following index links.
     for ancestor in parent.ancestors() {
         let layout = studiofs_cache::runtime::LocalPayloadLayout::from_cache_root(ancestor);
-        if layout
-            .index_dir
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_dir())
-            && layout.redb_index_path.symlink_metadata().is_ok()
-        {
+        let Ok(index) = layout.index_dir.symlink_metadata() else {
+            continue;
+        };
+        // A provisioned cache has payload and upload siblings. Inspect their
+        // entries when the index is linked, without resolving any of the links.
+        let cache_found = if index.is_symlink() {
+            layout.payload_root.symlink_metadata().is_ok()
+                || layout.upload_stage_root.symlink_metadata().is_ok()
+        } else {
+            index.is_dir() && layout.redb_index_path.symlink_metadata().is_ok()
+        };
+        if cache_found {
             return Err(invalid());
         }
     }

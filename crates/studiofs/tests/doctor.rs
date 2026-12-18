@@ -1137,7 +1137,7 @@ fn support_report_rejects_redirected_uuid_cache() {
     ] {
         fs::create_dir_all(dir).unwrap();
     }
-    std::os::unix::fs::symlink(&physical, alias).unwrap();
+    std::os::unix::fs::symlink(&physical, &alias).unwrap();
     let index = physical.join("index/cache.redb");
     fs::write(&index, b"sentinel").unwrap();
     let save = |path: &Path| {
@@ -1153,6 +1153,29 @@ fn support_report_rejects_redirected_uuid_cache() {
         (Some(2), false)
     );
     assert_eq!(fs::read(index).unwrap(), b"sentinel");
+    let mount = home.join("mount");
+    let records = root.join("mounts");
+    fs::create_dir_all(&mount).unwrap();
+    fs::create_dir_all(&records).unwrap();
+    let stem = mount
+        .to_str()
+        .unwrap()
+        .replace('/', "_")
+        .trim_matches('_')
+        .to_lowercase();
+    let lock = fs::File::create(records.join(format!("{stem}.lock"))).unwrap();
+    lock.lock().unwrap();
+    fs::write(records.join(format!("{stem}.json")), serde_json::json!({
+        "volume":"demo","mount_point":mount,"cache_path":alias,"pid":std::process::id(),"status":"live"
+    }).to_string()).unwrap();
+    let real_index = home.join("real-index");
+    fs::rename(physical.join("index"), &real_index).unwrap();
+    std::os::unix::fs::symlink(real_index, physical.join("index")).unwrap();
+    assert!(save(&home.join("clean.json")).1);
+    assert_eq!(
+        save(&physical.join("payload/report.json")),
+        (Some(2), false)
+    );
 }
 
 #[test]
@@ -1180,6 +1203,7 @@ fn support_report_searchable_ancestor() {
     let top = tmp.path().join("parent");
     let dir = top.join("private");
     fs::create_dir_all(&dir).unwrap();
+    let ordinary = run(&root, &["demo", "--local-only"]);
     let file = dir.join("CON.json");
     fs::set_permissions(&top, fs::Permissions::from_mode(0o111)).unwrap();
     let out = run(
@@ -1187,6 +1211,7 @@ fn support_report_searchable_ancestor() {
         &["demo", "--local-only", "--report", file.to_str().unwrap()],
     );
     fs::set_permissions(&top, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(out.status, ordinary.status);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("cannot save report"));
     assert!(file.is_file());
 }
