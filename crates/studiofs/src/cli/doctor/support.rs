@@ -1,0 +1,145 @@
+//! Separate projection for sharing. Never forward the full stdout document:
+//! scan samples and sync generations identify local state.
+use super::{Report, Row, Status, local::Checks};
+use crate::cli::mounted_runtime::normalize_path_for_compare;
+use serde_json::{Value, json};
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+const POLICY: &str = "Excluded credentials, tokens, connection strings, URLs, private paths, filenames, identifiers, raw errors, events, logs, configuration, cache data and file contents.";
+
+fn check(row: &Row) -> Value {
+    // These strings are static Doctor vocabulary, never probe messages.
+    let f = &row.finding;
+    let mut value = json!({
+        "id": row.id, "elapsed_ms": row.elapsed_ms, "status": f.status,
+        "severity": f.severity, "reason": f.reason, "evidence": f.evidence,
+        "action": f.action,
+    });
+    if let Some(sample) = &f.sync_health {
+        value["sync_health"] = json!({
+            "age_ms": sample.age_ms, "validity": sample.validity,
+            "verdict": sample.verdict, "outbound": sample.outbound,
+            "reasons": sample.reasons, "actions": sample.actions,
+        });
+    }
+    if let Some(scan) = &f.scan {
+        let findings: Vec<_> = scan
+            .findings
+            .iter()
+            .map(|finding| json!({"kind": finding.kind, "count": finding.count}))
+            .collect();
+        value["scan"] = json!({
+            "reason": scan.reason, "outcome": scan.outcome,
+            "coverage": {
+                "metadata": scan.coverage.metadata, "scratch": scan.coverage.scratch,
+                "payload": scan.coverage.payload,
+            },
+            "findings": findings,
+        });
+    }
+    value
+}
+
+impl Report {
+    fn coverage(&self) -> &'static str {
+        if self.result == Status::Unknown
+            || self.checks.iter().any(|row| {
+                row.finding.status == Status::Unknown || row.finding.reason == "service_timeout"
+            })
+        {
+            "incomplete"
+        } else {
+            "complete"
+        }
+    }
+
+    pub(super) fn support_json(&self) -> Value {
+        json!({
+            "schema_version": 1, "local_only": self.local_only,
+            "observed_at_unix_ms": self.observed_at_unix_ms, "elapsed_ms": self.elapsed_ms,
+            "result": self.result, "coverage": self.coverage(), "sanitization": POLICY,
+            "checks": self.checks.iter().map(check).collect::<Vec<_>>(),
+        })
+    }
+
+    pub(super) fn notice(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(
+            out,
+            "Support report saved locally. Coverage: {}. {POLICY} Nothing was sent to support. Review before sharing.",
+            self.coverage()
+        )
+    }
+
+    pub(super) fn save(&self, destination: &Path) -> io::Result<()> {
+        // The final no-clobber operation also protects dangling links and
+        // destinations created by another writer during serialization.
+        let mut staged = tempfile::NamedTempFile::new_in(
+            destination.parent().ok_or(io::ErrorKind::InvalidInput)?,
+        )?;
+        serde_json::to_writer_pretty(&mut staged, &self.support_json())?;
+        writeln!(staged)?;
+        staged.as_file().sync_all()?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "std rename can replace files. Both names use a canonical directory and Windows path failures are reported"
+        )]
+        staged.persist_noclobber(destination)?;
+        Ok(())
+    }
+}
+
+pub(super) fn destination(
+    path: &Path,
+    local: &Checks,
+    cache: Option<&Path>,
+) -> io::Result<PathBuf> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    let name = path.file_name().ok_or_else(invalid)?;
+    // Do not silently turn a trailing separator or "." into a file name.
+    if !path
+        .as_os_str()
+        .as_encoded_bytes()
+        .ends_with(name.as_encoded_bytes())
+        || (cfg!(windows) && name.to_string_lossy().contains(':'))
+    {
+        return Err(invalid());
+    }
+    let absolute = std::path::absolute(path)?;
+    let directory = absolute.parent().ok_or_else(invalid)?;
+    if !directory.symlink_metadata()?.is_dir() {
+        return Err(invalid());
+    }
+    let parent = directory.canonicalize()?;
+    let destination = parent.join(name);
+
+    // A stopped client records its canonical cache path. A live owner can
+    // supply a path too. Compare names only, even in local-only mode.
+    if let Some(recorded) = local.recorded_cache().and_then(normalize_path_for_compare)
+        && destination
+            .ancestors()
+            .any(|p| normalize_path_for_compare(p).as_ref() == Some(&recorded))
+    {
+        return Err(invalid());
+    }
+    let root = local.client_root().ok_or_else(invalid)?;
+    for protected in std::iter::once(root).chain(cache) {
+        if protected.try_exists()? {
+            let handle = same_file::Handle::from_path(protected)?;
+            for ancestor in parent.ancestors() {
+                if same_file::Handle::from_path(ancestor)? == handle {
+                    return Err(invalid());
+                }
+            }
+        } else if let Some(dir) = std::path::absolute(protected)?.parent()
+            && dir.try_exists()?
+            && dir.canonicalize()? == parent
+            && protected.file_name() == Some(name)
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(destination)
+}

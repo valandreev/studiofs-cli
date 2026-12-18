@@ -13,6 +13,7 @@ mod local;
 mod network;
 mod platform;
 mod report;
+mod support;
 #[cfg(test)]
 mod tests;
 
@@ -29,6 +30,9 @@ pub(super) struct DoctorArgs {
     /// Scan stopped metadata and payload consistency without repair
     #[arg(long)]
     deep: bool,
+    /// Save sanitized support JSON locally to a new file. Nothing is sent.
+    #[arg(long, value_name = "PATH")]
+    report: Option<std::path::PathBuf>,
     /// Print a versioned JSON report to stdout
     #[arg(long)]
     json: bool,
@@ -91,6 +95,26 @@ impl DoctorArgs {
         {
             let _ = writeln!(io::stderr(), "doctor: cannot write results");
             return 2;
+        }
+        if let Some(path) = &self.report {
+            if support::destination(path, &local, self.cache_dir.as_deref())
+                .and_then(|destination| report.save(&destination))
+                .is_err()
+            {
+                let _ = writeln!(
+                    io::stderr(),
+                    "doctor: cannot save report. Choose a new file in a writable directory outside the client root and cache. Check free space."
+                );
+                return 2;
+            }
+            let notice = if self.json {
+                report.notice(&mut io::stderr())
+            } else {
+                report.notice(&mut out).and_then(|()| out.flush())
+            };
+            if notice.is_err() {
+                return 2;
+            }
         }
         report.exit()
     }

@@ -2,13 +2,18 @@ use super::*;
 use studiofs_cache::runtime::{CacheIndex, CacheIndexError, LocalPayloadLayout};
 use studiofs_meta::{MetaError, RedbMetaEngine};
 
-pub(super) fn inspect(dir: &Path, name: &str, base: Option<&Path>) -> (Finding, Option<PathBuf>) {
+pub(super) fn inspect(
+    dir: &Path,
+    name: &str,
+    base: Option<&Path>,
+) -> (Finding, Option<PathBuf>, Option<PathBuf>) {
     let db = dir.join(format!("{name}.db"));
     let mut storage = Storage {
         source: "missing",
         ..Storage::default()
     };
     let mut disk = None;
+    let mut recorded = None;
     // open_read_only builds a scratch index. Only the explicit deep scan
     // needs that walk. Read just the stopped header and association here.
     let mut read = || -> Result<Finding, MetaError> {
@@ -22,6 +27,7 @@ pub(super) fn inspect(dir: &Path, name: &str, base: Option<&Path>) -> (Finding, 
         let default = dir.join("cache");
         let root = base.unwrap_or(&default).join(&format.uuid);
         let last = RedbMetaEngine::read_last_payload_root(&db)?;
+        recorded = last.as_deref().map(PathBuf::from);
         if !verified_root(&root, last.as_deref(), base.is_some()) {
             return Ok(unknown(
                 "cache_mismatch",
@@ -120,7 +126,7 @@ pub(super) fn inspect(dir: &Path, name: &str, base: Option<&Path>) -> (Finding, 
         _ => unknown("metadata_unreadable", "Cannot read local metadata."),
     });
     f.storage = Some(storage);
-    (f, disk)
+    (f, disk, recorded)
 }
 
 // Resolve only existing components. A dangling link is an existing entry,

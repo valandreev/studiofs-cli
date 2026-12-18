@@ -24,9 +24,19 @@ pub(super) struct Checks {
     dir: OnceCell<PathBuf>,
     storage: Cell<Option<Finding>>,
     disk: OnceCell<PathBuf>,
+    // For destination exclusion only. Never probe this unverified path.
+    recorded: OnceCell<PathBuf>,
     scan: Cell<bool>,
 }
 impl Checks {
+    pub(super) fn client_root(&self) -> Option<&Path> {
+        self.dir.get()?.parent()?.parent()
+    }
+
+    pub(super) fn recorded_cache(&self) -> Option<&Path> {
+        self.recorded.get().map(PathBuf::as_path)
+    }
+
     pub(super) async fn directory(&self, volume: &str, local_only: bool) -> Finding {
         let volume = volume.to_owned();
         self.directory_with(move || {
@@ -68,15 +78,19 @@ impl Checks {
     }
 
     pub(super) async fn sample(&self, volume: &str, base: Option<&Path>) -> Finding {
-        let Some(root) = self.dir.get().and_then(|p| p.parent()?.parent()) else {
+        let Some(root) = self.client_root() else {
             return sync(None);
         };
         let Evidence {
             outbound,
             storage,
             disk,
+            recorded,
             scan,
         } = probe(root, volume, base).await;
+        if let Some(path) = recorded {
+            let _ = self.recorded.set(path);
+        }
         self.storage.set(Some(storage));
         self.scan.set(scan);
         if let Some(path) = disk {
@@ -294,6 +308,7 @@ struct Evidence {
     outbound: Finding,
     storage: Finding,
     disk: Option<PathBuf>,
+    recorded: Option<PathBuf>,
     scan: bool,
 }
 
@@ -307,6 +322,7 @@ impl Evidence {
             outbound: sync(None),
             storage,
             disk: None,
+            recorded: None,
             scan: false,
         }
     }
@@ -335,7 +351,7 @@ async fn probe(root: &Path, volume: &str, base: Option<&Path>) -> Evidence {
         Mount::Stale | Mount::Absent => {
             let name = volume.to_owned();
             let base = base.map(Path::to_owned);
-            let Ok((storage, disk)) =
+            let Ok((storage, disk, recorded)) =
                 tokio::task::spawn_blocking(move || stopped::inspect(&dir, &name, base.as_deref()))
                     .await
             else {
@@ -356,6 +372,7 @@ async fn probe(root: &Path, volume: &str, base: Option<&Path>) -> Evidence {
                 outbound,
                 storage,
                 scan: disk.is_some(),
+                recorded,
                 disk,
             }
         }
@@ -447,6 +464,7 @@ async fn live_sample(mut reader: LocalEvidenceReader, dir: &Path, uuid: &str) ->
     Evidence {
         outbound: sync(Some(sample)),
         storage: f,
+        recorded: Some(g.cache_path),
         disk,
         scan: false,
     }
