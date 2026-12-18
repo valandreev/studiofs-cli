@@ -17,7 +17,7 @@ The local replay deadline starts before local locks, is checked after acquiring 
 - [x] (2026-09-24 16:37 UTC) Verify the eight findings in `2026-09-24-sfs-729-deep-code-review.md`; add failing regressions for inter-page worker shutdown and remote-validation preservation, then apply the two confirmed behavior fixes.
 - [x] (2026-09-24 16:37 UTC) Extend cancellation coverage through the post-reconciliation check and assert both durable and in-memory cursors remain unchanged; mutation-check that the regression fails without the final guard.
 - [x] (2026-09-24 16:37 UTC) Correct the cancellation diagnostic comment and replay contract; run lifecycle/replay suites, crate check, Clippy, formatting, and diff checks.
-- [x] (2026-09-24 17:21 UTC) Verify all eight findings in `2026-09-24-sfs-729-rust-best-practices-code-review.md`; add a red-to-green pre-commit rollback regression and implement the confirmed code and test corrections.
+- [x] (2026-09-24 17:21 UTC) Verify all eight findings from the third SFS-729 review on 2026-09-24; add a red-to-green pre-commit rollback regression and implement the confirmed code and test corrections.
 - [x] (2026-09-24 17:21 UTC) Re-run the 74 replay tests, 106 lifecycle tests, five diagnostics tests, crate check, Clippy, formatting, and diff checks; record the PostgreSQL-gated tests as ignored.
 - [x] (2026-09-24 17:52 UTC) Address the two follow-up annotations: make local journal reads and overlay aggregation cancellation-aware, check replay after lock acquisition, add replay and preflight regressions, and correct the stale test filters below.
 
@@ -164,7 +164,7 @@ The attached review is `docs/code-reviews/2026-09-24-sfs-729-cooperative-catchup
 
 The follow-up review is `docs/code-reviews/2026-09-24-sfs-729-deep-code-review.md`. Its eight findings were checked against current code before changes; seven were addressed with code, tests, or documentation, and the unused `Clone`/`Copy` suggestion was declined with the API rationale above.
 
-The third review is `docs/code-reviews/2026-09-24-sfs-729-rust-best-practices-code-review.md`. All eight findings were checked against the current code. The missing pre-commit guard was confirmed by a failing regression; the remaining findings were addressed through reference accessors, encapsulation, stronger assertions, focused tests, canonical helpers, and a clarifying comment. The suggestion to pass the wrapper by value or replace its capture-capable callback with static dispatch was not adopted because no measured performance need supports that churn.
+The third SFS-729 review took place on 2026-09-24. All eight findings were checked against the current code. The missing pre-commit guard was confirmed by a failing regression; the remaining findings were addressed through reference accessors, encapsulation, stronger assertions, focused tests, canonical helpers, and a clarifying comment. The suggestion to pass the wrapper by value or replace its capture-capable callback with static dispatch was not adopted because no measured performance need supports that churn.
 
 ## Interfaces and Dependencies
 
