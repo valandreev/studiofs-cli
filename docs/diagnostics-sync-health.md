@@ -33,6 +33,9 @@ and [missing](../crates/studiofs/src/diagnostics/model/fixtures/unknown.json) re
 - `backend` identifies the selected metadata service. The legacy field
   `synchronization.state.pg_sync` covers both `postgres` and
   `redis_compatible` (including Valkey). `redb_local` has no shared service.
+  For legacy samples without a reported backend, the selected shared backend
+  identifies the service. Missing or entirely defaulted `pg_sync` leaves both
+  `metadata_service` and `inbound` unknown.
   `metadata_service` describes the last observed connection, never a fresh
   probe of metadata or S3. A disconnect alone says nothing about outstanding
   work. `inbound` describes this mount applying shared changes. A remaining

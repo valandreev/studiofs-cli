@@ -501,3 +501,60 @@ fn safe_requires_generation_even_without_decoding() {
     h.sync_safety.generation = None;
     assert_eq!(classify(live(&h), 1000).outbound, Outbound::Unknown);
 }
+
+#[test]
+fn legacy_service_requires_real_telemetry() {
+    use serde_json::json;
+    for backend in [MetadataBackend::Postgres, MetadataBackend::RedisCompatible] {
+        for (fields, service, inbound, action) in [
+            (json!(null), Service::Unknown, Inbound::Unknown, None),
+            (json!({}), Service::Unknown, Inbound::Unknown, None),
+            (
+                json!({"source_connected":true,"lifecycle":"live","local_applied_version":8,"remote_head_version":8}),
+                Service::Connected,
+                Inbound::CaughtUp,
+                None,
+            ),
+            (
+                json!({"source_connected":true,"lifecycle":"catching_up"}),
+                Service::Connected,
+                Inbound::CatchingUp,
+                Some(Action::WaitForCatchUp),
+            ),
+            (
+                json!({"last_sync_error":"timeout","source_connected":false}),
+                Service::Disconnected,
+                Inbound::Unknown,
+                Some(Action::InvestigateFailure),
+            ),
+        ] {
+            let mut wire = serde_json::to_value(health()).unwrap();
+            let state = wire["synchronization"]["state"].as_object_mut().unwrap();
+            if let Some(fields) = fields.as_object() {
+                let pg = state.get_mut("pg_sync").unwrap().as_object_mut().unwrap();
+                pg.remove("backend");
+                pg.extend(fields.clone());
+            } else {
+                state.remove("pg_sync");
+            }
+            let h: DiagnosticsHealthSnapshot = serde_json::from_value(wire).unwrap();
+            let report = classify(
+                Sample {
+                    selected_backend: Some(backend),
+                    ..live(&h)
+                },
+                1000,
+            );
+            assert_eq!(report.metadata_service, service);
+            assert_eq!(report.inbound, inbound);
+            assert_eq!(report.outbound, Outbound::Synchronized);
+            assert_eq!(
+                report.actions.contains(&Action::CheckConnection),
+                service == Service::Disconnected
+            );
+            if let Some(action) = action {
+                assert!(report.actions.contains(&action));
+            }
+        }
+    }
+}

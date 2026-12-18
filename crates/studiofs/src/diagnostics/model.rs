@@ -260,14 +260,20 @@ pub(crate) fn classify(mut sample: Sample<'_>, now_unix_ms: u64) -> SyncHealth {
     };
 
     let (inbound, metadata_service) = match pg {
-        Some(pg) if fresh && reported.is_some_and(MetadataBackend::is_shared_remote) => (
-            inbound(pg),
-            if pg.source_connected {
-                Service::Connected
-            } else {
-                Service::Disconnected
-            },
-        ),
+        Some(pg)
+            if fresh
+                && backend.is_some_and(MetadataBackend::is_shared_remote)
+                && pg != &studiofs_meta::PgSyncDiagnostics::default() =>
+        {
+            (
+                inbound(pg),
+                if pg.source_connected {
+                    Service::Connected
+                } else {
+                    Service::Disconnected
+                },
+            )
+        }
         _ => (Inbound::Unknown, Service::Unknown),
     };
     let mut actions = Vec::new();
