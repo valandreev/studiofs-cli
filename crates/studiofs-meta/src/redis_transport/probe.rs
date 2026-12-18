@@ -73,14 +73,20 @@ pub async fn probe_server(
     conn: &mut MultiplexedConnection,
     endpoint: &RedisEndpoint,
 ) -> RedisTransportResult<RedisServerFacts> {
-    let server_text = match redis::cmd("INFO")
+    probe_server_raw(conn)
+        .await
+        .map_err(|error| classify_redis_error(endpoint, &error))
+}
+
+// Doctor needs the original reply code before transport admission combines
+// credential rejection and ACL failures into one category.
+pub(super) async fn probe_server_raw(
+    conn: &mut MultiplexedConnection,
+) -> redis::RedisResult<RedisServerFacts> {
+    let server_text = redis::cmd("INFO")
         .arg("server")
         .query_async::<String>(conn)
-        .await
-    {
-        Ok(text) => text,
-        Err(error) => return Err(classify_redis_error(endpoint, &error)),
-    };
+        .await?;
     let server = parse_info(&server_text);
     let (kind, version) = identify(&server);
     let mode = server_mode(&server);
@@ -101,7 +107,7 @@ pub async fn probe_server(
     }
 
     let persistence: Option<String> =
-        optional_reply(conn, endpoint, redis::cmd("INFO").arg("persistence")).await?;
+        optional_reply(conn, redis::cmd("INFO").arg("persistence")).await?;
     let aof_enabled = persistence
         .as_deref()
         .and_then(|text| parse_info(text).get("aof_enabled").copied())
@@ -111,21 +117,15 @@ pub async fn probe_server(
             _ => None,
         });
 
-    let memory: Option<String> =
-        optional_reply(conn, endpoint, redis::cmd("INFO").arg("memory")).await?;
+    let memory: Option<String> = optional_reply(conn, redis::cmd("INFO").arg("memory")).await?;
     let memory_info = memory.as_deref().map(parse_info).unwrap_or_default();
     let info_policy = memory_info.get("maxmemory_policy").map(|v| (*v).to_owned());
     let memory_bytes = |key: &str| memory_info.get(key).and_then(|v| v.parse().ok());
 
-    let appendfsync_reply: Option<Value> = optional_reply(
-        conn,
-        endpoint,
-        redis::cmd("CONFIG").arg("GET").arg("appendfsync"),
-    )
-    .await?;
+    let appendfsync_reply: Option<Value> =
+        optional_reply(conn, redis::cmd("CONFIG").arg("GET").arg("appendfsync")).await?;
     let no_rewrite_reply: Option<Value> = optional_reply(
         conn,
-        endpoint,
         redis::cmd("CONFIG")
             .arg("GET")
             .arg("no-appendfsync-on-rewrite"),
@@ -133,7 +133,6 @@ pub async fn probe_server(
     .await?;
     let policy_reply: Option<Value> = optional_reply(
         conn,
-        endpoint,
         redis::cmd("CONFIG").arg("GET").arg("maxmemory-policy"),
     )
     .await?;
@@ -331,13 +330,12 @@ fn identify(info_server: &HashMap<&str, &str>) -> (RedisServerKind, Option<(u32,
 /// Runs one optional probe. An ACL denial yields `None`; other errors abort.
 async fn optional_reply<T: FromRedisValue>(
     conn: &mut MultiplexedConnection,
-    endpoint: &RedisEndpoint,
     command: &mut redis::Cmd,
-) -> RedisTransportResult<Option<T>> {
+) -> redis::RedisResult<Option<T>> {
     match command.query_async::<T>(conn).await {
         Ok(value) => Ok(Some(value)),
         Err(error) if is_acl_denial(&error) => Ok(None),
-        Err(error) => Err(classify_redis_error(endpoint, &error)),
+        Err(error) => Err(error),
     }
 }
 

@@ -675,6 +675,15 @@ fn is_loopback_ipv6(addr: Ipv6Addr) -> bool {
     addr.is_loopback() || addr.to_ipv4().is_some_and(|ipv4| ipv4.is_loopback())
 }
 
+/// Signing region used by mounted requests and read-only diagnostics.
+pub fn effective_s3_region(region: &str) -> &str {
+    if region.is_empty() {
+        "us-east-1"
+    } else {
+        region
+    }
+}
+
 /// Validate and normalize an S3-compatible endpoint according to StudioFS'
 /// transport policy.
 ///
@@ -862,11 +871,7 @@ impl DataStore {
             log_path_style_endpoint_once(&config.endpoint);
         }
 
-        let region = if config.region.is_empty() {
-            "us-east-1"
-        } else {
-            &config.region
-        };
+        let region = effective_s3_region(&config.region);
         let builder = builder.region(region);
 
         fn env_u64(key: &str, default: u64) -> u64 {

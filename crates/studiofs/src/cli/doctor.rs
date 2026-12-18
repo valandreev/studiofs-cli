@@ -54,14 +54,15 @@ impl DoctorArgs {
             return 2;
         };
         let local = local::Checks::default();
+        let config = network::Config::new(&self.volume);
         let checks = vec![
             Check::local(
                 "local.volume_directory",
                 local.directory(&self.volume, self.local_only),
             ),
             Check::local("sync.outbound", local.sample(&self.volume)),
-            Check::network("network.metadata", network::metadata()),
-            Check::network("network.s3", network::s3()),
+            Check::network("network.metadata", config.metadata()),
+            Check::network("network.s3", config.s3()),
             Check::local("platform.driver", platform::driver()),
             Check::local("local.storage", local.storage()),
             Check::local("local.space", local.space()),
