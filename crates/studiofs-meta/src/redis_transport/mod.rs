@@ -12,6 +12,7 @@
 //! insecure mode. Sentinel and Cluster are refused; only Redis OSS and Valkey are admitted.
 
 mod connect;
+pub(crate) use connect::doctor::inspect;
 mod dsn;
 mod probe;
 
