@@ -71,6 +71,13 @@ fn redb_access_cli_probes_leave_cache_unchanged_and_surface_busy() {
     let before = std::fs::read(&path).unwrap();
     for args in probes {
         let output = run_cli(root, args);
+        if args[0] == "status" {
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(report.starts_with("Local durability: unknown"));
+            assert!(report.contains("metadata busy"));
+            assert!(!report.contains("synchronized"));
+            assert!(!root.join("mounts").exists());
+        }
         assert!(!output.status.success(), "{args:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("already open"), "{args:?}: {stderr}");
@@ -93,6 +100,18 @@ fn redb_access_cli_probes_leave_cache_unchanged_and_surface_busy() {
         .redb_index_path;
     let before_meta = std::fs::read(&path).unwrap();
     let before_index = std::fs::read(&index).unwrap();
+    let had_mounts = root.join("mounts").exists();
+    let mut metrics = studiofs_vfs::VfsWritePathObservabilitySnapshot {
+        generated_unix_ms: u64::MAX,
+        backend_tag: "secret_marker".into(),
+        ..Default::default()
+    };
+    metrics.local_cache_io.execution_model = "secret_marker".into();
+    std::fs::write(
+        cache_path.join("write_path_observability.json"),
+        serde_json::to_vec(&metrics).unwrap(),
+    )
+    .unwrap();
     let status = run_cli(root, probes[0]);
     assert!(
         status.status.success(),
@@ -100,6 +119,16 @@ fn redb_access_cli_probes_leave_cache_unchanged_and_surface_busy() {
         String::from_utf8_lossy(&status.stderr)
     );
     assert!(String::from_utf8_lossy(&status.stdout).contains("Pending uploads:    1"));
+
+    let report = String::from_utf8_lossy(&status.stdout);
+    assert!(report.contains("volume stopped"));
+    assert!(report.contains("Compatibility (local only)"));
+    assert!(!report.contains("localhost") && !report.contains("fixture"));
+    assert!(!report.contains("synchronized"));
+    assert_eq!(root.join("mounts").exists(), had_mounts);
+    assert!(report.contains("Cached Write Path"));
+    assert!(report.contains("Snapshot age:              unknown"));
+    assert!(!report.contains("secret_marker"));
 
     // With no shared authority binding, both commands stop after their local probe.
     for args in &probes[1..] {
@@ -135,4 +164,25 @@ fn redb_access_verbose_status_does_not_report_damage_as_busy() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("magic number mismatch"), "{stderr}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn status_missing_metadata_is_noncreating() {
+    let dir = studiofs_test_support::workspace_target_tempdir("status-missing-");
+    let output = studiofs_test_support::output_within(
+        Command::new(env!("CARGO_BIN_EXE_studiofs"))
+            .args(["status", "missing"])
+            .env("STUDIOFS_CLIENT_ROOT", dir.path())
+            .env("STUDIOFS_DAEMON_LOG_DIR", dir.path().join("logs"))
+            .env("STUDIOFS_DAEMON_LOG_STEM", "fixture"),
+        CLI_DEADLINE,
+    );
+    assert!(!dir.path().join("logs").exists());
+    assert!(output.status.success());
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.starts_with("Local durability: unknown"));
+    assert!(report.contains("local metadata missing"));
+    assert!(!report.contains("synchronized"));
+    assert!(!dir.path().join("meta").exists());
+    assert!(!dir.path().join("mounts").exists());
 }

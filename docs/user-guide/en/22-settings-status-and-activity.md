@@ -60,6 +60,17 @@ studiofs status projectfs
 studiofs status projectfs --verbose
 ```
 
+For example, after a local sync while metadata publication is still pending, the first lines can look like this.
+
+```text
+Local durability: observed (accepted writes: observed)
+Shared publication (Valkey / Redis-compatible): pending
+Next: keep the mount running and refresh status
+Sample: live, age 250 ms, fresh
+```
+
+An accepted write can still be in memory. `observed` records activity and gives no guarantee for a particular file. Even after an S3 upload finishes, PostgreSQL or Valkey may still need to publish the change. Only `synchronized at sample time` confirms this mount’s outbound work at that instant. Catch-up describes incoming changes on this mount. Other computers may still be behind.
+
 Depending on the availability of the local database and diagnostics from the mounted process, the command shows information about the volume, metadata, cache, and synchronization. `--verbose` adds detailed write-path metrics when available. The mounted process may keep the local database open; in that case, the command may report a lock warning and show the available diagnostics from that process instead of a full report. That warning alone does not prove database corruption.
 
 If you use a custom cache directory, pass **the same base directory** you used when mounting:
@@ -79,9 +90,7 @@ In the `Local Cache` section, distinguish these fields:
 
 `Runtime readiness: ready` in this section refers to the local cache layout. It **does not confirm** that all changes have reached S3, that another computer has received them, or that you can power off. Likewise, `Reconcile needed: no` is not a general certificate of synchronization.
 
-Read warnings alongside the numbers. If the cache index is unavailable or locked, counting may fail; in particular, after warning that it could not calculate the queue, the command may print `Pending uploads: 0`. This does not prove the queue is empty. `unknown`, `unavailable`, and a stale snapshot mean there is not enough reliable information.
-
-When available, the `PostgreSQL Sync` section helps you see metadata application progress, how long ago synchronization last succeeded, and errors. Completing one stage of metadata catch-up does not by itself confirm that all file contents have been uploaded.
+If the volume is stopped, diagnostics are unreachable, or the sample is stale, keep the cache and check the mount and clock before refreshing status. Cached write metrics show their own age under `--verbose`. Neither those metrics nor a zero queue prove publication. An unavailable cache index gives unknown counts. Use `--verbose` for detailed sync and cache information. For PostgreSQL this also requests the remote metadata size with a timeout.
 
 ## Activity: what is changing right now
 

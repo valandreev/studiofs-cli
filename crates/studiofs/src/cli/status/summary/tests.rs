@@ -1,0 +1,202 @@
+use super::*;
+#[cfg(unix)]
+use crate::diagnostics::collector::LocalEvidenceReader;
+use crate::diagnostics::model::{Outbound, Source, Validity};
+use studiofs_vfs::{VfsSyncSafetyReason as Reason, VfsSyncSafetyState as State};
+
+#[test]
+fn status_matches_doctor_shared_evidence() {
+    let publishing: SyncHealth = serde_json::from_str(include_str!(
+        "../../../diagnostics/model/fixtures/publishing.json"
+    ))
+    .unwrap();
+    let missing: SyncHealth = serde_json::from_str(include_str!(
+        "../../../diagnostics/model/fixtures/unknown.json"
+    ))
+    .unwrap();
+    let report = render(&publishing, None, None);
+    assert!(report.starts_with("Local durability: unknown"));
+    assert!(report.contains("Shared publication (Valkey / Redis-compatible): pending"));
+    assert!(report.contains("live, age 250 ms"));
+    assert!(report.contains("metadata publication: pending"));
+    assert!(report.contains("catch-up: caught up"));
+    assert!(
+        report
+            .lines()
+            .nth(2)
+            .unwrap()
+            .contains("keep the mount running")
+    );
+    let report = render(&missing, None, Some("metadata busy"));
+    assert!(report.contains("Shared publication (unknown): unknown"));
+    assert!(report.contains("missing, age unknown"));
+    assert!(report.contains("metadata busy"));
+    assert!(!report.contains("synchronized"));
+}
+
+#[test]
+fn status_distinguishes_durability_upload_publication_and_recovery() {
+    for backend in [MetadataBackend::Postgres, MetadataBackend::RedisCompatible] {
+        let mut h = DiagnosticsHealthSnapshot {
+            generated_unix_ms: 1000,
+            ..Default::default()
+        };
+        h.synchronization.state.pg_sync.backend = Some(backend);
+        h.synchronization.state.pg_sync.lifecycle = PgSyncLifecycle::Live;
+        h.synchronization.state.pg_sync.source_connected = true;
+        h.sync_safety.state = State::Syncing;
+        h.sync_safety.generation = Some(5);
+        h.sync_safety.reasons = vec![Reason::PublishingMetadata];
+        h.write_path.vfs_write_path.write_bytes = 8;
+        h.write_path.payload_store_sync_data.synced_bytes = 8;
+        h.upload.stats.completed_uploads = 1;
+        let report = |h: &DiagnosticsHealthSnapshot, now| {
+            let sample = classify(Some(h), Some(backend), now);
+            render(&sample, Some(h), None)
+        };
+        let text = report(&h, 1100);
+        assert!(text.starts_with("Local durability: observed"));
+        assert!(text.contains("accepted writes: observed"));
+        assert!(text.contains("S3 completion: observed"));
+        assert!(text.contains("metadata publication: pending"));
+        assert!(text.contains(format_sync_backend(Some(backend))));
+        h.write_path.drain_lag.local_sync_unsynced_bytes = 4;
+        h.upload.stats.pending_retry_count = 1;
+        h.synchronization.state.pg_sync.source_connected = false;
+        let text = report(&h, 1101);
+        for part in [
+            "Local durability: pending",
+            "upload: pending",
+            "retrying",
+            "offline",
+            "check the connection",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        h.synchronization.state.pg_sync.lifecycle = PgSyncLifecycle::Degraded;
+        h.sync_safety.reasons = vec![Reason::SyncFailed];
+        let text = report(&h, 1102);
+        assert!(
+            text.contains("degraded")
+                && text.contains("blocked")
+                && text.contains("keep the cache")
+        );
+        h.sync_safety.reasons.clear();
+        h.synchronization.state.pg_sync.source_connected = true;
+        h.synchronization.state.pg_sync.lifecycle = PgSyncLifecycle::Live;
+        h.upload.stats.pending_retry_count = 0;
+        h.write_path.drain_lag.local_sync_unsynced_bytes = 0;
+        h.sync_safety.state = State::Safe;
+        let stale = report(&h, 3001);
+        assert!(
+            stale.contains("stale") && stale.contains("2001 ms") && !stale.contains("synchronized")
+        );
+        let recovered = report(&h, 1200);
+        assert!(recovered.contains("synchronized at sample time"));
+        assert!(!recovered.contains("degraded"));
+        h.sync_safety.generation = None;
+        assert!(!report(&h, 1200).contains("synchronized"));
+    }
+}
+
+#[test]
+fn status_missing_sample_never_certifies_publication() {
+    let sample = classify(None, Some(MetadataBackend::Postgres), 100);
+    assert_eq!(sample.source, Source::Missing);
+    assert_eq!(sample.validity, Validity::Missing);
+    assert_eq!(sample.outbound, Outbound::Unknown);
+    for reason in ["metadata busy", "volume stopped", "local metadata missing"] {
+        let text = render(&sample, None, Some(reason));
+        assert!(text.lines().nth(2).unwrap().contains(reason));
+        assert!(!text.contains("synchronized"));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn status_busy_volume_reads_only_authenticated_health() {
+    use crate::{
+        cli::utils,
+        diagnostics::{LocalDiagnosticsEndpoint, sample_discovery},
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let tmp = tempfile::tempdir_in("../../target").unwrap();
+    let root = std::path::Path::new("../../target").join(tmp.path().file_name().unwrap());
+    let mounts = root.join("mounts");
+    std::fs::create_dir(&mounts).unwrap();
+    let mut d = sample_discovery(5);
+    d.pid = std::process::id();
+    d.volume_uuid = uuid::Uuid::new_v4().to_string();
+    d.mount_point = "status".into();
+    let socket = mounts.join(format!("status.{}.sock", d.pid));
+    d.endpoint = LocalDiagnosticsEndpoint::UnixSocket {
+        path: socket.to_string_lossy().into_owned(),
+    };
+    let record = utils::MountRecordInfo {
+        pid: d.pid,
+        volume: d.volume.clone(),
+        mount_point: d.mount_point.clone(),
+        status: utils::MountRecordStatus::Mounted,
+        diagnostics: Some(d.clone()),
+        ..Default::default()
+    };
+    std::fs::write(
+        mounts.join("status.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    let lock = std::fs::File::create(mounts.join("status.lock")).unwrap();
+    lock.lock().unwrap();
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    let serve = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut h = DiagnosticsHealthSnapshot {
+            generated_unix_ms: super::super::current_unix_ms(),
+            ..Default::default()
+        };
+        h.synchronization.state.pg_sync.backend = Some(MetadataBackend::RedisCompatible);
+        h.sync_safety.state = State::Safe;
+        h.sync_safety.generation = Some(1);
+        for (kind, reply) in [
+            (
+                "session_info",
+                serde_json::json!({"type":"session_info","session":d}),
+            ),
+            ("health", serde_json::json!({"type":"health","health":h})),
+        ] {
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["type"], kind);
+            assert!(request["auth_token"] == d.auth_token);
+            stream
+                .get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    };
+    let read = async {
+        let (_, h) = LocalEvidenceReader::status_sample(&root, "demo", None)
+            .await
+            .unwrap();
+        assert_eq!(h.sync_safety.generation, Some(1));
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(serve, read);
+    })
+    .await
+    .unwrap();
+    drop(listener);
+    assert!(
+        LocalEvidenceReader::status_sample(&root, "demo", None)
+            .await
+            .is_none()
+    );
+    assert!(
+        LocalEvidenceReader::status_sample(&root, "other", None)
+            .await
+            .is_none()
+    );
+}
