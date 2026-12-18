@@ -112,6 +112,12 @@ PostgreSQL's `studiofs_schema_components` under ADR 0018.
 
 ### 4. Atomic validate-before-write Lua functions (`FUNCTION LOAD` + `FCALL`)
 
+**0.3.1 amendment.** To keep the v1 library checksum compatible with 0.2.x
+clients, [snapshot policy set and slot evaluation](../architecture/redis-metadata-keyspace-protocol.md#snapshot-policy-confirmation)
+use `EVAL` with the same declared keys, validation rules and same-connection
+durability gate. This requires permission to run `EVAL` for those operations.
+All other v1 calls retain the installed functions.
+
 Coarse-grained atomic domain operations from ADR 0019 execute as server-side
 Lua functions in library `studiofs_meta_v1` via `FCALL` (persisted in AOF/RDB,
 avoiding `EVALSHA` `NOSCRIPT` churn after restarts; server qualification `R1.7d`):

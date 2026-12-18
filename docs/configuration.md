@@ -863,6 +863,11 @@ an outage, a client can catch up on the latest eligible slot. The scheduled
 instant must be strictly later than confirmation, so confirming at exactly 09:00
 also skips that day. Manual snapshots work on every shared backend.
 
+On Valkey and Redis, the account running `policy set` and each mounted client
+that evaluates daily schedules need permission to run `EVAL` and the commands
+in the [policy script](architecture/redis-metadata-keyspace-protocol.md#snapshot-policy-confirmation).
+Showing or cancelling a schedule does not require `EVAL`.
+
 ## Multi-Client Workflow
 
 Production snippets should use HTTPS S3 endpoints and TLS-capable PostgreSQL
