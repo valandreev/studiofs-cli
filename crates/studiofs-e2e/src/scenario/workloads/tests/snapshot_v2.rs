@@ -8,6 +8,12 @@ fn snapshot_v2_scenarios_are_registered_and_selectable_independently() {
         .map(|definition| definition.name)
         .collect::<Vec<_>>();
 
+    let matrix = super::super::super::registry::backend_matrix_scenarios();
+    assert!(matrix.contains(&"snapshot-shared-root"));
+    assert!(!matrix.contains(&"snapshot-manual-recovery"));
+    assert!(!matrix.contains(&"snapshot-materializer-takeover"));
+    assert!(names.contains(&"snapshot-shared-root"));
+    assert!(super::super::super::registry::resolve_scenario("snapshot-shared-root").is_some());
     assert!(names.contains(&"snapshot-manual-recovery"));
     assert!(names.contains(&"snapshot-materializer-takeover"));
     assert!(super::super::super::registry::resolve_scenario("snapshot-manual-recovery").is_some());
