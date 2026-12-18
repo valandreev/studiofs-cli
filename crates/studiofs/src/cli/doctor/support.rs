@@ -103,7 +103,7 @@ pub(super) fn destination(
         .as_os_str()
         .as_encoded_bytes()
         .ends_with(name.as_encoded_bytes())
-        || (cfg!(windows) && name.to_string_lossy().contains(':'))
+        || (cfg!(windows) && invalid_windows_name(&name.to_string_lossy()))
     {
         return Err(invalid());
     }
@@ -129,9 +129,9 @@ pub(super) fn destination(
     let root = local.client_root().ok_or_else(invalid)?;
     for protected in std::iter::once(root).chain(cache) {
         if protected.try_exists()? {
-            let handle = same_file::Handle::from_path(protected)?;
+            let protected_id = identity(protected)?;
             for ancestor in parent.ancestors() {
-                if same_file::Handle::from_path(ancestor)? == handle {
+                if identity(ancestor)? == protected_id {
                     return Err(invalid());
                 }
             }
@@ -144,4 +144,64 @@ pub(super) fn destination(
         }
     }
     Ok(destination)
+}
+
+#[cfg(unix)]
+fn identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    // Searching an ancestor does not require permission to read its contents.
+    let metadata = std::fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(path: &Path) -> io::Result<same_file::Handle> {
+    same_file::Handle::from_path(path)
+}
+
+fn invalid_windows_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    name.contains(':')
+        || name.ends_with([' ', '.'])
+        || matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+}
+
+#[test]
+fn support_report_windows_names() {
+    for name in [
+        "CON",
+        "prn.txt",
+        "AuX .json",
+        "nul.foo.bar",
+        "COM1",
+        "LPT9.json",
+        "com¹",
+        "CONIN$",
+        "CONOUT$",
+        "a:b",
+        "a ",
+        "a.",
+    ] {
+        assert!(invalid_windows_name(name), "{name}");
+    }
+    for name in ["console", "com10.json", "lpt0", "a.b", ".hidden"] {
+        assert!(!invalid_windows_name(name), "{name}");
+    }
 }

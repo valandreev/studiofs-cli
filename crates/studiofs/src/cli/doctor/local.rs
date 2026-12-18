@@ -35,6 +35,11 @@ impl Checks {
     }
 
     pub(super) fn recorded_paths(&self) -> Option<impl Iterator<Item = &Path>> {
+        // An empty payload record can represent a non-UTF-8 path. A relative
+        // record also cannot be resolved against the original writer's cwd.
+        if self.recorded.get().is_some_and(|path| !path.is_absolute()) {
+            return None;
+        }
         Some(
             self.mount_paths
                 .get()?

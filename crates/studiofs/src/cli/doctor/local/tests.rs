@@ -196,3 +196,19 @@ async fn expired_scanner_preserves_deadline_and_incomplete_coverage() {
     assert_eq!(scan.reason, Some("deadline"));
     assert!(!scan.coverage.metadata && !scan.coverage.scratch && !scan.coverage.payload);
 }
+
+#[test]
+fn support_report_recorded_roots() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let allowed = |record: &str| {
+        let checks = Checks::default();
+        checks.dir.set(tmp.path().join("root/meta/demo")).unwrap();
+        checks.mount_paths.set(vec![]).unwrap();
+        checks.recorded.set(record.into()).unwrap();
+        super::super::support::destination(&tmp.path().join("out"), &checks, None).is_ok()
+    };
+    #[cfg(unix)]
+    assert!(!allowed("/"));
+    assert!(!allowed(""));
+    assert!(!allowed("relative-cache"));
+}

@@ -1059,3 +1059,24 @@ fn support_report_rejects_incomplete_mount_discovery() {
     assert_eq!(out.status.code(), Some(2));
     assert!(!path.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn support_report_searchable_ancestor() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let root = tmp.path().join("root");
+    fs::create_dir_all(root.join("meta/demo")).unwrap();
+    let top = tmp.path().join("parent");
+    let dir = top.join("private");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("CON.json");
+    fs::set_permissions(&top, fs::Permissions::from_mode(0o111)).unwrap();
+    let out = run(
+        &root,
+        &["demo", "--local-only", "--report", file.to_str().unwrap()],
+    );
+    fs::set_permissions(&top, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(file.is_file());
+}

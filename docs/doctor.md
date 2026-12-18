@@ -44,18 +44,20 @@ skips remain visible. Complete coverage applies only to requested checks.
 
 The file omits credentials, tokens, connection strings, URLs, private paths,
 filenames, user and volume identifiers, sample IDs, raw errors, events, logs,
-configuration, cache data and file contents. Ordinary `--json` stdout has
+configuration, cache data and file contents. The support file intentionally omits
+raw storage, disk space and per-phase metrics. Ordinary `--json` stdout has
 its own schema below and can include scan sample IDs. With both flags the
 save notice and policy go to stderr so stdout remains one JSON object.
 
 Doctor stages the file in the destination directory and will not replace an
-existing file or symlink. Use a real directory as the immediate parent.
+existing file or symlink. The immediate parent directory cannot be a symlink.
 Doctor rejects destinations under known mounts and caches even when Health
 is unavailable. It also refuses to save if it cannot determine the client root
-or complete mount discovery.
+or complete mount discovery, or if a recorded payload root cannot be verified.
 If saving fails, Doctor still prints the checks,
 reports the failure on stderr and exits 2. Check permissions and free space,
-then choose a new name. A successful save preserves the diagnostic exit code.
+then choose an unused name in a writable directory outside mounts, the client
+root and caches. A successful save preserves the diagnostic exit code.
 
 ## Local evidence
 

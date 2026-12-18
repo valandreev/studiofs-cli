@@ -45,7 +45,9 @@ studiofs doctor myvolume --report doctor.json
 studiofs doctor myvolume --local-only --report offline.json
 ```
 
-The first command may contact PostgreSQL or Valkey and S3. The second skips service checks and DNS. Both show the results and what was excluded. Without `--report`, Doctor saves nothing. If saving fails, check the folder permissions and choose an unused name. Existing files are protected.
+The first command may contact PostgreSQL or Valkey and S3. The second skips service checks and DNS. Both show the results and what was excluded. Without `--report`, Doctor saves nothing. If saving fails, Doctor still prints the checks and exits with code 2. Check free space and choose an unused name in a writable folder outside mounts, the client root and caches. The immediate parent folder cannot be a symlink. Doctor never overwrites existing files.
+
+The support file intentionally omits raw storage, disk space and per-phase metrics.
 
 Open the versioned JSON before deciding whether to share it. It includes times, sample age when available, check IDs, severity, verdicts, reasons and suggested actions. Check for `skipped` and `incomplete` before drawing conclusions. Doctor excludes credentials, tokens, connection strings, URLs, private paths, filenames, personal and volume identifiers, raw errors, events, logs, configuration, cache data and file contents.
 
