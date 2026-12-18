@@ -350,6 +350,34 @@ mod tests {
     use std::sync::Arc;
 
     #[tokio::test(start_paused = true)]
+    async fn cancelled_prefetch_preserves_queued_background_turns() {
+        let throttle = PayloadThrottle::new(0, 1);
+        let start = Instant::now();
+        let mut first = Box::pin(throttle.acquire_download(125_000, false));
+        assert!(futures::poll!(&mut first).is_pending());
+        throttle.retain_download(125_000, false);
+        let mut second = Box::pin(throttle.acquire_download(125_000, false));
+        assert!(futures::poll!(&mut second).is_pending());
+
+        assert!(first.await);
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        assert!(second.await);
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unlimited_mode_clears_cancelled_prefetch_debt() {
+        let throttle = PayloadThrottle::new(0, 1);
+        throttle.retain_download(125_000, false);
+        throttle.set_limits(None, Some(0));
+        throttle.set_limits(None, Some(1));
+
+        let start = Instant::now();
+        assert!(throttle.acquire_download(125_000, false).await);
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn cancelled_prefetch_behind_foreground_stays_background() {
         let throttle = PayloadThrottle::new(0, 1);
         let mut first = Box::pin(throttle.acquire_download(125_000, true));
