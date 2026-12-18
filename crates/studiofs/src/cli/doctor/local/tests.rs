@@ -344,17 +344,15 @@ async fn swapped_output(during_save: bool) {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn support_report_windows_ancestor_swapped_before_staging() {
+async fn support_report_windows_directory_swapped_before_staging() {
     use std::fs;
 
     let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
     let root = tmp.path().join("root");
-    let ancestor = tmp.path().join("ancestor");
+    let output = tmp.path().join("output");
     let moved = tmp.path().join("moved");
-    let replacement = tmp.path().join("replacement/output");
     fs::create_dir_all(root.join("mounts")).unwrap();
-    fs::create_dir_all(ancestor.join("output")).unwrap();
-    fs::create_dir_all(&replacement).unwrap();
+    fs::create_dir(&output).unwrap();
     let checks = Checks::default();
     checks.dir.set(root.join("meta/demo")).unwrap();
     checks.sample("demo", None).await;
@@ -367,31 +365,24 @@ async fn support_report_windows_ancestor_swapped_before_staging() {
         checks: vec![],
     };
     let destination =
-        super::super::support::destination(&ancestor.join("output/report"), &checks, None).unwrap();
+        super::super::support::destination(&output.join("report"), &checks, None).unwrap();
+    let mut swapped = false;
     let mut staged_in_replacement = false;
     let result = report.save_with(
         &destination,
         || {
-            // Replace a real ancestor of the canonical parent after verification.
-            fs::rename(&ancestor, &moved).unwrap();
-            assert!(
-                std::process::Command::new("cmd.exe")
-                    .current_dir(tmp.path())
-                    .args(["/D", "/C", "mklink", "/J", "ancestor", "replacement"])
-                    .output()
-                    .unwrap()
-                    .status
-                    .success()
-            );
+            fs::rename(&output, &moved).expect("rename the checked output directory");
+            fs::create_dir(&output).expect("create a replacement output directory");
+            swapped = true;
         },
         || {
-            staged_in_replacement = fs::read_dir(&replacement).unwrap().next().is_some();
+            staged_in_replacement = fs::read_dir(&output).unwrap().next().is_some();
         },
     );
-    fs::remove_dir(&ancestor).unwrap();
+    assert!(swapped, "save returned before the directory swap");
     assert!(result.is_err());
-    assert_eq!(fs::read_dir(moved.join("output")).unwrap().count(), 0);
-    assert_eq!(fs::read_dir(replacement).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
     assert!(
         !staged_in_replacement,
         "report staged in replacement directory"

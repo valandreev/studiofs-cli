@@ -39,7 +39,7 @@ jobs:
         run: |
           cargo test --locked -p studiofs --bin studiofs --test doctor support_report -- --test-threads=1 2>&1 | Tee-Object -Variable results
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (!($results -match 'support_report_windows_ancestor_swapped_before_staging \.\.\. ok')) {
+          if (!($results -match 'support_report_windows_directory_swapped_before_staging \.\.\. ok')) {
             throw 'The Windows directory replacement regression did not pass'
           }
           if (@($results -match 'test result: ok\. [1-9][0-9]* passed').Count -ne 2) {
