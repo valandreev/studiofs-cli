@@ -378,8 +378,9 @@ async fn support_report_windows_ancestor_swapped_before_staging() {
                 std::process::Command::new("cmd.exe")
                     .current_dir(tmp.path())
                     .args(["/D", "/C", "mklink", "/J", "ancestor", "replacement"])
-                    .status()
+                    .output()
                     .unwrap()
+                    .status
                     .success()
             );
         },
