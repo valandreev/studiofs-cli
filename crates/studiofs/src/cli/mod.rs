@@ -146,12 +146,20 @@ pub(crate) struct Cli {
 }
 
 pub(crate) fn is_doctor_invocation() -> bool {
+    use clap::CommandFactory;
+    let command = Cli::command();
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--log-level" {
             args.next();
-        } else if !arg.as_encoded_bytes().starts_with(b"--log-level=") {
-            return arg == "doctor";
+        } else if arg == "doctor" {
+            return true;
+        } else if arg
+            .to_str()
+            .is_some_and(|name| command.find_subcommand(name).is_some())
+        {
+            // Once another command is selected, doctor may be its volume name.
+            return false;
         }
     }
     false

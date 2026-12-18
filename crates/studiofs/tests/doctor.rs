@@ -85,7 +85,12 @@ fn doctor_help_and_invalid_invocations() {
 
 #[test]
 fn doctor_redacts_after_global_options() {
-    for prefix in [&["--log-level", "info"][..], &["--log-level=info"]] {
+    for prefix in [
+        &["--log-level", "info"][..],
+        &["--log-level=info"],
+        &["--test-FAKE_UNSAFE_MARKER"],
+        &["--access-key=FAKE_UNSAFE_MARKER"],
+    ] {
         let out = studiofs_test_support::output_within(
             Command::new(env!("CARGO_BIN_EXE_studiofs"))
                 .args(prefix)
@@ -122,4 +127,34 @@ fn doctor_failed_streams_exit_two() {
             .unwrap();
         assert_eq!(status.code(), Some(2));
     }
+}
+
+#[test]
+fn doctor_without_home_skips_account_lookup() {
+    for home in [None, Some("")] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_studiofs"));
+        command
+            .args(["doctor", "demo", "--local-only", "--json"])
+            .env_remove("STUDIOFS_CLIENT_ROOT")
+            .env_remove("HOME")
+            .env_remove("USERPROFILE");
+        if let Some(value) = home {
+            command.env("HOME", value).env("USERPROFILE", value);
+        }
+        let out =
+            studiofs_test_support::output_within(&mut command, std::time::Duration::from_secs(5));
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["checks"][0]["reason"], "root_unavailable");
+        assert_eq!(out.status.code(), Some(3));
+    }
+}
+
+#[test]
+fn doctor_as_volume_preserves_parser_errors() {
+    let out = studiofs_test_support::output_within(
+        Command::new(env!("CARGO_BIN_EXE_studiofs")).args(["fsck", "doctor", "--invalid-option"]),
+        std::time::Duration::from_secs(5),
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--invalid-option"));
 }

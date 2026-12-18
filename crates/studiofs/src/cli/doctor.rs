@@ -51,7 +51,10 @@ impl DoctorArgs {
             return 2;
         };
         let checks = vec![
-            Check::local("local.volume_directory", local::directory(&self.volume)),
+            Check::local(
+                "local.volume_directory",
+                local::directory(&self.volume, self.local_only),
+            ),
             Check::local("sync.outbound", async { local::sync(None) }),
             Check::network("network.metadata", network::metadata()),
             Check::network("network.s3", network::s3()),

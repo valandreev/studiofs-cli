@@ -1,8 +1,37 @@
 use super::{Finding, Status, SyncHealth};
 use crate::{cli::utils, diagnostics::model::Outbound};
 
-pub(super) async fn directory(volume: &str) -> Finding {
-    let Ok(path) = utils::get_default_meta_dir(volume) else {
+pub(super) async fn directory(volume: &str, local_only: bool) -> Finding {
+    let volume = volume.to_owned();
+    directory_with(move || {
+        if !local_only {
+            return utils::get_default_meta_dir(&volume);
+        }
+        // Platform home discovery may contact an account service.
+        let root = utils::get_client_root_with_home(
+            |key| std::env::var_os(key),
+            || {
+                let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+                std::env::var_os(key)
+                    .filter(|value| !value.is_empty())
+                    .map(Into::into)
+            },
+        )?;
+        utils::default_meta_dir_in_client_root(&root, &volume)
+    })
+    .await
+}
+
+pub(super) async fn directory_with(
+    resolve: impl FnOnce() -> anyhow::Result<std::path::PathBuf> + Send + 'static,
+) -> Finding {
+    tokio::task::spawn_blocking(move || inspect_directory(resolve()))
+        .await
+        .unwrap_or_else(|_| Finding::unavailable("Cannot inspect local metadata directory."))
+}
+
+fn inspect_directory(path: anyhow::Result<std::path::PathBuf>) -> Finding {
+    let Ok(path) = path else {
         return Finding::new(
             Status::Unknown,
             "root_unavailable",
@@ -10,7 +39,7 @@ pub(super) async fn directory(volume: &str) -> Finding {
             "Check STUDIOFS_CLIENT_ROOT.",
         );
     };
-    match tokio::fs::metadata(path).await {
+    match std::fs::metadata(path) {
         Ok(meta) if meta.is_dir() => Finding::new(
             Status::Pass,
             "directory_present",

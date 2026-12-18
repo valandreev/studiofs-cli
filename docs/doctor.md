@@ -7,6 +7,12 @@ Doctor does not initialize a volume, open its database, acquire a controller
 lease, start a mount, attempt recovery, write logs or save a report.
 
 This first version checks for the volume directory under the client root.
+With `--local-only`, doctor uses a nonempty `STUDIOFS_CLIENT_ROOT` or, when
+that variable is unset, `.studiofs` under a nonempty `HOME` (`USERPROFILE` on
+Windows). An empty override or missing home yields `unknown` with reason
+`root_unavailable`. Doctor skips account lookups in this mode. Use a local
+path because filesystem access can still follow a network mount.
+Normal mode uses the standard client root and platform home lookup.
 An existing directory alone says nothing about database health or publication.
 Until the collector and probes are connected, expect incomplete coverage.
 No check certifies write access.
@@ -52,6 +58,7 @@ Each check gets up to two seconds within a ten-second total budget. A
 retain their original status. The deadlines require cooperative asynchronous
 checks. If Ctrl-C registration fails, checks continue under these deadlines.
 Before writing the report, doctor waits up to 100 ms for runtime shutdown.
-A timed-out filesystem read cannot be forcibly cancelled and may continue
+Root resolution and the metadata read share the directory check deadline.
+A timed-out account lookup or filesystem read cannot be forcibly cancelled and may continue
 until process exit. The budgets exclude output and cannot bound a blocked
 output stream or kernel-level process teardown.

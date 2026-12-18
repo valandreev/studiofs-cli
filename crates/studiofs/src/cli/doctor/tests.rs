@@ -174,3 +174,34 @@ fn shutdown_returns_while_read_is_blocked() {
         .block_on(handle)
         .unwrap();
 }
+
+#[tokio::test]
+async fn blocked_resolver_respects_directory_deadline() {
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (started, mut ready) = tokio::sync::oneshot::channel();
+    let (finished, done) = tokio::sync::oneshot::channel();
+    let bound = Duration::from_secs(3);
+    let probe = local::directory_with(move || {
+        started.send(()).unwrap();
+        let released = blocked.recv_timeout(bound).is_ok();
+        finished.send(released).unwrap();
+        anyhow::bail!("unavailable")
+    });
+    let limits = Limits {
+        per_check: Duration::from_millis(200),
+        overall: bound,
+    };
+    let report = run(
+        vec![Check::local("directory", probe)],
+        true,
+        limits,
+        pending(),
+    )
+    .await;
+    let was_running = ready.try_recv().is_ok();
+    let _ = release.send(());
+
+    let released = tokio::time::timeout(bound, done).await.unwrap().unwrap();
+    assert_eq!(report.checks[0].finding.reason, "check_timeout");
+    assert!(was_running && released);
+}
