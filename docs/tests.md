@@ -455,6 +455,11 @@ policy clock and Valkey activation with IANA 2025b. Released 0.2.8 lacks
 the clock. Its PostgreSQL handoff is a separate historical check below.
 No released legacy Valkey evaluator exists.
 
+Run each order in its own Compose environment. These single-scenario
+commands run directly, so they have no overall five-minute deadline.
+The runner applies `--timeout` to [supervised scenario children](e2e-runner-contract.md#scenario-supervision-and-cleanup-gates)
+in multi-scenario runs.
+
 ```bash
 export STUDIOFS_E2E_TZDB_BASELINE=/absolute/path/to/pre-update/target/debug/studiofs
 cargo build --locked -p studiofs -p studiofs-e2e --bin studiofs --bin studiofs-e2e
@@ -463,7 +468,7 @@ for backend in postgres valkey; do
   for order in old-first new-first; do
     target/debug/studiofs-e2e run "snapshot-tzdb-$order" \
       --studiofs-bin "$PWD/target/debug/studiofs" --meta-backend "$backend" \
-      --infra compose --timeout 5m --retain always --run-id "tzdb-$backend-$order-$stamp" || exit 1
+      --infra compose --retain always --run-id "tzdb-$backend-$order-$stamp" || exit 1
   done
 done
 ```
