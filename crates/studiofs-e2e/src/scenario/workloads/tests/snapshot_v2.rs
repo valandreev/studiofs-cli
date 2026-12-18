@@ -136,3 +136,16 @@ fn snapshot_diagnostics_redact_normalized_and_encoded_credentials() {
     assert!(!postgresql_diagnostic.contains("p%40ss%20word"));
     assert!(!postgresql_diagnostic.contains("p@ss%20word"));
 }
+
+#[test]
+fn tzdb_handoff_is_opt_in_on_both_backends() {
+    use super::super::super::registry::*;
+    for name in ["snapshot-tzdb-old-first", "snapshot-tzdb-new-first"] {
+        assert!(available_scenarios().iter().any(|s| s.name == name));
+        let scenario = resolve_scenario(name).unwrap();
+        assert_eq!(scenario.definition().name, name);
+        assert_eq!(scenario.supported_meta_backends().len(), 2);
+        assert!(!release_gate_scenarios().contains(&name));
+        assert!(!backend_matrix_scenarios().contains(&name));
+    }
+}
