@@ -29,7 +29,6 @@ fn reject_volume(_: &str) -> Result<String, String> {
 
 impl UpgradeArgs {
     pub fn dispatch(self) -> Result<()> {
-        let target = package::target(std::env::consts::OS, std::env::consts::ARCH)?;
         ensure!(
             !cfg!(all(target_os = "linux", not(target_env = "gnu"))),
             "Only GNU/Linux packages are available"
@@ -37,6 +36,10 @@ impl UpgradeArgs {
         let current = build_version(env!("STUDIOFS_BUILD_VERSION"))?;
         let exe = install::resolve_exe(std::env::current_exe()?)
             .context("Cannot locate the installed StudioFS binary")?;
+        #[cfg(target_os = "linux")]
+        let target = &package::native_target(&exe)?;
+        #[cfg(not(target_os = "linux"))]
+        let target = package::target(std::env::consts::OS, std::env::consts::ARCH)?;
         let client = github_client()?;
         update(&current, target, self.check, &exe, |url, limit| {
             let response = client
@@ -234,7 +237,13 @@ fn update_with_image(
     let archive = fetch(&format!("{base}/{name}"), MAX_PACKAGE)?;
     let binary = package::verify(&archive, &digest, &version, target)
         .context("StudioFS package verification failed. The installation is unchanged")?;
-    install::replace(exe, &binary, &version).context("Cannot install StudioFS. Check write permissions in the executable directory and close other StudioFS processes")?;
+    install::replace_checked(exe, &binary, &version, |_stage| {
+        #[cfg(target_os = "linux")]
+        if target.contains("-linux-gnu") {
+            package::probe(_stage, target, &version)?;
+        }
+        Ok(())
+    })?;
     println!("Installed StudioFS {version}.");
     Ok(())
 }
