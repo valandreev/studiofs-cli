@@ -98,7 +98,7 @@ existing size and deleting keep working.
 
 ## Checking metadata: `fsck`
 
-For a read-only check, unmount the volume and run `studiofs fsck myvolume --check-only`. Add `--json` for a versioned report. This reads local files without synchronization or repair prompts. Exit 0 means clean, 1 means findings and 3 means incomplete coverage. A missing or locked cache index makes the check incomplete.
+For a read-only check, unmount the volume and run `studiofs fsck myvolume --check-only`. Add `--json` for a versioned report. This reads local files without synchronization or repair prompts. Exit 0 means clean, 1 means findings and 3 means incomplete coverage or failure to write the report. A missing or locked cache index makes the check incomplete.
 
 `fsck` looks for inconsistencies in the file system structure: directory entries without a corresponding metadata object, objects disconnected from directories, incorrect link counts, and unfinished internal operations. In regular mode on a PostgreSQL-backed volume, the command first synchronizes local metadata with the server, then builds its report.
 

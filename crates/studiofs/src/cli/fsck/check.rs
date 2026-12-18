@@ -230,25 +230,33 @@ impl FsckArgs {
                 reason: Some("invalid_metadata_path"),
             },
         };
+        if self.write_report(&report).is_err() {
+            let _ = writeln!(std::io::stderr(), "fsck: failed to write check-only report");
+            return Ok(3);
+        }
+        Ok(match report.outcome {
+            Outcome::Clean => 0,
+            Outcome::Findings => 1,
+            Outcome::Incomplete => 3,
+        })
+    }
+
+    fn write_report(&self, report: &CheckReport) -> anyhow::Result<()> {
         let mut out = std::io::stdout().lock();
         if self.json {
-            serde_json::to_writer(&mut out, &report)?;
+            serde_json::to_writer(&mut out, report)?;
             writeln!(out)?;
         } else {
             writeln!(out, "Local fsck: {:?}", report.outcome)?;
             if let Some(reason) = report.reason {
                 writeln!(out, "Incomplete inspection: {reason}")?;
             }
-            for row in report.findings {
+            for row in &report.findings {
                 writeln!(out, "{}: {}", row.kind, row.count)?;
             }
         }
         out.flush()?;
-        Ok(match report.outcome {
-            Outcome::Clean => 0,
-            Outcome::Findings => 1,
-            Outcome::Incomplete => 3,
-        })
+        Ok(())
     }
 }
 

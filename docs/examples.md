@@ -179,7 +179,8 @@ Report includes:
 - `nlink` mismatches
 - pending/deferred undo state
 
-Check-only exits 0 for clean, 1 for findings and 3 for incomplete coverage.
+Check-only exits 0 for clean, 1 for findings and 3 for incomplete coverage
+or failure to write the report. Discard partial output on a write failure.
 Regular `studiofs fsck myvolume` may synchronize shared metadata and prompts
 for repair when it finds issues.
 

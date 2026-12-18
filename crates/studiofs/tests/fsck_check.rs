@@ -419,3 +419,23 @@ fn interrupted_payload_scan_keeps_only_completed_findings() {
         Some("scratch_payload_without_entry" | "scratch_entry_without_payload")
     )));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn report_write_failure_is_incomplete() {
+    let root = workspace_target_tempdir("fsck-output-");
+    for json in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_studiofs"));
+        command.args(["fsck", "vol", "--check-only"]);
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .env("STUDIOFS_CLIENT_ROOT", root.path().join("missing"))
+            .stdout(fs::File::options().write(true).open("/dev/full").unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "json={json}: {output:?}");
+        assert_eq!(output.stderr, b"fsck: failed to write check-only report\n");
+    }
+}
