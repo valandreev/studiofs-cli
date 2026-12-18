@@ -3739,6 +3739,75 @@ mod tests {
         assert_ne!(dispatch_thread, entered_thread);
     }
 
+    #[test]
+    fn fskit_link_current_thread_round_trip() {
+        use studiofs_vfs::contract_harness::{CONTRACT_ROOT_INO as ROOT, ContractVfsFixture};
+        let fixture = ContractVfsFixture::new("fskit-link-current-thread").unwrap();
+        let vfs = fixture.vfs();
+        let original = vfs.create(ROOT, b"original", 501, 20, 0o644).unwrap();
+        let runtime = crate::test_support::dormant_runtime();
+        use std::io::{Read, Write};
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (server, mut peer) = UnixStream::pair().expect("create FUSE transport");
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .expect("bound LINK reply wait");
+        // SAFETY: ownership of the valid socket FD transfers to the channel.
+        let channel =
+            NonNull::new(unsafe { MFChannelCreateWithDeviceFileDescriptor(server.into_raw_fd()) })
+                .expect("create channel");
+        let control = FsKitControl::new(channel, None);
+        let dispatcher = FsKitDispatcher::new(
+            Arc::new(CallbackState::new(
+                fixture.vfs(),
+                runtime.handle().clone(),
+                false,
+            )),
+            runtime.handle().clone(),
+            Arc::clone(&control),
+        );
+
+        let alias = b"alias\0";
+        let mut header = read_copy::<FuseInHeader>(&[0; size_of::<FuseInHeader>()], 0).unwrap();
+        header.len = (size_of::<FuseInHeader>() + size_of::<FuseLinkIn>() + alias.len()) as u32;
+        header.opcode = FUSE_LINK;
+        header.unique = 1219;
+        header.nodeid = ROOT;
+        let mut frame = encode_copy(header);
+        frame.extend_from_slice(&encode_copy(FuseLinkIn {
+            oldnodeid: original.ino,
+        }));
+        frame.extend_from_slice(alias);
+        peer.write_all(&frame).expect("send LINK");
+
+        let receive_channel = control.retained_channel().expect("retain channel");
+        // SAFETY: the retained channel stays alive for this bounded wait.
+        let ready = unsafe { MFChannelWaitForNextMessage(receive_channel.as_ptr(), 1000) };
+        assert!(ready > 0, "LINK frame was not delivered: {ready}");
+        let message = FsKitMessage::receive(&receive_channel).expect("receive LINK");
+        drop(receive_channel);
+        dispatcher.dispatch(message);
+
+        let mut reply_header = [0_u8; size_of::<FuseOutHeader>()];
+        peer.read_exact(&mut reply_header)
+            .expect("read LINK reply header");
+        let reply_header =
+            read_copy::<FuseOutHeader>(&reply_header, 0).expect("decode LINK reply header");
+        let entry = (reply_header.error == 0).then(|| {
+            let mut body = [0_u8; size_of::<FuseEntryOut>()];
+            peer.read_exact(&mut body).unwrap();
+            read_copy::<FuseEntryOut>(&body, 0).unwrap()
+        });
+        control.close();
+        drop(dispatcher);
+        runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+        assert_eq!(reply_header.unique, 1219);
+        assert_eq!(reply_header.error, 0);
+        assert_eq!(entry.unwrap().nodeid, original.ino);
+        assert_eq!(vfs.lookup(ROOT, b"alias").unwrap().ino, original.ino);
+    }
+
     /// Sends one SETATTR frame through a live channel and returns the reply.
     fn fskit_setattr_round_trip(
         fixture: &studiofs_vfs::contract_harness::ContractVfsFixture,
