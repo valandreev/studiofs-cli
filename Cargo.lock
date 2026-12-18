@@ -5222,7 +5222,7 @@ dependencies = [
  "dotenvy",
  "futures",
  "jiff 0.2.46",
- "jiff-tzdb 0.1.4",
+ "jiff-tzdb 1.0.0",
  "postcard",
  "proc-macro2",
  "rand 0.10.4",

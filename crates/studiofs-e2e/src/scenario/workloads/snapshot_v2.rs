@@ -62,6 +62,8 @@ const SNAPSHOT_STATE_QUERY: &str = r#"
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::scenario) enum SnapshotV2Kind {
+    OldFirst,
+    NewFirst,
     Daily,
     Mixed,
     SharedRoot,
@@ -72,6 +74,8 @@ pub(in crate::scenario) enum SnapshotV2Kind {
 impl SnapshotV2Kind {
     fn name(self) -> &'static str {
         match self {
+            Self::OldFirst => "snapshot-tzdb-old-first",
+            Self::NewFirst => "snapshot-tzdb-new-first",
             Self::Daily => "snapshot-valkey-daily",
             Self::Mixed => "snapshot-valkey-mixed",
             Self::SharedRoot => "snapshot-shared-root",
@@ -82,6 +86,8 @@ impl SnapshotV2Kind {
 
     fn description(self) -> &'static str {
         match self {
+            Self::OldFirst => "Vancouver daily policy handoff from 2025b to 2026f",
+            Self::NewFirst => "Vancouver daily policy handoff from 2026f to 2025b",
             Self::Daily => "Valkey daily confirmation, evaluator restart and handoff",
             Self::Mixed => "Valkey daily policy replaced by a real 0.2.8 client",
             Self::SharedRoot => "recover a snapshot beside its live mount in the same client root",
@@ -106,7 +112,9 @@ impl Scenario for SnapshotV2Scenario {
     fn supported_meta_backends(&self) -> &'static [MetaBackend] {
         match self.kind {
             SnapshotV2Kind::Daily | SnapshotV2Kind::Mixed => &[MetaBackend::Valkey],
-            SnapshotV2Kind::SharedRoot => ALL_META_BACKENDS,
+            SnapshotV2Kind::OldFirst | SnapshotV2Kind::NewFirst | SnapshotV2Kind::SharedRoot => {
+                ALL_META_BACKENDS
+            }
             SnapshotV2Kind::ManualRecovery | SnapshotV2Kind::MaterializerTakeover => {
                 &[MetaBackend::Postgres]
             }
@@ -134,6 +142,9 @@ impl Scenario for SnapshotV2Scenario {
         let mut controller =
             MultiClientController::new(config.clone(), SystemClientProcessExecutor);
         let result = match self.kind {
+            SnapshotV2Kind::OldFirst | SnapshotV2Kind::NewFirst => {
+                policy::handoff::run(context, &config, &mut controller, self.kind)
+            }
             SnapshotV2Kind::Daily | SnapshotV2Kind::Mixed => {
                 policy::run(context, &config, &mut controller, self.kind)
             }
@@ -168,6 +179,12 @@ impl Scenario for SnapshotV2Scenario {
     }
 
     fn validate(&self, context: &ScenarioContext) -> Result<Vec<String>, ScenarioError> {
+        if matches!(
+            self.kind,
+            SnapshotV2Kind::OldFirst | SnapshotV2Kind::NewFirst
+        ) {
+            return policy::handoff::validate(context, self.kind);
+        }
         if matches!(self.kind, SnapshotV2Kind::Daily | SnapshotV2Kind::Mixed) {
             return policy::validate(context, self.kind);
         }
@@ -189,7 +206,10 @@ impl Scenario for SnapshotV2Scenario {
                 .iter()
                 .all(|failure| failure.rejected)
             && match self.kind {
-                SnapshotV2Kind::Daily | SnapshotV2Kind::Mixed => false,
+                SnapshotV2Kind::OldFirst
+                | SnapshotV2Kind::NewFirst
+                | SnapshotV2Kind::Daily
+                | SnapshotV2Kind::Mixed => false,
                 SnapshotV2Kind::SharedRoot | SnapshotV2Kind::ManualRecovery => {
                     summary.recovery_copy_performed
                 }
