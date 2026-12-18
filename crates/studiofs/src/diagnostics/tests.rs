@@ -703,6 +703,8 @@ fn diagnostics_runtime_snapshot_cache_scrub_is_additive_in_v5() {
     let mut snapshot = DiagnosticsRuntimeSnapshot {
         schema_version: DIAGNOSTICS_RUNTIME_SNAPSHOT_SCHEMA_VERSION,
         generated_unix_ms: 42,
+        // A v5 producer always emits a numeric generation, including zero.
+        sync_safety: studiofs_vfs::VfsSyncSafetySnapshot::default().into(),
         ..DiagnosticsRuntimeSnapshot::default()
     };
     let old = serde_json::to_value(&snapshot).unwrap();
