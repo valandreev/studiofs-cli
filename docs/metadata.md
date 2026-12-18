@@ -212,8 +212,10 @@ To prevent accidental data corruption or inconsistent states when a volume is de
   preserving pending work. Denied commands and publications report errors.
   A denied subscription retries while replication polling continues.
   A fresh client still needs its checkpoint, startup target and write authority.
-- **Detached snapshot**: the same access rules apply. A successful heartbeat
-  lookup that reports a missing or different volume UUID also requests shutdown.
+- **Snapshot mounts** use the same access checks in the foreground and with
+  `--detach`. A successful heartbeat lookup that reports a missing or different
+  volume UUID also requests shutdown. This includes a Valkey server that has
+  lost the volume key.
 - **Discover**: a new client cannot complete checkpoint-first bootstrap without
   a valid remote checkpoint, but an already imported local checkpoint remains a
   recoverable local/read-only state for a later catch-up attempt.

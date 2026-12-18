@@ -103,7 +103,13 @@ pub use snapshot::SnapshotAccessMonitor;
 
 #[cfg(feature = "postgres")]
 pub(crate) fn admit_snapshot(local: &str, result: MetaResult<Option<String>>) -> MetaResult<()> {
-    admit(local, result?.ok_or(MetaError::ControllerAccessDenied))
+    // A successful lookup without a UUID is an identity failure, even
+    // when the caller's own UUID is empty. Preserve authentication errors.
+    let remote = result?.ok_or_else(|| MetaError::UuidMismatch {
+        local: local.to_owned(),
+        remote: String::new(),
+    })?;
+    admit(local, Ok(remote))
 }
 
 #[cfg(all(test, feature = "postgres"))]
@@ -122,6 +128,10 @@ pub(crate) fn assert_snapshot_absence(result: MetaResult<Option<String>>) {
         assert!(!access.is_revoked());
     }
     let missing = admit_snapshot("original", result);
+    assert!(matches!(
+        &missing,
+        Err(MetaError::UuidMismatch { local, remote }) if local == "original" && remote.is_empty()
+    ));
     access.observe_snapshot_probe(&missing);
     assert!(access.is_revoked());
     let (tx, rx) = std::sync::mpsc::channel();
