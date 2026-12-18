@@ -1,0 +1,47 @@
+name: Windows Doctor reports
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-doctor.yml'
+      - 'crates/studiofs/src/cli/doctor.rs'
+      - 'crates/studiofs/src/cli/doctor/**'
+      - 'crates/studiofs/tests/doctor.rs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-doctor-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-doctor:
+    name: Windows Doctor report tests
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      - name: Install WinFsp on the runner
+        run: choco install winfsp -y
+      - name: Check directory changes and report publication
+        shell: pwsh
+        run: |
+          cargo test --locked -p studiofs --bin studiofs --test doctor support_report -- --test-threads=1 2>&1 | Tee-Object -Variable results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!($results -match 'support_report_windows_ancestor_swapped_before_staging \.\.\. ok')) {
+            throw 'The Windows directory replacement regression did not pass'
+          }
+          if (@($results -match 'test result: ok\. [1-9][0-9]* passed').Count -ne 2) {
+            throw 'Expected report tests in both the CLI and integration targets'
+          }
