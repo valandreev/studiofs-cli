@@ -111,6 +111,9 @@ impl FsckReport {
 fn metadata_reason(error: MetaError) -> &'static str {
     match error {
         MetaError::NotFormatted => "metadata_missing_or_unformatted",
+        MetaError::NeedsMigration { .. } => "metadata_needs_migration",
+        MetaError::LocalAdoptionPending => "metadata_local_adoption_pending",
+        MetaError::RedbLockProtocolMismatch => "metadata_lock_protocol_mismatch",
         MetaError::RedbDatabaseBusy => "metadata_busy",
         MetaError::RedbRepairRequired => "metadata_repair_required",
         MetaError::UnsupportedFormatVersion { .. } | MetaError::UpgradeRequired { .. } => {
@@ -122,6 +125,7 @@ fn metadata_reason(error: MetaError) -> &'static str {
 
 fn index_reason(error: CacheIndexError) -> &'static str {
     match error {
+        CacheIndexError::LockProtocolMismatch => "index_lock_protocol_mismatch",
         CacheIndexError::DatabaseBusy => "index_busy",
         CacheIndexError::RepairRequired => "index_repair_required",
         CacheIndexError::UnsupportedFormat { .. } => "index_incompatible",
@@ -148,6 +152,9 @@ pub(crate) fn inspect_local(
         let meta = RedbMetaEngine::open_read_only(meta_dir.join(format!("{name}.db")))
             .map_err(metadata_reason)?;
         let format = meta.get_format_info().map_err(metadata_reason)?;
+        if format.name != name {
+            return Err("volume_name_mismatch");
+        }
         if meta.get_attr(ROOT_INO).map_err(metadata_reason)?.kind != FileType::Directory {
             return Err("invalid_root");
         }
@@ -188,9 +195,6 @@ pub(crate) fn inspect_local(
             deadline,
         )
         .map_err(|_| "payload_unreadable")?;
-        if expired() {
-            return Err("deadline");
-        }
         coverage.payload = true;
         Ok(())
     };
@@ -251,6 +255,26 @@ impl FsckArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn specific_reasons_are_distinct_from_busy_and_unreadable() {
+        assert_eq!(
+            metadata_reason(MetaError::NeedsMigration { found: 1 }),
+            "metadata_needs_migration"
+        );
+        assert_eq!(
+            metadata_reason(MetaError::LocalAdoptionPending),
+            "metadata_local_adoption_pending"
+        );
+        assert_eq!(
+            metadata_reason(MetaError::RedbLockProtocolMismatch),
+            "metadata_lock_protocol_mismatch"
+        );
+        assert_eq!(
+            index_reason(CacheIndexError::LockProtocolMismatch),
+            "index_lock_protocol_mismatch"
+        );
+    }
 
     #[test]
     fn expired_budget_skips_even_path_validation() {

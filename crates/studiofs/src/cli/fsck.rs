@@ -309,7 +309,6 @@ fn compare_payloads(
         .filter(|id| !referenced_ids.contains(id))
         .collect();
     payload_without_entry.sort_unstable();
-    report.scratch_payload_without_entry = payload_without_entry;
 
     let mut entry_without_payload = Vec::new();
     for item in references {
@@ -319,6 +318,9 @@ fn compare_payloads(
             entry_without_payload.push(item);
         }
     }
+    // Publish both categories only after the last filesystem read succeeds in budget.
+    check_deadline(deadline)?;
+    report.scratch_payload_without_entry = payload_without_entry;
     report.scratch_entry_without_payload = entry_without_payload;
     Ok(())
 }

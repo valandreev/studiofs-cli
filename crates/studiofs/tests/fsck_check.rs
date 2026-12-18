@@ -40,10 +40,14 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 fn check(root: &Path, code: i32) -> Value {
+    check_named(root, "vol", code)
+}
+
+fn check_named(root: &Path, name: &str, code: i32) -> Value {
     let before = snapshot(root);
     let output = studiofs_test_support::output_within(
         Command::new(env!("CARGO_BIN_EXE_studiofs"))
-            .args(["fsck", "vol", "--check-only", "--json"])
+            .args(["fsck", name, "--check-only", "--json"])
             .env("STUDIOFS_CLIENT_ROOT", root)
             .env("STUDIOFS_DAEMON_LOG_DIR", root.join("logs"))
             .env("STUDIOFS_DAEMON_LOG_STEM", "sentinel"),
@@ -72,6 +76,7 @@ struct Fixture {
     db: PathBuf,
     index: PathBuf,
     listener: TcpListener,
+    cache: PathBuf,
 }
 
 impl Fixture {
@@ -160,6 +165,7 @@ impl Fixture {
             db: path,
             index,
             listener,
+            cache,
         }
     }
     fn check(&self, code: i32) -> Value {
@@ -206,7 +212,9 @@ fn findings_preserve_pending_work_and_limit_examples() {
 fn unavailable_metadata_is_incomplete() {
     let f = Fixture::new(false);
     let writer = RedbMetaEngine::open(&f.db).unwrap();
-    assert_eq!(f.check(3)["coverage"]["metadata"], false);
+    let report = f.check(3);
+    assert_eq!(report["reason"], "metadata_busy");
+    assert_eq!(report["coverage"]["metadata"], false);
     drop(writer);
     mark_redb_repair_required(&f.db).unwrap();
     assert_eq!(f.check(3)["reason"], "metadata_repair_required");
@@ -263,7 +271,9 @@ fn unsupported_index_is_incomplete() {
         .unwrap();
     tx.commit().unwrap();
     drop(db);
-    assert_eq!(f.check(3)["coverage"]["payload"], false);
+    let report = f.check(3);
+    assert_eq!(report["reason"], "index_incompatible");
+    assert_eq!(report["coverage"]["payload"], false);
 }
 
 #[test]
@@ -333,4 +343,79 @@ fn text_report_uses_cache_override_without_prompting() {
     assert!(text.contains("scratch_payload_without_entry: 1"));
     assert!(!text.contains("Repair") && !text.contains("private"));
     assert_eq!(before, snapshot(f.root.path()));
+}
+
+#[test]
+fn copied_volume_is_rejected_before_scanning() {
+    let f = Fixture::new(false);
+    let alias = f.root.path().join("meta/alias");
+    fs::create_dir(&alias).unwrap();
+    fs::copy(&f.db, alias.join("alias.db")).unwrap();
+    fs::rename(f.cache.parent().unwrap(), alias.join("cache")).unwrap();
+    let report = check_named(f.root.path(), "alias", 3);
+    assert_eq!(report["reason"], "volume_name_mismatch");
+    assert_eq!(
+        report["coverage"],
+        serde_json::json!({"metadata":false,"scratch":false,"payload":false})
+    );
+    assert_eq!(report["findings"], serde_json::json!([]));
+}
+
+#[test]
+fn incompatible_metadata_is_incomplete() {
+    use redb::ReadableTable;
+    let f = Fixture::new(false);
+    let db = redb::Database::open(&f.db).unwrap();
+    let tx = db.begin_write().unwrap();
+    {
+        let mut settings = tx
+            .open_table(redb::TableDefinition::<&str, &[u8]>::new("settings"))
+            .unwrap();
+        let mut header: Value =
+            serde_json::from_slice(settings.get("format").unwrap().unwrap().value()).unwrap();
+        header["format_version"] = (CURRENT_FORMAT_VERSION + 1).into();
+        settings
+            .insert("format", serde_json::to_vec(&header).unwrap().as_slice())
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(db);
+    assert_eq!(f.check(3)["reason"], "metadata_incompatible");
+}
+
+// Unix returns ENOTDIR for a file in the shard path. Windows can report a missing path.
+#[cfg(unix)]
+#[test]
+fn interrupted_payload_scan_keeps_only_completed_findings() {
+    let f = Fixture::new(true);
+    // Leave the scratch inode and its payload reference without a dentry.
+    let db = redb::Database::open(&f.db).unwrap();
+    let tx = db.begin_write().unwrap();
+    tx.open_table(redb::TableDefinition::<&[u8], u64>::new("scratch_dentries"))
+        .unwrap()
+        .retain(|_, _| false)
+        .unwrap();
+    tx.commit().unwrap();
+    drop(db);
+    let path = detect_cache_backends(&f.cache)
+        .unwrap()
+        .layout
+        .payload_object_path(402);
+    // A regular file in place of a shard makes try_exists fail deterministically.
+    let shard = path.parent().unwrap();
+    fs::create_dir_all(shard.parent().unwrap()).unwrap();
+    fs::write(shard, []).unwrap();
+    let report = f.check(3);
+    assert_eq!(report["reason"], "payload_unreadable");
+    assert_eq!(
+        report["coverage"],
+        serde_json::json!({"metadata":true,"scratch":true,"payload":false})
+    );
+    let rows = report["findings"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["kind"] == "pending_create"));
+    assert!(rows.iter().any(|r| r["kind"] == "scratch_orphan_inode"));
+    assert!(!rows.iter().any(|r| matches!(
+        r["kind"].as_str(),
+        Some("scratch_payload_without_entry" | "scratch_entry_without_payload")
+    )));
 }

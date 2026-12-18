@@ -588,6 +588,19 @@ inode numbers for namespace and scratch metadata, object IDs for payloads,
 and empty for pending and undo counts. An empty array only indicates a
 clean scan when all coverage fields are true.
 
+A copied database whose stored name differs from the requested volume
+returns `volume_name_mismatch` before any checks receive coverage.
+`metadata_needs_migration` and `metadata_local_adoption_pending` identify
+a required migration and unfinished local adoption, respectively.
+`metadata_incompatible` and `index_incompatible` indicate unsupported formats.
+`metadata_busy` and `index_busy` indicate lock contention that may clear on
+retry. For `metadata_lock_protocol_mismatch` or `index_lock_protocol_mismatch`,
+check that the clients use compatible redb locking protocols.
+
+If payload comparison fails (`payload_unreadable`) or reaches its `deadline`,
+the report retains completed metadata and scratch findings and omits both
+payload categories.
+
 | Check | Finding kinds |
 | --- | --- |
 | Metadata | `dangling_dentry`, `orphan_inode`, `nlink_mismatch`, `pending_create`, `deferred_delete`, `undo_pending_create`, `undo_deferred_delete` |
