@@ -140,6 +140,19 @@ pub(super) fn destination(
             return Err(invalid());
         }
     }
+    // A symlink at the UUID itself can hide the entire recorded path.
+    // Probe only the chosen destination's ancestors, without following index links.
+    for ancestor in parent.ancestors() {
+        let layout = studiofs_cache::runtime::LocalPayloadLayout::from_cache_root(ancestor);
+        if layout
+            .index_dir
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
+            && layout.redb_index_path.symlink_metadata().is_ok()
+        {
+            return Err(invalid());
+        }
+    }
     let root = local.client_root().ok_or_else(invalid)?;
     for protected in std::iter::once(root).chain(cache) {
         if protected.try_exists()? {

@@ -57,6 +57,9 @@ or complete mount discovery, or if a recorded payload root cannot be verified.
 This includes relative paths, paths containing `..` and missing cache paths
 for any locked volume. To guard against cache base aliases, Doctor also
 rejects directories named after a recorded UUID and their descendants.
+Doctor also rejects saves in or below any directory with an `index/cache.redb`
+entry in a real `index` directory, even if a symlink hides the UUID. It checks
+for the entry without opening the index.
 If saving fails, Doctor still prints the checks,
 reports the failure on stderr and exits 2. Check permissions and free space,
 then choose an unused name in a writable directory outside mounts, the client

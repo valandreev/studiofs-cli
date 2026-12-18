@@ -1121,6 +1121,40 @@ fn support_report_physical_cache_and_unknown_sibling() {
     assert_eq!(denied, [(true, false); 3]);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn support_report_rejects_redirected_uuid_cache() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let home = tmp.path().canonicalize().unwrap();
+    let root = home.join("client");
+    let physical = home.join("physical");
+    let alias = home.join("base").join(uuid::Uuid::new_v4().to_string());
+    for dir in [
+        root.join("meta/demo"),
+        home.join("base"),
+        physical.join("index"),
+        physical.join("payload"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    std::os::unix::fs::symlink(&physical, alias).unwrap();
+    let index = physical.join("index/cache.redb");
+    fs::write(&index, b"sentinel").unwrap();
+    let save = |path: &Path| {
+        let out = run(
+            &root,
+            &["demo", "--local-only", "--report", path.to_str().unwrap()],
+        );
+        (out.status.code(), path.exists())
+    };
+    assert!(save(&home.join("outside.json")).1);
+    assert_eq!(
+        save(&physical.join("payload/report.json")),
+        (Some(2), false)
+    );
+    assert_eq!(fs::read(index).unwrap(), b"sentinel");
+}
+
 #[test]
 fn support_report_rejects_incomplete_mount_discovery() {
     let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
