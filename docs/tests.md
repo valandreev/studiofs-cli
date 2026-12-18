@@ -372,7 +372,7 @@ Then it runs three steps, each with its own run id `<prefix>-<step>`:
 
 | Step | What runs | Notes |
 |---|---|---|
-| `scenarios` | `studiofs-e2e run --scenario release-gate` with the release binary | Every registered scenario except the opt-in `published-volume-fixture-capture` and `janitor-live-benchmark` and the forward-compat matrix. Scenarios for another OS, such as `mounted-macos-mmap-exec` off macOS, are reported as `skipped`. |
+| `scenarios` | `studiofs-e2e run --scenario release-gate` with the release binary | Excludes fixture capture, the Janitor benchmark, the forward-compat matrix and Valkey-only scenarios. Scenarios for another OS, such as `mounted-macos-mmap-exec` off macOS, are reported as `skipped`. |
 | `valkey` | `studiofs-e2e run --scenario mounted-metadata-access-revocation-valkey --meta-backend valkey` | The Valkey-only release scenarios (`VALKEY_SCENARIOS` in the gate), which the PostgreSQL `release-gate` run would only skip. Part of `--scenarios-only`. |
 | `forward` | `tools/test_successor/run_compat_matrix.py` | The matrix gets its own sandbox because the successor migrates the shared PostgreSQL irreversibly. The published `v0.2.4` binary for the host is downloaded and SHA-256-verified, so its fenced-client cell must run. |
 | `crash` | the same matrix with `--crash-rollback` | The crash and rollback fault-injection matrix, including the `v0.2.2` format-5 adoption pair. |
@@ -419,6 +419,26 @@ the compiled test successor has not been built.
 On macOS, set `STUDIOFS_E2E_MOUNT_ROOT` in the repository `.env` first; the
 runner reads it for every mounted client. `--timeout` is the per-scenario child
 timeout (default five minutes) and is passed to every step.
+
+### Valkey daily snapshot policy
+
+Both scenarios require a working Linux FUSE mount environment, Docker Compose
+with Valkey, and a real StudioFS 0.2.8 executable. Both check its version.
+The current CLI needs debug assertions for the runner-controlled policy clock.
+Only policy decisions and confirmation use that clock. Leases, publication
+and polling use real time. Run each scenario independently from the repository
+root with a fresh run ID. Set the path below to the 0.2.8 executable.
+
+```bash
+export STUDIOFS_E2E_LEGACY_028=/absolute/path/to/studiofs-0.2.8
+cargo build --locked -p studiofs -p studiofs-e2e --bin studiofs --bin studiofs-e2e
+target/debug/studiofs-e2e run snapshot-valkey-daily --studiofs-bin "$PWD/target/debug/studiofs" --meta-backend valkey --infra compose --retain always --run-id "daily-$(date +%s)"
+target/debug/studiofs-e2e run snapshot-valkey-mixed --studiofs-bin "$PWD/target/debug/studiofs" --meta-backend valkey --infra compose --retain always --run-id "mixed-$(date +%s)"
+```
+
+The daily scenario checks restart and handoff. The mixed scenario checks
+policy replacement by the legacy writer. Both are opt-in and excluded from
+Linux full E2E, the release gate and the shared backend matrix.
 
 ### Supported-Release Forward-Compatibility Matrix
 
