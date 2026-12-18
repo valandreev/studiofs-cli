@@ -215,7 +215,8 @@ fn findings_preserve_pending_work_and_limit_examples() {
 #[test]
 fn unavailable_metadata_is_incomplete() {
     let f = Fixture::new(false);
-    let writer = RedbMetaEngine::open(&f.db).unwrap();
+    // Hold the lock without the metadata engine’s periodic durability writes.
+    let writer = redb::Database::open(&f.db).unwrap();
     let report = f.check(3);
     assert_eq!(report["reason"], "metadata_busy");
     assert_eq!(report["coverage"]["metadata"], false);
@@ -277,6 +278,10 @@ fn unsupported_index_is_incomplete() {
     drop(db);
     let report = f.check(3);
     assert_eq!(report["reason"], "index_incompatible");
+    assert_eq!(
+        f.doctor(false)["local.storage"]["reason"],
+        "index_incompatible"
+    );
     assert_eq!(report["coverage"]["payload"], false);
 }
 
@@ -385,6 +390,10 @@ fn incompatible_metadata_is_incomplete() {
     tx.commit().unwrap();
     drop(db);
     assert_eq!(f.check(3)["reason"], "metadata_incompatible");
+    assert_eq!(
+        f.doctor(false)["local.storage"]["reason"],
+        "metadata_incompatible"
+    );
 }
 
 // Unix returns ENOTDIR for a file in the shard path. Windows can report a missing path.
@@ -463,4 +472,219 @@ fn directory_cannot_satisfy_indexed_scratch_reference() {
             .any(|row| row["kind"] == "scratch_entry_without_payload"
                 && row["sample_ids"] == serde_json::json!([402]))
     );
+}
+
+// Exercise Doctor against the same stores and integrity snapshots as check-only.
+impl Fixture {
+    fn doctor(&self, deep: bool) -> Value {
+        self.doctor_at(deep, None)
+    }
+
+    fn doctor_at(&self, deep: bool, base: Option<&Path>) -> Value {
+        let root = self.root.path();
+        let before = snapshot(root);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_studiofs"));
+        cmd.args(["doctor", "vol", "--local-only", "--json"])
+            .env("STUDIOFS_CLIENT_ROOT", root);
+        if let Some(base) = base {
+            cmd.arg("--cache-dir").arg(base);
+        }
+        if deep {
+            cmd.arg("--deep");
+        }
+        let out =
+            studiofs_test_support::output_within(&mut cmd, std::time::Duration::from_secs(15));
+        assert_eq!(snapshot(root), before);
+        assert_eq!(
+            self.listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(out.stderr.is_empty());
+        let body = String::from_utf8(out.stdout).unwrap();
+        assert!(!body.contains("private") && !body.contains("127.0.0.1"));
+        let report: Value = serde_json::from_str(&body).unwrap();
+        let mut rows = serde_json::Map::new();
+        for row in report["checks"].as_array().unwrap() {
+            rows.insert(row["id"].as_str().unwrap().into(), row.clone());
+        }
+        Value::Object(rows)
+    }
+}
+
+#[test]
+fn doctor_dirty_and_clean_stopped_index() {
+    let f = Fixture::new(false);
+    let rows = f.doctor(false);
+    let row = &rows["local.storage"];
+    assert_eq!(row["reason"], "dirty_cache");
+    assert_eq!(row["storage"]["dirty_bytes"], 5);
+    assert_eq!(row["storage"]["dirty_objects"], 1);
+    assert_eq!(row["storage"]["index_ready"], true);
+    assert!(row["storage"]["pinned_bytes"].is_null());
+    assert!(row["action"].as_str().unwrap().contains("unpublished"));
+    assert_eq!(rows["local.consistency"]["status"], "skipped");
+    assert!(rows["local.space"]["space"]["available_bytes"].is_u64());
+    CacheIndex::open(&f.index)
+        .unwrap()
+        .mark_uploaded(10)
+        .unwrap();
+    let rows = f.doctor(true);
+    assert_eq!(rows["local.storage"]["reason"], "index_ready");
+    assert_eq!(rows["local.storage"]["storage"]["dirty_bytes"], 0);
+    assert_eq!(rows["sync.outbound"]["status"], "unknown");
+    assert_eq!(rows["local.consistency"]["reason"], "scan_clean");
+}
+
+#[test]
+fn doctor_busy_and_recovery_do_not_claim_clean_shutdown() {
+    let f = Fixture::new(false);
+    // Hold the lock without the metadata engine’s periodic durability writes.
+    let writer = redb::Database::open(&f.db).unwrap();
+    let rows = f.doctor(true);
+    assert_eq!(rows["local.storage"]["reason"], "metadata_busy");
+    assert!(rows["local.storage"]["storage"]["dirty_bytes"].is_null());
+    assert_eq!(rows["local.consistency"]["reason"], "scan_busy");
+    drop(writer);
+    mark_redb_repair_required(&f.db).unwrap();
+    let rows = f.doctor(false);
+    assert_eq!(rows["local.storage"]["reason"], "metadata_repair_required");
+    assert_eq!(rows["local.storage"]["status"], "fail");
+}
+
+#[test]
+fn doctor_incomplete_scan_preserves_findings_and_unknown_counts() {
+    let f = Fixture::new(true);
+    let writer = CacheIndex::open(&f.index).unwrap();
+    assert_eq!(f.doctor(false)["local.storage"]["reason"], "index_busy");
+    drop(writer);
+    mark_redb_repair_required(&f.index).unwrap();
+    assert_eq!(
+        f.doctor(false)["local.storage"]["reason"],
+        "index_repair_required"
+    );
+    fs::remove_file(&f.index).unwrap();
+    let rows = f.doctor(true);
+    assert_eq!(rows["local.storage"]["reason"], "index_missing");
+    assert!(rows["local.storage"]["storage"]["pending_bytes"].is_null());
+    let scan = &rows["local.consistency"]["scan"];
+    assert_eq!(scan["outcome"], "incomplete");
+    assert_eq!(scan["coverage"]["payload"], false);
+    assert!(
+        scan["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "pending_create")
+    );
+    fs::write(&f.index, b"private").unwrap();
+    assert_eq!(
+        f.doctor(false)["local.storage"]["reason"],
+        "index_unreadable"
+    );
+}
+
+#[test]
+fn doctor_rejects_record_disagreeing_with_readable_header() {
+    let f = Fixture::new(false);
+    let mounts = f.root.path().join("mounts");
+    fs::create_dir_all(&mounts).unwrap();
+    let lock = fs::File::create(mounts.join("demo.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let endpoint = if cfg!(windows) {
+        serde_json::json!({"transport":"windows_named_pipe","name":"unused"})
+    } else {
+        serde_json::json!({"transport":"unix_socket","path":"unused"})
+    };
+    let session = serde_json::json!({"protocol_version":5,"session_id":"s","volume":"vol","volume_uuid":uuid::Uuid::new_v4().to_string(),
+        "mount_point":"demo","pid":42,"cache_path":"cache","read_only":false,"started_unix_ms":1,"endpoint":endpoint,"auth_token":"private"});
+    let record = serde_json::json!({"volume":"vol","mount_point":"demo","pid":42,"status":"live","diagnostics":session});
+    fs::write(mounts.join("demo.json"), record.to_string()).unwrap();
+    assert_eq!(
+        f.doctor(false)["local.storage"]["reason"],
+        "identity_mismatch"
+    );
+}
+
+#[test]
+fn doctor_skips_unverified_cache() {
+    let f = Fixture::new(false);
+    let db = redb::Database::open(&f.db).unwrap();
+    let tx = db.begin_write().unwrap();
+    tx.open_table(redb::TableDefinition::<&str, &[u8]>::new("settings"))
+        .unwrap()
+        .insert("last_payload_root", b"another-cache".as_slice())
+        .unwrap();
+    tx.commit().unwrap();
+    drop(db);
+    let rows = f.doctor(true);
+    assert_eq!(rows["local.storage"]["reason"], "cache_mismatch");
+    assert_eq!(rows["local.space"]["reason"], "space_unknown");
+    assert_eq!(rows["local.consistency"]["reason"], "scan_busy");
+}
+
+fn record_cache(f: &Fixture, root: &Path) {
+    let db = redb::Database::open(&f.db).unwrap();
+    let tx = db.begin_write().unwrap();
+    tx.open_table(redb::TableDefinition::<&str, &[u8]>::new("settings"))
+        .unwrap()
+        .insert(
+            "last_payload_root",
+            root.canonicalize().unwrap().to_str().unwrap().as_bytes(),
+        )
+        .unwrap();
+    tx.commit().unwrap();
+}
+
+#[test]
+fn doctor_recorded_custom_cache() {
+    let f = Fixture::new(false);
+    CacheIndex::open(&f.index)
+        .unwrap()
+        .mark_uploaded(10)
+        .unwrap();
+    let base = f.root.path().join("private-base");
+    fs::create_dir(&base).unwrap();
+    let root = base.join(f.cache.file_name().unwrap());
+    fs::rename(&f.cache, &root).unwrap();
+    // An existing, readable index alone cannot establish the association.
+    let unrecorded = f.doctor_at(true, Some(&base));
+    assert_eq!(unrecorded["local.storage"]["reason"], "cache_mismatch");
+    assert_eq!(unrecorded["local.consistency"]["reason"], "scan_busy");
+    record_cache(&f, &root);
+    let wrong = f.doctor_at(true, Some(&f.root.path().join("wrong-base")));
+    assert_eq!(wrong["local.storage"]["reason"], "cache_mismatch");
+    assert_eq!(wrong["local.space"]["reason"], "space_unknown");
+    assert_eq!(wrong["local.consistency"]["reason"], "scan_busy");
+    assert_eq!(f.doctor(true)["local.storage"]["reason"], "cache_mismatch");
+    let rows = f.doctor_at(true, Some(&base));
+    assert_eq!(rows["local.storage"]["reason"], "index_ready");
+    assert!(rows["local.space"]["space"]["available_bytes"].is_u64());
+    assert_eq!(rows["local.consistency"]["reason"], "scan_clean");
+}
+
+#[test]
+fn doctor_recorded_missing_cache() {
+    let f = Fixture::new(true);
+    record_cache(&f, &f.cache);
+    fs::remove_dir_all(&f.cache).unwrap();
+    let rows = f.doctor(true);
+    assert_eq!(rows["local.storage"]["reason"], "index_missing");
+    let scan = &rows["local.consistency"]["scan"];
+    assert_eq!(scan["outcome"], "incomplete");
+    assert_eq!(scan["coverage"]["scratch"], true);
+    assert_eq!(scan["coverage"]["payload"], false);
+    assert!(!scan["findings"].as_array().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_rejects_redirected_cache() {
+    let f = Fixture::new(false);
+    let other = f.root.path().join("private-other");
+    fs::rename(&f.cache, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &f.cache).unwrap();
+    let rows = f.doctor(true);
+    assert_eq!(rows["local.storage"]["reason"], "cache_mismatch");
+    assert_eq!(rows["local.space"]["reason"], "space_unknown");
+    assert_eq!(rows["local.consistency"]["reason"], "scan_busy");
 }

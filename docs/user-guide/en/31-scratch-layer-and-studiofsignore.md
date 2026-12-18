@@ -9,8 +9,8 @@ StudioFS solves this with a **local-only scratch layer** driven by `.studiofsign
 - **Shared rules, local data**: `.studiofsignore` files live at the volume root or in any directory. They are ordinary tracked files and replicate to every client, while the files they match stay strictly local to the workstation that created them.
 - **Gitignore syntax**: Rules follow `.gitignore` semantics — `#` comments, `!` negation, trailing `/` for directories, leading `/` anchoring, and `**` globs. Deeper `.studiofsignore` files override shallower ones.
 - **Built-in `._*` rule**: macOS AppleDouble `._*` sidecars are treated as scratch by default at lowest precedence. Add `!._*` if you ever need to track them.
-- **Rule files are always tracked**: `.studiofsignore` itself is never ignored. If a pattern would match `.studiofsignore`, StudioFS ignores that pattern for the rule file and warns you in `studiofs status`.
-- **Sticky classification**: An entry's class (tracked or scratch) is decided when it is created. Adding a rule does not remove existing tracked files (they are reported in `studiofs status`). Removing a rule automatically promotes matching scratch entries whose parent is tracked.
+- **Rule files are always tracked**: `.studiofsignore` itself is never ignored. If a pattern would match `.studiofsignore`, StudioFS ignores that pattern for the rule file and warns you in `studiofs status <volume> --verbose`.
+- **Sticky classification**: An entry's class (tracked or scratch) is decided when it is created. Adding a rule does not remove existing tracked files (they are reported in `studiofs status <volume> --verbose`). Removing a rule automatically promotes matching scratch entries whose parent is tracked.
 - **Atomic saves without copying**: Renaming a scratch file (such as `shot.exr.tmp`) to a tracked name (`shot.exr`) promotes it in place without copying its payload.
 - **Crash-safe and excluded from snapshots**: Scratch data survives unmounts, remounts, and crashes on the creating workstation, is treated as live by local payload GC, never counts as dirty or pending upload, and is excluded from volume snapshots and S3 `janitor`.
 
@@ -86,10 +86,10 @@ Adobe Photoshop AutoRecover/
 
 ### Check scratch status
 
-`studiofs status <volume>` prints a dedicated **Scratch** section (both when the volume is mounted and when offline):
+`studiofs status <volume> --verbose` prints a dedicated **Scratch** section (both when the volume is mounted and when offline):
 
 ```bash
-studiofs status myvolume
+studiofs status myvolume --verbose
 ```
 
 It reports:
