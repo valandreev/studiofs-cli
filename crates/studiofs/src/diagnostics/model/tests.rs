@@ -47,6 +47,7 @@ fn outbound_transitions() {
         ),
     ] {
         let mut h = health();
+        h.synchronization.state.pg_sync.backend = Some(MetadataBackend::Postgres);
         h.sync_safety.state = state;
         h.sync_safety.reasons = reasons;
         assert_eq!(classify(live(&h), now).outbound, expected);
@@ -277,6 +278,7 @@ fn lost_reply_retains_pending_but_no_current_service_claim() {
 #[test]
 fn zero_generation_is_valid_only_with_explicit_confirmation() {
     let mut h = health();
+    h.synchronization.state.pg_sync.backend = Some(MetadataBackend::Postgres);
     h.sync_safety.generation = Some(0);
     let report = classify(live(&h), 1000);
     assert_eq!(report.generation, Some(0));
@@ -470,4 +472,32 @@ fn partial_syncing_generation_survives_both_wire_formats() {
         let decoded: DiagnosticsRuntimeSnapshot = serde_json::from_value(runtime).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap()["sync_safety"], proof);
     }
+}
+
+#[test]
+fn safe_requires_known_backend() {
+    let h = health();
+    assert_eq!(classify(live(&h), 1000).outbound, Outbound::Unknown);
+}
+
+#[test]
+fn selected_shared_backend_confirms_legacy_sample() {
+    let h = health();
+    let report = classify(
+        Sample {
+            selected_backend: Some(MetadataBackend::RedisCompatible),
+            ..live(&h)
+        },
+        1000,
+    );
+    assert_eq!(report.backend, Some(MetadataBackend::RedisCompatible));
+    assert_eq!(report.outbound, Outbound::Synchronized);
+}
+
+#[test]
+fn safe_requires_generation_even_without_decoding() {
+    let mut h = health();
+    h.synchronization.state.pg_sync.backend = Some(MetadataBackend::Postgres);
+    h.sync_safety.generation = None;
+    assert_eq!(classify(live(&h), 1000).outbound, Outbound::Unknown);
 }

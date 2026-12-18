@@ -59,10 +59,11 @@ limit includes the boundary and matches the tray.
    `pending`. For `wait_for_publication`, keep the mount running and check
    again. Even if the sample expired, show the last known pending or failed
    evidence with its age and validity.
-3. A fresh, consistent `safe` verdict can yield `synchronized`. With
-   `redb_local`, local safety cannot prove shared metadata publication,
-   so outbound remains `unknown` unless pending or failed. All other
-   unconfirmed samples also show `unknown`. For `refresh`, check the mount and clock and request
+3. A fresh, consistent `safe` verdict yields `synchronized` only with an explicit
+   generation (including zero) and a known shared backend. The selected backend
+   can supply this identity when a legacy sample omits it. With an unknown or
+   local backend, or a missing generation, outbound remains `unknown` unless
+   pending or failed. For `refresh`, check the mount and clock and request
    another sample. Avoid deleting local data while confirmation is missing.
 4. Actions can coexist. For `check_connection`, check access to the selected
    metadata service. For `wait_for_catch_up`, let this mount apply changes

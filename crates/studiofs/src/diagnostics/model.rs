@@ -249,7 +249,11 @@ pub(crate) fn classify(mut sample: Sample<'_>, now_unix_ms: u64) -> SyncHealth {
         Outbound::Failed
     } else if verdict == State::Syncing || phases.outbound_pending() {
         Outbound::Pending
-    } else if fresh && verdict == State::Safe && backend != Some(MetadataBackend::RedbLocal) {
+    } else if fresh
+        && verdict == State::Safe
+        && generation.is_some()
+        && backend.is_some_and(MetadataBackend::is_shared_remote)
+    {
         Outbound::Synchronized
     } else {
         Outbound::Unknown
