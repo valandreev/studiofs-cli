@@ -26,9 +26,17 @@ before relying on these numbers. An unreachable owner, an unlocked record or a
 failed mount record alone cannot prove a failed shutdown or an orphaned launcher.
 Leave locks in place and check the original process before starting another owner.
 
-For a stopped volume, doctor reads the metadata header and the default payload
-index under `meta/<volume>/cache/<uuid>`. A different recorded cache location
-makes this check incomplete. A clean index cannot confirm publication. Keep
+For a stopped volume, doctor reads the metadata header and looks for the payload
+index under `meta/<volume>/cache/<uuid>`. For a custom cache, run
+`studiofs doctor myvolume --local-only --cache-dir /path/to/base --deep`.
+As with `fsck --check-only`, supply the base directory. Doctor appends the
+volume UUID. The override must match the recorded writable cache and applies
+to storage, free space and the deep scan. It cannot override a live owner.
+
+A different recorded location leaves storage and space unknown and skips
+the scan. If the expected cache is missing, doctor reports `index_missing`
+without creating it. A deep scan can still report metadata and scratch
+findings with incomplete payload coverage. A clean index cannot confirm publication. Keep
 metadata and cache together until unpublished work is safe. Seek recovery help
 before any reset, rebootstrap or repair.
 
@@ -39,8 +47,8 @@ complete queue lengths and `pending_bytes_lower_bound` reports partial Health
 lengths. Runtime pins are absent from the stopped index and bounded Health
 sample. Doctor leaves `pinned_bytes` unknown instead of estimating from dirty
 or non-evictable data. The space check warns below the 10% reserve. It uses
-the default cache path only when the live session or stopped header identifies
-that cache. An unverified or custom location leaves space unknown. Free space
+the default cache for a verified live session or the selected cache for a
+stopped volume. An unverified location leaves space unknown. Free space
 outside StudioFS if necessary.
 
 Use `studiofs doctor myvolume --local-only --deep` to request the read-only

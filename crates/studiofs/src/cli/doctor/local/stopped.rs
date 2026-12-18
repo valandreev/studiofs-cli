@@ -2,7 +2,7 @@ use super::*;
 use studiofs_cache::runtime::{CacheIndex, CacheIndexError, LocalPayloadLayout};
 use studiofs_meta::{MetaError, RedbMetaEngine};
 
-pub(super) fn inspect(dir: &Path, name: &str) -> (Finding, Option<PathBuf>) {
+pub(super) fn inspect(dir: &Path, name: &str, base: Option<&Path>) -> (Finding, Option<PathBuf>) {
     let db = dir.join(format!("{name}.db"));
     let mut storage = Storage {
         source: "missing",
@@ -19,13 +19,13 @@ pub(super) fn inspect(dir: &Path, name: &str) -> (Finding, Option<PathBuf>) {
                 "Metadata does not identify the selected volume.",
             ));
         }
-        let root = dir.join("cache").join(&format.uuid);
-        if let Some(last) = RedbMetaEngine::read_last_payload_root(&db)?
-            && !crate::cli::mupdate::cache_matches(Some(&last), &root)
-        {
+        let default = dir.join("cache");
+        let root = base.unwrap_or(&default).join(&format.uuid);
+        let last = RedbMetaEngine::read_last_payload_root(&db)?;
+        if !verified_root(&root, last.as_deref(), base.is_some()) {
             return Ok(unknown(
                 "cache_mismatch",
-                "Cannot verify the last writable cache at the default location.",
+                "Cannot verify the last writable cache at the selected location.",
             ));
         }
         let layout = LocalPayloadLayout::from_cache_root(&root);
@@ -121,4 +121,48 @@ pub(super) fn inspect(dir: &Path, name: &str) -> (Finding, Option<PathBuf>) {
     });
     f.storage = Some(storage);
     (f, disk)
+}
+
+// Resolve only existing components. A dangling link is an existing entry,
+// so a failed canonicalization there must never count as a missing cache.
+fn verified_root(root: &Path, last: Option<&str>, custom: bool) -> bool {
+    use crate::cli::mounted_runtime::normalize_path_for_compare;
+    if custom && last.is_none() {
+        return false;
+    }
+    for path in root.ancestors().take(2) {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return false,
+        }
+    }
+    let Some(last) = last else {
+        return true;
+    };
+    let Some(expected) = normalize_path_for_compare(Path::new(last)) else {
+        return false;
+    };
+    for ancestor in root.ancestors() {
+        let path = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_dir() => {
+                let Ok(existing) = path.canonicalize() else {
+                    return false;
+                };
+                let Ok(rest) = root.strip_prefix(ancestor) else {
+                    return false;
+                };
+                return normalize_path_for_compare(&existing.join(rest)).as_ref()
+                    == Some(&expected);
+            }
+            _ => return false,
+        }
+    }
+    false
 }

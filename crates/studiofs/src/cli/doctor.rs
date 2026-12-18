@@ -23,6 +23,9 @@ pub(super) struct DoctorArgs {
     /// Skip all network checks, including DNS
     #[arg(long)]
     local_only: bool,
+    /// Stopped cache base directory (the volume UUID is appended)
+    #[arg(long)]
+    cache_dir: Option<std::path::PathBuf>,
     /// Scan stopped metadata and payload consistency without repair
     #[arg(long)]
     deep: bool,
@@ -60,7 +63,10 @@ impl DoctorArgs {
                 "local.volume_directory",
                 local.directory(&self.volume, self.local_only),
             ),
-            Check::local("sync.outbound", local.sample(&self.volume)),
+            Check::local(
+                "sync.outbound",
+                local.sample(&self.volume, self.cache_dir.as_deref()),
+            ),
             Check::network("network.metadata", config.metadata()),
             Check::network("network.s3", config.s3()),
             Check::local("platform.driver", platform::driver()),

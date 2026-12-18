@@ -477,11 +477,18 @@ fn directory_cannot_satisfy_indexed_scratch_reference() {
 // Exercise Doctor against the same stores and integrity snapshots as check-only.
 impl Fixture {
     fn doctor(&self, deep: bool) -> Value {
+        self.doctor_at(deep, None)
+    }
+
+    fn doctor_at(&self, deep: bool, base: Option<&Path>) -> Value {
         let root = self.root.path();
         let before = snapshot(root);
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_studiofs"));
         cmd.args(["doctor", "vol", "--local-only", "--json"])
             .env("STUDIOFS_CLIENT_ROOT", root);
+        if let Some(base) = base {
+            cmd.arg("--cache-dir").arg(base);
+        }
         if deep {
             cmd.arg("--deep");
         }
@@ -609,6 +616,65 @@ fn doctor_skips_unverified_cache() {
         .unwrap();
     tx.commit().unwrap();
     drop(db);
+    let rows = f.doctor(true);
+    assert_eq!(rows["local.storage"]["reason"], "cache_mismatch");
+    assert_eq!(rows["local.space"]["reason"], "space_unknown");
+    assert_eq!(rows["local.consistency"]["reason"], "scan_busy");
+}
+
+fn record_cache(f: &Fixture, root: &Path) {
+    let db = redb::Database::open(&f.db).unwrap();
+    let tx = db.begin_write().unwrap();
+    tx.open_table(redb::TableDefinition::<&str, &[u8]>::new("settings"))
+        .unwrap()
+        .insert(
+            "last_payload_root",
+            root.canonicalize().unwrap().to_str().unwrap().as_bytes(),
+        )
+        .unwrap();
+    tx.commit().unwrap();
+}
+
+#[test]
+fn doctor_recorded_custom_cache() {
+    let f = Fixture::new(false);
+    CacheIndex::open(&f.index)
+        .unwrap()
+        .mark_uploaded(10)
+        .unwrap();
+    let base = f.root.path().join("private-base");
+    fs::create_dir(&base).unwrap();
+    let root = base.join(f.cache.file_name().unwrap());
+    fs::rename(&f.cache, &root).unwrap();
+    record_cache(&f, &root);
+    assert_eq!(f.doctor(true)["local.storage"]["reason"], "cache_mismatch");
+    let rows = f.doctor_at(true, Some(&base));
+    assert_eq!(rows["local.storage"]["reason"], "index_ready");
+    assert!(rows["local.space"]["space"]["available_bytes"].is_u64());
+    assert_eq!(rows["local.consistency"]["reason"], "scan_clean");
+}
+
+#[test]
+fn doctor_recorded_missing_cache() {
+    let f = Fixture::new(true);
+    record_cache(&f, &f.cache);
+    fs::remove_dir_all(&f.cache).unwrap();
+    let rows = f.doctor(true);
+    assert_eq!(rows["local.storage"]["reason"], "index_missing");
+    let scan = &rows["local.consistency"]["scan"];
+    assert_eq!(scan["outcome"], "incomplete");
+    assert_eq!(scan["coverage"]["scratch"], true);
+    assert_eq!(scan["coverage"]["payload"], false);
+    assert!(!scan["findings"].as_array().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_rejects_redirected_cache() {
+    let f = Fixture::new(false);
+    let other = f.root.path().join("private-other");
+    fs::rename(&f.cache, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &f.cache).unwrap();
     let rows = f.doctor(true);
     assert_eq!(rows["local.storage"]["reason"], "cache_mismatch");
     assert_eq!(rows["local.space"]["reason"], "space_unknown");

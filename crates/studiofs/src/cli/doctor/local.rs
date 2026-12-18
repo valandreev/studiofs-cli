@@ -67,7 +67,7 @@ impl Checks {
         finding
     }
 
-    pub(super) async fn sample(&self, volume: &str) -> Finding {
+    pub(super) async fn sample(&self, volume: &str, base: Option<&Path>) -> Finding {
         let Some(root) = self.dir.get().and_then(|p| p.parent()?.parent()) else {
             return sync(None);
         };
@@ -76,7 +76,7 @@ impl Checks {
             storage,
             disk,
             scan,
-        } = probe(root, volume).await;
+        } = probe(root, volume, base).await;
         self.storage.set(Some(storage));
         self.scan.set(scan);
         if let Some(path) = disk {
@@ -124,8 +124,13 @@ impl Checks {
             );
         };
         let volume = volume.to_owned();
+        let base = self
+            .disk
+            .get()
+            .and_then(|root| root.parent())
+            .map(Path::to_owned);
         let Ok(scan) = tokio::task::spawn_blocking(move || {
-            check::inspect_local(&volume, &dir, None, Some(deadline))
+            check::inspect_local(&volume, &dir, base.as_deref(), Some(deadline))
         })
         .await
         else {
@@ -307,7 +312,7 @@ impl Evidence {
     }
 }
 
-async fn probe(root: &Path, volume: &str) -> Evidence {
+async fn probe(root: &Path, volume: &str, base: Option<&Path>) -> Evidence {
     let path = root.to_owned();
     let name = volume.to_owned();
     let mount = tokio::task::spawn_blocking(move || mount::discover(&path, &name))
@@ -329,8 +334,10 @@ async fn probe(root: &Path, volume: &str) -> Evidence {
         )),
         Mount::Stale | Mount::Absent => {
             let name = volume.to_owned();
+            let base = base.map(Path::to_owned);
             let Ok((storage, disk)) =
-                tokio::task::spawn_blocking(move || stopped::inspect(&dir, &name)).await
+                tokio::task::spawn_blocking(move || stopped::inspect(&dir, &name, base.as_deref()))
+                    .await
             else {
                 return Evidence::unavailable(unknown(
                     "metadata_unreadable",
