@@ -1,0 +1,187 @@
+name: Windows candidate rehearsal
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-candidate.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CANDIDATE: ${{ github.event.pull_request.base.sha }}
+      TARGET: x86_64-pc-windows-msvc
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: 1.95.0
+          targets: ${{ env.TARGET }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Prepare disposable checkout and WinFsp
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne $env:CANDIDATE) { throw 'Wrong candidate' }
+          git remote remove origin
+          if ($LASTEXITCODE -ne 0 -or (git remote)) { throw 'Checkout still connected' }
+          git tag v0.3.1 $env:CANDIDATE
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot rehearse version in local clone' }
+          choco install winfsp -y
+          $bin = "C:\Program Files (x86)\WinFsp\bin"
+          $dll = Join-Path $bin 'winfsp-x64.dll'
+          if (!(Test-Path $dll)) { throw 'Missing WinFsp' }
+          (Get-Item $dll).VersionInfo.FileVersion
+          $bin >> $env:GITHUB_PATH
+      - name: Verify repeat clock replacement on Windows
+        shell: pwsh
+        run: |
+          New-Item -Type Directory -Force target/clock-check | Out-Null
+          @'
+          use std::fs;
+          fn main() -> std::io::Result<()> {
+              let clock = std::path::Path::new("target/clock-check/policy-clock");
+              fs::write(clock, "activation")?;
+              for instant in ["first", "second", "third", "fourth"] {
+                  let tmp = clock.with_extension("new");
+                  fs::write(&tmp, instant)?;
+                  fs::rename(&tmp, clock)?;
+                  assert_eq!(fs::read_to_string(clock)?, instant);
+                  assert!(!tmp.exists());
+              }
+              println!("Four policy clock replacements passed on Windows");
+              Ok(())
+          }
+          '@ | rustc - -o target/clock-check/replace.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to compile rename check' }
+          & ./target/clock-check/replace.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Clock rename failed' }
+      - name: Verify actual WinFsp mount, file IO and unmount
+        shell: pwsh
+        env:
+          STUDIOFS_RUN_PLATFORM_BRIDGE_MOUNT_TESTS: '1'
+          STUDIOFS_WINFSP_TEST_MOUNT_POINT: 'Z:'
+        run: |
+          if ($env:STUDIOFS_RUN_PLATFORM_BRIDGE_MOUNT_TESTS -ne '1' -or $env:STUDIOFS_WINFSP_TEST_MOUNT_POINT -ne 'Z:') { throw 'Mount test is disabled' }
+          if (Get-PSDrive -Name Z -ErrorAction SilentlyContinue) { throw 'Drive letter in use' }
+          cargo test --locked -p studiofs-winfsp --test mount_sanity -- --ignored --exact winfsp_mount_write_read_unmount_smoke --nocapture --test-threads=1 2>&1 | Tee-Object -Variable lines
+          if ($LASTEXITCODE -ne 0 -or !($lines -match '1 passed; 0 failed') -or ($lines -match 'Skipping WinFSP')) { throw 'Expected one passing mount test' }
+      - name: Run focused Doctor and status tests
+        shell: pwsh
+        run: |
+          cargo test --locked -p studiofs --test doctor --test redb_ownership --test fsck_check 2>&1 | Tee-Object -Variable checks
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($checks -match 'test result: ok\. [1-9][0-9]* passed').Count -ne 3) {
+            throw 'Expected nonempty Doctor, status and fsck test suites'
+          }
+      - name: Build the exact candidate
+        run: cargo build --locked --release --target ${{ env.TARGET }} -p studiofs --bin studiofs
+      - name: Package with current dependency notices and checksum
+        shell: pwsh
+        run: |
+          python -B docs/legal/generate-third-party-notices.py --release --output-dir target/license-compliance
+          if ($LASTEXITCODE -ne 0) { throw 'Notices generation failed' }
+          python -B tools/release/package.py --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
+      - name: Install the candidate through PowerShell and verify the installed CLI
+        shell: pwsh
+        run: |
+          @'
+          """Run in a clean candidate checkout with Python -B. Pass the expected commit and CLI binary."""
+          from pathlib import Path
+          import hashlib, json, os, platform, subprocess as sp, sys
+          repo=Path.cwd()
+          sys.path.insert(0,str(repo))
+          from tools.release import install_cli as installer
+          import tempfile, zipfile, tarfile
+          assert sys.flags.optimize==0
+          sha=sys.argv[1]
+          source=Path(sys.argv[2]).resolve()
+          def check_tree():
+           assert sp.check_output(['git','rev-parse','HEAD'],text=True).strip()==sha
+           assert not sp.check_output(['git','status','--porcelain'])
+          check_tree()
+          version='0.3.1'
+          assert sp.check_output(['git','rev-parse','refs/tags/v'+version+'^{commit}'],text=True).strip()==sha
+          assert sp.check_output([source,'--version'],text=True,timeout=15).strip()=='studiofs '+version
+          system,arch,abi=installer.host(None)
+          print('Target',system,arch,abi,'commit',sha,'CLI SHA-256',installer.digest(source.read_bytes()),flush=True)
+          assets=repo/'target/release-assets'
+          with tempfile.TemporaryDirectory(dir=repo/'target') as scratch:
+           work=Path(scratch)
+           target=work/'candidate bin'
+           if system=='Windows':
+            package,=assets.glob('*.zip')
+            with zipfile.ZipFile(package) as z:
+             member,=[v for v in z.namelist() if v.endswith('/BUILD-INFO.json')]
+             info=json.loads(z.read(member))
+           else:
+            package,=assets.glob('*.tar.gz')
+            with tarfile.open(package,'r:gz') as tar:
+             member,=[v for v in tar.getnames() if v.endswith('/BUILD-INFO.json')]
+             info=json.loads(tar.extractfile(member).read())
+           assert info['source_commit']==sha and info['binary_sha256']==installer.digest(source.read_bytes())
+           print('Local candidate archive',package.name,installer.digest(package.read_bytes()))
+           if system=='Windows':
+            install=['pwsh','-NoProfile','-NonInteractive','-File',(repo/"tools")/'install.ps1','-InstallDir',target,'-Version',version,'-Assets',assets]
+            cli=target/'studiofs.exe'
+           else:
+            install=['sh',(repo/"tools")/'install.sh','--dir',target,'--version',version,'--assets',assets]
+            cli=target/'studiofs'
+           sp.run(install,check=True,timeout=90)
+           assert cli.read_bytes()==source.read_bytes()
+           assert sp.check_output([cli,'--version'],text=True,timeout=15).strip()=='studiofs '+version
+           root=work/'private-root-marker-715'
+           name='private-volume-marker-715'
+           dest=work/'private-report-marker-715.json'
+           env=dict(os.environ,STUDIOFS_CLIENT_ROOT=str(root),XDG_CONFIG_HOME=str(root),STUDIOFS_DAEMON_LOG_DIR=str(root/'logs'),NO_PROXY='*',no_proxy='*')
+           def invoke(args,expected):
+            p=sp.run([cli,*args],capture_output=True,env=env,timeout=20)
+            assert p.returncode==expected,(args[0],p.returncode)
+            assert not root.exists()
+            return p
+           status=invoke(['status',name],0)
+           assert b'Local durability: unknown' in status.stdout and b'not found' in status.stdout
+           base=['doctor',name,'--local-only']
+           raw=invoke([*base,'--json'],1)
+           data=json.loads(raw.stdout)
+           checks={x['id']:x for x in data['checks']}
+           assert data['schema_version']==1 and data['result']=='fail'
+           assert checks['local.volume_directory']['reason']=='directory_missing'
+           assert all(checks[k]['reason']=='local_only' for k in ['network.metadata','network.s3'])
+           print('Installed CLI, missing-volume status, local-only Doctor, driver',checks['platform.driver']['reason'],flush=True)
+           if system=='Windows': assert checks['platform.driver']['reason']=='winfsp_ready'
+           assert not dest.exists()
+           if '--before-report' not in sys.argv:
+            saved=invoke([*base,'--report',str(dest)],1)
+            assert dest.is_file()
+            report=dest.read_bytes()
+            support=json.loads(report)
+            assert support['schema_version']==1 and support['result']=='fail'
+            assert support['sanitization'] and support['coverage']=='incomplete'
+            assert support['local_only']
+            assert [r['id'] for r in support['checks']]==list(checks)
+            assert b'Nothing was sent' in saved.stdout
+            error=invoke([*base,'--report',str(dest)],2)
+            assert dest.read_bytes()==report and b'cannot save report' in error.stderr
+            for val in [name,root.name,dest.name,str(work)]:
+             assert val.encode() not in report+saved.stdout+saved.stderr+error.stdout+error.stderr
+            assert all(key.encode() in report for key in checks)
+            print('Report parsed, all check IDs present, synthetic markers excluded')
+           assert cli.read_bytes()==source.read_bytes()
+          check_tree()
+          '@ | python -B - $env:CANDIDATE "target/$env:TARGET/release/studiofs.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Installed candidate validation failed' }
