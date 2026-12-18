@@ -7,14 +7,22 @@ fn classify(error: tokio_postgres::Error) -> Failure {
     if let Some(code) = error.code() {
         return match code.code() {
             "42501" => Failure::Permission,
-            "3D000" | "42P01" | "42703" | "3F000" => Failure::Incompatible,
+            "3D000" => Failure::Missing,
+            "42P01" | "42703" | "3F000" => Failure::Incompatible,
             "57014" => Failure::Timeout,
             code if code.starts_with("28") => Failure::Authentication,
             _ => Failure::Inconclusive,
         };
     }
-    // tokio-postgres has no public TLS error kind. Only inspect the driver's
-    // static outer category, never render a server message or its source.
+    // The driver uses a static configuration error for a password challenge
+    // without a configured password. No SQLSTATE exists in that case.
+    if error.to_string() == "authentication error"
+        || (error.to_string() == "invalid configuration"
+            && std::error::Error::source(&error)
+                .is_some_and(|e| e.to_string() == "password missing"))
+    {
+        return Failure::Authentication;
+    }
     if error
         .to_string()
         .starts_with("error performing TLS handshake")
@@ -25,7 +33,7 @@ fn classify(error: tokio_postgres::Error) -> Failure {
         if io.kind() == std::io::ErrorKind::TimedOut {
             return Failure::Timeout;
         }
-        if io.to_string().contains("failed to lookup address") {
+        if crate::shared_metadata::doctor::is_resolution_error(io) {
             return Failure::Dns;
         }
     }

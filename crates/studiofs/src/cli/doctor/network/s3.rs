@@ -15,7 +15,7 @@ fn transport(error: reqwest::Error) -> Failure {
             if io.kind() == std::io::ErrorKind::InvalidData {
                 return Failure::Tls;
             }
-            if io.to_string().contains("failed to lookup address") {
+            if super::doctor::is_resolution_error(io) {
                 return Failure::Dns;
             }
         }
@@ -71,7 +71,7 @@ fn outcome(bucket: u16, marker: Option<u16>) -> Result<Finding, Failure> {
         (_, Some(403)) => (
             Status::Fail,
             "object_denied",
-            "S3 denied marker inspection. Object existence is unknown.",
+            "S3 returned 403. Credentials, policy and marker existence cannot be distinguished.",
             "Check credentials, region, clock and object read policy.",
         ),
         (301 | 307 | 400, _) => (
@@ -106,7 +106,6 @@ pub(super) async fn inspect(info: &FormatInfo) -> Result<Finding, Failure> {
         .push(&info.bucket);
     let client = tokio::task::spawn_blocking(|| {
         Client::builder()
-            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .tls_backend_preconfigured(
                 studiofs_data::http::client_tls_config().map_err(|_| Failure::Tls)?,
@@ -147,9 +146,7 @@ mod tests {
         struct FailedLookup;
         impl reqwest::dns::Resolve for FailedLookup {
             fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
-                Box::pin(async {
-                    Err(std::io::Error::other("failed to lookup address information").into())
-                })
+                Box::pin(async { Err(std::io::Error::from_raw_os_error(11001).into()) })
             }
         }
         let client = Client::builder()

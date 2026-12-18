@@ -8,6 +8,9 @@ fn run(root: &Path, args: &[&str]) -> Output {
     studiofs_test_support::output_within(
         Command::new(env!("CARGO_BIN_EXE_studiofs"))
             .arg("doctor")
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .env("XDG_CONFIG_HOME", root)
             .args(args)
             .env("STUDIOFS_CLIENT_ROOT", root)
             .env("STUDIOFS_DAEMON_LOG_DIR", root.join("logs"))
@@ -306,7 +309,14 @@ fn doctor_reports_missing_mount_helper() {
 async fn doctor_only_contacts_selected_metadata_and_redacts_rejection() {
     use studiofs_meta::MetadataBackend;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut mismatches = Vec::new();
     for (backend, code, reason) in [
+        (
+            MetadataBackend::Postgres,
+            "password",
+            "authentication_failed",
+        ),
+        (MetadataBackend::Postgres, "3D000", "metadata_missing"),
         (MetadataBackend::Postgres, "28P01", "authentication_failed"),
         (MetadataBackend::Postgres, "42501", "permission_denied"),
         (MetadataBackend::Postgres, "42P01", "metadata_incompatible"),
@@ -333,7 +343,12 @@ async fn doctor_only_contacts_selected_metadata_and_redacts_rejection() {
         info.metadata.backend = backend;
         info.metadata.postgres = Some(studiofs_meta::PostgresConfig {
             url: format!(
-                "postgres://user:private-key@{}/postgres?sslmode={}",
+                "postgres://user{}@{}/postgres?sslmode={}",
+                if code == "password" {
+                    ""
+                } else {
+                    ":private-key"
+                },
                 address(MetadataBackend::Postgres),
                 if code == "tls" { "require" } else { "disable" }
             ),
@@ -354,6 +369,10 @@ async fn doctor_only_contacts_selected_metadata_and_redacts_rejection() {
             let mut buf = [0; 1024];
             assert!(stream.read(&mut buf).await.unwrap() > 0);
             if backend == MetadataBackend::Postgres {
+                if code == "password" {
+                    stream.write_all(b"R\0\0\0\x08\0\0\0\x03").await.unwrap();
+                    return;
+                }
                 if code == "tls" {
                     stream.write_all(b"N").await.unwrap();
                     return;
@@ -379,10 +398,288 @@ async fn doctor_only_contacts_selected_metadata_and_redacts_rejection() {
         let body = String::from_utf8(out.stdout).unwrap();
         assert!(!body.contains("private-") && !body.contains("127.0.0.1"));
         let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(doc["checks"][2]["reason"], reason, "{backend:?} {code}");
+        if doc["checks"][2]["reason"] != reason {
+            mismatches.push((code, doc["checks"][2]["reason"].clone()));
+        }
         assert_eq!(
             other.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
     }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[tokio::test]
+async fn doctor_silent_services() {
+    use studiofs_meta::MetadataBackend;
+    use tokio::io::AsyncReadExt;
+    let mut mismatches = Vec::new();
+    for backend in [
+        MetadataBackend::Postgres,
+        MetadataBackend::RedisCompatible,
+        MetadataBackend::RedbLocal,
+    ] {
+        let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let s3 = backend == MetadataBackend::RedbLocal;
+        let mut info = sample(if s3 {
+            format!("http://{addr}")
+        } else {
+            String::new()
+        });
+        info.metadata.backend = backend;
+        info.metadata.postgres = Some(studiofs_meta::PostgresConfig {
+            url: format!("postgres://user@{addr}/postgres?sslmode=disable"),
+            volume_id: 1,
+        });
+        info.metadata.redis = Some(studiofs_meta::schema::RedisConfig {
+            url: format!("redis://{addr}"),
+            volume_id: 1,
+            key_prefix: "sfs:v1".into(),
+        });
+        fixture(tmp.path(), &info);
+        let root = tmp.path().to_owned();
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            socket.read_to_end(&mut request).await.unwrap();
+            assert!(!request.is_empty());
+        };
+        let (out, served) = tokio::join!(
+            tokio::task::spawn_blocking(move || run(&root, &["demo", "--json"])),
+            tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        );
+        served.unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&out.unwrap().stdout).unwrap();
+        let reason = &doc["checks"][if s3 { 3 } else { 2 }]["reason"];
+        if reason != "service_timeout" {
+            mismatches.push((backend, reason.clone()));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[tokio::test]
+async fn doctor_proxy_head_never_follows_redirects() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    for (status, reason) in [
+        (307, "s3_endpoint"),
+        (401, "authentication_failed"),
+        (403, "object_denied"),
+    ] {
+        let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = proxy.local_addr().unwrap();
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", origin.local_addr().unwrap());
+        fixture(tmp.path(), &sample(endpoint.clone()));
+        let root = tmp.path().to_owned();
+        let process = tokio::task::spawn_blocking(move || {
+            studiofs_test_support::output_within(
+                Command::new(env!("CARGO_BIN_EXE_studiofs"))
+                    .args(["doctor", "demo", "--json"])
+                    .env("STUDIOFS_CLIENT_ROOT", root)
+                    .env("HTTP_PROXY", format!("http://{addr}"))
+                    .env("http_proxy", format!("http://{addr}"))
+                    .env_remove("NO_PROXY")
+                    .env_remove("no_proxy")
+                    .env_remove("REQUEST_METHOD"),
+                std::time::Duration::from_secs(8),
+            )
+        });
+        let server = async {
+            let paths = if status == 403 {
+                &["", "/demo/.studiofs-volume"][..]
+            } else {
+                &[""][..]
+            };
+            for path in paths {
+                let (mut socket, _) = proxy.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                assert_eq!(
+                    lines.next_line().await.unwrap().unwrap(),
+                    format!("HEAD {endpoint}/private-bucket{path} HTTP/1.1")
+                );
+                while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+                let response = format!(
+                    "HTTP/1.1 {status} Error\r\nLocation: {endpoint}/other\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        let (out, served) = tokio::join!(
+            process,
+            tokio::time::timeout(std::time::Duration::from_secs(4), server)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.unwrap().stdout).unwrap();
+        assert_eq!(doc["checks"][3]["reason"], reason);
+        served.unwrap();
+        assert_eq!(
+            origin.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_checks_saved_linux_settings_read_only() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let dir = tmp.path().join("studiofs");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("config.toml");
+    fs::write(&path, "allow_other = 'invalid'").unwrap();
+    let out = run(tmp.path(), &["demo", "--local-only", "--json"]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["checks"][4]["reason"], "settings_unavailable");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "allow_other = 'invalid'"
+    );
+    for enabled in [true, false] {
+        let saved = format!("allow_other = {enabled}");
+        fs::write(&path, &saved).unwrap();
+        let out = run(tmp.path(), &["demo", "--local-only", "--json"]);
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let reason = &doc["checks"][4]["reason"];
+        assert_ne!(reason, "settings_unavailable");
+        assert_eq!(
+            reason == "allow_other_denied",
+            enabled && studiofs_linux_fuse::check_allow_other_permitted().is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    }
+}
+
+fn valkey_layout() -> String {
+    use studiofs_meta::redis_engine::{
+        keyspace::{LayoutComponentRecord, RedisLayoutComponent},
+        lua_library::studiofs_meta_v1_checksum,
+    };
+    let mut reply = format!("*{}\r\n", RedisLayoutComponent::ALL.len() * 2);
+    for component in RedisLayoutComponent::ALL {
+        let record = LayoutComponentRecord {
+            version: component.expected_version(),
+            checksum: if component == RedisLayoutComponent::RedisLuaLibrary {
+                studiofs_meta_v1_checksum()
+            } else {
+                "0123456789abcdef".into()
+            },
+            applied_at_ms: 1,
+        };
+        reply.push_str(&format!(
+            "+{}\r\n+{}\r\n",
+            component.as_str(),
+            record.encode()
+        ));
+    }
+    reply
+}
+
+#[tokio::test]
+async fn doctor_valkey_read_evidence() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut results = Vec::new();
+    for (case, expected) in [
+        ("NOAUTH", "authentication_failed"),
+        ("WRONGPASS", "authentication_failed"),
+        ("NOPERM", "permission_denied"),
+        ("layout", "metadata_missing"),
+        ("denied", "permission_denied"),
+        ("volume", "metadata_missing"),
+        ("readonly", "metadata_read_only"),
+        ("unsupported", "metadata_unsupported"),
+    ] {
+        let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut info = sample(String::new());
+        info.metadata.backend = studiofs_meta::MetadataBackend::RedisCompatible;
+        info.metadata.redis = Some(studiofs_meta::schema::RedisConfig {
+            url: format!("redis://{}", listener.local_addr().unwrap()),
+            volume_id: 1,
+            key_prefix: "sfs:v1".into(),
+        });
+        fixture(tmp.path(), &info);
+        let root = tmp.path().to_owned();
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let count = line[1..].parse::<usize>().unwrap();
+                let mut args = Vec::new();
+                for _ in 0..count {
+                    lines.next_line().await.unwrap().unwrap();
+                    args.push(lines.next_line().await.unwrap().unwrap());
+                }
+                let reply = match args[0].as_str() {
+                    "CLIENT" => "+OK\r\n".into(),
+                    "INFO" if args[1] == "server" => match case {
+                        "NOAUTH" | "NOPERM" | "WRONGPASS" => format!("-{case} private-error\r\n"),
+                        "unsupported" => "+valkey_version:1.0.0\r\n".into(),
+                        _ => {
+                            let facts = "valkey_version:9.2.1\r\nredis_mode:standalone\r\n";
+                            format!("${}\r\n{facts}\r\n", facts.len())
+                        }
+                    },
+                    "INFO" | "CONFIG" => "-NOPERM private-error\r\n".into(),
+                    "HGETALL" if case == "layout" => "*0\r\n".into(),
+                    "HGETALL" if case == "denied" => "-NOPERM private-error\r\n".into(),
+                    "HGETALL" => valkey_layout(),
+                    "HMGET" if case == "volume" => "*4\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n".into(),
+                    "HMGET" => format!(
+                        "*4\r\n+demo\r\n+{}\r\n+active\r\n+{}\r\n",
+                        info.uuid, info.format_version
+                    ),
+                    _ => panic!("unexpected command"),
+                };
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        };
+        let (out, served) = tokio::join!(
+            tokio::task::spawn_blocking(move || run(&root, &["demo", "--json"])),
+            tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        );
+        served.unwrap();
+        let out = out.unwrap();
+        assert!(out.stderr.is_empty());
+        let body = String::from_utf8(out.stdout).unwrap();
+        assert!(!body.contains("private-") && !body.contains("127.0.0.1"));
+        let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if doc["checks"][2]["reason"] != expected {
+            results.push((case, doc["checks"][2]["reason"].clone()));
+        }
+    }
+    assert!(results.is_empty(), "{results:?}");
+}
+
+#[tokio::test]
+async fn doctor_postgres_refusal_and_locked_configuration() {
+    use studiofs_meta::{MetadataBackend, PostgresConfig, RedbMetaEngine};
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut info = sample(String::new());
+    info.metadata.backend = MetadataBackend::Postgres;
+    info.metadata.postgres = Some(PostgresConfig {
+        url: format!(
+            "postgres://user@{}/postgres?sslmode=disable",
+            socket.local_addr().unwrap()
+        ),
+        volume_id: 1,
+    });
+    fixture(tmp.path(), &info);
+    let report = || {
+        let out = run(tmp.path(), &["demo", "--json"]);
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let writer = RedbMetaEngine::open(tmp.path().join("meta/demo/demo.db")).unwrap();
+    let doc = report();
+    for index in [2, 3] {
+        assert_eq!(doc["checks"][index]["reason"], "configuration_unavailable");
+    }
+    drop(writer);
+    assert_eq!(report()["checks"][2]["reason"], "connection_failed");
 }

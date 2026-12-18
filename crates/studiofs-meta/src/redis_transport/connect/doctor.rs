@@ -1,6 +1,6 @@
 use super::{
     AsyncConnectionConfig, BoxedTransport, MultiplexedConnection, RedisAdmission, RedisEndpoint,
-    RedisTransportError, build_tls, evaluate_admission, probe_server,
+    build_tls, evaluate_admission,
 };
 use crate::{
     redis_engine::{
@@ -37,6 +37,9 @@ pub(crate) async fn inspect(info: &FormatInfo) -> Result<(), Failure> {
         .await
         .map_err(|_| Failure::Dns)?
         .collect::<Vec<_>>();
+    if addresses.is_empty() {
+        return Err(Failure::Dns);
+    }
     let tcp = tokio::net::TcpStream::connect(&addresses[..])
         .await
         .map_err(|_| Failure::Connection)?;
@@ -57,19 +60,18 @@ pub(crate) async fn inspect(info: &FormatInfo) -> Result<(), Failure> {
     .await
     .map_err(classify)?;
     let read = async {
-        let facts = probe_server(&mut conn, &endpoint)
+        let facts = crate::redis_transport::probe::probe_server_raw(&mut conn)
             .await
-            .map_err(|error| match error {
-                RedisTransportError::Authentication { .. } => Failure::Permission,
-                RedisTransportError::Unavailable { .. } => Failure::Connection,
-                _ => Failure::Inconclusive,
-            })?;
-        let admission = evaluate_admission(&facts, &endpoint).map_err(|_| Failure::Incompatible)?;
-        let layout = redis::cmd("HGETALL")
+            .map_err(classify)?;
+        let admission = evaluate_admission(&facts, &endpoint).map_err(|_| Failure::Unsupported)?;
+        let layout: std::collections::BTreeMap<String, String> = redis::cmd("HGETALL")
             .arg(GlobalKeys::new(&prefix).layout)
             .query_async(&mut conn)
             .await
             .map_err(classify)?;
+        if layout.is_empty() {
+            return Err(Failure::Missing);
+        }
         validate_layout_registry(&layout, &studiofs_meta_v1_checksum())
             .map_err(|_| Failure::Incompatible)?;
         let fields: Vec<Option<String>> = redis::cmd("HMGET")
@@ -92,7 +94,7 @@ pub(crate) async fn inspect(info: &FormatInfo) -> Result<(), Failure> {
             return Err(Failure::Incompatible);
         }
         if matches!(admission, RedisAdmission::ReadOnly { .. }) {
-            return Err(Failure::Inconclusive);
+            return Err(Failure::ReadOnly);
         }
         Ok(())
     };

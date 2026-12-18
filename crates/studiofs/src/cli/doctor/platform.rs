@@ -29,6 +29,25 @@ fn inspect() -> Finding {
             "Check the archive ABI and clear the worker override. Explicit limits require a 3.12+ build.",
         );
     }
+    match crate::cli::settings::doctor_allow_other() {
+        Ok(true) if studiofs_linux_fuse::check_allow_other_permitted().is_err() => {
+            return Finding::new(
+                Status::Fail,
+                "allow_other_denied",
+                "Linux FUSE does not permit the saved allow_other setting.",
+                "Disable allow_other or ask the administrator to review user_allow_other in /etc/fuse.conf.",
+            );
+        }
+        Err(_) => {
+            return Finding::new(
+                Status::Unknown,
+                "settings_unavailable",
+                "Cannot verify saved Linux mount settings.",
+                "Check HOME, XDG_CONFIG_HOME and the StudioFS configuration file.",
+            );
+        }
+        _ => {}
+    }
     let helper = std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths).find_map(|dir| {
             let path = dir.join("fusermount3");

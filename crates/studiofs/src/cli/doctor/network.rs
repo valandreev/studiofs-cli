@@ -9,6 +9,19 @@ use tokio::sync::OnceCell;
 
 mod s3;
 
+// Reserve time for reporting inside the outer check deadline, including
+// configuration lookup. Dropping the timed future also drops its socket driver.
+async fn service<T>(
+    started: tokio::time::Instant,
+    work: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    let deadline =
+        started + super::DEFAULT_LIMITS.per_check - std::time::Duration::from_millis(200);
+    tokio::time::timeout_at(deadline, work)
+        .await
+        .unwrap_or(Err(Failure::Timeout))
+}
+
 pub(super) struct Config<'a> {
     volume: &'a str,
     info: OnceCell<Result<FormatInfo, Failure>>,
@@ -46,6 +59,7 @@ impl<'a> Config<'a> {
     }
 
     pub(super) async fn metadata(&self) -> Finding {
+        let started = tokio::time::Instant::now();
         let info = match self.load().await {
             Ok(info) => info,
             Err(error) => return failure(error),
@@ -64,7 +78,7 @@ impl<'a> Config<'a> {
                 "Redis-compatible server, layout and volume identity checks passed."
             }
         };
-        match doctor::inspect(info).await {
+        match service(started, doctor::inspect(info)).await {
             Ok(()) => Finding::new(
                 Status::Pass,
                 "metadata_readable",
@@ -76,8 +90,11 @@ impl<'a> Config<'a> {
     }
 
     pub(super) async fn s3(&self) -> Finding {
+        let started = tokio::time::Instant::now();
         match self.load().await {
-            Ok(info) => s3::inspect(info).await.unwrap_or_else(failure),
+            Ok(info) => service(started, s3::inspect(info))
+                .await
+                .unwrap_or_else(failure),
             Err(error) => failure(error),
         }
     }
@@ -137,11 +154,79 @@ fn failure(error: Failure) -> Finding {
             "The service, schema or volume identity does not match this client.",
             "Verify the volume binding, server version and schema with the administrator.",
         ),
+        Unsupported => (
+            "metadata_unsupported",
+            "The Redis-compatible server failed admission checks.",
+            "Check standalone mode, supported version, AOF durability and noeviction policy.",
+        ),
+        ReadOnly => {
+            return Finding::new(
+                Status::Unknown,
+                "metadata_read_only",
+                "Metadata is readable, but only read-only admission could be established.",
+                "Check INFO and CONFIG GET permissions and verify persistence and eviction settings.",
+            );
+        }
         Missing => (
             "metadata_missing",
-            "No matching shared volume record was readable.",
+            "The metadata database, layout or volume record is missing.",
             "Verify the metadata service and volume identifier.",
         ),
     };
     Finding::new(Status::Fail, reason, evidence, action)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancellation_drops_in_flight_metadata_socket() {
+    use super::{Check, DEFAULT_LIMITS, run};
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut info = FormatInfo::new(
+        "demo".into(),
+        uuid::Uuid::new_v4().to_string(),
+        studiofs_meta::schema::FormatInfoDataStore {
+            endpoint: String::new(),
+            bucket: String::new(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            region: String::new(),
+        },
+        4,
+    )
+    .unwrap();
+    info.metadata.backend = MetadataBackend::Postgres;
+    info.metadata.postgres = Some(studiofs_meta::PostgresConfig {
+        url: format!(
+            "postgres://user@{}/postgres?sslmode=disable",
+            listener.local_addr().unwrap()
+        ),
+        volume_id: 1,
+    });
+    let config = Config::new("demo");
+    assert!(config.info.set(Ok(info)).is_ok());
+    let mut peer = None;
+    let cancel = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.read_u8().await.unwrap();
+        peer = Some(socket);
+    };
+    let checks = vec![
+        Check::network("network.metadata", config.metadata()),
+        Check::network("network.s3", config.s3()),
+    ];
+    let report = run(checks, false, DEFAULT_LIMITS, cancel).await;
+    assert!(
+        report
+            .checks
+            .iter()
+            .all(|row| row.finding.reason == "cancelled")
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        peer.unwrap().read_to_end(&mut Vec::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
 }
