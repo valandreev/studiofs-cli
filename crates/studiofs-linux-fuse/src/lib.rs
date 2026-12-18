@@ -546,6 +546,34 @@ mod tests {
     }
 
     #[test]
+    fn linked_worker_limit_matches_build_headers_and_explicit_override() {
+        let (major, minor) = env!("STUDIOFS_LIBFUSE3_VERSION").split_once('.').unwrap();
+        let modern = (major.parse::<u32>().unwrap(), minor.parse::<u32>().unwrap()) >= (3, 12);
+        let hard_limit = super::low_level::has_worker_limit();
+        assert_eq!(hard_limit, modern);
+        let defaults = super::LinuxFuseConnectionConfig::default();
+        assert!(defaults.validate(hard_limit).is_ok());
+        let explicit = super::LinuxFuseConnectionConfig {
+            worker_threads: Some(7),
+            ..defaults
+        };
+        if modern {
+            assert_eq!(
+                explicit
+                    .validate(hard_limit)
+                    .unwrap()
+                    .worker_thread_count(hard_limit),
+                7
+            );
+        } else {
+            assert_eq!(
+                explicit.validate(hard_limit).unwrap_err().kind(),
+                std::io::ErrorKind::Unsupported
+            );
+        }
+    }
+
+    #[test]
     fn legacy_libfuse_rejects_explicit_worker_limit_but_accepts_default() {
         let config = super::LinuxFuseConnectionConfig {
             worker_threads: Some(16),

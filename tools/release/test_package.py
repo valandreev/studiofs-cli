@@ -9,6 +9,11 @@ import unittest
 import zipfile
 from pathlib import Path
 
+if __package__:
+    from . import linux_runtime
+else:
+    import linux_runtime
+
 
 SCRIPT = Path(__file__).with_name("package.py")
 SPEC = importlib.util.spec_from_file_location("release_package", SCRIPT)
@@ -127,6 +132,50 @@ class ReleasePackageTests(unittest.TestCase):
         with tarfile.open(archive_path, "r:gz") as archive:
             info = json.loads(archive.extractfile("studiofs-9.8.7-x86_64-linux-gnu/BUILD-INFO.json").read())
         self.assertEqual(info["target"], "x86_64-unknown-linux-gnu")
+        self.assertEqual(info["linux"]["fuse_soname"], "libfuse3.so.3")
+
+    def test_linux_variants(self) -> None:
+        variants = json.loads(SCRIPT.with_name("linux-packages.json").read_text())
+        for arch in ("aarch64", "x86_64"):
+            target = f"{arch}-unknown-linux-gnu"
+            binary = self.repo / "target" / target / "release" / "studiofs"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"fixture")
+            for abi, variant in variants.items():
+                with self.subTest(arch=arch, abi=abi):
+                    archive = package.create_package(
+                        self.repo, target, self.notices, self.output,
+                        source_commit="abc", rustc_version="fixture", fuse_abi=abi,
+                    )
+                    root = f"studiofs-9.8.7-{arch}-linux-gnu{variant['suffix']}"
+                    self.assertEqual(archive.name, root + ".tar.gz")
+                    with tarfile.open(archive) as tar:
+                        info = json.load(tar.extractfile(root + "/BUILD-INFO.json"))
+                    self.assertEqual(info["linux"], variant["linux"])
+                    self.assertEqual(info["target"], target)
+                    self.assertEqual(Path(str(archive) + ".sha256").read_text(),
+                                     f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+
+    def test_runtime_verifier_checks_source_variant_and_archive(self) -> None:
+        self.target = "x86_64-unknown-linux-gnu"
+        binary = self.repo / "target" / self.target / "release" / "studiofs"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"test executable")
+        archive = self.package()
+        variant = json.loads(SCRIPT.with_name("linux-packages.json").read_text())["3"]
+
+        def extract(commit="0123456789abcdef"):
+            return linux_runtime.extract(self.output, "x86_64", variant, "9.8.7", commit)
+
+        self.assertEqual(extract(), binary.read_bytes())
+        with self.assertRaisesRegex(ValueError, "source_commit"):
+            extract("wrong")
+        variant["linux"]["glibc_min"] = "2.99"
+        with self.assertRaisesRegex(ValueError, "linux"):
+            extract()
+        archive.write_bytes(b"damaged")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            extract()
 
     def test_unix_tar_contains_allowlist_and_preserves_executable_mode(self) -> None:
         self.target = "aarch64-apple-darwin"

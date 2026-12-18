@@ -162,6 +162,17 @@ fn fixture(target: &str, manifest_target: &str, fault: &str) -> Vec<u8> {
     let mut info = json!({
         "version":"1.10.0", "target":manifest_target, "binary_sha256":hex::encode(Sha256::digest(NEW))
     });
+    if target.contains("-linux-gnu") && fault != "missing-linux" {
+        let variants: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../tools/release/linux-packages.json"
+        ))
+        .unwrap();
+        info["linux"] =
+            variants[if target.ends_with("-fuse4") { "4" } else { "3" }]["linux"].clone();
+        if fault == "wrong-linux" {
+            info["linux"]["glibc_min"] = json!("2.99");
+        }
+    }
     match fault {
         "version" => info["version"] = json!("1.9.0"),
         "digest" => info["binary_sha256"] = json!("0".repeat(64)),
@@ -193,6 +204,8 @@ fn fixture(target: &str, manifest_target: &str, fault: &str) -> Vec<u8> {
             Vec::new(),
             flate2::Compression::fast(),
         ));
+        let archive_name = package::name(&Version::new(1, 10, 0), target);
+        let root = archive_name.trim_end_matches(".tar.gz");
         for (file, bytes) in [("studiofs", NEW), ("BUILD-INFO.json", &info)] {
             let mut header = tar::Header::new_ustar();
             if fault == "link" && file == "studiofs" {
@@ -202,19 +215,11 @@ fn fixture(target: &str, manifest_target: &str, fault: &str) -> Vec<u8> {
             header.set_size(bytes.len() as u64);
             header.set_cksum();
             if fault == "duplicate" && file == "studiofs" {
-                tar.append_data(
-                    &mut header,
-                    "studiofs-1.10.0-aarch64-linux-gnu/studiofs",
-                    bytes,
-                )
-                .unwrap();
+                tar.append_data(&mut header, format!("{root}/studiofs"), bytes)
+                    .unwrap();
             }
-            tar.append_data(
-                &mut header,
-                format!("studiofs-1.10.0-aarch64-linux-gnu/{file}"),
-                bytes,
-            )
-            .unwrap();
+            tar.append_data(&mut header, format!("{root}/{file}"), bytes)
+                .unwrap();
         }
         tar.into_inner().unwrap().finish().unwrap()
     }
@@ -222,7 +227,7 @@ fn fixture(target: &str, manifest_target: &str, fault: &str) -> Vec<u8> {
 
 #[test]
 fn verified_release_replaces_only_the_selected_binary() {
-    for target in [WINDOWS, LINUX] {
+    for target in [WINDOWS, "aarch64-apple-darwin"] {
         let dir = studiofs_test_support::workspace_target_tempdir("upgrade-install-");
         let exe = dir.path().join("studiofs.exe");
         fs::write(&exe, b"old").unwrap();
@@ -365,6 +370,7 @@ fn rejects_invalid_manifest_and_archive_members() {
     let version = Version::new(1, 10, 0);
     for (target, fault, expected) in [
         (WINDOWS, "version", "Wrong StudioFS version"),
+        (LINUX, "wrong-linux", "Wrong or missing Linux"),
         (LINUX, "digest", "executable SHA-256 mismatch"),
         (WINDOWS, "link", "Invalid ZIP member"),
         (LINUX, "link", "Invalid or duplicate tar member"),
@@ -380,6 +386,92 @@ fn rejects_invalid_manifest_and_archive_members() {
         assert!(
             error.to_string().contains(expected),
             "{target} {fault}: {error:#}"
+        );
+    }
+}
+
+#[test]
+fn linux_rejects_unqualified_manifest() {
+    let version = Version::new(1, 10, 0);
+    let bytes = fixture(LINUX, LINUX, "missing-linux");
+    let checksum = format!(
+        "{}  {}",
+        hex::encode(Sha256::digest(&bytes)),
+        package::name(&version, LINUX)
+    );
+    assert!(package::verify(&bytes, checksum.as_bytes(), &version, LINUX).is_err());
+}
+
+#[test]
+fn linux_abi4_never_falls_back_to_legacy_asset() {
+    let dir = studiofs_test_support::workspace_target_tempdir("upgrade-fuse4-");
+    let exe = dir.path().join("studiofs");
+    fs::write(&exe, b"installed").unwrap();
+    let err = update_with_image(
+        &Version::new(1, 9, 0),
+        "aarch64-unknown-linux-gnu-fuse4",
+        false,
+        &exe,
+        |_| true,
+        |url, _| {
+            assert!(url.starts_with("https://api.github.com/"));
+            Ok(releases("studiofs-1.10.0-aarch64-linux-gnu.tar.gz"))
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("aarch64-linux-gnu-fuse4.tar.gz"));
+    assert_eq!(fs::read(exe).unwrap(), b"installed");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_invalid_elf_is_never_installed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = studiofs_test_support::workspace_target_tempdir("upgrade-elf-");
+    let exe = dir.path().join("studiofs");
+    fs::write(&exe, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let bytes = archive(LINUX, LINUX);
+    let name = package::name(&Version::new(1, 10, 0), LINUX);
+    let result = update_with_image(
+        &Version::new(1, 9, 0),
+        LINUX,
+        false,
+        &exe,
+        |_| true,
+        |url, _| {
+            if url.starts_with("https://api.github.com/") {
+                return Ok(releases(&name));
+            }
+            if url.ends_with(".sha256") {
+                return Ok(format!("{}  {name}", hex::encode(Sha256::digest(&bytes))).into_bytes());
+            }
+            Ok(bytes.clone())
+        },
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid StudioFS ELF")
+    );
+    assert!(std::process::Command::new(&exe).status().unwrap().success());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn linux_verified_archives_bind_both_variants_to_the_same_rust_triple() {
+    let version = Version::new(1, 10, 0);
+    for target in [LINUX, "aarch64-unknown-linux-gnu-fuse4"] {
+        let bytes = archive(target, LINUX);
+        let checksum = format!(
+            "{}  {}",
+            hex::encode(Sha256::digest(&bytes)),
+            package::name(&version, target)
+        );
+        assert_eq!(
+            package::verify(&bytes, checksum.as_bytes(), &version, target).unwrap(),
+            NEW
         );
     }
 }
