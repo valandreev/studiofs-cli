@@ -422,11 +422,11 @@ fn delete_snapshot(volume: &ResolvedVolume, snapshot_id: SnapshotId) -> Result<(
     Ok(())
 }
 
-/// Mounted clients evaluate daily policies only on PostgreSQL volumes.
+/// A mounted evaluator needs a shared policy store.
 fn ensure_daily_policy_runs(backend: MetadataBackend) -> Result<()> {
-    if backend != MetadataBackend::Postgres {
+    if backend == MetadataBackend::RedbLocal {
         return Err(anyhow!(
-            "daily snapshot policies run only on PostgreSQL volumes, so the policy was not changed; create snapshots with `studiofs snapshot <VOLUME_NAME> create` instead"
+            "daily snapshot policies require shared metadata, so the policy was not changed"
         ));
     }
     Ok(())
@@ -463,13 +463,23 @@ fn show_policy(volume: &ResolvedVolume, runtime: &Runtime) -> Result<()> {
         .block_on(store.load_policy())
         .map_err(|error| anyhow!("could not load snapshot policy: {error}"))?
     {
-        Some(record) => println!(
-            "Daily snapshots: {} {}\nRetention: {}\nGeneration: {}",
-            record.policy.daily_at(),
-            record.policy.timezone(),
-            format_retention(record.policy.retention()),
-            record.generation
-        ),
+        Some(record) => {
+            if !runtime
+                .block_on(store.policy_is_confirmed(record.generation))
+                .map_err(|error| anyhow!("could not check policy activation: {error}"))?
+            {
+                println!(
+                    "Warning: this schedule is inactive. Run `policy set` on a supporting client to confirm it, or `policy cancel` to remove it."
+                );
+            }
+            println!(
+                "Daily snapshots: {} {}\nRetention: {}\nGeneration: {}",
+                record.policy.daily_at(),
+                record.policy.timezone(),
+                format_retention(record.policy.retention()),
+                record.generation
+            );
+        }
         None => println!("Daily snapshots: disabled"),
     }
     Ok(())
@@ -1073,9 +1083,9 @@ mod tests {
 
     #[test]
     fn daily_policy_is_refused_only_where_no_client_evaluates_it() {
-        let error = ensure_daily_policy_runs(MetadataBackend::RedisCompatible)
-            .expect_err("a Valkey volume must refuse a policy that never runs");
-        assert!(error.to_string().contains("the policy was not changed"));
+        ensure_daily_policy_runs(MetadataBackend::RedisCompatible)
+            .expect("Valkey evaluates policies");
+        assert!(ensure_daily_policy_runs(MetadataBackend::RedbLocal).is_err());
         ensure_daily_policy_runs(MetadataBackend::Postgres).expect("PostgreSQL evaluates policies");
     }
 

@@ -37,13 +37,11 @@ use super::snapshot_leases::{
 use super::snapshots::backend::{RedisSnapshotBackend, call_context};
 use super::snapshots::{SnapOutcome, server_time_ms};
 
-const FN_POLICY_SET: &str = "sfs_snap_policy_set";
 const FN_POLICY_LOAD: &str = "sfs_snap_policy_load";
 const FN_POLICY_CANCEL: &str = "sfs_snap_policy_cancel";
 const FN_EVAL_CLAIM: &str = "sfs_snap_policy_claim";
 const FN_EVAL_RENEW: &str = "sfs_snap_policy_renew";
 const FN_EVAL_RELEASE: &str = "sfs_snap_policy_release";
-const FN_EVALUATE: &str = "sfs_snap_policy_evaluate";
 
 /// Snapshot identity candidates tried per evaluated slot before giving up.
 const SNAPSHOT_ID_ATTEMPTS: u64 = 8;
@@ -59,8 +57,48 @@ const OP_EVALUATE: &str = "evaluate_snapshot_policy_slot";
 /// Wire format of the stored daily time, matching the Lua `HH:MM:SS` check.
 const DAILY_AT_FORMAT: &str = "%H:%M:%S";
 
-/// Builds `FCALL sfs_snap_policy_set` (2 keys): expected generation or empty, daily time,
-/// timezone, retention seconds.
+// The installed library is checksum-pinned by 0.2.8. Reuse its validators
+// and capture plan in an EVAL chunk without installing any new functions.
+// Only set and actual slot admission pay this cost, never the idle poll.
+fn policy_script(keys: &[&str]) -> Cmd {
+    static SCRIPT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        // Select complete definitions from the frozen v1 source. Lua 5.1
+        // caps local variables per chunk, so omit unrelated operations.
+        let mut script = String::new();
+        for (start, end) in [
+            ("local COUNTER_LIMIT =", "local function dup_reply("),
+            ("local BASELINE_ENCODING =", "local function index_refs("),
+            (
+                "local FENCED_LEASE_MAX_TTL_MS =",
+                "local function fenced_lease_grant(",
+            ),
+            ("local function snap_id(", "local function snap_queue_drop("),
+            (
+                "local function snap_capture_plan(",
+                "local function snap_capture_validate(",
+            ),
+            (
+                "local function snap_policy_set_validate(",
+                "local function snap_policy_load_validate(",
+            ),
+            (
+                "local function snap_policy_evaluate_validate(",
+                "redis.register_function{",
+            ),
+        ] {
+            let source = super::lua_library::STUDIOFS_META_V1_SOURCE;
+            let section = &source[source.find(start).expect("v1 policy dependency")..];
+            script.push_str(section.split_once(end).expect("v1 policy section end").0);
+        }
+        script.push_str(include_str!("lua/snapshot_activation.lua"));
+        script
+    });
+    let mut cmd = redis::cmd("EVAL");
+    cmd.arg(SCRIPT.as_str()).arg(keys.len()).arg(keys);
+    cmd
+}
+
+/// Atomically set a policy and confirm its new generation using server time.
 #[must_use]
 pub fn policy_set_cmd(
     keys: [&str; 2],
@@ -69,12 +107,24 @@ pub fn policy_set_cmd(
     timezone: &str,
     retention_secs: u64,
 ) -> Cmd {
-    let mut args = ArgList::default();
-    args.text(expected)
-        .text(daily_at)
-        .text(timezone)
-        .number(retention_secs);
-    fcall(FN_POLICY_SET, &keys, args)
+    let mut cmd = policy_script(&keys);
+    let mut clock = String::new();
+    if cfg!(debug_assertions)
+        && let Some(now) = test_policy_time()
+    {
+        clock = slot_millis(now);
+    }
+    cmd.arg(expected)
+        .arg(daily_at)
+        .arg(timezone)
+        .arg(retention_secs)
+        .arg(clock);
+    cmd
+}
+
+fn test_policy_time() -> Option<Timestamp> {
+    let path = std::env::var_os("STUDIOFS_SNAPSHOT_TEST_CLOCK")?;
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 /// Builds the read-only `FCALL sfs_snap_policy_load` (2 keys).
@@ -136,19 +186,19 @@ pub struct EvaluateRequest<'a> {
     pub retention_secs: u64,
 }
 
-/// Builds `FCALL sfs_snap_policy_evaluate` (11 keys).
+/// Builds a fenced policy evaluation (11 keys).
 #[must_use]
 pub fn evaluate_cmd(keys: [&str; 11], request: &EvaluateRequest<'_>) -> Cmd {
-    let mut args = ArgList::default();
-    args.text(request.owner)
-        .number(request.token)
-        .number(request.generation)
-        .text(request.slot_field)
-        .text(request.kind)
-        .text(request.due_ms)
-        .text(request.candidate)
-        .number(request.retention_secs);
-    fcall(FN_EVALUATE, &keys, args)
+    let mut cmd = policy_script(&keys);
+    cmd.arg(request.owner)
+        .arg(request.token)
+        .arg(request.generation)
+        .arg(request.slot_field)
+        .arg(request.kind)
+        .arg(request.due_ms)
+        .arg(request.candidate)
+        .arg(request.retention_secs);
+    cmd
 }
 
 /// Stored policy state read in one script: the active record and the latest
@@ -334,6 +384,35 @@ async fn evaluate_once(
     decode_evaluate(value).map_err(|e| port_error(OP_EVALUATE, e))
 }
 
+async fn activation(
+    backend: &RedisSnapshotBackend,
+    generation: i64,
+) -> Result<Option<Timestamp>, SnapshotPortError> {
+    let keys = backend.keys().map_err(|e| port_error(OP_LOAD, e))?;
+    let mut cmd = redis::cmd("HMGET");
+    cmd.arg(&keys.snap_policy)
+        .arg("enabled")
+        .arg("generation")
+        .arg("activation_generation")
+        .arg("activation_ms");
+    let value = super::settings::query(backend.transport(), &cmd, OP_LOAD, &call_context())
+        .await
+        .map_err(|e| port_error(OP_LOAD, e))?;
+    let (enabled, current, confirmed, cutoff): (
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    ) = redis::from_redis_value(value)
+        .map_err(|_| SnapshotPortError::from_backend(OP_LOAD, "invalid policy activation"))?;
+    if enabled.as_deref() != Some("1") || current != Some(generation) || confirmed != current {
+        return Ok(None);
+    }
+    Ok(cutoff
+        .filter(|ms| *ms >= 0)
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok()))
+}
+
 impl SnapshotPolicyStore for RedisSnapshotBackend {
     fn set_policy<'a>(
         &'a self,
@@ -380,6 +459,10 @@ impl SnapshotPolicyStore for RedisSnapshotBackend {
             let ctx = call_context();
             Ok(load_state(self, &keys, &ctx).await?.record)
         })
+    }
+
+    fn policy_is_confirmed(&self, generation: i64) -> SnapshotPortFuture<'_, bool> {
+        Box::pin(async move { Ok(activation(self, generation).await?.is_some()) })
     }
 
     fn cancel_policy<'a>(&'a self, expected_generation: i64) -> SnapshotPortFuture<'a, ()> {
@@ -491,7 +574,11 @@ impl SnapshotPolicyStore for RedisSnapshotBackend {
             let Some(record) = state.record else {
                 return Ok(SnapshotPolicyEvaluation::NoPolicy { next_wake_at: poll });
             };
-            let Some(slot) = record.policy.latest_due_slot(now, state.latest_completed) else {
+            let Some(cutoff) = activation(self, record.generation).await? else {
+                return Ok(SnapshotPolicyEvaluation::NoPolicy { next_wake_at: poll });
+            };
+            let floor = Some(cutoff).max(state.latest_completed);
+            let Some(slot) = record.policy.latest_due_slot(now, floor) else {
                 return Ok(SnapshotPolicyEvaluation::NoPolicy { next_wake_at: poll });
             };
             let retention = retention_secs(&record.policy)?;

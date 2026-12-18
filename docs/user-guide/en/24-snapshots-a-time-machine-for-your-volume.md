@@ -107,7 +107,7 @@ To recover a file, copy it from the snapshot to a separate folder on the live vo
 
 ## Daily snapshots without calendar reminders
 
-Daily policies run only on PostgreSQL. On Valkey or Redis, 0.3.0 refuses `policy set`. You can still use `policy show`, `policy cancel` and manual snapshots.
+Daily snapshots run on PostgreSQL and, starting with StudioFS 0.3.1, on Valkey or Redis. Keep a supporting client mounted with write access. On Valkey or Redis, `policy show` warns when an older client saved an inactive schedule. Run `policy set` again to confirm it or `policy cancel` to remove it. Even an identical replacement by an older client needs confirmation. If you confirm a 09:00 schedule at noon, the first eligible snapshot is tomorrow at 09:00. After an outage, a client can catch up on the latest eligible slot.
 
 Both 0.2.x and 0.3.0 use IANA 2025b so clients agree on the same daily slot. Local times can be off where rules changed later. In `America/Vancouver`, daily snapshots run one hour late from November 2026.
 

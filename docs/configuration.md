@@ -853,10 +853,15 @@ Check the reported PID, mount point and daemon log before retrying.
 An omitted policy timezone is persisted as `UTC`. Retention durations use
 integer values with `s`, `m`, `h`, `d`, or `w` suffixes (for example `7d`).
 
-Daily policies run only on PostgreSQL volumes. On a Valkey or Redis volume no
-mounted client evaluates them, so `policy set` returns an error and changes
-nothing. `policy show` and `policy cancel` still work there, for a policy that an
-older release stored. Manual snapshots work on every shared backend.
+Daily snapshots run on PostgreSQL and, starting with StudioFS 0.3.1, on Valkey
+or Redis. Keep a supporting client mounted with write access. On Valkey or
+Redis, `policy show` warns when an older client saved an inactive schedule. Run
+`policy set` again to confirm it or `policy cancel` to remove it. Even an
+identical replacement by an older client needs confirmation. If you confirm a
+09:00 schedule at noon, the first eligible snapshot is tomorrow at 09:00. After
+an outage, a client can catch up on the latest eligible slot. The scheduled
+instant must be strictly later than confirmation, so confirming at exactly 09:00
+also skips that day. Manual snapshots work on every shared backend.
 
 ## Multi-Client Workflow
 

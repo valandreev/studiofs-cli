@@ -637,7 +637,7 @@ pub trait SnapshotMountStore: Send + Sync {
     ) -> SnapshotPortFuture<'a, bool>;
 }
 
-/// PostgreSQL-authoritative daily automatic-policy operations.
+/// Shared daily automatic-policy operations.
 pub trait SnapshotPolicyStore: Send + Sync {
     /// Creates or updates one active policy through a generation CAS.
     fn set_policy<'a>(
@@ -649,6 +649,11 @@ pub trait SnapshotPolicyStore: Send + Sync {
     fn load_policy<'a>(
         &'a self,
     ) -> SnapshotPortFuture<'a, Option<crate::snapshot::SnapshotPolicyRecord>>;
+    /// Whether this generation may run. PostgreSQL policies are active on set.
+    fn policy_is_confirmed(&self, _generation: i64) -> SnapshotPortFuture<'_, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
     /// Cancels the active policy only when its generation still matches.
     fn cancel_policy<'a>(&'a self, expected_generation: i64) -> SnapshotPortFuture<'a, ()>;
 

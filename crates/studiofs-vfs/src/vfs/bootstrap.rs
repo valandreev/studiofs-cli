@@ -668,9 +668,12 @@ impl VfsBootstrap {
 fn build_snapshot_policy_evaluator(meta: &dyn VfsMeta) -> Option<Arc<SnapshotPolicyEvaluator>> {
     let policies = meta.snapshot_policy_store()?;
     let format_info = meta.get_format_info().ok()?;
-    let postgres = format_info.metadata.postgres?;
-    let volume =
-        SnapshotVolumeContext::new(postgres.volume_id, format_info.name, format_info.uuid).ok()?;
+    let volume = SnapshotVolumeContext::new(
+        format_info.metadata.shared_volume_id()?,
+        format_info.name,
+        format_info.uuid,
+    )
+    .ok()?;
     let evaluator = SnapshotPolicyEvaluatorId::new(format!(
         "vfs-policy-{}-{}",
         std::process::id(),
@@ -693,9 +696,12 @@ fn build_snapshot_worker(
     let jobs = meta.snapshot_job_store()?;
     let sources = meta.snapshot_source_reader()?;
     let format_info = meta.get_format_info().ok()?;
-    let postgres = format_info.metadata.postgres?;
-    let volume =
-        SnapshotVolumeContext::new(postgres.volume_id, format_info.name, format_info.uuid).ok()?;
+    let volume = SnapshotVolumeContext::new(
+        format_info.metadata.shared_volume_id()?,
+        format_info.name,
+        format_info.uuid,
+    )
+    .ok()?;
     let payloads: Arc<dyn SnapshotPayloadReader> =
         Arc::new(DataStoreSnapshotPayloadReader::new(data_store.clone(), volume.clone()).ok()?);
     let artifacts: Arc<dyn SnapshotArtifactStore> =

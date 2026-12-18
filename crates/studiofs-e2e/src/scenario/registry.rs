@@ -107,6 +107,8 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
             MetadataAccessRevocation::Postgres.definition(),
             MetadataAccessRevocation::Valkey.definition(),
             SnapshotV2Scenario::new(SnapshotV2Kind::SharedRoot).definition(),
+            SnapshotV2Scenario::new(SnapshotV2Kind::Daily).definition(),
+            SnapshotV2Scenario::new(SnapshotV2Kind::Mixed).definition(),
         ]
     })
 }
@@ -121,7 +123,9 @@ pub const RELEASE_GATE_SELECTOR: &str = "release-gate";
 /// Valkey run, which the gate's `valkey` step provides.
 const PUBLISHED_VOLUME_FIXTURE_CAPTURE: &str = "published-volume-fixture-capture";
 
-const RELEASE_GATE_EXCLUDED: [&str; 6] = [
+const RELEASE_GATE_EXCLUDED: [&str; 8] = [
+    "snapshot-valkey-daily",
+    "snapshot-valkey-mixed",
     PUBLISHED_VOLUME_FIXTURE_CAPTURE,
     "janitor-live-benchmark",
     MOUNTED_FORWARD_COMPAT_MATRIX,
@@ -314,6 +318,8 @@ pub(crate) fn resolve_scenario(name: &str) -> Option<Box<dyn Scenario>> {
         | "large-history-catchup" => Some(Box::new(AdvancedMountedScenario::new(
             AdvancedMountedKind::LargeHistoryColdBootstrap,
         ))),
+        "snapshot-valkey-daily" => Some(Box::new(SnapshotV2Scenario::new(SnapshotV2Kind::Daily))),
+        "snapshot-valkey-mixed" => Some(Box::new(SnapshotV2Scenario::new(SnapshotV2Kind::Mixed))),
         "snapshot-shared-root" => Some(Box::new(SnapshotV2Scenario::new(
             SnapshotV2Kind::SharedRoot,
         ))),

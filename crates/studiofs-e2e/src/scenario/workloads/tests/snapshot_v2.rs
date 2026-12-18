@@ -13,6 +13,8 @@ fn snapshot_v2_scenarios_are_registered_and_selectable_independently() {
     assert!(!matrix.contains(&"snapshot-manual-recovery"));
     assert!(!matrix.contains(&"snapshot-materializer-takeover"));
     assert!(names.contains(&"snapshot-shared-root"));
+    assert!(names.contains(&"snapshot-valkey-daily"));
+    assert!(names.contains(&"snapshot-valkey-mixed"));
     assert!(super::super::super::registry::resolve_scenario("snapshot-shared-root").is_some());
     assert!(names.contains(&"snapshot-manual-recovery"));
     assert!(names.contains(&"snapshot-materializer-takeover"));
