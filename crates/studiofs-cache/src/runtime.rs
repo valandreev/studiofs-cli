@@ -2569,6 +2569,11 @@ mod tests {
                 backend.put(93, b"pinned!", true).unwrap();
                 backend.pin(93);
                 assert_eq!(backend.get(90).unwrap().as_ref(), b"blocked");
+                if operation == "eviction" {
+                    // Finish any in-flight read touch before eviction snapshots its
+                    // cutoff. Eviction drains any touches still queued.
+                    backend.access_touch.stop_and_join();
+                }
                 backend.payload_store.fail_next_remove_for_test(90);
                 let before = backend.payload_store.sync_barrier_snapshot();
 
