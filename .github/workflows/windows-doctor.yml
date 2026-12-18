@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/windows-doctor.yml'
+      - 'crates/studiofs/Cargo.toml'
       - 'crates/studiofs/src/cli/doctor.rs'
       - 'crates/studiofs/src/cli/doctor/**'
       - 'crates/studiofs/tests/doctor.rs'

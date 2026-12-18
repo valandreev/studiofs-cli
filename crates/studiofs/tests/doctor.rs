@@ -892,6 +892,8 @@ fn support_report_rejects_unsafe_destinations() {
         assert!(String::from_utf8_lossy(&out.stdout).contains("local.volume_directory"));
     };
     reject(&file);
+    // Refusing to replace the existing file must also remove the staged report.
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 3);
     reject(tmp.path());
     reject(&tmp.path().join("private-missing/report"));
     reject(&root.join("meta/report"));
