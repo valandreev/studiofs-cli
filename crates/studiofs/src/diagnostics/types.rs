@@ -61,6 +61,51 @@ pub(crate) struct DiagnosticsSessionInfo {
     pub controller: Option<ControllerLease>,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct DiagnosticsSyncSafety {
+    pub state: studiofs_vfs::VfsSyncSafetyState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    pub reasons: Vec<studiofs_vfs::VfsSyncSafetyReason>,
+}
+
+impl From<studiofs_vfs::VfsSyncSafetySnapshot> for DiagnosticsSyncSafety {
+    fn from(proof: studiofs_vfs::VfsSyncSafetySnapshot) -> Self {
+        Self {
+            state: proof.state,
+            generation: Some(proof.generation),
+            reasons: proof.reasons,
+        }
+    }
+}
+
+// The VFS wire defaults conflate an absent generation with an explicit zero.
+// Require all three fields for a positive verdict, retaining negative evidence.
+fn decode_sync_safety<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<DiagnosticsSyncSafety, D::Error> {
+    use studiofs_vfs::{VfsSyncSafetyReason, VfsSyncSafetyState};
+
+    #[derive(Deserialize)]
+    struct Proof {
+        state: Option<VfsSyncSafetyState>,
+        generation: Option<u64>,
+        reasons: Option<Vec<VfsSyncSafetyReason>>,
+    }
+
+    let proof = Proof::deserialize(deserializer)?;
+    let mut state = proof.state.unwrap_or_default();
+    if state == VfsSyncSafetyState::Safe && (proof.generation.is_none() || proof.reasons.is_none())
+    {
+        state = VfsSyncSafetyState::Unknown;
+    }
+    Ok(DiagnosticsSyncSafety {
+        state,
+        generation: proof.generation,
+        reasons: proof.reasons.unwrap_or_default(),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct DiagnosticsHealthSnapshot {
     pub generated_unix_ms: u64,
@@ -73,8 +118,8 @@ pub(crate) struct DiagnosticsHealthSnapshot {
     #[serde(default)]
     pub synchronization: DiagnosticsSynchronizationSnapshot,
     /// Missing legacy telemetry cannot certify synchronization completion.
-    #[serde(default)]
-    pub sync_safety: studiofs_vfs::VfsSyncSafetySnapshot,
+    #[serde(default, deserialize_with = "decode_sync_safety")]
+    pub sync_safety: DiagnosticsSyncSafety,
     /// Mount-local replication and invalidation coherence health.
     #[serde(default)]
     pub coherence: CoherenceHealthSnapshot,
@@ -118,8 +163,8 @@ pub(crate) struct DiagnosticsRuntimeSnapshot {
     pub cache: DiagnosticsCacheSnapshot,
     pub synchronization: DiagnosticsSynchronizationSnapshot,
     /// Mount-owned proof of outbound remote durability; absent legacy telemetry is unknown.
-    #[serde(default)]
-    pub sync_safety: studiofs_vfs::VfsSyncSafetySnapshot,
+    #[serde(default, deserialize_with = "decode_sync_safety")]
+    pub sync_safety: DiagnosticsSyncSafety,
     /// Canonical mount-local replication and invalidation coherence health.
     ///
     /// `synchronization.state.coherence` is retained as a compatibility mirror
