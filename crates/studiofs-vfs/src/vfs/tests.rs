@@ -28003,6 +28003,33 @@ fn reset_diagnostics_observability_notifies_kernel_invalidator() {
 }
 
 #[test]
+fn reset_uses_aggregate_async_write_sampler_and_preserves_legacy_baseline() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_test_vfs(&tmp, "reset-aggregate-async-write");
+    let measured = || {
+        Some(VfsFuseAsyncWriteSnapshot {
+            completed_writes: 7,
+            pending_writes: 2,
+            ..Default::default()
+        })
+    };
+    vfs.set_fuse_async_write_sampler(move |detailed| {
+        assert!(!detailed, "reset should not enumerate inodes");
+        measured()
+    });
+    vfs.reset_diagnostics_observability();
+    let aggregate = vfs.health_write_path().fuse_async_write;
+    assert_eq!(aggregate.completed_writes, 0);
+    assert_eq!(aggregate.pending_writes, 2);
+
+    vfs.set_fuse_async_write_snapshot_source(measured);
+    vfs.reset_diagnostics_observability();
+    let legacy = vfs.write_path_observability_snapshot().fuse_async_write;
+    assert_eq!(legacy.completed_writes, 0);
+    assert_eq!(legacy.pending_writes, 2);
+}
+
+#[test]
 fn reset_diagnostics_observability_clears_fuse_async_write_snapshot() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (_rt, vfs, _meta) = make_test_vfs(&tmp, "reset-fuse-async-write-snapshot");

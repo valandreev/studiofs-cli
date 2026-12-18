@@ -5495,7 +5495,8 @@ impl StudioVfs {
             let mut baseline = diagnostics
                 .source
                 .as_ref()
-                .and_then(|(_, source)| source(true))
+                // Legacy sources can only supply a detailed snapshot.
+                .and_then(|(_, source)| source(false).or_else(|| source(true)))
                 .unwrap_or_else(|| diagnostics.raw.clone());
             baseline.pending_writes_per_inode.clear();
             diagnostics.raw = baseline.clone();
