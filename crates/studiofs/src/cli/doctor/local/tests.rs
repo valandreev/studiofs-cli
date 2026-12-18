@@ -106,7 +106,7 @@ async fn same_authenticated_health_drives_storage_and_sync() {
                 );
                 live_sample(reader, &relative.join("meta/demo"), &uuid).await
             } else {
-                probe(&relative, "demo", None).await
+                probe(&relative, "demo", None, &OnceCell::new()).await
             };
             assert!(
                 evidence.outbound.sync_health.is_some(),
@@ -151,7 +151,10 @@ async fn same_authenticated_health_drives_storage_and_sync() {
     }
     drop(socket);
     assert_eq!(
-        probe(&relative, "demo", None).await.storage.reason,
+        probe(&relative, "demo", None, &OnceCell::new())
+            .await
+            .storage
+            .reason,
         "mount_unreachable"
     );
 }
@@ -174,7 +177,7 @@ fn snapshot_owner_does_not_hide_regular_mount() {
         locks.push(lock);
     }
     assert!(matches!(
-        mount::discover(root.path(), "demo"),
+        mount::discover(root.path(), "demo").0,
         Mount::Active(None)
     ));
 }
@@ -192,4 +195,196 @@ async fn expired_scanner_preserves_deadline_and_incomplete_coverage() {
     let scan = finding.scan.unwrap();
     assert_eq!(scan.reason, Some("deadline"));
     assert!(!scan.coverage.metadata && !scan.coverage.scratch && !scan.coverage.payload);
+}
+
+#[test]
+fn support_report_recorded_roots() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let allowed = |record: &str| {
+        let checks = Checks::default();
+        checks.dir.set(tmp.path().join("root/meta/demo")).unwrap();
+        checks
+            .inventory
+            .set(Inventory {
+                volume: "demo".into(),
+                owner: Mount::Absent,
+                paths: vec![],
+            })
+            .unwrap();
+        checks.recorded.set(record.into()).unwrap();
+        super::super::support::destination(&tmp.path().join("out"), &checks, None).is_ok()
+    };
+    #[cfg(unix)]
+    assert!(!allowed("/"));
+    assert!(!allowed(""));
+    assert!(!allowed("relative-cache"));
+}
+
+#[tokio::test]
+async fn support_report_revalidates_inventory_before_staging() {
+    use std::fs;
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let root = tmp.path().join("root");
+    let mounts = root.join("mounts");
+    let output = tmp.path().join("output");
+    fs::create_dir_all(&mounts).unwrap();
+    fs::create_dir(&output).unwrap();
+    let mut checks = Checks::default();
+    checks.dir.set(root.join("meta/demo")).unwrap();
+    let original = mounts.join("original.json");
+    let snapshot = serde_json::json!({
+        "snapshot_id": "old", "mount_point": root.join("z"), "cache_path": root.join("a")
+    });
+    fs::write(original, snapshot.to_string()).unwrap();
+    checks.sample("demo", None).await;
+    // Directory enumeration order is unspecified.
+    checks.inventory.get_mut().unwrap().paths.reverse();
+    let report = super::super::Report {
+        schema_version: 1,
+        observed_at_unix_ms: 0,
+        local_only: true,
+        elapsed_ms: 0,
+        result: Status::Pass,
+        checks: vec![],
+    };
+    let path = output.join("report");
+    let save = || {
+        super::super::support::destination(&path, &checks, None)
+            .and_then(|destination| report.save(&destination))
+    };
+    save().unwrap();
+    fs::remove_file(&path).unwrap();
+    let record = mounts.join("snapshot.json");
+    fs::write(
+        &record,
+        serde_json::json!({"snapshot_id":"s","mount_point":output}).to_string(),
+    )
+    .unwrap();
+    assert!(save().is_err());
+    fs::write(
+        &record,
+        serde_json::json!({"snapshot_id":"s","mount_point":root.join("elsewhere")}).to_string(),
+    )
+    .unwrap();
+    assert!(save().is_err());
+    fs::write(&record, "{").unwrap();
+    assert!(save().is_err());
+    assert_eq!(fs::read_dir(output).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn support_report_swapped_before_save() {
+    swapped_output(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn support_report_swapped_before_publish() {
+    swapped_output(true).await;
+}
+
+#[cfg(unix)]
+async fn swapped_output(during_save: bool) {
+    use std::fs;
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let root = tmp.path().join("root");
+    let output = tmp.path().join("output");
+    let moved = tmp.path().join("moved");
+    fs::create_dir_all(root.join("mounts")).unwrap();
+    fs::create_dir(&output).unwrap();
+    let checks = Checks::default();
+    checks.dir.set(root.join("meta/demo")).unwrap();
+    checks.sample("demo", None).await;
+    let report = super::super::Report {
+        schema_version: 1,
+        observed_at_unix_ms: 0,
+        local_only: true,
+        elapsed_ms: 0,
+        result: Status::Pass,
+        checks: vec![],
+    };
+    let destination =
+        super::super::support::destination(&output.join("report"), &checks, None).unwrap();
+    let swap = || {
+        fs::rename(&output, &moved).unwrap();
+        fs::create_dir(&output).unwrap();
+    };
+    let result = if during_save {
+        report.save_with(
+            &destination,
+            || {},
+            || {
+                swap();
+                let name = fs::read_dir(&moved)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .file_name();
+                fs::write(output.join(name), "sentinel").unwrap();
+            },
+        )
+    } else {
+        swap();
+        report.save(&destination)
+    };
+    assert!(result.is_err());
+    assert!(!output.join("report").exists());
+    assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
+    let entries = fs::read_dir(output)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(entries.len(), usize::from(during_save));
+    for entry in entries {
+        assert_eq!(fs::read(entry.path()).unwrap(), b"sentinel");
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn support_report_windows_directory_swapped_before_staging() {
+    use std::fs;
+
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let root = tmp.path().join("root");
+    let output = tmp.path().join("output");
+    let moved = tmp.path().join("moved");
+    fs::create_dir_all(root.join("mounts")).unwrap();
+    fs::create_dir(&output).unwrap();
+    let checks = Checks::default();
+    checks.dir.set(root.join("meta/demo")).unwrap();
+    checks.sample("demo", None).await;
+    let report = super::super::Report {
+        schema_version: 1,
+        observed_at_unix_ms: 0,
+        local_only: true,
+        elapsed_ms: 0,
+        result: Status::Pass,
+        checks: vec![],
+    };
+    let destination =
+        super::super::support::destination(&output.join("report"), &checks, None).unwrap();
+    let mut swapped = false;
+    let mut staged_in_replacement = false;
+    let result = report.save_with(
+        &destination,
+        || {
+            fs::rename(&output, &moved).expect("rename the checked output directory");
+            fs::create_dir(&output).expect("create a replacement output directory");
+            swapped = true;
+        },
+        || {
+            staged_in_replacement = fs::read_dir(&output).unwrap().next().is_some();
+        },
+    );
+    assert!(swapped, "save returned before the directory swap");
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
+    assert!(
+        !staged_in_replacement,
+        "report staged in replacement directory"
+    );
 }

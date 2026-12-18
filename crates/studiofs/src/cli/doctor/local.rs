@@ -19,14 +19,68 @@ mod tests;
 
 const PROTECT: &str = "Preserve metadata and cache for unpublished work. Check the original owner before any recovery or restart.";
 
+#[derive(Debug)]
+struct Inventory {
+    volume: String,
+    owner: Mount,
+    paths: Vec<PathBuf>,
+}
+
 #[derive(Default)]
 pub(super) struct Checks {
     dir: OnceCell<PathBuf>,
     storage: Cell<Option<Finding>>,
     disk: OnceCell<PathBuf>,
+    // For destination exclusion only. Never probe this unverified path.
+    recorded: OnceCell<PathBuf>,
+    inventory: OnceCell<Inventory>,
     scan: Cell<bool>,
 }
 impl Checks {
+    pub(super) fn client_root(&self) -> Option<&Path> {
+        self.dir.get()?.parent()?.parent()
+    }
+
+    pub(super) fn inventory_unchanged(&self) -> Option<()> {
+        let initial = self.inventory.get()?;
+        let root = self.client_root()?.to_owned();
+        let volume = initial.volume.clone();
+        // The runtime has shut down. A late reader must never be able to stage a file.
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = sender.send(mount::discover(&root, &volume));
+            })
+            .ok()?;
+        let (owner, mut paths) = receiver
+            .recv_timeout(super::DEFAULT_LIMITS.per_check)
+            .ok()?;
+        let mut expected = initial.paths.clone();
+        expected.sort_unstable();
+        paths.sort_unstable();
+        (owner != Mount::Uncertain && owner == initial.owner && paths == expected).then_some(())
+    }
+
+    pub(super) fn recorded_paths(&self) -> Option<impl Iterator<Item = &Path>> {
+        let paths = self
+            .inventory
+            .get()?
+            .paths
+            .iter()
+            .chain(self.recorded.get());
+        // The writer's cwd and the original meaning of ".." across links
+        // are unknown. Never resolve record paths in the Doctor process.
+        if paths.clone().any(|path| {
+            !path.is_absolute()
+                || path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+        }) {
+            return None;
+        }
+        Some(paths.map(PathBuf::as_path))
+    }
+
     pub(super) async fn directory(&self, volume: &str, local_only: bool) -> Finding {
         let volume = volume.to_owned();
         self.directory_with(move || {
@@ -68,15 +122,19 @@ impl Checks {
     }
 
     pub(super) async fn sample(&self, volume: &str, base: Option<&Path>) -> Finding {
-        let Some(root) = self.dir.get().and_then(|p| p.parent()?.parent()) else {
+        let Some(root) = self.client_root() else {
             return sync(None);
         };
         let Evidence {
             outbound,
             storage,
             disk,
+            recorded,
             scan,
-        } = probe(root, volume, base).await;
+        } = probe(root, volume, base, &self.inventory).await;
+        if let Some(path) = recorded {
+            let _ = self.recorded.set(path);
+        }
         self.storage.set(Some(storage));
         self.scan.set(scan);
         if let Some(path) = disk {
@@ -294,6 +352,7 @@ struct Evidence {
     outbound: Finding,
     storage: Finding,
     disk: Option<PathBuf>,
+    recorded: Option<PathBuf>,
     scan: bool,
 }
 
@@ -307,16 +366,32 @@ impl Evidence {
             outbound: sync(None),
             storage,
             disk: None,
+            recorded: None,
             scan: false,
         }
     }
 }
 
-async fn probe(root: &Path, volume: &str, base: Option<&Path>) -> Evidence {
+async fn probe(
+    root: &Path,
+    volume: &str,
+    base: Option<&Path>,
+    inventory: &OnceCell<Inventory>,
+) -> Evidence {
     let path = root.to_owned();
     let name = volume.to_owned();
     let mount = tokio::task::spawn_blocking(move || mount::discover(&path, &name))
         .await
+        .map(|(owner, paths)| {
+            if !matches!(owner, Mount::Uncertain) {
+                let _ = inventory.set(Inventory {
+                    volume: volume.to_owned(),
+                    owner: owner.clone(),
+                    paths,
+                });
+            }
+            owner
+        })
         .unwrap_or(Mount::Uncertain);
     let dir = root.join("meta").join(volume);
     match mount {
@@ -335,7 +410,7 @@ async fn probe(root: &Path, volume: &str, base: Option<&Path>) -> Evidence {
         Mount::Stale | Mount::Absent => {
             let name = volume.to_owned();
             let base = base.map(Path::to_owned);
-            let Ok((storage, disk)) =
+            let Ok((storage, disk, recorded)) =
                 tokio::task::spawn_blocking(move || stopped::inspect(&dir, &name, base.as_deref()))
                     .await
             else {
@@ -356,6 +431,7 @@ async fn probe(root: &Path, volume: &str, base: Option<&Path>) -> Evidence {
                 outbound,
                 storage,
                 scan: disk.is_some(),
+                recorded,
                 disk,
             }
         }
@@ -447,6 +523,7 @@ async fn live_sample(mut reader: LocalEvidenceReader, dir: &Path, uuid: &str) ->
     Evidence {
         outbound: sync(Some(sample)),
         storage: f,
+        recorded: Some(g.cache_path),
         disk,
         scan: false,
     }

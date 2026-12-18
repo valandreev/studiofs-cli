@@ -4,8 +4,8 @@ Run `studiofs doctor myvolume --local-only` to inspect local evidence without
 DNS or service probes. Add `--json` for a single JSON object on stdout.
 Use a local client root. Doctor can request Health over authenticated local IPC
 from a running mount. It never initializes a volume, opens metadata for writing,
-takes a controller lease, starts a mount, attempts recovery, writes logs or
-saves a report.
+takes a controller lease, starts a mount, attempts recovery or writes logs.
+It saves a support file only with `--report`.
 
 Doctor checks for the volume directory under the client root.
 With `--local-only`, doctor uses a nonempty `STUDIOFS_CLIENT_ROOT` or, when
@@ -16,6 +16,54 @@ path because filesystem access can still follow a network mount.
 Normal mode uses the standard client root and platform home lookup.
 An existing directory alone says nothing about database health or publication.
 No check certifies write access.
+
+## Prepare a local support file
+
+Start with `studiofs status myvolume` to check the age and publication state
+of a sample. For more context, choose a private local directory outside the
+mount, client root and cache. Use a new filename in an existing directory.
+
+```sh
+studiofs doctor myvolume --report doctor.json
+studiofs doctor myvolume --local-only --report offline.json
+```
+
+Doctor runs the same checks once. The first command can contact configured
+services. The second skips those probes and DNS. Neither sends a support
+file. Review the file locally, including times and findings, and decide
+whether to share a copy through an agreed channel. See the
+[sharing checklist](user-guide/en/29-logs-diagnostics-and-asking-for-help.md).
+
+Support schema version 1 includes observation time, elapsed time, local-only
+mode, aggregate result, coverage and the sanitization policy. Each row keeps
+the check ID, status, severity, reason, safe explanation, duration and next
+action. A sync sample includes age and validity. A deep scan keeps phase
+coverage, reason, finding types and counts. Unknown checks leave coverage
+`incomplete` even if another failure determines the exit code. Deliberate
+skips remain visible. Complete coverage applies only to requested checks.
+
+The file omits credentials, tokens, connection strings, URLs, private paths,
+filenames, user and volume identifiers, sample IDs, raw errors, events, logs,
+configuration, cache data and file contents. The support file intentionally omits
+raw storage, disk space and per-phase metrics. Ordinary `--json` stdout has
+its own schema below and can include scan sample IDs. With both flags the
+save notice and policy go to stderr so stdout remains one JSON object.
+
+Doctor stages the file in the destination directory and will not replace an
+existing file or symlink. The immediate parent directory cannot be a symlink.
+Doctor rejects destinations under known mounts and caches even when Health
+is unavailable. It also refuses to save if it cannot determine the client root
+or complete mount discovery, or if a recorded payload root cannot be verified.
+This includes relative paths, paths containing `..` and missing cache paths
+for any locked volume. To guard against cache base aliases, Doctor also
+rejects directories named after a recorded UUID and their descendants.
+Doctor also rejects saves in or below any directory with an `index/cache.redb`
+entry in a real `index` directory, even if a symlink hides the UUID. It checks
+for the entry without opening the index.
+If saving fails, Doctor still prints the checks,
+reports the failure on stderr and exits 2. Check permissions and free space,
+then choose an unused name in a writable directory outside mounts, the client
+root and caches. A successful save preserves the diagnostic exit code.
 
 ## Local evidence
 
@@ -108,7 +156,7 @@ or FSKit build support and access to `/Volumes`. Extension approval can remain
 unknown. No check mounts, installs software, elevates privileges or proves
 access to a particular mount directory.
 
-## Schema version 1
+## Stdout schema version 1
 
 `schema_version`, `local_only`, `observed_at_unix_ms`, `elapsed_ms`, `result` and `checks` are the
 top-level fields. Checks appear in registration order. Each has a stable

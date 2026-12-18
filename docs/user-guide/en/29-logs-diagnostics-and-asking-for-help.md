@@ -23,17 +23,37 @@ studiofs status myvolume --verbose --cache-dir "D:\StudioFS-cache"
 
 A missing metric or a warning about stale data is useful information too. It does not prove that the corresponding queue is empty or that everything has synchronized. Save the error text as well if the `status` command itself fails.
 
-Include your OS version and build, and the filesystem driver version: WinFSP on Windows, macFUSE on macOS, or FUSE on Linux. For a problem involving two computers, include both client versions. Also specify the S3 storage type and PostgreSQL version, if known; passwords are not needed for this.
+Include your OS version and build, and the filesystem driver version: WinFSP on Windows, macFUSE on macOS, or FUSE on Linux. For a problem involving two computers, include both client versions. Also specify the S3 storage type and PostgreSQL or Valkey version, if known; passwords are not needed for this.
 
 You can open help for an individual command:
 
 ```bash
 studiofs status --help
+studiofs doctor --help
 studiofs perf --help
 studiofs mount --help
 ```
 
 Use the help for your **installed version**: available options can differ between releases.
+
+## Prepare a report locally
+
+Check the sample age and publication state with `status`. For a support report, open a private local folder outside the mount, client root and cache. Choose a new filename and run one of these commands.
+
+```bash
+studiofs doctor myvolume --report doctor.json
+studiofs doctor myvolume --local-only --report offline.json
+```
+
+The first command may contact PostgreSQL or Valkey and S3. The second skips service checks and DNS. Both show the results and what was excluded. Without `--report`, Doctor saves nothing. If saving fails, Doctor still prints the checks and exits with code 2. Check free space and choose an unused name in a writable folder outside mounts, the client root and caches. The immediate parent folder cannot be a symlink. Doctor never overwrites existing files. If a recorded path is relative or contains `..`, or any locked volume has no recorded cache path, Doctor may refuse to save even outside the volume.
+
+Doctor also blocks saves in or below folders named after a recorded UUID or containing `index/cache.redb` in a real `index` directory. This can include unrelated folders.
+
+The support file intentionally omits raw storage, disk space and per-phase metrics.
+
+Open the versioned JSON before deciding whether to share it. It includes times, sample age when available, check IDs, severity, verdicts, reasons and suggested actions. Check for `skipped` and `incomplete` before drawing conclusions. Doctor excludes credentials, tokens, connection strings, URLs, private paths, filenames, personal and volume identifiers, raw errors, events, logs, configuration, cache data and file contents.
+
+Doctor never sends the report. Even times and findings may be sensitive. Share only a reviewed copy through an agreed channel. Ordinary `--json` output can include extra details such as inode IDs. Review other attachments separately.
 
 ## If the problem appears under load
 
@@ -121,7 +141,7 @@ Summary:
 Environment:
 - StudioFS: studiofs --version output from each client involved
 - OS and build; filesystem driver and version
-- S3 storage type; PostgreSQL version, if known
+- S3 storage type; PostgreSQL or Valkey version, if known
 - Number of clients; network type; local or external SSD for the cache
 
 Prerequisites:
@@ -140,7 +160,7 @@ Frequency: every time / sometimes / once; number of attempts
 Event time and time zone:
 
 Attachments:
-- Redacted status --verbose output
+- Reviewed Doctor JSON or redacted status --verbose output
 - Log excerpt covering the specified time
 - Short perf.jsonl if the problem concerns performance
 
