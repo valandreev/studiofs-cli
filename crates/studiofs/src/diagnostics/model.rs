@@ -140,9 +140,9 @@ impl Phases {
         {
             phases.staging = Phase::Pending;
         }
-        // Health samples the upload queue twice. Either observation can
+        // Older producers sampled the queue twice. Either observation can
         // contradict an otherwise clean verdict during a handoff.
-        let uploads = [&h.upload, &h.write_path.upload];
+        let uploads = [&h.upload.stats, &h.write_path.upload];
         if uploads.iter().any(|stats| {
             stats.pending_uploads != 0
                 || stats.pending_upload_bytes != 0
@@ -246,7 +246,7 @@ pub(crate) fn classify(mut sample: Sample<'_>, now_unix_ms: u64) -> SyncHealth {
     let conflict = h.is_some_and(|h| {
         h.write_path.fuse_async_write_available == Some(false)
             || h.upload.pending_upload_bytes_complete == Some(false)
-            || h.write_path.upload.pending_upload_bytes_complete == Some(false)
+            || h.write_path.pending_upload_bytes_complete == Some(false)
     }) || reported.is_some() && backend != reported
         || verdict == State::Safe && (!reasons.is_empty() || phases.outbound_pending());
     let validity = sample.validity(generation, age_ms, conflict);

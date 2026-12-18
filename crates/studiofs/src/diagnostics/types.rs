@@ -106,14 +106,90 @@ fn decode_sync_safety<'de, D: serde::Deserializer<'de>>(
     })
 }
 
+/// Coverage belongs to diagnostics. Older producers omit the marker.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub(crate) struct DiagnosticsUpload {
+    #[serde(flatten)]
+    pub stats: VfsUploadStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_upload_bytes_complete: Option<bool>,
+}
+
+impl std::ops::Deref for DiagnosticsUpload {
+    type Target = VfsUploadStats;
+    fn deref(&self) -> &Self::Target {
+        &self.stats
+    }
+}
+
+impl std::ops::DerefMut for DiagnosticsUpload {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.stats
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DiagnosticsWritePath {
+    pub snapshot: VfsWritePathObservabilitySnapshot,
+    pub fuse_async_write_available: Option<bool>,
+    pub pending_upload_bytes_complete: Option<bool>,
+}
+
+impl std::ops::Deref for DiagnosticsWritePath {
+    type Target = VfsWritePathObservabilitySnapshot;
+    fn deref(&self) -> &Self::Target {
+        &self.snapshot
+    }
+}
+
+impl std::ops::DerefMut for DiagnosticsWritePath {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.snapshot
+    }
+}
+
+// The VFS snapshot already owns the upload key. Flattening a second upload
+// object would emit duplicate keys and lose either counters or coverage.
+impl Serialize for DiagnosticsWritePath {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut value = serde_json::to_value(&self.snapshot).map_err(serde::ser::Error::custom)?;
+        if let Some(available) = self.fuse_async_write_available {
+            value["fuse_async_write_available"] = available.into();
+        }
+        if let Some(complete) = self.pending_upload_bytes_complete {
+            value["upload"]["pending_upload_bytes_complete"] = complete.into();
+        }
+        value.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for DiagnosticsWritePath {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let fuse_async_write_available =
+            Option::<bool>::deserialize(&value["fuse_async_write_available"])
+                .map_err(serde::de::Error::custom)?;
+        let pending_upload_bytes_complete =
+            Option::<bool>::deserialize(&value["upload"]["pending_upload_bytes_complete"])
+                .map_err(serde::de::Error::custom)?;
+        let snapshot = VfsWritePathObservabilitySnapshot::deserialize(value)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            snapshot,
+            fuse_async_write_available,
+            pending_upload_bytes_complete,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct DiagnosticsHealthSnapshot {
     pub generated_unix_ms: u64,
     pub ingress: VfsIngressStats,
-    pub upload: VfsUploadStats,
+    pub upload: DiagnosticsUpload,
     pub file_sessions: VfsFileSessionStats,
     pub foreground_reads: VfsForegroundReadProtectionStats,
-    pub write_path: VfsWritePathObservabilitySnapshot,
+    pub write_path: DiagnosticsWritePath,
     /// Mount-local replication backlog and file-session telemetry.
     #[serde(default)]
     pub synchronization: DiagnosticsSynchronizationSnapshot,
@@ -156,8 +232,8 @@ pub(crate) struct DiagnosticsRuntimeSnapshot {
     #[serde(default)]
     pub process: DiagnosticsProcessSnapshot,
     pub ingress: VfsIngressStats,
-    pub write_path: VfsWritePathObservabilitySnapshot,
-    pub upload: VfsUploadStats,
+    pub write_path: DiagnosticsWritePath,
+    pub upload: DiagnosticsUpload,
     #[serde(default)]
     pub zeroio: VfsZeroIoRuntimeSnapshot,
     pub cache: DiagnosticsCacheSnapshot,

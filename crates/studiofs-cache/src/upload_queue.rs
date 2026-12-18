@@ -71,8 +71,6 @@ pub struct PendingUploadSummary {
     pub count: usize,
     /// Sum of recorded payload lengths, excluding `unknown_len_object_ids`.
     pub payload_bytes: u64,
-    /// Includes objects omitted from the aggregate-only ID list.
-    pub unknown_len_count: usize,
     /// Pending objects queued without a recorded payload length.
     pub unknown_len_object_ids: Vec<u64>,
     /// Enqueue time of the oldest pending operation.
@@ -700,16 +698,15 @@ impl UploadQueue {
 
     /// Summarize the pending upload ops from incrementally maintained totals.
     pub fn pending_summary(&self) -> PendingUploadSummary {
-        self.summary(true)
+        self.summary(true).0
     }
 
-    pub(crate) fn summary(&self, include_unknown_ids: bool) -> PendingUploadSummary {
+    pub(crate) fn summary(&self, include_unknown_ids: bool) -> (PendingUploadSummary, usize) {
         let state = self.pending_state.lock();
         let totals = &state.totals;
-        PendingUploadSummary {
+        let summary = PendingUploadSummary {
             count: state.by_object.len(),
             payload_bytes: totals.payload_bytes,
-            unknown_len_count: totals.unknown_len_object_ids.len(),
             unknown_len_object_ids: if include_unknown_ids {
                 totals.unknown_len_object_ids.iter().copied().collect()
             } else {
@@ -724,7 +721,8 @@ impl UploadQueue {
                 .next_back()
                 .copied()
                 .unwrap_or(0),
-        }
+        };
+        (summary, totals.unknown_len_object_ids.len())
     }
 
     #[cfg(test)]
@@ -736,7 +734,6 @@ impl UploadQueue {
         };
         for op in state.by_object.values() {
             if op.payload_len == 0 {
-                summary.unknown_len_count += 1;
                 summary.unknown_len_object_ids.push(op.object_id);
             } else {
                 summary.payload_bytes = summary.payload_bytes.saturating_add(op.payload_len);
@@ -1431,7 +1428,6 @@ mod tests {
                 count: 3,
                 payload_bytes: 4096 + 8192,
                 unknown_len_object_ids: vec![102],
-                unknown_len_count: 1,
                 oldest_created_unix_ms: snapshot.iter().map(|op| op.created_unix_ms).min(),
                 retrying: 1,
                 retry_count_sum: 2,
@@ -1450,8 +1446,10 @@ mod tests {
         assert_eq!(queue.pending_age_stats_ms(now), (ages[1], ages[2]));
         assert_eq!(queue.pending_count(), 3);
         assert_eq!(summary, queue.pending_summary_by_scan());
+        let (aggregate, unknown_len_count) = queue.summary(false);
+        assert_eq!(unknown_len_count, 1);
         assert_eq!(
-            queue.summary(false),
+            aggregate,
             PendingUploadSummary {
                 unknown_len_object_ids: Vec::new(),
                 ..summary.clone()

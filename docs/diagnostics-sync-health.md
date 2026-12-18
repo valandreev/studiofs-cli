@@ -118,8 +118,8 @@ Only successive compatible observations from the same mount can produce
 deltas. A decrease invalidates the interval. Upload queue length and bytes
 are gauges. Health counts every pending operation, with pending bytes limited
 to recorded lengths. When `pending_upload_bytes_complete` is false, the
-health byte count is a lower bound. This applies to both upload samples and
-the dirty-pressure gauge derived from the write-path sample. Linux FUSE
+health byte count is a lower bound. The same queue sample supplies `upload`,
+`write_path.upload`, and the pending bytes in the dirty-pressure gauge. Linux FUSE
 supplies aggregate write gauges without enumerating inodes. When
 `write_path.fuse_async_write_available` is false, ignore the placeholder
 write gauges. Either explicit limitation prevents a synchronized verdict.

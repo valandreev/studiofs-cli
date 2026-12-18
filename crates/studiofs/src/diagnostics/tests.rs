@@ -72,6 +72,9 @@ fn live_health_omits_inode_details_while_explicit_runtime_retains_them() {
             assert_eq!(health.upload.pending_uploads, size as usize);
             let wire = serde_json::to_value(&health).unwrap();
             assert_eq!(wire["upload"]["pending_upload_bytes_complete"], false);
+            assert_eq!(wire["write_path"]["upload"], wire["upload"]);
+            serde_json::from_value::<VfsWritePathObservabilitySnapshot>(wire["write_path"].clone())
+                .unwrap();
             assert_eq!(wire["write_path"]["fuse_async_write_available"], false);
             assert_eq!(
                 health.upload.pending_upload_snapshot_calls,
@@ -1609,9 +1612,12 @@ fn materialize_report_reuses_single_runtime_snapshot_for_report_and_view() {
                 + 1;
             DiagnosticsRuntimeSnapshot {
                 generated_unix_ms: 10_000 + sequence,
-                upload: VfsUploadStats {
-                    pending_uploads: sequence as usize,
-                    ..VfsUploadStats::default()
+                upload: DiagnosticsUpload {
+                    stats: VfsUploadStats {
+                        pending_uploads: sequence as usize,
+                        ..VfsUploadStats::default()
+                    },
+                    ..Default::default()
                 },
                 ..DiagnosticsRuntimeSnapshot::default()
             }

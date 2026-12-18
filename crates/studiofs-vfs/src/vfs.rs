@@ -4209,6 +4209,16 @@ type RetainedRestoreHook = Arc<
         + Sync,
 >;
 
+/// Write-path counters and measurement coverage from the same observation.
+pub struct WritePathSample {
+    /// Counters shared with the detailed observability API.
+    pub snapshot: VfsWritePathObservabilitySnapshot,
+    /// Whether the adapter supplied async write gauges.
+    pub fuse_async_write_available: bool,
+    /// Whether every queued upload had a recorded length.
+    pub pending_upload_bytes_complete: bool,
+}
+
 /// The core VFS - satisfies filesystem operations using metadata + data + cache.
 ///
 /// # Synchronous mutations
@@ -7451,12 +7461,23 @@ impl StudioVfs {
 
     /// Returns the current upload counters and throughput metrics.
     pub fn upload_stats(&self) -> VfsUploadStats {
-        self.collect_upload_stats(self.cached_store.pending_upload_summary())
+        self.sample_upload_stats(true).0
     }
 
     /// Aggregate-only queue view for polling. Bytes include recorded lengths only.
     pub fn health_upload_stats(&self) -> VfsUploadStats {
-        self.collect_upload_stats(self.cached_store.pending_upload_totals())
+        self.sample_upload_stats(false).0
+    }
+
+    fn sample_upload_stats(&self, detailed: bool) -> (VfsUploadStats, bool) {
+        let (pending, unknown) = if detailed {
+            let summary = self.cached_store.pending_upload_summary();
+            let unknown = summary.unknown_len_object_ids.len();
+            (summary, unknown)
+        } else {
+            self.cached_store.pending_upload_totals()
+        };
+        (self.collect_upload_stats(pending), unknown == 0)
     }
 
     fn collect_upload_stats(
@@ -7494,7 +7515,6 @@ impl StudioVfs {
             raw_threshold_fragments_uploaded: compression.raw_threshold_fragments_uploaded,
             decompression_nanos: compression.decompression_nanos,
             pending_uploads: pending.count,
-            pending_upload_bytes_complete: Some(pending.unknown_len_count == 0),
             pending_upload_bytes,
             oldest_pending_upload_age_ms,
             active_uploads: self.upload_scheduler.in_flight(),
@@ -9423,15 +9443,16 @@ impl StudioVfs {
 
     /// Snapshot write-path observability counters and metrics.
     pub fn write_path_observability_snapshot(&self) -> VfsWritePathObservabilitySnapshot {
-        self.collect_write_path(true)
+        self.sample_write_path(true).snapshot
     }
 
     /// Polling must never ask the bridge to enumerate outstanding writes by inode.
     pub fn health_write_path(&self) -> VfsWritePathObservabilitySnapshot {
-        self.collect_write_path(false)
+        self.sample_write_path(false).snapshot
     }
 
-    fn collect_write_path(&self, detailed: bool) -> VfsWritePathObservabilitySnapshot {
+    /// Sample diagnostics with optional per-inode details and upload length estimates.
+    pub fn sample_write_path(&self, detailed: bool) -> WritePathSample {
         let (fuse_async_write, available) = if detailed {
             (self.fuse_async_write_snapshot(), true)
         } else {
@@ -9740,11 +9761,7 @@ impl StudioVfs {
         let (dirty_slice_count, frozen_slice_count) = self.pending_local_dirty_slice_counts();
         let writer_stack_dirty_bytes = self.state.writer_stack.total_dirty_bytes();
         let total_dirty_bytes = pending_local_dirty_bytes.saturating_add(writer_stack_dirty_bytes);
-        let upload_stats = if detailed {
-            self.upload_stats()
-        } else {
-            self.health_upload_stats()
-        };
+        let (upload_stats, pending_upload_bytes_complete) = self.sample_upload_stats(detailed);
         let foreground_reads = self.foreground_read_protection_stats();
         let cache_pipeline_metrics = self.cached_store.cache_pipeline_metrics();
         let fetch_metrics = &self.fetch_scheduler.metrics;
@@ -9860,11 +9877,11 @@ impl StudioVfs {
                 .fetch_max(current, Ordering::Relaxed);
             usize::try_from(previous.max(current)).unwrap_or(usize::MAX)
         };
-        VfsWritePathObservabilitySnapshot {
+        let snapshot = VfsWritePathObservabilitySnapshot {
             publisher_pid: std::process::id(),
             generated_unix_ms: now_unix_millis(),
             uptime_secs: elapsed.as_secs_f64(),
-            pending_uploads: self.pending_upload_count(),
+            pending_uploads: upload_stats.pending_uploads,
             backend_tag: self.write_path_backend_tag.clone(),
             flush_barrier_calls,
             flush_barrier_calls_per_sec: Self::per_second(flush_barrier_calls, elapsed),
@@ -10280,7 +10297,6 @@ impl StudioVfs {
             fuse_invalidation: self.state.fuse_invalidation_snapshot.lock().clone(),
             fuse_connection: self.state.fuse_connection_snapshot.lock().clone(),
             fuse_async_write,
-            fuse_async_write_available: Some(available),
             fuse_async_read: self.state.fuse_async_read_snapshot.lock().clone(),
             landing_zone: VfsWritePathLandingZoneStats {
                 accepted_writes: landing_zone_stats.accepted_writes,
@@ -10595,6 +10611,11 @@ impl StudioVfs {
                 sync_group_min_bytes: self.local_sync_group_min_bytes,
             },
             allocator: None,
+        };
+        WritePathSample {
+            snapshot,
+            fuse_async_write_available: available,
+            pending_upload_bytes_complete,
         }
     }
 

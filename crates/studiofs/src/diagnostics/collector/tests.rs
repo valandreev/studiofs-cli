@@ -86,6 +86,7 @@ fn collector_stats_require_version_units_and_time() {
     let stats = |input: &str| {
         retained_stats(input, 350).map(|s| {
             assert_eq!(s.source, Source::Retained);
+            assert_eq!(s.generated_unix_ms, 300);
             assert_eq!(s.age_ms, Some(50));
             s.value
         })
@@ -424,10 +425,13 @@ async fn collector_record_filename_and_future_status() {
 #[test]
 fn collector_incomplete_measurements_preclude_sync() {
     let d = sample_discovery(5);
-    for field in ["async", "upload", "pending"] {
+    for field in ["async", "upload", "nested", "pending"] {
         let mut value = sample(500, 5, 8);
         match field {
             "async" => value["write_path"]["fuse_async_write_available"] = false.into(),
+            "nested" => {
+                value["write_path"]["upload"]["pending_upload_bytes_complete"] = false.into()
+            }
             "upload" => value["upload"]["pending_upload_bytes_complete"] = false.into(),
             _ => value["write_path"]["fuse_async_write"]["pending_writes"] = 1.into(),
         }

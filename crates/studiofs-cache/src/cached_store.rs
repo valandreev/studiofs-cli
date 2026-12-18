@@ -1201,8 +1201,9 @@ impl CachedStore {
         self.upload_queue.pending_summary()
     }
 
-    /// Aggregate-only view. Bytes exclude unknown lengths and no IDs are copied.
-    pub fn pending_upload_totals(&self) -> crate::upload_queue::PendingUploadSummary {
+    /// Returns recorded totals and the count of unknown lengths under the same lock.
+    /// The summary omits object IDs to keep polling independent of queue size.
+    pub fn pending_upload_totals(&self) -> (crate::upload_queue::PendingUploadSummary, usize) {
         self.upload_queue.summary(false)
     }
 

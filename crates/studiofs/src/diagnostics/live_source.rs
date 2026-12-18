@@ -54,21 +54,22 @@ impl LiveMountDiagnosticsSource {
     fn collect_health(&self, detailed: bool) -> DiagnosticsHealthSnapshot {
         let generated_unix_ms = now_unix_millis();
         let synchronization = self.vfs.synchronization_state_snapshot();
+        let sample = self.vfs.sample_write_path(detailed);
+        let pending_upload_bytes_complete = Some(sample.pending_upload_bytes_complete);
         DiagnosticsHealthSnapshot {
             generated_unix_ms,
             ingress: self.vfs.ingress_stats(),
-            upload: if detailed {
-                self.vfs.upload_stats()
-            } else {
-                self.vfs.health_upload_stats()
+            upload: DiagnosticsUpload {
+                stats: sample.snapshot.upload.clone(),
+                pending_upload_bytes_complete,
             },
             file_sessions: synchronization.file_sessions.clone(),
             foreground_reads: synchronization.foreground_reads.clone(),
             coherence: synchronization.coherence,
-            write_path: if detailed {
-                self.vfs.write_path_observability_snapshot()
-            } else {
-                self.vfs.health_write_path()
+            write_path: DiagnosticsWritePath {
+                snapshot: sample.snapshot,
+                fuse_async_write_available: Some(sample.fuse_async_write_available),
+                pending_upload_bytes_complete,
             },
             synchronization: DiagnosticsSynchronizationSnapshot {
                 state: synchronization,

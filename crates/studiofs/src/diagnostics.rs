@@ -149,9 +149,12 @@ fn test_workflow_attach_snapshot_output() -> Option<String> {
 }
 
 mod client;
-#[expect(
-    dead_code,
-    reason = "shared evidence API consumed by the upcoming status and Doctor integrations"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "shared evidence API consumed by the upcoming status and Doctor integrations"
+    )
 )]
 pub(crate) mod collector;
 mod discovery_transport;
@@ -159,13 +162,6 @@ mod evidence;
 mod host;
 mod lease;
 mod live_source;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "shared model consumed by the upcoming status and Doctor collectors"
-    )
-)]
 pub(crate) mod model;
 mod profiling;
 mod protocol;
