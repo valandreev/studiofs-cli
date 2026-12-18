@@ -166,10 +166,11 @@ commands are delivered by the follow-up Snapshot v2 CLI and artifact tickets.
 
 ## 7. Run Metadata FSCK
 
-Generate a read-only integrity report:
+Unmount the volume and generate a local read-only integrity report.
 
 ```bash
-studiofs fsck myvolume
+studiofs fsck myvolume --check-only
+studiofs fsck myvolume --check-only --json
 ```
 
 Report includes:
@@ -178,7 +179,9 @@ Report includes:
 - `nlink` mismatches
 - pending/deferred undo state
 
-If issues are found, StudioFS asks whether to repair them.
+Check-only exits 0 for clean, 1 for findings and 3 for incomplete coverage.
+Regular `studiofs fsck myvolume` may synchronize shared metadata and prompts
+for repair when it finds issues.
 
 Apply repair immediately without interactive prompt:
 
