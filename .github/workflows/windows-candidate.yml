@@ -10,6 +10,32 @@ permissions:
   contents: read
 
 jobs:
+  cli-tests:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: 1.95.0
+      - name: Install WinFsp on the test runner
+        run: choco install winfsp -y
+      - name: Run focused Doctor and status tests
+        shell: pwsh
+        run: |
+          cargo test --locked -p studiofs --bin studiofs dns_and_connection_failures_are_distinct 2>&1 | Tee-Object -Variable transport
+          if ($LASTEXITCODE -ne 0 -or !($transport -match '1 passed; 0 failed')) { throw 'Expected a passing S3 classification test' }
+          cargo test --locked -p studiofs --test doctor --test redb_ownership --test fsck_check 2>&1 | Tee-Object -Variable checks
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($checks -match 'test result: ok\. [1-9][0-9]* passed').Count -ne 3) {
+            throw 'Expected nonempty Doctor, status and fsck test suites'
+          }
   candidate:
     runs-on: windows-2025
     timeout-minutes: 60
@@ -79,14 +105,6 @@ jobs:
           if (Get-PSDrive -Name Z -ErrorAction SilentlyContinue) { throw 'Drive letter in use' }
           cargo test --locked -p studiofs-winfsp --test mount_sanity -- --ignored --exact winfsp_mount_write_read_unmount_smoke --nocapture --test-threads=1 2>&1 | Tee-Object -Variable lines
           if ($LASTEXITCODE -ne 0 -or !($lines -match '1 passed; 0 failed') -or ($lines -match 'Skipping WinFSP')) { throw 'Expected one passing mount test' }
-      - name: Run focused Doctor and status tests
-        shell: pwsh
-        run: |
-          cargo test --locked -p studiofs --test doctor --test redb_ownership --test fsck_check 2>&1 | Tee-Object -Variable checks
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (@($checks -match 'test result: ok\. [1-9][0-9]* passed').Count -ne 3) {
-            throw 'Expected nonempty Doctor, status and fsck test suites'
-          }
       - name: Build the exact candidate
         run: cargo build --locked --release --target ${{ env.TARGET }} -p studiofs --bin studiofs
       - name: Package with current dependency notices and checksum
