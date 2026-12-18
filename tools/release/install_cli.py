@@ -28,6 +28,7 @@ MAX = 256 * 1024 * 1024
 REPO = "valandreev/studiofs-cli"
 NUMBER = r"(?:0|[1-9][0-9]*)"
 VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
+SEPARATE = "Keep the existing executable and use --dir with a separate empty folder for a fresh install."
 LINUX_HELP = "Install fuse3 and binutils (also fuse3-libs on Rocky). Never alias FUSE ABIs."
 
 
@@ -82,8 +83,30 @@ def select_abi(distro, version, needed):
 
 
 def output(*args):
-    return subprocess.check_output(args, text=True, timeout=30,
-                                   env=dict(os.environ, LC_ALL="C", LD_BIND_NOW="1")).strip()
+    try:
+        return subprocess.check_output(args, text=True, timeout=30,
+                                       env=dict(os.environ, LC_ALL="C", LD_BIND_NOW="1")).strip()
+    except subprocess.CalledProcessError as error:
+        if platform.system() == "Windows" and error.returncode & 0xffffffff == 0xc0000135:
+            raise ValueError("Missing DLL. Check native Visual C++ Redistributable and WinFsp 2026+") from None
+        raise
+
+
+def windows_arch():
+    kernel = ctypes.windll.kernel32
+    process, native = ctypes.c_ushort(), ctypes.c_ushort()
+    require(hasattr(kernel, "IsWow64Process2") and
+            kernel.IsWow64Process2(ctypes.c_void_p(-1), ctypes.byref(process), ctypes.byref(native))
+            and not process.value and native.value in (0x8664, 0xaa64) and sys.maxsize > 2**32,
+            "Use native x64 or ARM64 Python on supported Windows")
+    return "x86_64" if native.value == 0x8664 else "aarch64"
+
+
+def windows_system_directory():
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer))
+    require(0 < size < len(buffer), "Cannot locate Windows system directory")
+    return Path(buffer.value)
 
 
 def windows_requirements(arch):
@@ -91,7 +114,7 @@ def windows_requirements(arch):
     roots = [os.environ.get(k) for k in ("ProgramFiles(x86)", "ProgramFiles")]
     paths = [Path(root) / "WinFsp/bin" / dll for root in roots if root]
     try:
-        ctypes.WinDLL("vcruntime140.dll", winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+        ctypes.WinDLL(str(windows_system_directory() / "vcruntime140.dll"), winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
     except OSError:
         raise ValueError(f"Install Microsoft's Visual C++ Redistributable for {arch}") from None
     try:
@@ -113,12 +136,10 @@ def check_fuse(req):
 def host(existing):
     system = platform.system()
     machine = platform.machine().lower()
-    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    arch = windows_arch() if system == "Windows" else {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
     require(arch in ("x86_64", "aarch64"), "Use native x64 or ARM64 Python and OS")
     abi = None
     if system == "Windows":
-        require(sys.maxsize > 2**32 and platform.python_compiler().lower().endswith(
-            "(arm64)" if arch == "aarch64" else "(amd64)"), "Install native 64-bit CPython for Windows")
         windows_requirements(arch)
     elif system == "Darwin":
         require(arch == "aarch64", "Use Apple Silicon with native Python. Intel macOS is unsupported")
@@ -129,16 +150,27 @@ def host(existing):
         require(shutil.which("fusermount3") and Path("/usr/bin/readelf").is_file(), LINUX_HELP)
         release = dict(line.split("=", 1) for line in Path("/etc/os-release").read_text().splitlines()
                        if "=" in line)
-        needed = None
+        distro = release["ID"].strip('"')
+        version = release["VERSION_ID"].strip('"')
         if existing:
-            dynamic = output("/usr/bin/readelf", "-dW", existing)
-            needed = "\n".join(line for line in dynamic.splitlines() if "(NEEDED)" in line)
-        abi = select_abi(release["ID"].strip('"'), release["VERSION_ID"].strip('"'), needed)
+            try:
+                dynamic = output("/usr/bin/readelf", "-dW", existing)
+                needed = "\n".join(line for line in dynamic.splitlines() if "(NEEDED)" in line)
+                abi = select_abi(distro, version, needed)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                raise ValueError(f"{error}. {SEPARATE}") from error
+        else:
+            abi = select_abi(distro, version, None)
         req = MATRIX[abi]["linux"]
         libc = os.confstr("CS_GNU_LIBC_VERSION") or ""
         require(libc.startswith("glibc ") and version_tuple(libc.split()[1]) >= version_tuple(req["glibc_min"]),
                 "Use a distribution with glibc >= " + req["glibc_min"])
-        check_fuse(req)
+        try:
+            check_fuse(req)
+        except ValueError as error:
+            if existing:
+                raise ValueError(f"{error}. {SEPARATE}") from error
+            raise
         if not req["hard_worker_limit"]:
             print("ABI 3 rejects STUDIOFS_LINUX_FUSE_WORKER_THREADS. Idle limits alone can raise peak memory.")
             require("STUDIOFS_LINUX_FUSE_WORKER_THREADS" not in os.environ,
@@ -235,11 +267,19 @@ def install(directory, expected, assets, version):
     if old and old != wanted["binary_sha256"]:
         # Only run an existing file after the caller has explicitly trusted its hash.
         require(current(destination) == old, "existing executable changed")
-        previous = re.fullmatch("studiofs (" + VERSION + ")", output(destination, "--version"))
+        try:
+            banner = output(destination, "--version")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise ValueError(f"Cannot run existing executable: {error}. {SEPARATE}") from error
+        source = rf"-dev\.(?:{NUMBER}|unknown)(?:-dirty)? \((?:[0-9a-f]{{8,40}}|unknown)\)"
+        previous = re.fullmatch(rf"studiofs ({VERSION})(?:{source})?", banner)
         require(previous and tuple(map(int, previous[1].split("."))) < tuple(map(int, version.split("."))),
-                "Refusing to replace an unknown, same-version or newer existing executable")
+                "Refusing to replace an unknown, same-version or newer existing executable. " + SEPARATE)
     directory.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+    staging = tempfile.TemporaryDirectory(dir=directory)
+    tmp = staging.name
+    activated = False
+    try:
         stage = Path(tmp) / exe
         stage.write_bytes(binary)
         stage.chmod(0o755)
@@ -250,9 +290,25 @@ def install(directory, expected, assets, version):
         if old is None:
             os.link(stage, destination)  # Exclusive creation, even with concurrent installers.
         elif old != wanted["binary_sha256"] or not os.access(destination, os.X_OK):
-            os.replace(stage, destination)
+            try:
+                os.replace(stage, destination)
+            except OSError as error:
+                raise ValueError(f"Cannot replace {destination}. Please unmount volumes, close StudioFS "
+                                 f"and check folder permissions: {error}") from error
+        require(current(destination) == wanted["binary_sha256"], "Installed executable hash mismatch")
+        activated = True
+    finally:
+        try:
+            staging.cleanup()
+        except OSError as error:
+            status = "Installed and verified" if activated else "Installation incomplete"
+            print(f"Warning: {status}, staging cleanup failed for {tmp}: {error}", file=sys.stderr)
     print(f"studiofs {version} installed at {destination}\nSHA-256 {wanted['binary_sha256']}")
-    print(f"Add {directory} to your user PATH if needed.")
+    found = shutil.which(exe)
+    if not found:
+        print(f"Add {directory} to your user PATH.")
+    elif os.path.realpath(found) != os.path.realpath(destination):
+        print(f"Warning: PATH selects {found}. Use {destination} or put {directory} first.", file=sys.stderr)
 
 
 def main():

@@ -19,8 +19,10 @@ export PATH="$HOME/.local/bin:$PATH"
 "$HOME/.local/bin/studiofs" --version
 ```
 
-Add the export line to your shell profile to keep the PATH change. Repeating the command
-checks the same release. Unmount before updating or uninstalling. For ordinary updates use
+Add the export line to your shell profile to keep the PATH change. Rerunning checks the latest stable release.
+If a newer release is available, the installer refuses to overwrite a different executable by default.
+If PATH selects another copy, use the full path above or put the intended folder first in PATH.
+Install any missing prerequisites listed above before retrying. Unmount before updating or uninstalling. For ordinary updates use
 `studiofs upgrade`. To uninstall, delete only `~/.local/bin/studiofs`. Keep shared PATH entries,
 drivers, configuration and caches. Manual download is an alternative.
 

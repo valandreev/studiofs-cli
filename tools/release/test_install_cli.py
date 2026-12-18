@@ -77,6 +77,78 @@ class Installer(unittest.TestCase):
                     self.install(digest(data))
                 self.assertEqual(self.dest.read_bytes(), data)
 
+    @patch.object(platform, "system", return_value="Linux")
+    def test_source_transition(self, _system):
+        self.package()
+        with patch.object(cli, "host", return_value=("Linux", "x86_64", "4")), patch.object(cli, "check_image"):
+            for suffix in ("12-dirty (abcd1234)", "unknown (unknown)"):
+                self.dest.write_bytes(self.old)
+                with patch.object(cli, "output", side_effect=["studiofs 0.3.0-dev." + suffix, "studiofs 0.3.1"]):
+                    self.install(digest(self.old))
+            for banner in ("0.3.0-dev.fake", "0.3.1-dev.1 (abcd1234)", "0.3.2"):
+                self.dest.write_bytes(self.old)
+                with patch.object(cli, "output", return_value="studiofs " + banner), self.assertRaises(ValueError):
+                    self.install(digest(self.old))
+                self.assertEqual(self.dest.read_bytes(), self.old)
+            with patch.object(cli, "output", side_effect=["studiofs 0.3.0", "studiofs 0.3.1-dev.1 (abcd1234)"]), \
+                    self.assertRaisesRegex(ValueError, "wrong executable version"):
+                self.install(digest(self.old))
+            self.assertEqual(self.dest.read_bytes(), self.old)
+            with patch.object(cli, "output", side_effect=OSError), self.assertRaisesRegex(ValueError, "separate"):
+                self.install(digest(self.old))
+
+    @patch.object(platform, "system", return_value="Linux")
+    def test_activation(self, _system):
+        self.package()
+        with patch.object(cli, "host", return_value=("Linux", "x86_64", "4")), patch.object(cli, "check_image"), \
+                patch.object(cli, "output", side_effect=["studiofs 0.3.0", "studiofs 0.3.1"] * 2):
+            with patch.object(os, "replace", side_effect=PermissionError), self.assertRaisesRegex(ValueError, "unmount"):
+                self.install(digest(self.old))
+            with patch.object(tempfile.TemporaryDirectory, "cleanup", side_effect=PermissionError), \
+                    patch.object(shutil, "which", return_value=str(self.root / "other")), \
+                    patch.object(cli.sys, "stderr", new_callable=io.StringIO) as warnings:
+                self.install(digest(self.old))
+                self.assertIn("cleanup", warnings.getvalue())
+                self.assertIn("PATH", warnings.getvalue())
+
+    def test_windows_loader(self):
+        with patch.object(platform, "system", return_value="Windows"), patch.object(
+                subprocess, "check_output", side_effect=subprocess.CalledProcessError(0xC0000135, "studiofs")), \
+                self.assertRaisesRegex(ValueError, "Visual C"):
+            cli.output("studiofs", "--version")
+
+    def test_emulation(self):
+        def detect(handle, process, native):
+            process._obj.value = 0x8664
+            native._obj.value = 0xaa64
+            return True
+        with patch.object(cli.ctypes, "windll", create=True) as dll, patch.object(platform, "system", return_value="Windows"), \
+                patch.object(platform, "machine", return_value="AMD64"), patch.object(cli, "windows_requirements"), \
+                patch.object(platform, "python_compiler", return_value="MSC (AMD64)"):
+            dll.kernel32.IsWow64Process2.side_effect = detect
+            with self.assertRaisesRegex(ValueError, "native"):
+                cli.host(None)
+
+    def test_zip_and_redirect(self):
+        for duplicate in (True, False):
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as archive:
+                archive.writestr("root/BUILD-INFO.json", "{}")
+                entry = zipfile.ZipInfo("root/studiofs.exe")
+                if duplicate:
+                    archive.writestr(entry.filename, "first")
+                else:
+                    entry.external_attr = 0o120777 << 16
+                with self.assertWarns(UserWarning) if duplicate else self.subTest(link=True):
+                    archive.writestr(entry, "second")
+            with self.assertRaisesRegex(ValueError, "ZIP"):
+                cli.unpack(data.getvalue(), "root", "studiofs.exe")
+        request = cli.urllib.request.Request("https://github.com/test")
+        redirect = cli.ReleaseRedirect().redirect_request
+        for domain in ("objects.githubusercontent.com.evil.invalid", "github.com"):
+            with self.assertRaisesRegex(ValueError, "redirect"):
+                redirect(request, None, 302, "", {}, f"https://{domain}/github-production-release-asset/x")
+
     def test_selection(self):
         for distro, version, abi in [("ubuntu", "24.04", "3"), ("rocky", "9.4", "3"),
                                      ("rocky", "9.10", "3"), ("ubuntu", "26.04", "4")]:
@@ -166,10 +238,12 @@ class Installer(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "architecture"):
                 self.install()
 
-    def test_windows_runtimes(self):
-        with patch.object(cli.ctypes, "WinDLL", create=True, side_effect=OSError), self.assertRaisesRegex(
+    @patch.object(cli, "windows_system_directory", return_value=Path("C:/Windows/System32"))
+    def test_windows_runtimes(self, directory):
+        with patch.object(cli.ctypes, "WinDLL", create=True, side_effect=OSError) as load, self.assertRaisesRegex(
                 ValueError, "Visual C"):
             cli.windows_requirements("aarch64")
+        load.assert_called_once_with(str(directory.return_value / "vcruntime140.dll"), winmode=0x800)
         with patch.object(cli.ctypes, "WinDLL", create=True), patch.object(Path, "is_file", return_value=False), \
                 self.assertRaisesRegex(ValueError, "WinFsp"):
             cli.windows_requirements("x86_64")

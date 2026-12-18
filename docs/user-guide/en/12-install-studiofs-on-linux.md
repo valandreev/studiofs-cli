@@ -23,9 +23,10 @@ export PATH="$HOME/.local/bin:$PATH"
 "$HOME/.local/bin/studiofs" --version
 ```
 
-Add the export line to your shell profile to keep the PATH change. Repeating the command
-checks the same release. Unmount before updating or uninstalling. For ordinary updates use
-`studiofs upgrade`. To uninstall, delete only `~/.local/bin/studiofs`. Keep shared PATH entries,
+Add the export line to your shell profile to keep the PATH change. Rerunning checks the latest stable release.
+If a newer release is available, the installer refuses to overwrite a different executable by default.
+If PATH selects another copy, use the full path above or put the intended folder first in PATH.
+Install any missing prerequisites listed above before retrying. Unmount before updating or uninstalling. To uninstall, delete only `~/.local/bin/studiofs`. Keep shared PATH entries,
 drivers, configuration and caches. Manual download is an alternative.
 
 **One-time Ubuntu 26.04 transition.** For a trusted source build of 0.3.0 only, skip
@@ -33,23 +34,24 @@ drivers, configuration and caches. Manual download is an alternative.
 confirm version 0.3.0 and `libfuse3.so.4`, then authorize replacement by hash. Wait for a
 stable release with a matching ABI 4 package. Compare the final hash with the installer output.
 
+The old updater selects ABI 3 even on ABI 4-only systems. This includes 0.3.0-dev builds.
+Replace the placeholder with the SHA-256 previously verified for your trusted build.
+Compare it with the current hash before running the executable. If it differs, stop.
+If the build cannot run or its ABI is incompatible, keep it and use a separate empty
+folder with `--dir` for a fresh install. Never switch a working installation’s ABI.
+
 ```sh
 bin="$HOME/.local/bin"
+verified_sha256=PREVIOUSLY_VERIFIED_SHA256
+sha256sum "$bin/studiofs"
 "$bin/studiofs" --version
 readelf -dW "$bin/studiofs" | grep libfuse
-sha256sum "$bin/studiofs"
-sh tools/install.sh --dir "$bin" --replace-sha256 "$(sha256sum "$bin/studiofs" | cut -d' ' -f1)"
+sh tools/install.sh --dir "$bin" --replace-sha256 "$verified_sha256"
 sha256sum "$bin/studiofs"
 "$bin/studiofs" --version
 ```
 
 ## Which Linux distribution should I use?
-
-**First update from a source build of 0.3.0 on Ubuntu 26.04 (ABI 4).**
-Skip `studiofs upgrade` this once. The old updater selects the ABI 3 archive
-even on an ABI 4-only system. Unmount first. Use the installer above or manually install
-the verified ABI 4 archive for your architecture. Confirm
-the installed hash and `studiofs --version` before resuming normal updates.
 
 **Ubuntu 24.04 breaking change — before upgrading.** A previous binary may
 mount with `STUDIOFS_LINUX_FUSE_WORKER_THREADS` set. The Rocky-built ABI 3
@@ -57,6 +59,9 @@ package rejects that override at mount time even if `--version` succeeds.
 Unset it in the launch environment only if limiting idle workers alone is
 acceptable. Peak memory use can rise. If you need a hard worker cap, keep
 the working binary or build locally with libfuse headers ≥ 3.12.
+
+For ordinary updates use
+`studiofs upgrade`.
 
 Check `uname -m` (x86_64 or aarch64), `getconf GNU_LIBC_VERSION` and
 `ldconfig -p | grep libfuse3`. Use the distribution default only for a

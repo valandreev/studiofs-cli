@@ -22,8 +22,12 @@ $studiofsBin = Join-Path $env:LOCALAPPDATA 'Programs\StudioFS'
 & (Join-Path $studiofsBin 'studiofs.exe') --version
 ```
 
-Add `$studiofsBin` to your user Path as described below. Repeat the command to verify the
-same release. For later updates unmount first and use `studiofs upgrade`. To uninstall,
+Add `$studiofsBin` to your user Path as described below. Rerunning checks the latest stable release.
+If a newer release is available, the installer refuses to overwrite a different executable by default.
+If PATH selects another copy, use the full path above or put the intended folder first in PATH.
+Install any missing prerequisites listed above before retrying. The installer checks whether the native WinFsp DLL loads.
+Check the installed version yourself (2026 or later). Close StudioFS after unmounting before replacement.
+For later updates unmount first and use `studiofs upgrade`. To uninstall,
 unmount, delete only `studiofs.exe` from that folder and remove the Path entry you added.
 WinFsp, volumes, settings and cache stay in place. The manual download below is optional.
 
