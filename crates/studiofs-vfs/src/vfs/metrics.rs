@@ -1930,7 +1930,7 @@ pub struct VfsUploadStats {
     pub decompression_nanos: u64,
     /// Number of pending uploads.
     pub pending_uploads: usize,
-    /// Total bytes of pending uploads.
+    /// Bytes of pending uploads, potentially partial or estimated.
     pub pending_upload_bytes: u64,
     /// Oldest pending upload age in milliseconds.
     pub oldest_pending_upload_age_ms: u64,

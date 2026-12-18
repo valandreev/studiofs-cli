@@ -30,12 +30,90 @@ fn live_health_omits_inode_details_while_explicit_runtime_retains_them() {
         fixture.vfs(),
     );
 
-    let snapshots_before = fixture.vfs().upload_stats().pending_upload_snapshot_calls;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use studiofs_meta::{MetaEngineCore, schema::InodeAttr};
+    let bridge_scans = Arc::new(AtomicUsize::new(0));
+    let calls = bridge_scans.clone();
+    let vfs = fixture.vfs();
+    vfs.set_fuse_async_write_snapshot_source(move || {
+        calls.fetch_add(1, Ordering::Relaxed);
+        None
+    });
+    let queue_scans = || {
+        vfs.cached_store()
+            .cache_pipeline_metrics()
+            .upload_queue
+            .snapshot_pending_calls
+    };
+    let snapshots_before = queue_scans();
+    for range in [0..1, 1..128] {
+        let size = range.end;
+        for i in range {
+            let ino = if i == 0 {
+                file.ino
+            } else {
+                vfs.create(ROOT_INO, format!("file-{i}").as_bytes(), 0, 0, 0o644)
+                    .unwrap()
+                    .ino
+            };
+            fixture
+                .meta()
+                .create_scratch_entry(
+                    ROOT_INO,
+                    format!("scratch-{i}").as_bytes(),
+                    &InodeAttr::new_file(100000 + i, ROOT_INO, 0, 0, 0o644),
+                )
+                .unwrap();
+            vfs.cached_store().submit_upload(ino, 0, 10000 + i, 1);
+        }
+        let before = vfs.diagnostics_scan_counts();
+        for _ in 0..3 {
+            let health = source.health_snapshot();
+            assert_eq!(health.upload.pending_uploads, size as usize);
+            let wire = serde_json::to_value(&health).unwrap();
+            assert_eq!(wire["upload"]["pending_upload_bytes_complete"], false);
+            assert_eq!(wire["write_path"]["upload"], wire["upload"]);
+            serde_json::from_value::<VfsWritePathObservabilitySnapshot>(wire["write_path"].clone())
+                .unwrap();
+            assert_eq!(wire["write_path"]["fuse_async_write_available"], false);
+            assert_eq!(
+                health.upload.pending_upload_snapshot_calls,
+                snapshots_before
+            );
+        }
+        for _ in 0..20 {
+            vfs.record_runtime_event(
+                "upload",
+                "queued",
+                &"large".repeat(500),
+                serde_json::json!({"payload":"x".repeat(4096)}),
+            );
+        }
+        let reply = execute_request(
+            DiagnosticsRequest::RuntimeSummary {
+                auth_token: "fixture".into(),
+                limit: usize::MAX,
+            },
+            "fixture",
+            &source,
+            &ControllerLeaseManager::default(),
+            None,
+            None,
+        );
+        let DiagnosticsResponse::RuntimeSummary { events, snapshot } = reply else {
+            panic!("expected summary")
+        };
+        assert_eq!(events.len(), collector::EVENT_LIMIT);
+        assert_eq!(snapshot.health.upload.pending_uploads, size as usize);
+        assert_eq!(queue_scans(), snapshots_before);
+        assert_eq!(vfs.diagnostics_scan_counts(), before);
+        assert_eq!(bridge_scans.load(Ordering::Relaxed), 0);
+    }
     for _ in 0..3 {
         source.health_snapshot();
     }
     assert_eq!(
-        fixture.vfs().upload_stats().pending_upload_snapshot_calls,
+        queue_scans(),
         snapshots_before,
         "Health must not enter the full ZeroIO lifecycle scan, even if its result is discarded"
     );
@@ -45,8 +123,12 @@ fn live_health_omits_inode_details_while_explicit_runtime_retains_them() {
         "polling Health must not compute or return lifecycle diagnostics"
     );
     let runtime = source.runtime_snapshot();
+    assert_eq!(runtime.scratch_status.as_ref().unwrap().entry_count, 128);
+    assert_eq!(vfs.diagnostics_scan_counts().0, 1);
+    assert!(vfs.diagnostics_scan_counts().1 >= 128);
+    assert_eq!(bridge_scans.load(Ordering::Relaxed), 1);
     assert_eq!(
-        fixture.vfs().upload_stats().pending_upload_snapshot_calls,
+        queue_scans(),
         snapshots_before + 1,
         "only an explicit RuntimeSnapshot should collect the full ZeroIO view"
     );
@@ -76,7 +158,7 @@ fn legacy_health_cannot_certify_sync_completion() {
 }
 
 #[derive(Clone)]
-struct StaticDiagnosticsSource {
+pub(super) struct StaticDiagnosticsSource {
     session: DiagnosticsSessionInfo,
     health: DiagnosticsHealthSnapshot,
     recent_events: Vec<DiagnosticsRecentEvent>,
@@ -235,7 +317,7 @@ impl RuntimeProfilingBackend for BlockingProfilingBackend {
     }
 }
 
-fn static_source() -> StaticDiagnosticsSource {
+pub(super) fn static_source() -> StaticDiagnosticsSource {
     StaticDiagnosticsSource {
         session: DiagnosticsSessionInfo {
             protocol_version: DIAGNOSTICS_PROTOCOL_VERSION,
@@ -1530,9 +1612,12 @@ fn materialize_report_reuses_single_runtime_snapshot_for_report_and_view() {
                 + 1;
             DiagnosticsRuntimeSnapshot {
                 generated_unix_ms: 10_000 + sequence,
-                upload: VfsUploadStats {
-                    pending_uploads: sequence as usize,
-                    ..VfsUploadStats::default()
+                upload: DiagnosticsUpload {
+                    stats: VfsUploadStats {
+                        pending_uploads: sequence as usize,
+                        ..VfsUploadStats::default()
+                    },
+                    ..Default::default()
                 },
                 ..DiagnosticsRuntimeSnapshot::default()
             }
@@ -3450,4 +3535,72 @@ fn scratch_promote_ipc_enforces_auth_read_only_and_promotes_scratch_path() {
         Ok::<(), anyhow::Error>(())
     })
     .expect("scratch promote IPC promotes scratch directory and updates snapshot");
+}
+
+#[tokio::test]
+async fn collector_summary_server_limits_encoded_response() {
+    let mut source = static_source();
+    source.health.write_path.backend_tag = "x".repeat(collector::FRAME_LIMIT);
+    let (client, server) = tokio::io::duplex(4096);
+    let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+    let serve = handle_client(
+        server,
+        "fixture".into(),
+        Arc::new(source),
+        Arc::new(ControllerLeaseManager::default()),
+        None,
+        None,
+        permit,
+    );
+    let request = send_request(
+        client,
+        DiagnosticsRequest::RuntimeSummary {
+            auth_token: "fixture".into(),
+            limit: 0,
+        },
+    );
+    let (served, reply) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(serve, request)
+    })
+    .await
+    .unwrap();
+    served.unwrap();
+    assert!(
+        matches!(reply.unwrap(),DiagnosticsResponse::Error{code,..} if code=="response_too_large")
+    );
+}
+#[tokio::test]
+async fn collector_summary_pipeline_half_close() {
+    let (client, server) = tokio::io::duplex(65536);
+    let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+    let serve = handle_client(
+        server,
+        "fixture".into(),
+        Arc::new(static_source()),
+        Arc::new(ControllerLeaseManager::default()),
+        None,
+        None,
+        permit,
+    );
+    let request = async {
+        let mut client = BufReader::new(client);
+        client.get_mut().write_all(b"{\"type\":\"runtime_summary\",\"auth_token\":\"fixture\",\"limit\":0}\n{\"type\":\"health\",\"auth_token\":\"fixture\"}\n").await.unwrap();
+        client.get_mut().shutdown().await.unwrap();
+        for expected in ["runtime_summary", "health"] {
+            let line = read_frame_line(&mut client, collector::FRAME_LIMIT)
+                .await
+                .ok()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"],
+                expected
+            );
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(serve, request).0.unwrap()
+    })
+    .await
+    .unwrap();
 }

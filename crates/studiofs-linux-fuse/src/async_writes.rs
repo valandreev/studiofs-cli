@@ -451,6 +451,10 @@ impl AsyncWriteLedger {
     }
 
     pub(crate) fn metrics_snapshot(&self) -> AsyncWriteMetricsSnapshot {
+        self.sample_metrics(true)
+    }
+
+    pub(crate) fn sample_metrics(&self, detailed: bool) -> AsyncWriteMetricsSnapshot {
         let mut state = self.lock_state();
         state.snapshot_generation = state.snapshot_generation.saturating_add(1);
         AsyncWriteMetricsSnapshot {
@@ -458,11 +462,15 @@ impl AsyncWriteLedger {
             pending_writes: state.pending.len(),
             pending_bytes: state.admitted_bytes,
             pending_handles: state.pending_by_handle.len(),
-            pending_writes_per_inode: state
-                .pending_by_inode
-                .iter()
-                .map(|(&ino, writes)| (ino, writes.len()))
-                .collect(),
+            pending_writes_per_inode: if detailed {
+                state
+                    .pending_by_inode
+                    .iter()
+                    .map(|(&ino, writes)| (ino, writes.len()))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
             peak_pending_bytes: state.peak_admitted_bytes,
             completed_writes: state.completed_writes,
             failed_writes: state.failed_writes,

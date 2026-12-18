@@ -646,6 +646,10 @@ impl StudioVfs {
     /// Returns a comprehensive scratch-layer status snapshot using live rules
     /// and live auto-promote over-limit state.
     pub fn scratch_status_snapshot(&self) -> VfsResult<VfsScratchStatusSnapshot> {
+        self.state
+            .metrics
+            .scratch_status_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let meta = self.sync_meta();
         let rules = self.ignore_rules.current_rules();
         let over_limit = self.scratch_auto_promote_snapshot().over_limit_directories;
