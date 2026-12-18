@@ -109,7 +109,9 @@ To recover a file, copy it from the snapshot to a separate folder on the live vo
 
 Daily snapshots run on PostgreSQL and, starting with StudioFS 0.3.1, on Valkey or Redis. Keep a supporting client mounted with write access. On Valkey or Redis, `policy show` warns when an older client saved an inactive schedule. Run `policy set` again to confirm it or `policy cancel` to remove it. Even an identical replacement by an older client needs confirmation. If you confirm a 09:00 schedule at noon, the first eligible snapshot is tomorrow at 09:00. After an outage, a client can catch up on the latest eligible slot.
 
-Both 0.2.x and 0.3.0 use IANA 2025b so clients agree on the same daily slot. Local times can be off where rules changed later. In `America/Vancouver`, daily snapshots run one hour late from November 2026.
+StudioFS 0.3.1 uses IANA 2026f for daily schedules. In `America/Vancouver` on December 15, 2026, a snapshot scheduled for 01:01 is due at 08:01 UTC. Clients using IANA 2025b (including 0.2.x and 0.3.0) calculate 09:01 UTC.
+
+The writable mount holding the evaluator lease calculates when the snapshot is due. If another mount takes over, the time can change from day to day. With the same policy generation, both clients share one slot for the local date and scheduled time. To keep timing consistent, update all writable mounts that can run the policy or use UTC for a fixed UTC schedule.
 
 You can set one daily policy for the volume. For example, create snapshots every day at 02:30 Kyiv time and retain ready snapshots for two weeks:
 

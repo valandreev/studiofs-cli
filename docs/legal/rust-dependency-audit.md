@@ -1,5 +1,15 @@
 # Rust dependency license audit for v0.2.0
 
+## Daily snapshot timezone data (SFS-1227), 2026-12-18
+
+The direct metadata dependency moves to the already locked `jiff-tzdb 1.0.0`
+(IANA 2026f). The older platform adapter still depends on 0.1.4. Both
+archives carry `Unlicense OR MIT` with COPYING, LICENSE-MIT and UNLICENSE.
+No exception or supplemental text is needed. Regenerating from locked
+all-feature metadata also refreshes workspace versions from 0.3.0 to 0.3.1.
+The release notice check covers 668 third-party packages with zero unresolved
+entries. The license policy probes and cargo-deny 0.20.2 passed.
+
 ## Redis transport dependency (SFS-1042), 2026-12-06
 
 The opt-in `redis` feature of `studiofs-meta` adds `redis` 1.8.4

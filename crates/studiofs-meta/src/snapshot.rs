@@ -734,7 +734,7 @@ impl<'de> Deserialize<'de> for SnapshotDailyPolicy {
     }
 }
 
-// Use the same IANA 2025b rules on every host during the 0.2.x support window.
+// Use bundled IANA rules so policy evaluation is independent of host tzdata.
 fn policy_timezone(name: &str) -> Result<TimeZone, SnapshotValidationError> {
     let (canonical, data) = jiff_tzdb::get(name)
         .filter(|(canonical, _)| *canonical == name && name != "Factory")
@@ -1570,9 +1570,8 @@ mod tests {
 
     #[test]
     fn timestamp_contract_policy_zone_names_and_vancouver() {
-        assert_eq!(jiff_tzdb::VERSION, Some("2025b"));
         let policy = |name| {
-            SnapshotDailyPolicy::new("09:00:00".parse().unwrap(), name, Duration::from_secs(60))
+            SnapshotDailyPolicy::new("01:01:00".parse().unwrap(), name, Duration::from_secs(60))
         };
         for invalid in ["america/vancouver", "Factory"] {
             assert!(policy(invalid).is_err());
@@ -1585,9 +1584,10 @@ mod tests {
                 .unwrap(),
             SnapshotPolicySlot::Due {
                 local_date: date,
-                due_at: "2026-11-15T17:00:00Z".parse().unwrap()
+                due_at: "2026-11-15T08:01:00Z".parse().unwrap()
             }
         );
+        assert_eq!(jiff_tzdb::VERSION, "2026f");
     }
 
     #[test]

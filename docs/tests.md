@@ -444,6 +444,28 @@ The mixed scenario checks
 policy replacement by the legacy writer. Both are opt-in and excluded from
 Linux full E2E, the release gate and the shared backend matrix.
 
+### Daily snapshot timezone handoff (SFS-1227)
+
+Use Linux FUSE, Python 3.11+, Docker and two debug CLIs. Build the baseline
+from `a9fe8ce5d` in a separate checkout and set `BASELINE` to that executable.
+It supports the policy clock and Valkey activation with IANA 2025b. Released
+0.2.8 lacks that clock and cannot serve as this fixture.
+
+```bash
+cargo build --locked -p studiofs
+mkdir -p target/e2e-runs
+python3 tools/test_successor/check_tzdb_handoff.py "$BASELINE" target/debug/studiofs > target/e2e-runs/tzdb.log
+```
+
+The check starts fresh PostgreSQL or Valkey and RustFS containers per order.
+It sets one 01:01 Vancouver policy and switches binaries after the December 15,
+2026 snapshot. Only the policy clock advances. A new evaluator token and
+clock marker prove the second mount evaluated the same date after both UTC
+deadlines. The first snapshot ID must survive. December 16 must still have
+one slot, one completed job and one Ready snapshot at the second evaluator's
+deadline (08:01Z for 2026f, 09:01Z for 2025b). Check for exit status zero,
+both binary hashes and four teardown confirmations in the log.
+
 ### Supported-Release Forward-Compatibility Matrix
 
 `mounted-forward-compat-matrix` (alias `forward-compat-matrix`) is the opt-in
