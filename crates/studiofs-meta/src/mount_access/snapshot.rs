@@ -20,7 +20,7 @@ impl SnapshotAccessMonitor {
         PgMetaEngine::check_snapshot_access(&info)?;
         Self::spawn(move || {
             let result = PgMetaEngine::check_snapshot_access(&info);
-            access.observe_probe(&result);
+            access.observe_snapshot_probe(&result);
             if result.is_err() {
                 return !access.is_revoked();
             }

@@ -2862,7 +2862,7 @@ fn spawn_daemon(
             poll_interval: DAEMON_RECORD_PUBLISH_POLL_INTERVAL,
         },
     )
-    .with_context(|| format!("check daemon log file at '{}'", plan.log_path.display()))?;
+    .map_err(|error| daemon_startup_error(error, &plan.log_path))?;
 
     let status = record.status;
     println!(
@@ -2892,6 +2892,10 @@ struct DaemonRecordWait {
     /// Extra wait after attachment for write authority or a settled lifecycle.
     write_authority_timeout: Duration,
     poll_interval: Duration,
+}
+
+fn daemon_startup_error(error: anyhow::Error, log_path: &Path) -> anyhow::Error {
+    error.context(format!("check daemon log file at '{}'", log_path.display()))
 }
 
 fn wait_for_daemon_mount_record(
@@ -2985,7 +2989,7 @@ where
 
         if !published && std::time::Instant::now() >= deadline {
             anyhow::bail!(
-                "background mount process did not publish mount state for '{}' within {}s",
+                "background mount startup still pending for '{}' after {}s (PID {expected_pid}). The mount may complete later. Check mount status before retrying.",
                 mount_point,
                 wait.publish_timeout.as_secs()
             );
@@ -4468,6 +4472,32 @@ mod tests {
             );
             utils::remove_pid_file(&point).unwrap();
             assert_eq!(result.unwrap_err().to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn wait_for_daemon_mount_record_reports_pending_live_child() {
+        let mut wait = test_record_wait(Duration::ZERO);
+        wait.publish_timeout = Duration::ZERO;
+        let err = wait_for_daemon_mount_record_with(
+            "/tmp/demo",
+            4242,
+            wait,
+            |_| Ok(test_mount_record(utils::MountRecordStatus::Starting, None)),
+            || Ok(true),
+        )
+        .unwrap_err();
+        let error = daemon_startup_error(err, Path::new("daemon.log"));
+        let message = format!("{error:?}");
+        for detail in [
+            "daemon.log",
+            "startup still pending",
+            "4242",
+            "/tmp/demo",
+            "status",
+            "before retrying",
+        ] {
+            assert!(message.contains(detail), "{message}");
         }
     }
 

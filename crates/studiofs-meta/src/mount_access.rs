@@ -64,6 +64,15 @@ impl MountAccess {
         }
     }
 
+    #[cfg(feature = "postgres")]
+    fn observe_snapshot_probe(&self, result: &MetaResult<()>) {
+        if matches!(result, Err(MetaError::UuidMismatch { .. })) {
+            self.revoke();
+        } else {
+            self.observe_probe(result);
+        }
+    }
+
     pub(crate) fn revoke(&self) {
         let previous = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -98,14 +107,31 @@ mod tests {
 
     #[cfg(feature = "postgres")]
     #[test]
+    fn snapshot_access_identity_change_revokes_once() {
+        let access = MountAccess::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        access.on_revoked(move || tx.send(()).unwrap());
+        access.observe_snapshot_probe(&Err(MetaError::Timeout(String::new())));
+        assert!(!access.is_revoked());
+        let mismatch = admit("original", Ok("replacement".into()));
+        access.observe_snapshot_probe(&mismatch);
+        assert!(access.is_revoked());
+        access.observe_snapshot_probe(&mismatch);
+        access.observe_snapshot_probe(&Ok(()));
+        assert!(access.is_revoked());
+        assert_eq!(rx.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
     fn snapshot_access_outage_then_denial() {
         let access = MountAccess::default();
         let (tx, rx) = std::sync::mpsc::channel();
         access.on_revoked(move || tx.send(()).unwrap());
-        access.observe_probe(&Err(MetaError::Timeout(String::new())));
+        access.observe_snapshot_probe(&Err(MetaError::Timeout(String::new())));
         assert!(!access.is_revoked());
-        access.observe_probe(&Ok(()));
-        access.observe_probe(&Err(MetaError::ControllerAccessDenied));
+        access.observe_snapshot_probe(&Ok(()));
+        access.observe_snapshot_probe(&Err(MetaError::ControllerAccessDenied));
         rx.try_recv().unwrap();
         assert!(access.is_revoked());
     }

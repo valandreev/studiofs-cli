@@ -838,6 +838,10 @@ terminal failure is returned as a nonzero command result. `list` and `inspect`
 show origin, captured cut, lifecycle, creation state, Ready time, expiry,
 artifact checksum, and the latest redacted failure. `smount` is the only public
 snapshot mount form and is always read-only; unmount it with ordinary `umount`.
+If `smount --detach` reports that startup is still pending, the command has
+exited with an error but the background process may still mount the snapshot.
+Check the reported PID, mount point and daemon log before retrying.
+
 An omitted policy timezone is persisted as `UTC`. Retention durations use
 integer values with `s`, `m`, `h`, `d`, or `w` suffixes (for example `7d`).
 
