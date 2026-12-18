@@ -117,6 +117,7 @@ manifest/lockfile, or that workflow, and also supports manual dispatch.
 | **macOS** | `macos-latest` | Clippy + tests for macOS-owned crates |
 | **Windows** | `windows-latest` | Clippy + tests — explicit `studiofs-winfsp` unit step (exercises `cfg(windows)` code paths) |
 | **Payload read regression** | `windows-latest`, `macos-latest` | Automatic Windows read-advice regression and cache Clippy; macOS concurrency regression and public unbuffered-read API test; commands in [tests.md](tests.md#payload-read-regression-gate) |
+| **Windows installer** | `windows-2025` | The [installer workflow](../.github/workflows/windows-installer.yml) runs on installer changes or manual dispatch. It exercises PowerShell with a local x64 ZIP fixture and WinFsp, without a mount. |
 
 macOS and Windows jobs include named steps for backend-specific crates so
 regressions in `studiofs-macfuse` or `studiofs-winfsp` are immediately

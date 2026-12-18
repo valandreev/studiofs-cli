@@ -26,7 +26,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-class Installer(unittest.TestCase):
+class PackageFixture(unittest.TestCase):
     def setUp(self):
         target = TOOLS.parent / "target"
         target.mkdir(exist_ok=True)
@@ -65,6 +65,8 @@ class Installer(unittest.TestCase):
         Path(str(path) + ".sha256").write_text(f"{digest(path.read_bytes())}  {path.name}\n")
         return path
 
+
+class Installer(PackageFixture):
     @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
     def test_refuse_downgrade_and_unknown_executable(self):
         self.package()
