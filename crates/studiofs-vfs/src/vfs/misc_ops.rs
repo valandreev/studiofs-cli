@@ -222,26 +222,61 @@ impl StudioVfs {
         })
     }
 
-    pub(super) fn run_sync_future<T>(
+    pub(super) fn run_sync_future<T: Send>(
         &self,
-        future: impl std::future::Future<Output = VfsResult<T>>,
+        future: impl std::future::Future<Output = VfsResult<T>> + Send,
     ) -> VfsResult<T> {
         let operation = self.try_mutating_operation_admission()?;
         self.run_sync_future_with_admission(&operation, future)
     }
 
-    pub(super) fn run_sync_future_with_admission<T>(
+    pub(super) fn run_sync_future_with_admission<T: Send>(
         &self,
         _operation: &MutatingOperationAdmission<'_>,
-        future: impl std::future::Future<Output = VfsResult<T>>,
+        future: impl std::future::Future<Output = VfsResult<T>> + Send,
     ) -> VfsResult<T> {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
-                return Err(VfsError::OperationNotSupported);
+            use tokio::runtime::RuntimeFlavor;
+            match handle.runtime_flavor() {
+                // LocalSet callers must dispatch the entire synchronous operation
+                // as documented on StudioVfs.
+                RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(|| handle.block_on(future))
+                }
+                // Blocking tasks have an ID but no worker index. Reject the
+                // scheduler (including spawned tasks) and bare block_on callers.
+                RuntimeFlavor::CurrentThread
+                    if tokio::runtime::worker_index().is_none()
+                        && tokio::task::try_id().is_some() =>
+                {
+                    // A blocking task may already be inside Handle::block_on.
+                    // Poll on a fresh stack and use a runtime with its own drivers
+                    // even when nobody is driving the caller's scheduler.
+                    static BRIDGE: std::sync::LazyLock<std::io::Result<tokio::runtime::Runtime>> =
+                        std::sync::LazyLock::new(|| {
+                            tokio::runtime::Builder::new_multi_thread()
+                                .worker_threads(1)
+                                .enable_all()
+                                .build()
+                        });
+                    let driver = match self.state.mount_runtime.get() {
+                        Some(mount) if mount.runtime_flavor() == RuntimeFlavor::MultiThread => {
+                            mount
+                        }
+                        _ => BRIDGE
+                            .as_ref()
+                            .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))?
+                            .handle(),
+                    };
+                    std::thread::scope(|scope| {
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, move || driver.block_on(future))?
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                }
+                _ => Err(VfsError::OperationNotSupported),
             }
-            // Runtime flavor alone cannot detect a LocalSet. Its callers must
-            // dispatch the whole synchronous operation as documented on StudioVfs.
-            tokio::task::block_in_place(|| handle.block_on(future))
         } else if let Some(handle) = self.state.mount_runtime.get() {
             // Platform dispatcher threads (libfuse, macFUSE, WinFSP) run
             // outside any Tokio context; tasks the operation spawns must land
