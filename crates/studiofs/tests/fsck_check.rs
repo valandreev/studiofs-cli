@@ -81,6 +81,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(inconsistent: bool) -> Self {
+        Self::with_indexed_object(inconsistent, 401)
+    }
+
+    fn with_indexed_object(inconsistent: bool, object_id: u64) -> Self {
         let root = workspace_target_tempdir("fsck-check-");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -150,7 +154,7 @@ impl Fixture {
             opened
                 .backend
                 .put_scratch_batch(&[studiofs_cache::local::LocalPayloadPut {
-                    object_id: 401,
+                    object_id,
                     data: bytes::Bytes::from_static(b"private"),
                     evictable: false,
                 }])
@@ -401,7 +405,7 @@ fn interrupted_payload_scan_keeps_only_completed_findings() {
         .unwrap()
         .layout
         .payload_object_path(402);
-    // A regular file in place of a shard makes try_exists fail deterministically.
+    // A regular file in place of a shard makes metadata lookup fail deterministically.
     let shard = path.parent().unwrap();
     fs::create_dir_all(shard.parent().unwrap()).unwrap();
     fs::write(shard, []).unwrap();
@@ -438,4 +442,25 @@ fn report_write_failure_is_incomplete() {
         assert_eq!(output.status.code(), Some(3), "json={json}: {output:?}");
         assert_eq!(output.stderr, b"fsck: failed to write check-only report\n");
     }
+}
+
+#[test]
+fn directory_cannot_satisfy_indexed_scratch_reference() {
+    let f = Fixture::with_indexed_object(true, 402);
+    let path = detect_cache_backends(&f.cache)
+        .unwrap()
+        .layout
+        .payload_object_path(402);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let report = f.check(1);
+    assert_eq!(report["coverage"]["payload"], true);
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["kind"] == "scratch_entry_without_payload"
+                && row["sample_ids"] == serde_json::json!([402]))
+    );
 }

@@ -291,6 +291,31 @@ fn collect_scratch_consistency(
     )
 }
 
+fn payload_is_file(
+    layout: &studiofs_cache::runtime::LocalPayloadLayout,
+    id: u64,
+) -> std::io::Result<bool> {
+    // Walk from the selected cache root without following links in payload shards.
+    let mut path = layout.runtime_root.clone();
+    let relative = layout.payload_object_relative_path(id);
+    let mut components = relative.iter().peekable();
+    while let Some(component) = components.next() {
+        path.push(component);
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if components.peek().is_none() {
+            return Ok(metadata.is_file());
+        }
+        if metadata.is_symlink() {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
 fn compare_payloads(
     meta: &dyn MetaEngine,
     layout: &studiofs_cache::runtime::LocalPayloadLayout,
@@ -313,7 +338,7 @@ fn compare_payloads(
     let mut entry_without_payload = Vec::new();
     for item in references {
         check_deadline(deadline)?;
-        let on_disk = layout.payload_object_path(item.object_id).try_exists()?;
+        let on_disk = payload_is_file(layout, item.object_id)?;
         if !all_indexed_ids.contains(&item.object_id) || !on_disk {
             entry_without_payload.push(item);
         }
@@ -339,6 +364,14 @@ fn collect_report_with_progress(
     Ok(report)
 }
 
+fn metadata_read<T>(
+    deadline: Option<Instant>,
+    read: impl FnOnce() -> Result<T, MetaError>,
+) -> FsckResult<T> {
+    check_deadline(deadline)?;
+    Ok(read()?)
+}
+
 fn collect_metadata(
     meta: &dyn MetaEngine,
     progress: bool,
@@ -348,23 +381,25 @@ fn collect_metadata(
         println!("Collecting fsck inputs...");
         println!("  reading pending create records...");
     }
-    let pending_creates = meta.list_pending_creates()?;
+    let pending_creates = metadata_read(deadline, || meta.list_pending_creates())?;
     if progress {
         println!("  reading deferred delete records...");
     }
-    let deferred_deletes = meta.list_deferred_deletes()?;
+    let deferred_deletes = metadata_read(deadline, || meta.list_deferred_deletes())?;
     if progress {
         println!("  reading undo log records...");
     }
-    let undo_logs = meta.list_undo_logs()?;
+    let undo_logs = metadata_read(deadline, || meta.list_undo_logs())?;
     if progress {
         println!("  enumerating inode attributes...");
     }
-    let all_inodes = meta.list_inode_attrs()?;
+    let all_inodes = metadata_read(deadline, || meta.list_inode_attrs())?;
     if progress {
         println!("  scanning reachable namespace from root...");
     }
+    check_deadline(deadline)?;
     let scan = scan_namespace(meta, deadline)?;
+    check_deadline(deadline)?;
     let reachable_inodes = &scan.reachable_inodes;
     let incoming_links = &scan.incoming_links;
     let child_dir_counts = &scan.child_dir_counts;
@@ -409,7 +444,9 @@ fn collect_metadata(
         }
     }
 
+    check_deadline(deadline)?;
     for row in undo_logs {
+        check_deadline(deadline)?;
         match row.kind {
             UndoLogKind::PendingCreate => report.undo_pending_create += 1,
             UndoLogKind::DeferredDelete => report.undo_deferred_delete += 1,
@@ -989,6 +1026,17 @@ mod tests {
         fn deref(&self) -> &Self::Target {
             &self.engine
         }
+    }
+
+    #[test]
+    fn expired_budget_prevents_metadata_read() {
+        let mut called = false;
+        let result = metadata_read(Some(Instant::now()), || {
+            called = true;
+            Ok(())
+        });
+        assert!(!called);
+        assert!(result.is_err());
     }
 
     fn temp_engine() -> TestEngine {

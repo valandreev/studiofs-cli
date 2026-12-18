@@ -151,9 +151,15 @@ pub(crate) fn inspect_local(
         utils::validate_volume_name(name).map_err(|_| "invalid_volume")?;
         let meta = RedbMetaEngine::open_read_only(meta_dir.join(format!("{name}.db")))
             .map_err(metadata_reason)?;
+        if expired() {
+            return Err("deadline");
+        }
         let format = meta.get_format_info().map_err(metadata_reason)?;
         if format.name != name {
             return Err("volume_name_mismatch");
+        }
+        if expired() {
+            return Err("deadline");
         }
         if meta.get_attr(ROOT_INO).map_err(metadata_reason)?.kind != FileType::Directory {
             return Err("invalid_root");
@@ -181,6 +187,9 @@ pub(crate) fn inspect_local(
             .map_err(|_| "index_unreadable")?
         {
             return Err("index_missing");
+        }
+        if expired() {
+            return Err("deadline");
         }
         let ids = CacheIndex::inspect_objects(&layout.redb_index_path, deadline)
             .map_err(index_reason)?

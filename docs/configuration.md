@@ -572,7 +572,7 @@ It does not verify remote state or payload contents.
 | --- | --- | --- |
 | 0 | `clean` | All checks ran and found no issues. |
 | 1 | `findings` | All checks ran and found issues. |
-| 3 | `incomplete` | Some evidence was unavailable. Review any findings already collected. |
+| 3 | `incomplete` or no valid report | If evidence was unavailable, review findings in the completed report. If writing the report failed, discard partial output. |
 
 A missing, locked, incompatible or recovery-required store gives incomplete
 coverage. Check the selected paths and close writers before retrying.
