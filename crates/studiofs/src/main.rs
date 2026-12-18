@@ -131,12 +131,17 @@ pub(crate) fn ensure_test_diagnostics_log_filter() {
 fn main() -> anyhow::Result<()> {
     use clap::Parser;
 
+    let cli = cli::Cli::parse();
+    // Avoid log creation, platform runtime loading and upgrade cleanup.
+    if let Some(exit) = cli.local_fsck_exit()? {
+        std::process::exit(exit);
+    }
+
     #[cfg(windows)]
     if let Err(error) = studiofs_winfsp::ensure_winfsp_runtime_loaded() {
         eprintln!("warning: {error}");
     }
 
-    let cli = cli::Cli::parse();
     let daemon_log_guard = init_tracing(cli.log_level())?;
     match cli.dispatch() {
         Ok(()) => Ok(()),
