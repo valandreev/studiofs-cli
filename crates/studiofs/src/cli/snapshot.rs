@@ -209,14 +209,14 @@ impl SnapshotArgs {
     }
 }
 
-struct ResolvedVolume {
+pub(super) struct ResolvedVolume {
     meta_dir: PathBuf,
-    format_info: FormatInfo,
-    engine: Arc<dyn RemoteSnapshotBackend>,
-    context: SnapshotVolumeContext,
+    pub(super) format_info: FormatInfo,
+    pub(super) engine: Arc<dyn RemoteSnapshotBackend>,
+    pub(super) context: SnapshotVolumeContext,
 }
 
-fn resolve_volume(client_root: &Path, volume_name: &str) -> Result<ResolvedVolume> {
+pub(super) fn resolve_volume(client_root: &Path, volume_name: &str) -> Result<ResolvedVolume> {
     let meta_dir = crate::cli::utils::default_meta_dir_in_client_root(client_root, volume_name)
         .map_err(|error| {
             anyhow!("{error}; usage: studiofs snapshot <VOLUME_NAME> [OPTIONS] <COMMAND>")
@@ -227,23 +227,7 @@ fn resolve_volume(client_root: &Path, volume_name: &str) -> Result<ResolvedVolum
             "no local metadata found for snapshot volume '{volume_name}'; initialize or discover this PostgreSQL-backed volume first; usage: studiofs snapshot <VOLUME_NAME> [OPTIONS] <COMMAND>"
         ));
     }
-    let mounted = mounted_format_info(volume_name)?;
-    let preserve_mounted_endpoint = mounted.is_some();
-    let mut info = match mounted {
-        Some(info) => info,
-        None => RedbMetaEngine::read_format_info_readonly(&path).map_err(|error| {
-            snapshot_context_error(
-                &path,
-                format!("local metadata is corrupt or unsupported: {error}"),
-            )
-        })?,
-    };
-    if info.name != volume_name {
-        return Err(snapshot_context_error(
-            &path,
-            "local volume identity does not match the requested volume name",
-        ));
-    }
+    let (mut info, preserve_mounted_endpoint) = local_snapshot_identity(&path, volume_name)?;
     let (volume_id, shared) = studiofs_meta::read_remote_snapshot_format_info(&info)
         .map_err(|error| snapshot_context_error(&path, error))?;
     // Without a published shared format the local S3 settings are the newest ones.
@@ -288,26 +272,75 @@ fn apply_shared_s3_settings(info: &mut FormatInfo, shared: FormatInfo, preserve_
     info.region = shared.region;
 }
 
+fn diagnostics_unavailable() -> anyhow::Error {
+    anyhow!(
+        "mounted volume metadata service is unavailable; restart the live mount with current diagnostics support or unmount it and retry"
+    )
+}
+
+/// Returns the local identity and whether the endpoint came from a running mount.
+pub(super) fn local_snapshot_identity(
+    path: &Path,
+    volume_name: &str,
+) -> Result<(FormatInfo, bool)> {
+    let mounted = mounted_format_info(volume_name)?;
+    let preserve_mounted_endpoint = mounted.is_some();
+    let info = match mounted {
+        Some(info) => info,
+        None => RedbMetaEngine::read_format_info_readonly(path).map_err(|error| {
+            if matches!(error, studiofs_meta::MetaError::RedbDatabaseBusy) {
+                return diagnostics_unavailable();
+            }
+            snapshot_context_error(
+                path,
+                format!("local metadata is corrupt or unsupported: {error}"),
+            )
+        })?,
+    };
+    if info.name != volume_name {
+        return Err(snapshot_context_error(
+            path,
+            "local volume identity does not match the requested volume name",
+        ));
+    }
+    Ok((info, preserve_mounted_endpoint))
+}
+
+fn is_snapshot_runtime(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("smount-"))
+        && path
+            .parent()
+            .is_some_and(|parent| parent.ends_with("snapshot-v2/mount-runtime"))
+}
+
 pub(super) fn mounted_format_info(volume_name: &str) -> Result<Option<FormatInfo>> {
-    let active_mount = crate::cli::utils::active_mount_record_for_volume(volume_name)?;
-    let Some(discovery) = crate::diagnostics::discover_local_sessions()?
-        .into_iter()
-        .find(|session| session.volume == volume_name)
+    // Snapshot mounts have their own per-owner runtime. They never own the
+    // live database, even when their discovery record sorts first.
+    let Some(record) = crate::cli::utils::active_mount_record_matching(volume_name, |record| {
+        !record
+            .cache_path
+            .as_deref()
+            .is_some_and(|path| is_snapshot_runtime(Path::new(path)))
+    })?
     else {
-        if active_mount.is_some() {
-            return Err(anyhow!(
-                "mounted volume metadata service is unavailable; stop the active mount or restart it with current diagnostics support"
-            ));
-        }
         return Ok(None);
     };
+    let discovery = record.diagnostics.ok_or_else(diagnostics_unavailable)?;
+    if discovery.volume != volume_name
+        || discovery.pid != record.pid
+        || discovery.mount_point != record.mount_point
+    {
+        return Err(diagnostics_unavailable());
+    }
     let expected_uuid = discovery.volume_uuid.clone();
     let info = crate::runtime_bridge::block_on(async move {
         crate::diagnostics::LocalDiagnosticsClient::new(discovery)
             .snapshot_format_info()
             .await
     })
-    .map_err(|error| anyhow!("mounted volume metadata is unavailable: {error}"))?;
+    .map_err(|_| diagnostics_unavailable())?;
     if info.name != volume_name || info.uuid != expected_uuid {
         return Err(anyhow!(
             "mounted volume metadata identity does not match the active mount"
@@ -785,6 +818,31 @@ mod tests {
                 .to_string()
                 .contains("studiofs snapshot <VOLUME_NAME> [OPTIONS] <COMMAND>")
         );
+    }
+
+    #[test]
+    fn snapshot_runtime_is_distinct_from_read_only_live_cache() {
+        let root = std::path::Path::new("custom-cache");
+        let runtime = root.join("snapshot-v2/mount-runtime");
+        assert!(super::is_snapshot_runtime(
+            &runtime.join("smount-123-owner")
+        ));
+        assert!(!super::is_snapshot_runtime(&runtime.join("volume-uuid")));
+        assert!(!super::is_snapshot_runtime(&root.join("smount-123-owner")));
+    }
+
+    #[test]
+    fn snapshot_busy_database_without_discovery_reports_diagnostics() {
+        let root = studiofs_test_support::workspace_target_tempdir("snapshot-busy-");
+        let db = root.path().join("meta/busy-volume/busy-volume.db");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let _owner = studiofs_meta::RedbMetaEngine::open(&db).unwrap();
+        let Err(error) = resolve_volume(root.path(), "busy-volume") else {
+            panic!("a busy volume requires authenticated discovery");
+        };
+        let message = error.to_string();
+        assert!(message.contains("diagnostics") && message.contains("retry"));
+        assert!(!message.contains("redb") && !message.contains("corrupt"));
     }
 
     #[test]

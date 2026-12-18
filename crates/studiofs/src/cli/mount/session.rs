@@ -2,8 +2,8 @@
 
 use super::MountCommand;
 use super::backend::{BackendLaunch, MountBackend, default_mount_backend};
-use crate::cli::WRITE_PATH_OBSERVABILITY_FILE;
 use crate::cli::runtime_tuning::PublicRuntimeTuningArgs;
+use crate::cli::{WRITE_PATH_OBSERVABILITY_FILE, snapshot};
 use crate::cli::{mount_profile, mount_profile_types, settings, utils};
 use crate::diagnostics::{
     DiagnosticsDataSource, LiveMountDiagnosticsSource, LiveMountRuntimeFingerprint,
@@ -109,13 +109,6 @@ struct PreparedMount {
     mount_lock: Option<utils::MountLockGuard>,
 }
 
-struct PreparedSnapshotMount {
-    // Redis snapshot ports retain only the adapter. Keep the source engine's
-    // access heartbeat alive even when the VFS serves a separate snapshot.
-    source_meta: Arc<dyn MetaEngine>,
-    mount: Arc<SnapshotMount>,
-}
-
 pub(crate) struct MountSession {
     prepared: PreparedMount,
 }
@@ -131,11 +124,21 @@ struct PreparedForegroundRuntime {
     profiling_backend: Arc<dyn RuntimeProfilingBackend>,
     profiling: Option<MountProfileFinish>,
     write_path_observability_publisher: WritePathObservabilityPublisher,
-    snapshot_mount: Option<PreparedSnapshotMount>,
+    snapshot_mount: Option<Arc<SnapshotMount>>,
 }
 
-trait MountRuntimeMeta: Send + Sync + VfsMeta {}
-impl<T> MountRuntimeMeta for T where T: ?Sized + Send + Sync + VfsMeta {}
+enum MountSource {
+    Live {
+        source_meta: Arc<dyn MetaEngine>,
+        meta: Arc<dyn VfsMeta>,
+    },
+    Snapshot {
+        engine: Arc<
+            dyn studiofs_meta::shared_metadata::lifecycle::snapshot_policy::RemoteSnapshotBackend,
+        >,
+        context: studiofs_meta::snapshot::SnapshotVolumeContext,
+    },
+}
 
 struct OpenedLiveMountMeta {
     access: Arc<MountAccess>,
@@ -144,10 +147,9 @@ struct OpenedLiveMountMeta {
     format_info: FormatInfo,
 }
 
-struct MountMetaSession<M: ?Sized + MountRuntimeMeta> {
+struct MountMetaSession {
     access: Arc<MountAccess>,
-    source_meta: Arc<dyn MetaEngine>,
-    meta: Arc<M>,
+    source: MountSource,
     format_info: FormatInfo,
     read_only_mount: bool,
 }
@@ -1012,7 +1014,7 @@ impl Drop for SnapshotMountRuntimeDirGuard {
 
 fn run_snapshot_mount_shutdown(
     runtime: &Runtime,
-    prepared: PreparedSnapshotMount,
+    prepared: Arc<SnapshotMount>,
 ) -> anyhow::Result<()> {
     let runtime_handle = runtime.handle().clone();
     if tokio::runtime::Handle::try_current().is_ok() {
@@ -1032,9 +1034,9 @@ fn run_snapshot_mount_shutdown(
 
 fn block_on_snapshot_mount_shutdown(
     runtime_handle: tokio::runtime::Handle,
-    prepared: PreparedSnapshotMount,
+    prepared: Arc<SnapshotMount>,
 ) -> anyhow::Result<()> {
-    let PreparedSnapshotMount { source_meta, mount } = prepared;
+    let mount = prepared;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         runtime_handle.block_on(async move {
             mount
@@ -1043,9 +1045,8 @@ fn block_on_snapshot_mount_shutdown(
                 .map_err(|error| anyhow::anyhow!("snapshot lease release failed: {error}"))
         })
     }));
-    let close = source_meta.prepare_for_close().map_err(anyhow::Error::from);
     match result {
-        Ok(result) => result.and(close),
+        Ok(result) => result,
         Err(_) => Err(anyhow::anyhow!(
             "snapshot lease shutdown panicked during unmount"
         )),
@@ -1331,16 +1332,10 @@ impl MountPlan {
 
         let MountMetaSession {
             access,
-            source_meta,
-            meta,
+            source,
             format_info,
             read_only_mount,
-        } = match resolve_mount_meta_session(
-            &self.command.name,
-            &self.command.meta_dir,
-            self.command.endpoint.as_deref(),
-            self.command.read_only || self.command.snapshot_id.is_some(),
-        ) {
+        } = match resolve_mount_source(&self.command) {
             Ok(session) => session,
             Err(error) => {
                 cleanup_failed_preparation(
@@ -1357,17 +1352,19 @@ impl MountPlan {
 
         let prepared_foreground = (|| -> anyhow::Result<PreparedForegroundRuntime> {
             let mut data_config = DataStoreConfig::from(&format_info);
-            let credentials = studiofs_data::S3CredentialHolder::new(
-                format_info.access_key.clone(),
-                format_info.secret_key.clone(),
-            );
-            let observed = credentials.clone();
-            source_meta.register_shared_s3_credentials_observer(Arc::new(
-                move |access_key, secret_key| {
-                    observed.replace(access_key.to_owned(), secret_key.to_owned());
-                },
-            ));
-            data_config.rotating_credentials = Some(credentials);
+            if let MountSource::Live { source_meta, .. } = &source {
+                let credentials = studiofs_data::S3CredentialHolder::new(
+                    format_info.access_key.clone(),
+                    format_info.secret_key.clone(),
+                );
+                let observed = credentials.clone();
+                source_meta.register_shared_s3_credentials_observer(Arc::new(
+                    move |access_key, secret_key| {
+                        observed.replace(access_key.to_owned(), secret_key.to_owned());
+                    },
+                ));
+                data_config.rotating_credentials = Some(credentials);
+            }
             let memory_cache_budget_bytes = initial_cache_bytes();
             let snapshot_owner = self
                 .command
@@ -1419,18 +1416,18 @@ impl MountPlan {
             let marker_store = studiofs_data::DataStore::new(&data_config).map_err(|error| {
                 anyhow::anyhow!("failed to init data store for volume marker check: {error}")
             })?;
+            let compatible = matches!(&source, MountSource::Live { source_meta, .. }
+                if source_meta.pg_sync_status().lifecycle == PgSyncLifecycle::ReadOnlyCompatible);
             runtime.block_on(verify_mount_volume_marker(
                 &marker_store,
                 &format_info,
-                self.read_only_mount
-                    || source_meta.pg_sync_status().lifecycle
-                        == studiofs_meta::PgSyncLifecycle::ReadOnlyCompatible,
+                self.read_only_mount || compatible,
                 &self.command.meta_dir,
+                matches!(&source, MountSource::Live { .. }),
             ))?;
-            if self.command.snapshot_id.is_none()
+            if let MountSource::Live { source_meta, .. } = &source
                 && !self.read_only_mount
-                && source_meta.pg_sync_status().lifecycle
-                    != studiofs_meta::PgSyncLifecycle::ReadOnlyCompatible
+                && !compatible
             {
                 let root = cache_path.canonicalize()?;
                 // A non-UTF-8 path records no match: cutover refuses, the mount does not.
@@ -1445,71 +1442,85 @@ impl MountPlan {
                 vfs_config: serde_json::to_value(self.vfs_config.as_ref())
                     .map_err(|error| anyhow::anyhow!("failed to serialize vfs config: {error}"))?,
             };
-            let (vfs, snapshot_mount) = if let Some(snapshot_id) = self.command.snapshot_id.as_ref()
-            {
-                let data_store = Arc::new(studiofs_data::DataStore::new(&data_config).map_err(
-                    |error| anyhow::anyhow!("failed to init snapshot data store: {error}"),
-                )?);
-                let snapshot_session = SnapshotMountSession::from_meta_engine(
-                    source_meta.clone(),
-                    data_store,
-                    Arc::new(SystemSnapshotClock),
-                    SnapshotMountConfig::new(self.base_cache_path.clone()),
-                )
-                .map_err(|error| anyhow::anyhow!("failed to prepare snapshot mount: {error}"))?;
-                if let Err(error) = runtime.block_on(snapshot_session.evict_idle_cache()) {
-                    warn!(
-                        error = %error,
-                        "snapshot idle-cache cleanup failed before mount admission; continuing"
-                    );
-                }
-                let owner = snapshot_owner.expect("snapshot owner is prepared");
-                let snapshot_mount = Arc::new(
-                    runtime
-                        .block_on(snapshot_session.mount(snapshot_id, owner))
-                        .map_err(|error| {
-                            anyhow::anyhow!("snapshot mount admission failed: {error}")
+            let (vfs, snapshot_mount) = match source {
+                MountSource::Snapshot { engine, context } => {
+                    let snapshot_id = self
+                        .command
+                        .snapshot_id
+                        .as_ref()
+                        .expect("snapshot source requires id");
+                    let data_store = Arc::new(
+                        studiofs_data::DataStore::new(&data_config).map_err(|error| {
+                            anyhow::anyhow!("failed to init snapshot data store: {error}")
                         })?,
-                );
-                let vfs = match snapshot_mount.open_vfs(
-                    &data_config,
-                    &cache_path_str,
-                    cache_size_bytes,
-                    memory_cache_budget_bytes,
-                    self.vfs_config.clone(),
-                ) {
-                    Ok(vfs) => vfs,
-                    Err(error) => {
-                        let release = runtime.block_on(snapshot_mount.release());
-                        if let Err(release_error) = release {
-                            warn!(
-                                error = %release_error,
-                                "failed to release snapshot lease after VFS initialization failure"
-                            );
-                        }
-                        return Err(anyhow::anyhow!("failed to init snapshot vfs: {error}"));
+                    );
+                    let artifacts = studiofs_vfs::DataStoreSnapshotArtifactStore::new(
+                        data_store,
+                        context.clone(),
+                    )
+                    .map_err(|_| {
+                        anyhow::anyhow!("invalid snapshot artifact store configuration")
+                    })?;
+                    let snapshot_session = SnapshotMountSession::new(
+                        context,
+                        engine.clone(),
+                        Arc::new(artifacts),
+                        engine,
+                        Arc::new(SystemSnapshotClock),
+                        SnapshotMountConfig::new(self.base_cache_path.clone()),
+                    )
+                    .map_err(|error| {
+                        anyhow::anyhow!("failed to prepare snapshot mount: {error}")
+                    })?;
+                    if let Err(error) = runtime.block_on(snapshot_session.evict_idle_cache()) {
+                        warn!(
+                            error = %error,
+                            "snapshot idle-cache cleanup failed before mount admission; continuing"
+                        );
                     }
-                };
-                (
-                    vfs,
-                    Some(PreparedSnapshotMount {
-                        source_meta,
-                        mount: snapshot_mount,
-                    }),
-                )
-            } else {
-                let vfs = StudioVfs::new_with_prepared_cache_runtime(
-                    meta,
-                    &data_config,
-                    &cache_path_str,
-                    cache_size_bytes,
-                    memory_cache_budget_bytes,
-                    self.vfs_config.clone(),
-                    cache_runtime
-                        .expect("live mount cache runtime is prepared for writable mounts"),
-                )
-                .map_err(|error| anyhow::anyhow!("failed to init vfs: {error}"))?;
-                (vfs, None)
+                    let owner = snapshot_owner.expect("snapshot owner is prepared");
+                    let snapshot_mount = Arc::new(
+                        runtime
+                            .block_on(snapshot_session.mount(snapshot_id, owner))
+                            .map_err(|error| {
+                                anyhow::anyhow!("snapshot mount admission failed: {error}")
+                            })?,
+                    );
+                    let vfs = match snapshot_mount.open_vfs(
+                        &data_config,
+                        &cache_path_str,
+                        cache_size_bytes,
+                        memory_cache_budget_bytes,
+                        self.vfs_config.clone(),
+                    ) {
+                        Ok(vfs) => vfs,
+                        Err(error) => {
+                            let release = runtime.block_on(snapshot_mount.release());
+                            if let Err(release_error) = release {
+                                warn!(
+                                    error = %release_error,
+                                    "failed to release snapshot lease after VFS initialization failure"
+                                );
+                            }
+                            return Err(anyhow::anyhow!("failed to init snapshot vfs: {error}"));
+                        }
+                    };
+                    (vfs, Some(snapshot_mount))
+                }
+                MountSource::Live { meta, .. } => {
+                    let vfs = StudioVfs::new_with_prepared_cache_runtime(
+                        meta,
+                        &data_config,
+                        &cache_path_str,
+                        cache_size_bytes,
+                        memory_cache_budget_bytes,
+                        self.vfs_config.clone(),
+                        cache_runtime
+                            .expect("live mount cache runtime is prepared for writable mounts"),
+                    )
+                    .map_err(|error| anyhow::anyhow!("failed to init vfs: {error}"))?;
+                    (vfs, None)
+                }
             };
             if let Err(error) = vfs.start() {
                 drop(backend);
@@ -1615,6 +1626,7 @@ impl PreparedMount {
                 &self.plan.actual_mount_path,
                 &self.plan.command.meta_dir,
                 self.plan.command.read_only,
+                self.plan.command.snapshot_id.is_some(),
             );
             drop(self.mount_lock.take());
             return result;
@@ -2658,6 +2670,7 @@ async fn verify_mount_volume_marker(
     format_info: &FormatInfo,
     read_only: bool,
     meta_dir: &Path,
+    record_verification: bool,
 ) -> anyhow::Result<()> {
     let outcome = match tokio::time::timeout(
         MOUNT_MARKER_VERIFY_TIMEOUT,
@@ -2672,7 +2685,9 @@ async fn verify_mount_volume_marker(
         .is_some_and(|record| record == MarkerVerifiedRecord::for_format(format_info));
     match decide_mount_volume_marker(outcome, format_info, read_only, has_matching_record) {
         MountMarkerDecision::ProceedAndRecord => {
-            write_marker_verified_record(meta_dir, format_info);
+            if record_verification {
+                write_marker_verified_record(meta_dir, format_info);
+            }
             Ok(())
         }
         MountMarkerDecision::Proceed => Ok(()),
@@ -2694,11 +2709,7 @@ fn apply_mount_endpoint_override(
 ) -> anyhow::Result<FormatInfo> {
     if let Some(endpoint) = endpoint {
         let endpoint = normalize_s3_endpoint_transport(endpoint)?;
-        info!(
-            original_endpoint = %format_info.endpoint,
-            override_endpoint = %endpoint,
-            "overriding S3 endpoint for this mount session"
-        );
+        info!("overriding S3 endpoint for this mount session");
         format_info.endpoint = endpoint;
     } else {
         format_info.endpoint = normalize_s3_endpoint_transport(&format_info.endpoint)?;
@@ -2706,12 +2717,36 @@ fn apply_mount_endpoint_override(
     Ok(format_info)
 }
 
+fn resolve_mount_source(command: &MountCommand) -> anyhow::Result<MountMetaSession> {
+    if command.snapshot_id.is_none() {
+        return resolve_mount_meta_session(
+            &command.name,
+            &command.meta_dir,
+            command.endpoint.as_deref(),
+            command.read_only,
+        );
+    }
+    let volume = snapshot::resolve_volume(&utils::get_client_root()?, &command.name)?;
+    Ok(MountMetaSession {
+        access: Arc::new(MountAccess::default()),
+        source: MountSource::Snapshot {
+            engine: volume.engine,
+            context: volume.context,
+        },
+        format_info: apply_mount_endpoint_override(
+            volume.format_info,
+            command.endpoint.as_deref(),
+        )?,
+        read_only_mount: true,
+    })
+}
+
 fn resolve_mount_meta_session(
     name: &str,
     meta_dir: &Path,
     endpoint: Option<&str>,
     read_only: bool,
-) -> anyhow::Result<MountMetaSession<dyn VfsMeta>> {
+) -> anyhow::Result<MountMetaSession> {
     let OpenedLiveMountMeta {
         access,
         source_meta,
@@ -2720,8 +2755,10 @@ fn resolve_mount_meta_session(
     } = open_live_mount_meta(name, meta_dir, read_only)?;
     let mut session = MountMetaSession {
         access,
-        source_meta,
-        meta: runtime_meta,
+        source: MountSource::Live {
+            source_meta,
+            meta: runtime_meta,
+        },
         format_info,
         read_only_mount: read_only,
     };
@@ -2745,9 +2782,18 @@ fn spawn_daemon(
     mount_point: &str,
     meta_dir: &Path,
     read_only: bool,
+    snapshot: bool,
 ) -> anyhow::Result<()> {
     let logs_dir = utils::get_logs_dir()?;
-    let log_stem = daemon_log_stem(name, meta_dir)?;
+    let log_stem = if snapshot {
+        // The daemon verifies the remote identity. Preflight authenticated
+        // diagnostics here so a detached caller gets an actionable refusal.
+        let (info, _) =
+            snapshot::local_snapshot_identity(&meta_dir.join(format!("{name}.db")), name)?;
+        format!("{}-snapshot", compose_daemon_log_stem(name, &info.uuid))
+    } else {
+        daemon_log_stem(name, meta_dir)?
+    };
     let today = Timestamp::now().strftime("%Y-%m-%d").to_string();
     let current_exe = std::env::current_exe()?;
     let plan = build_daemon_spawn_plan(
@@ -3895,7 +3941,10 @@ mod tests {
         assert!(!session.read_only_mount);
         assert_eq!(session.format_info.uuid, format_info.uuid);
         assert_eq!(
-            session.meta.get_format_info().expect("meta info").uuid,
+            match session.source {
+                MountSource::Live { meta, .. } => meta.get_format_info().expect("meta info").uuid,
+                _ => panic!("expected live source"),
+            },
             format_info.uuid
         );
     }
@@ -5231,7 +5280,7 @@ mod tests {
         let meta_dir = studiofs_test_support::workspace_target_tempdir("mount-marker-");
 
         // Read-only mount on a legacy volume without marker succeeds and does not write a marker or local record.
-        verify_mount_volume_marker(&store_a, &vol_a, true, meta_dir.path())
+        verify_mount_volume_marker(&store_a, &vol_a, true, meta_dir.path(), true)
             .await
             .expect("read-only mount must accept missing marker");
         assert_eq!(store_a.read_volume_marker().await.unwrap(), None);
@@ -5241,7 +5290,7 @@ mod tests {
         );
 
         // Writable mount claims the missing marker automatically and writes the local verification record.
-        verify_mount_volume_marker(&store_a, &vol_a, false, meta_dir.path())
+        verify_mount_volume_marker(&store_a, &vol_a, false, meta_dir.path(), true)
             .await
             .expect("writable mount should claim missing marker");
         assert_eq!(
@@ -5262,19 +5311,19 @@ mod tests {
         assert!(raw_record.contains("principal_fingerprint"), "{raw_record}");
 
         // Both writable and read-only mounts accept their own marker.
-        verify_mount_volume_marker(&store_a, &vol_a, false, meta_dir.path())
+        verify_mount_volume_marker(&store_a, &vol_a, false, meta_dir.path(), true)
             .await
             .expect("writable mount should accept own marker");
-        verify_mount_volume_marker(&store_a, &vol_a, true, meta_dir.path())
+        verify_mount_volume_marker(&store_a, &vol_a, true, meta_dir.path(), true)
             .await
             .expect("read-only mount should accept own marker");
 
         // Both writable and read-only mounts refuse a foreign marker.
-        let err_rw = verify_mount_volume_marker(&store_b, &vol_b, false, meta_dir.path())
+        let err_rw = verify_mount_volume_marker(&store_b, &vol_b, false, meta_dir.path(), true)
             .await
             .expect_err("writable mount must refuse foreign marker");
         assert!(err_rw.to_string().contains("uuid-a"), "{err_rw}");
-        let err_ro = verify_mount_volume_marker(&store_b, &vol_b, true, meta_dir.path())
+        let err_ro = verify_mount_volume_marker(&store_b, &vol_b, true, meta_dir.path(), true)
             .await
             .expect_err("read-only mount must refuse foreign marker");
         assert!(err_ro.to_string().contains("uuid-a"), "{err_ro}");

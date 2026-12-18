@@ -19,8 +19,7 @@ use url::Url;
 use super::*;
 use crate::client::available_snapshot_mount_point;
 use crate::client::{
-    ClientControllerConfig, cleanup_stale_mount_before_remount, client_spec_for,
-    mount_point_is_active,
+    ClientControllerConfig, cleanup_stale_mount_before_remount, mount_point_is_active,
 };
 use crate::process_job::{ChildJob, wait_for_child_exit};
 use studiofs_meta::schema::{DEFAULT_BLOCK_SIZE, DEFAULT_CHUNK_SIZE};
@@ -60,6 +59,7 @@ const SNAPSHOT_STATE_QUERY: &str = r#"
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::scenario) enum SnapshotV2Kind {
+    SharedRoot,
     ManualRecovery,
     MaterializerTakeover,
 }
@@ -67,6 +67,7 @@ pub(in crate::scenario) enum SnapshotV2Kind {
 impl SnapshotV2Kind {
     fn name(self) -> &'static str {
         match self {
+            Self::SharedRoot => "snapshot-shared-root",
             Self::ManualRecovery => SNAPSHOT_MANUAL_RECOVERY,
             Self::MaterializerTakeover => SNAPSHOT_MATERIALIZER_TAKEOVER,
         }
@@ -74,6 +75,7 @@ impl SnapshotV2Kind {
 
     fn description(self) -> &'static str {
         match self {
+            Self::SharedRoot => "recover a snapshot beside its live mount in the same client root",
             Self::ManualRecovery => "mounted manual Snapshot v2 recovery",
             Self::MaterializerTakeover => "mounted Snapshot v2 materializer claimant takeover",
         }
@@ -92,6 +94,15 @@ impl SnapshotV2Scenario {
 }
 
 impl Scenario for SnapshotV2Scenario {
+    fn supported_meta_backends(&self) -> &'static [MetaBackend] {
+        match self.kind {
+            SnapshotV2Kind::SharedRoot => ALL_META_BACKENDS,
+            SnapshotV2Kind::ManualRecovery | SnapshotV2Kind::MaterializerTakeover => {
+                &[MetaBackend::Postgres]
+            }
+        }
+    }
+
     fn definition(&self) -> ScenarioDefinition {
         ScenarioDefinition {
             name: self.kind.name(),
@@ -113,8 +124,8 @@ impl Scenario for SnapshotV2Scenario {
         let mut controller =
             MultiClientController::new(config.clone(), SystemClientProcessExecutor);
         let result = match self.kind {
-            SnapshotV2Kind::ManualRecovery => {
-                run_manual_recovery(context, &config, &mut controller)
+            SnapshotV2Kind::SharedRoot | SnapshotV2Kind::ManualRecovery => {
+                run_manual_recovery(context, &config, &mut controller, self.kind)
             }
             SnapshotV2Kind::MaterializerTakeover => {
                 run_materializer_takeover(context, &config, &mut controller)
@@ -162,7 +173,9 @@ impl Scenario for SnapshotV2Scenario {
                 .iter()
                 .all(|failure| failure.rejected)
             && match self.kind {
-                SnapshotV2Kind::ManualRecovery => summary.recovery_copy_performed,
+                SnapshotV2Kind::SharedRoot | SnapshotV2Kind::ManualRecovery => {
+                    summary.recovery_copy_performed
+                }
                 SnapshotV2Kind::MaterializerTakeover => {
                     summary.lease_generation_increased && summary.stale_work_rejected
                 }
@@ -296,8 +309,10 @@ fn run_manual_recovery(
     context: &ScenarioContext,
     config: &ClientControllerConfig,
     controller: &mut MultiClientController<SystemClientProcessExecutor>,
+    kind: SnapshotV2Kind,
 ) -> Result<(), ScenarioError> {
-    let mut summary = SnapshotV2Summary::new(SnapshotV2Kind::ManualRecovery);
+    let shared = kind == SnapshotV2Kind::SharedRoot;
+    let mut summary = SnapshotV2Summary::new(kind);
     initialize_summary(&mut summary, config);
     controller.bootstrap_volume(VolumeBootstrapOptions {
         client_names: SNAPSHOT_CLIENT_NAMES
@@ -318,7 +333,11 @@ fn run_manual_recovery(
     }
     let writer = controller.client_at(0)?;
     let peer = controller.client_at(1)?;
-    let snapshot_client = snapshot_mount_client(controller)?;
+    let snapshot_client = if shared {
+        writer
+    } else {
+        snapshot_mount_client(controller)?
+    };
     let recovery = writer.mount_point.join(RECOVERY_FILE);
     let versioned = writer.mount_point.join(VERSIONED_FILE);
     let post_cut = writer.mount_point.join(POST_CUT_FILE);
@@ -352,29 +371,50 @@ fn run_manual_recovery(
             "snapshot create output did not contain a SnapshotId",
         ))
     })?;
-    let state = wait_for_snapshot_state(
-        config,
-        &config.volume_name,
-        &snapshot_id,
-        |_| true,
-        SNAPSHOT_STATE_TIMEOUT,
-    )?;
     summary.snapshot_id = Some(snapshot_id.clone());
-    summary.origin = state.origin.clone();
-    summary.snapshot_lifecycle = state.lifecycle.clone();
-    summary.cut_version = Some(state.cut_version);
-    summary.captured_at = state.captured_at.clone();
-    summary.claimant = state.claimant.clone();
-    summary.lease_generation = state.lease_generation;
-    summary.lease_expires_at = state.lease_expires_at.clone();
-    summary.last_error = state
-        .last_error
-        .as_deref()
-        .map(|error| redact_diagnostics(config, error));
-    summary.artifact_key = state.artifact_key.clone();
-    summary.artifact_size = state.artifact_size;
-    summary.artifact_sha256 = state.artifact_sha256.clone();
-    summary.state_transitions.push(format_state(&state));
+    if shared {
+        // Use the public catalog on both backends. The older takeover scenarios
+        // need additional PostgreSQL-only job and fencing evidence.
+        let output = run_cli_command(
+            config,
+            writer,
+            context,
+            "snapshot-inspect",
+            &["snapshot", &config.volume_name, "inspect", &snapshot_id],
+        )?;
+        let field = |key: &str| {
+            output
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix(key))
+                .unwrap_or_default()
+        };
+        summary.origin = field("origin=").to_owned();
+        summary.snapshot_lifecycle = field("state=").to_ascii_lowercase();
+        summary.cut_version = field("cut_version=").parse().ok();
+    } else {
+        let state = wait_for_snapshot_state(
+            config,
+            &config.volume_name,
+            &snapshot_id,
+            |_| true,
+            SNAPSHOT_STATE_TIMEOUT,
+        )?;
+        summary.origin = state.origin.clone();
+        summary.snapshot_lifecycle = state.lifecycle.clone();
+        summary.cut_version = Some(state.cut_version);
+        summary.captured_at = state.captured_at.clone();
+        summary.claimant = state.claimant.clone();
+        summary.lease_generation = state.lease_generation;
+        summary.lease_expires_at = state.lease_expires_at.clone();
+        summary.last_error = state
+            .last_error
+            .as_deref()
+            .map(|error| redact_diagnostics(config, error));
+        summary.artifact_key = state.artifact_key.clone();
+        summary.artifact_size = state.artifact_size;
+        summary.artifact_sha256 = state.artifact_sha256.clone();
+        summary.state_transitions.push(format_state(&state));
+    }
 
     write_file_sync(&versioned, &version_2)?;
     write_file_sync(&post_cut, b"created after snapshot cut\n")?;
@@ -441,12 +481,94 @@ fn run_manual_recovery(
         write_summary(context, &summary)
     })();
     finish_snapshot_with_cleanup(
+        snapshot_client,
         context,
         config,
         &snapshot_mount,
         &mut snapshot_process,
         result,
-    )
+    )?;
+    if shared {
+        let writer = writer.clone();
+        write_file_sync(&post_cut, b"live survived snapshot unmount")?;
+        wait_for_checksum(
+            &peer.mount_point.join(POST_CUT_FILE),
+            &bytes_sha256(b"live survived snapshot unmount"),
+            SNAPSHOT_STATE_TIMEOUT,
+        )?;
+        let mut args = snapshot_mount_args(&config.volume_name, &snapshot_id, &snapshot_mount);
+        args.push("--detach".into());
+        args.push("--cache-dir".into());
+        args.push(writer.cache_dir.display().to_string());
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        check_unavailable_diagnostics(config, &writer, &args)?;
+        run_cli_command(config, &writer, context, "detached-smount", &args)?;
+        let result = (|| -> Result<(), ScenarioError> {
+            controller.unmount(&writer.name)?;
+            let historical = snapshot_mount.join(VERSIONED_FILE);
+            wait_for_checksum(&historical, &version_1_sha256, SNAPSHOT_MOUNT_READY_TIMEOUT)?;
+            if fs::write(&historical, b"must fail").is_ok() {
+                return Err(io::Error::other("detached snapshot accepted a write").into());
+            }
+            Ok(())
+        })();
+        let cleanup = run_cli_command(
+            config,
+            &writer,
+            context,
+            "detached-umount",
+            &["umount", &snapshot_mount.display().to_string()],
+        );
+        result?;
+        cleanup?;
+        // The same client can also mount from its closed local database.
+        run_cli_command(config, &writer, context, "unmounted-smount", &args)?;
+        let read = wait_for_checksum(
+            &snapshot_mount.join(VERSIONED_FILE),
+            &version_1_sha256,
+            SNAPSHOT_MOUNT_READY_TIMEOUT,
+        );
+        let cleanup = run_cli_command(
+            config,
+            &writer,
+            context,
+            "unmounted-umount",
+            &["umount", &snapshot_mount.display().to_string()],
+        );
+        read?;
+        cleanup?;
+    }
+    Ok(())
+}
+
+fn check_unavailable_diagnostics(
+    config: &ClientControllerConfig,
+    writer: &ClientSpec,
+    args: &[&str],
+) -> Result<(), ScenarioError> {
+    for entry in fs::read_dir(writer.client_root.join("mounts"))? {
+        let path = entry?.path();
+        if path.extension() != Some(OsStr::new("json")) {
+            continue;
+        }
+        let original = fs::read(&path)?;
+        let mut record: serde_json::Value = serde_json::from_slice(&original)?;
+        if record["mount_point"] != writer.mount_point.display().to_string() {
+            continue;
+        }
+        // Leave the live lock and mount intact, but make authentication fail.
+        record["diagnostics"]["auth_token"] = json!("invalid");
+        fs::write(&path, serde_json::to_vec(&record)?)?;
+        let output = cli_command(config, writer, args).output();
+        fs::write(&path, original)?;
+        let output = output?;
+        let error = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() || !error.contains("diagnostics") || error.contains("redb") {
+            return Err(io::Error::other("missing safe diagnostics refusal").into());
+        }
+        return Ok(());
+    }
+    Err(io::Error::other("missing live mount record").into())
 }
 
 fn run_materializer_takeover(
@@ -641,6 +763,7 @@ fn run_materializer_takeover(
         write_summary(context, &summary)
     })();
     finish_snapshot_with_cleanup(
+        snapshot_client,
         context,
         config,
         &snapshot_mount,
@@ -670,13 +793,14 @@ fn write_summary(
 }
 
 fn finish_snapshot_with_cleanup(
+    client: &ClientSpec,
     context: &ScenarioContext,
     config: &ClientControllerConfig,
     mount: &Path,
     process: &mut SnapshotMountProcess,
     result: Result<(), ScenarioError>,
 ) -> Result<(), ScenarioError> {
-    let cleanup = cleanup_snapshot_mount(config, context, mount, process);
+    let cleanup = cleanup_snapshot_mount(client, config, context, mount, process);
     match (result, cleanup) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(primary), Ok(())) => Err(primary),
@@ -764,20 +888,15 @@ fn spawn_isolated_command(mut command: Command) -> Result<(Child, ChildJob), Sce
 }
 
 fn cleanup_snapshot_mount(
+    client: &ClientSpec,
     config: &ClientControllerConfig,
     context: &ScenarioContext,
     mount: &Path,
     process: &mut SnapshotMountProcess,
 ) -> Result<(), ScenarioError> {
-    let client = client_spec_for(
-        &context.sandbox,
-        &config.volume_name,
-        "snapshot",
-        mount.to_path_buf(),
-    );
     let unmount_result = run_cli_command(
         config,
-        &client,
+        client,
         context,
         "snapshot-umount",
         &["umount", &mount.display().to_string()],

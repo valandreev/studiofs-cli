@@ -489,6 +489,13 @@ pub(super) fn update_mount_record_at(
 }
 
 pub(crate) fn active_mount_record_for_volume(volume: &str) -> Result<Option<MountRecordInfo>> {
+    active_mount_record_matching(volume, |_| true)
+}
+
+pub(super) fn active_mount_record_matching(
+    volume: &str,
+    accept: impl Fn(&MountRecordInfo) -> bool,
+) -> Result<Option<MountRecordInfo>> {
     let mounts_dir = get_mounts_dir()?;
     for entry in std::fs::read_dir(mounts_dir)? {
         let entry = match entry {
@@ -506,7 +513,10 @@ pub(crate) fn active_mount_record_for_volume(volume: &str) -> Result<Option<Moun
             Ok(record) if record.volume == volume => record,
             _ => continue,
         };
-        if mount_record_is_active_candidate(&record) && mount_is_active(&record.mount_point)? {
+        if mount_record_is_active_candidate(&record)
+            && accept(&record)
+            && mount_is_active(&record.mount_point)?
+        {
             return Ok(Some(record));
         }
     }
