@@ -1043,6 +1043,29 @@ fn support_report_protects_locked_mount_and_cache_without_health() {
         [save(&mount.join("docs")), save(&cache.join("data"))],
         [(true, false); 2]
     );
+    let check = |record: Option<&Path>, dir: &Path| {
+        fs::write(records.join(format!("{stem}.json")), serde_json::json!({
+            "volume":"demo","mount_point":mount,"cache_path":record,"pid":std::process::id(),"status":"live"
+        }).to_string()).unwrap();
+        let result = save(dir);
+        if result.1 {
+            fs::remove_file(dir.join("report.json")).unwrap();
+        }
+        result
+    };
+    let ambiguous = [
+        check(Some(Path::new("custom")), &cache.join("data")),
+        check(Some(&safe.join("../custom")), &cache.join("data")),
+        check(None, &cache.join("data")),
+    ];
+    assert_eq!(ambiguous, [(true, false); 3]);
+    #[cfg(unix)]
+    {
+        let alias = home.join("alias");
+        std::os::unix::fs::symlink(&cache, &alias).unwrap();
+        assert_eq!(check(Some(&alias), &alias.join("data")), (true, false));
+        assert_eq!(check(Some(&cache), &alias.join("data")), (true, false));
+    }
 }
 
 #[test]

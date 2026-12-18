@@ -35,18 +35,18 @@ impl Checks {
     }
 
     pub(super) fn recorded_paths(&self) -> Option<impl Iterator<Item = &Path>> {
-        // An empty payload record can represent a non-UTF-8 path. A relative
-        // record also cannot be resolved against the original writer's cwd.
-        if self.recorded.get().is_some_and(|path| !path.is_absolute()) {
+        let paths = self.mount_paths.get()?.iter().chain(self.recorded.get());
+        // The writer's cwd and the original meaning of ".." across links
+        // are unknown. Never resolve record paths in the Doctor process.
+        if paths.clone().any(|path| {
+            !path.is_absolute()
+                || path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+        }) {
             return None;
         }
-        Some(
-            self.mount_paths
-                .get()?
-                .iter()
-                .chain(self.recorded.get())
-                .map(PathBuf::as_path),
-        )
+        Some(paths.map(PathBuf::as_path))
     }
 
     pub(super) async fn directory(&self, volume: &str, local_only: bool) -> Finding {

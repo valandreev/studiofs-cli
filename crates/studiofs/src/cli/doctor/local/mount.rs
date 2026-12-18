@@ -60,6 +60,11 @@ fn inspect(root: &Path, volume: &str, excluded: &mut Vec<PathBuf>) -> Option<Mou
         for field in [&raw, &raw["diagnostics"]] {
             for key in ["mount_point", "cache_path"] {
                 if let Some(name) = field[key].as_str().filter(|name| !name.is_empty()) {
+                    #[cfg(windows)]
+                    if key == "mount_point" && name.len() == 2 && utils::is_drive_root(name) {
+                        excluded.push(PathBuf::from(format!(r"{name}\")));
+                        continue;
+                    }
                     excluded.push(PathBuf::from(name));
                 }
             }
@@ -96,6 +101,11 @@ fn inspect(root: &Path, volume: &str, excluded: &mut Vec<PathBuf>) -> Option<Mou
         }
         if active.is_some() {
             return None;
+        }
+        if record.cache_path.as_deref().is_none_or(str::is_empty) {
+            // An unknown protected root blocks saving without changing the
+            // owner's diagnostic finding (including startup and failure).
+            excluded.push(PathBuf::new());
         }
         active = Some(if record.status == utils::MountRecordStatus::Failed {
             Mount::Failed

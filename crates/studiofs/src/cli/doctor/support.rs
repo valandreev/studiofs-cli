@@ -118,9 +118,11 @@ pub(super) fn destination(
     // Compare whole ancestors, including Windows drive roots, without
     // resolving or probing any path supplied by a mount or cache record.
     for recorded in local.recorded_paths().ok_or_else(invalid)? {
-        let recorded = normalize_path_for_compare(recorded).ok_or_else(invalid)?;
-        if destination
+        let recorded = normalize_path_for_compare(&recorded.components().collect::<PathBuf>())
+            .ok_or_else(invalid)?;
+        if absolute
             .ancestors()
+            .chain(destination.ancestors())
             .any(|p| normalize_path_for_compare(p).as_ref() == Some(&recorded))
         {
             return Err(invalid());
