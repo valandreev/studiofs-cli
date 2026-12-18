@@ -3559,7 +3559,7 @@ impl PrefetchedWriterStackObjectIds {
     }
 }
 
-type FuseAsyncWriteSource = Box<dyn Fn() -> Option<VfsFuseAsyncWriteSnapshot> + Send + Sync>;
+type FuseAsyncWriteSource = Box<dyn Fn(bool) -> Option<VfsFuseAsyncWriteSnapshot> + Send + Sync>;
 
 #[derive(Default)]
 struct FuseAsyncWriteDiagnostics {
@@ -5495,7 +5495,7 @@ impl StudioVfs {
             let mut baseline = diagnostics
                 .source
                 .as_ref()
-                .and_then(|(_, source)| source())
+                .and_then(|(_, source)| source(true))
                 .unwrap_or_else(|| diagnostics.raw.clone());
             baseline.pending_writes_per_inode.clear();
             diagnostics.raw = baseline.clone();
@@ -7493,6 +7493,7 @@ impl StudioVfs {
             raw_threshold_fragments_uploaded: compression.raw_threshold_fragments_uploaded,
             decompression_nanos: compression.decompression_nanos,
             pending_uploads: pending.count,
+            pending_upload_bytes_complete: Some(pending.unknown_len_count == 0),
             pending_upload_bytes,
             oldest_pending_upload_age_ms,
             active_uploads: self.upload_scheduler.in_flight(),
@@ -9008,6 +9009,15 @@ impl StudioVfs {
         &self,
         source: impl Fn() -> Option<VfsFuseAsyncWriteSnapshot> + Send + Sync + 'static,
     ) -> u64 {
+        self.set_fuse_async_write_sampler(move |detailed| if detailed { source() } else { None })
+    }
+
+    /// As for the snapshot source, but false requests aggregate gauges only.
+    /// The sampler must omit all per-inode work in that mode.
+    pub fn set_fuse_async_write_sampler(
+        &self,
+        source: impl Fn(bool) -> Option<VfsFuseAsyncWriteSnapshot> + Send + Sync + 'static,
+    ) -> u64 {
         let mut diagnostics = self.state.fuse_async_write_diagnostics.lock();
         diagnostics.next_source_id += 1;
         let id = diagnostics.next_source_id;
@@ -9058,7 +9068,11 @@ impl StudioVfs {
     fn fuse_async_write_snapshot(&self) -> VfsFuseAsyncWriteSnapshot {
         // Keep sampling and baseline application serialized with diagnostics resets.
         let diagnostics = self.state.fuse_async_write_diagnostics.lock();
-        if let Some(snapshot) = diagnostics.source.as_ref().and_then(|(_, source)| source()) {
+        if let Some(snapshot) = diagnostics
+            .source
+            .as_ref()
+            .and_then(|(_, source)| source(true))
+        {
             Self::apply_fuse_async_write_reset_baseline(snapshot, &diagnostics.baseline)
         } else {
             diagnostics.current.clone()
@@ -9417,6 +9431,27 @@ impl StudioVfs {
     }
 
     fn collect_write_path(&self, detailed: bool) -> VfsWritePathObservabilitySnapshot {
+        let (fuse_async_write, available) = if detailed {
+            (self.fuse_async_write_snapshot(), true)
+        } else {
+            let diagnostics = self.state.fuse_async_write_diagnostics.lock();
+            if let Some((_, source)) = &diagnostics.source {
+                match source(false) {
+                    Some(snapshot) => (
+                        Self::apply_fuse_async_write_reset_baseline(
+                            snapshot,
+                            &diagnostics.baseline,
+                        ),
+                        true,
+                    ),
+                    None => (Default::default(), false),
+                }
+            } else if diagnostics.current.pending_writes_per_inode.is_empty() {
+                (diagnostics.current.clone(), true)
+            } else {
+                (Default::default(), false)
+            }
+        };
         let elapsed = self.write_path_started_at.elapsed();
         macro_rules! load_metric {
             ($field:ident) => {
@@ -10243,11 +10278,8 @@ impl StudioVfs {
             linux_fuse_open_cache: self.state.linux_fuse_open_cache.lock().clone(),
             fuse_invalidation: self.state.fuse_invalidation_snapshot.lock().clone(),
             fuse_connection: self.state.fuse_connection_snapshot.lock().clone(),
-            fuse_async_write: if detailed {
-                self.fuse_async_write_snapshot()
-            } else {
-                Default::default()
-            },
+            fuse_async_write,
+            fuse_async_write_available: Some(available),
             fuse_async_read: self.state.fuse_async_read_snapshot.lock().clone(),
             landing_zone: VfsWritePathLandingZoneStats {
                 accepted_writes: landing_zone_stats.accepted_writes,

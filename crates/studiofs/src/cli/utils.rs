@@ -75,7 +75,7 @@ fn logs_dir_in_client_root(client_root: &Path) -> PathBuf {
     client_root.join("logs")
 }
 
-fn mount_record_path_in_mounts_dir(
+pub(crate) fn mount_record_path_in_mounts_dir(
     mounts_dir: &Path,
     mount_point: &str,
     extension: &str,

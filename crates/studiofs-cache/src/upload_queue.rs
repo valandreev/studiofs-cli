@@ -71,6 +71,8 @@ pub struct PendingUploadSummary {
     pub count: usize,
     /// Sum of recorded payload lengths, excluding `unknown_len_object_ids`.
     pub payload_bytes: u64,
+    /// Includes objects omitted from the aggregate-only ID list.
+    pub unknown_len_count: usize,
     /// Pending objects queued without a recorded payload length.
     pub unknown_len_object_ids: Vec<u64>,
     /// Enqueue time of the oldest pending operation.
@@ -707,6 +709,7 @@ impl UploadQueue {
         PendingUploadSummary {
             count: state.by_object.len(),
             payload_bytes: totals.payload_bytes,
+            unknown_len_count: totals.unknown_len_object_ids.len(),
             unknown_len_object_ids: if include_unknown_ids {
                 totals.unknown_len_object_ids.iter().copied().collect()
             } else {
@@ -733,6 +736,7 @@ impl UploadQueue {
         };
         for op in state.by_object.values() {
             if op.payload_len == 0 {
+                summary.unknown_len_count += 1;
                 summary.unknown_len_object_ids.push(op.object_id);
             } else {
                 summary.payload_bytes = summary.payload_bytes.saturating_add(op.payload_len);
@@ -1427,6 +1431,7 @@ mod tests {
                 count: 3,
                 payload_bytes: 4096 + 8192,
                 unknown_len_object_ids: vec![102],
+                unknown_len_count: 1,
                 oldest_created_unix_ms: snapshot.iter().map(|op| op.created_unix_ms).min(),
                 retrying: 1,
                 retry_count_sum: 2,

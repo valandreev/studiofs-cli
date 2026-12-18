@@ -1825,6 +1825,9 @@ pub struct VfsWritePathObservabilitySnapshot {
     /// Requested and negotiated Linux FUSE connection settings.
     #[serde(default)]
     pub fuse_connection: VfsFuseConnectionSnapshot,
+    /// False when the registered adapter only supports detailed sampling.
+    #[serde(default)]
+    pub fuse_async_write_available: Option<bool>,
     /// Async FUSE write diagnostics.
     #[serde(default)]
     pub fuse_async_write: VfsFuseAsyncWriteSnapshot,
@@ -1930,7 +1933,9 @@ pub struct VfsUploadStats {
     pub decompression_nanos: u64,
     /// Number of pending uploads.
     pub pending_uploads: usize,
-    /// Total bytes of pending uploads.
+    /// Whether all pending uploads have recorded lengths. Absent on older producers.
+    pub pending_upload_bytes_complete: Option<bool>,
+    /// Bytes of pending uploads, potentially partial or estimated.
     pub pending_upload_bytes: u64,
     /// Oldest pending upload age in milliseconds.
     pub oldest_pending_upload_age_ms: u64,

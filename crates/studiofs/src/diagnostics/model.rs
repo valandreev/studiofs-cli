@@ -129,6 +129,8 @@ impl Phases {
             phases.local_durability = Phase::Observed;
         }
         if writer
+            || h.write_path.fuse_async_write.pending_writes != 0
+            || h.write_path.fuse_async_write.pending_bytes != 0
             || dirty.total_dirty_bytes != 0
             || dirty.pending_local_dirty_bytes != 0
             || dirty.pending_persisted_slice_bytes != 0
@@ -241,7 +243,11 @@ pub(crate) fn classify(mut sample: Sample<'_>, now_unix_ms: u64) -> SyncHealth {
     let pg = h.map(|h| &h.synchronization.state.pg_sync);
     let reported = pg.and_then(|pg| pg.backend);
     let backend = sample.selected_backend.or(reported);
-    let conflict = reported.is_some() && backend != reported
+    let conflict = h.is_some_and(|h| {
+        h.write_path.fuse_async_write_available == Some(false)
+            || h.upload.pending_upload_bytes_complete == Some(false)
+            || h.write_path.upload.pending_upload_bytes_complete == Some(false)
+    }) || reported.is_some() && backend != reported
         || verdict == State::Safe && (!reasons.is_empty() || phases.outbound_pending());
     let validity = sample.validity(generation, age_ms, conflict);
     let fresh = validity == Validity::Fresh;

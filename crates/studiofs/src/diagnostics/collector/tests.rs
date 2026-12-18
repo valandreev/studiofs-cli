@@ -24,6 +24,14 @@ fn collector_counter_continuity() {
     let first = r.observe(&d, sample(500, 5, 8), 500);
     assert_eq!(first.health.outbound, Outbound::Synchronized);
     assert_eq!(first.delta, Counters::default());
+    assert_eq!(
+        r.observe(&d, sample(0, 5, 8), 500).health.validity,
+        Validity::Missing
+    );
+    assert_eq!(
+        r.observe(&d, sample(0, 5, 8), 500).health.source,
+        Source::Missing
+    );
     let next = r.observe(&d, sample(510, 6, 10), 510);
     assert_eq!(next.delta.completed_uploads, Some(2));
     assert_eq!(
@@ -113,10 +121,11 @@ fn record(dir: &Path, point: &str, cache: &str) -> (fs::File, LocalDiagnosticsDi
         diagnostics: Some(d.clone()),
         ..Default::default()
     };
-    let lock = fs::File::create(dir.join(format!("{stem}.lock"))).unwrap();
+    let lock =
+        fs::File::create(utils::mount_record_path_in_mounts_dir(dir, point, "lock")).unwrap();
     lock.lock().unwrap();
     fs::write(
-        dir.join(format!("{stem}.json")),
+        utils::mount_record_path_in_mounts_dir(dir, point, "json"),
         serde_json::to_vec(&r).unwrap(),
     )
     .unwrap();
@@ -223,7 +232,16 @@ async fn collector_live_read_only_authenticated_poll_and_detail() {
     let LocalDiagnosticsEndpoint::UnixSocket { path } = &d.endpoint;
     let listener = UnixListener::bind(path).unwrap();
     let server = async {
-        for expected in ["health", "runtime_summary"] {
+        for (index, expected) in [
+            "health",
+            "runtime_summary",
+            "runtime_summary",
+            "runtime_summary",
+            "runtime_summary",
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
             let first = receive(&mut stream).await;
@@ -245,7 +263,22 @@ async fn collector_live_read_only_authenticated_poll_and_detail() {
             } else {
                 assert_eq!(second["limit"], EVENT_LIMIT);
                 health["schema_version"] = 2.into();
-                serde_json::json!({"type":"runtime_summary","snapshot":health,"events":[{"sequence":2,"generated_unix_ms":now-8000,"subsystem":"upload","kind":"completed"}]})
+                health["write_path"]["publisher_pid"] = if index == 2 {
+                    d.pid.wrapping_add(1)
+                } else {
+                    d.pid
+                }
+                .into();
+                if index == 4 {
+                    health["write_path"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("publisher_pid");
+                }
+                if index == 3 {
+                    health["generated_unix_ms"] = 0.into();
+                }
+                serde_json::json!({"type":"runtime_summary","snapshot":health,"events":[{"sequence":1,"generated_unix_ms":1,"subsystem":"startup","kind":"init"},{"sequence":2,"generated_unix_ms":now-8000,"subsystem":"upload","kind":"completed"}]})
             };
             stream
                 .get_mut()
@@ -261,6 +294,9 @@ async fn collector_live_read_only_authenticated_poll_and_detail() {
         assert_eq!(detail.observation.health.validity, Validity::Fresh);
         assert_eq!(detail.events.len(), 1);
         assert!(detail.events[0].age_ms.unwrap() >= 8000);
+        assert!(reader.details(usize::MAX).await.is_none());
+        assert!(reader.details(usize::MAX).await.is_none());
+        assert!(reader.details(usize::MAX).await.is_none());
     };
     tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(read, server) })
         .await
@@ -363,4 +399,53 @@ async fn collector_rejects_unproven_or_changed_record_identity() {
     marked["diagnostics"]["snapshot_id"] = Value::from("snapshot");
     fs::write(&path, serde_json::to_vec(&marked).unwrap()).unwrap();
     assert!(r.select().await.is_none());
+}
+
+#[tokio::test]
+async fn collector_record_filename_and_future_status() {
+    let root = tempfile::tempdir().unwrap();
+    let r = reader(root.path());
+    fs::create_dir(&r.mounts).unwrap();
+    let (_a, d) = record(&r.mounts, "live", "cache");
+    let (_b, _) = record(&r.mounts, "other", "cache");
+    let path = r.mounts.join("other.json");
+    let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    raw["volume"] = "other".into();
+    raw["diagnostics"]["volume"] = "other".into();
+    raw["diagnostics"]["volume_uuid"] = "another".into();
+    raw["status"] = "future".into();
+    fs::write(&path, raw.to_string()).unwrap();
+    assert!(r.select().await == Some(d));
+    fs::copy(r.mounts.join("live.json"), &path).unwrap();
+    fs::remove_file(r.mounts.join("live.json")).unwrap();
+    assert!(r.select().await.is_none());
+}
+
+#[test]
+fn collector_incomplete_measurements_preclude_sync() {
+    let d = sample_discovery(5);
+    for field in ["async", "upload", "pending"] {
+        let mut value = sample(500, 5, 8);
+        match field {
+            "async" => value["write_path"]["fuse_async_write_available"] = false.into(),
+            "upload" => value["upload"]["pending_upload_bytes_complete"] = false.into(),
+            _ => value["write_path"]["fuse_async_write"]["pending_writes"] = 1.into(),
+        }
+        assert_ne!(
+            reader(Path::new("."))
+                .observe(&d, value, 500)
+                .health
+                .outbound,
+            Outbound::Synchronized
+        );
+    }
+}
+
+#[tokio::test]
+async fn collector_long_mount_uses_digest_filename() {
+    let root = tempfile::tempdir().unwrap();
+    let r = reader(root.path());
+    fs::create_dir(&r.mounts).unwrap();
+    let (_lock, d) = record(&r.mounts, &"deep/".repeat(80), "cache");
+    assert!(r.select().await == Some(d));
 }

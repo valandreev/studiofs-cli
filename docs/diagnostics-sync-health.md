@@ -117,7 +117,13 @@ accepted write bytes, completed upload count and completed upload bytes.
 Only successive compatible observations from the same mount can produce
 deltas. A decrease invalidates the interval. Upload queue length and bytes
 are gauges. Health counts every pending operation, with pending bytes limited
-to recorded lengths. Full runtime diagnostics can resolve unknown lengths
+to recorded lengths. When `pending_upload_bytes_complete` is false, the
+health byte count is a lower bound. This applies to both upload samples and
+the dirty-pressure gauge derived from the write-path sample. Linux FUSE
+supplies aggregate write gauges without enumerating inodes. When
+`write_path.fuse_async_write_available` is false, ignore the placeholder
+write gauges. Either explicit limitation prevents a synchronized verdict.
+Older v5 producers can omit both markers. Full runtime diagnostics can resolve unknown lengths
 from the payload index and include per-inode bridge state.
 
 ### Explicit detail
@@ -128,7 +134,9 @@ distinct tag because an older server would silently ignore an optional
 limit on `runtime_snapshot` and enumerate the entire volume. Unsupported
 servers leave detail unavailable. Existing expert RuntimeSnapshot and
 RecentEvents requests keep their full diagnostic behavior. The summary
-omits scratch and ZeroIO walks, arbitrary event fields and titles. Historic
+omits scratch and ZeroIO walks, arbitrary event fields and titles. The reader
+requires a snapshot timestamp within the session and a matching publisher
+PID. It discards headers from before the session began. Historic
 events and supplied stats v1 text provide context only. They cannot prove
 current synchronization or replace a lost Health response.
 

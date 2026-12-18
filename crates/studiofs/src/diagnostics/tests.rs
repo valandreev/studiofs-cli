@@ -70,6 +70,9 @@ fn live_health_omits_inode_details_while_explicit_runtime_retains_them() {
         for _ in 0..3 {
             let health = source.health_snapshot();
             assert_eq!(health.upload.pending_uploads, size as usize);
+            let wire = serde_json::to_value(&health).unwrap();
+            assert_eq!(wire["upload"]["pending_upload_bytes_complete"], false);
+            assert_eq!(wire["write_path"]["fuse_async_write_available"], false);
             assert_eq!(
                 health.upload.pending_upload_snapshot_calls,
                 snapshots_before
@@ -3559,4 +3562,39 @@ async fn collector_summary_server_limits_encoded_response() {
     assert!(
         matches!(reply.unwrap(),DiagnosticsResponse::Error{code,..} if code=="response_too_large")
     );
+}
+#[tokio::test]
+async fn collector_summary_pipeline_half_close() {
+    let (client, server) = tokio::io::duplex(65536);
+    let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+    let serve = handle_client(
+        server,
+        "fixture".into(),
+        Arc::new(static_source()),
+        Arc::new(ControllerLeaseManager::default()),
+        None,
+        None,
+        permit,
+    );
+    let request = async {
+        let mut client = BufReader::new(client);
+        client.get_mut().write_all(b"{\"type\":\"runtime_summary\",\"auth_token\":\"fixture\",\"limit\":0}\n{\"type\":\"health\",\"auth_token\":\"fixture\"}\n").await.unwrap();
+        client.get_mut().shutdown().await.unwrap();
+        for expected in ["runtime_summary", "health"] {
+            let line = read_frame_line(&mut client, collector::FRAME_LIMIT)
+                .await
+                .ok()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"],
+                expected
+            );
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(serve, request).0.unwrap()
+    })
+    .await
+    .unwrap();
 }

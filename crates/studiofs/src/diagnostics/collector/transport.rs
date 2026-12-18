@@ -32,10 +32,13 @@ impl LocalEvidenceReader {
                 return selected;
             };
             let path = entry.path();
-            if path.extension().is_none_or(|ext| ext != "json")
-                || !entry.file_type().await.ok()?.is_file()
-            {
+            if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
+            }
+            match entry.file_type().await {
+                Ok(kind) if kind.is_file() => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return None,
             }
             let lock = path.with_extension("lock");
             match tokio::fs::symlink_metadata(&lock).await {
@@ -43,20 +46,26 @@ impl LocalEvidenceReader {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 _ => return None,
             }
-            let file = tokio::fs::File::open(lock).await.ok()?.into_std().await;
+            let file = match tokio::fs::File::open(&lock).await {
+                Ok(file) => file.into_std().await,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return None,
+            };
             match file.try_lock_shared() {
                 Ok(()) => continue,
                 Err(fs::TryLockError::WouldBlock) => {}
                 Err(fs::TryLockError::Error(_)) => return None,
             }
             let mut bytes = Vec::new();
-            tokio::fs::File::open(path)
-                .await
-                .ok()?
-                .take(RECORD_LIMIT + 1)
-                .read_to_end(&mut bytes)
-                .await
-                .ok()?;
+            match tokio::fs::File::open(&path).await {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return None,
+            }
+            .take(RECORD_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .ok()?;
             if bytes.len() as u64 > RECORD_LIMIT {
                 return None;
             }
@@ -64,15 +73,29 @@ impl LocalEvidenceReader {
             if is_snapshot(&raw) || is_snapshot(&raw["diagnostics"]) {
                 continue;
             }
-            let r: utils::MountRecordInfo = serde_json::from_value(raw).ok()?;
-            if r.volume != self.volume {
-                if r.diagnostics
-                    .as_ref()
-                    .is_some_and(|d| d.volume == self.volume || d.volume_uuid == self.uuid)
+            let volume = raw["volume"].as_str()?.trim();
+            if volume.is_empty() {
+                return None;
+            }
+            if volume != self.volume {
+                let discovery = &raw["diagnostics"];
+                if !discovery.is_null()
+                    && (discovery["volume"].as_str()? != volume
+                        || discovery["volume_uuid"].as_str()?.trim().is_empty()
+                        || discovery["volume_uuid"].as_str()? == self.uuid)
                 {
                     return None;
                 }
                 continue;
+            }
+            let r: utils::MountRecordInfo = serde_json::from_value(raw).ok()?;
+            if r.volume != self.volume
+                || path
+                    != utils::mount_record_path_in_mounts_dir(&self.mounts, &r.mount_point, "json")
+                || lock
+                    != utils::mount_record_path_in_mounts_dir(&self.mounts, &r.mount_point, "lock")
+            {
+                return None;
             }
             let d = r.diagnostics?;
             let endpoint = endpoint_for(
@@ -152,9 +175,7 @@ async fn connect(
     d: &LocalDiagnosticsDiscovery,
 ) -> Option<tokio::net::windows::named_pipe::NamedPipeClient> {
     let LocalDiagnosticsEndpoint::WindowsNamedPipe { name } = &d.endpoint;
-    tokio::net::windows::named_pipe::ClientOptions::new()
-        .open(name)
-        .ok()
+    connect_named_pipe_with_retry(name).await.ok()
 }
 
 pub(super) async fn frame<S: AsyncRead + AsyncWrite + Unpin>(

@@ -144,6 +144,13 @@ impl LocalEvidenceReader {
         {
             return None;
         }
+        let generated = snapshot.get("generated_unix_ms")?.as_u64()?;
+        if generated < d.started_unix_ms
+            || generated > now
+            || snapshot["write_path"]["publisher_pid"].as_u64()? != u64::from(d.pid)
+        {
+            return None;
+        }
         let events = event_headers(
             reply.get("events")?,
             limit,
@@ -152,6 +159,9 @@ impl LocalEvidenceReader {
             now,
         )?;
         let observation = self.observe(&d, snapshot, now);
+        if observation.health.validity == Validity::Missing {
+            return None;
+        }
         Some(Details {
             observation,
             events,
@@ -163,7 +173,7 @@ impl LocalEvidenceReader {
         let Ok(h) = serde_json::from_value::<DiagnosticsHealthSnapshot>(value) else {
             return self.missing();
         };
-        if h.generated_unix_ms != 0 && h.generated_unix_ms < d.started_unix_ms
+        if h.generated_unix_ms < d.started_unix_ms
             || h.write_path.publisher_pid != 0 && h.write_path.publisher_pid != d.pid
         {
             return self.missing();
@@ -268,17 +278,19 @@ fn event_headers(
     if events.len() > limit {
         return None;
     }
-    events
-        .iter()
-        .map(|value| {
-            let header = EventHeader::deserialize(value).ok()?;
-            let time = header.generated_unix_ms;
-            if time < started || header.kind.len() > 128 || header.subsystem.len() > 128 {
-                return None;
-            }
-            Timed::new(source, time, now, header)
-        })
-        .collect()
+    let mut headers = Vec::with_capacity(events.len());
+    for value in events {
+        let header = EventHeader::deserialize(value).ok()?;
+        let time = header.generated_unix_ms;
+        if time != 0 && time < started {
+            continue;
+        }
+        if header.kind.len() > 128 || header.subsystem.len() > 128 {
+            return None;
+        }
+        headers.push(Timed::new(source, time, now, header)?);
+    }
+    Some(headers)
 }
 
 /// Runtime stats v1 supplied by the caller, never read through a mounted path.

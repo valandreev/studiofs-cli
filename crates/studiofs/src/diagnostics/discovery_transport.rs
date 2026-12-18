@@ -424,8 +424,8 @@ where
             )
         };
         if summary {
-            // A summary is the last frame on a collector connection. Drop the
-            // JoinSet to abort queued work on disconnect or deadline. Running
+            // Read readiness may mean a pipelined request or a half-close. Drop the
+            // JoinSet to abort queued work on cancellation or deadline. Running
             // blocking calls only read aggregates and the fixed event tail.
             let serve = async {
                 let mut tasks = tokio::task::JoinSet::new();
@@ -436,11 +436,11 @@ where
                 writer.flush().await?;
                 Ok::<_, anyhow::Error>(())
             };
-            tokio::select! {
-                biased;
-                _ = reader.fill_buf() => return Ok(()),
-                result = tokio::time::timeout(collector::DEADLINE,serve) => return result.unwrap_or(Ok(())),
+            match tokio::time::timeout(collector::DEADLINE, serve).await {
+                Ok(result) => result?,
+                Err(_) => return Ok(()),
             }
+            continue;
         }
         let response = tokio::task::spawn_blocking(execute)
             .await
