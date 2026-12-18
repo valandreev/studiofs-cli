@@ -87,6 +87,7 @@ def create_package(
     *,
     source_commit: str,
     rustc_version: str,
+    fuse_abi: str | None = None,
 ) -> Path:
     if target not in TARGETS:
         raise ValueError(f"unsupported release target: {target}")
@@ -135,6 +136,13 @@ def create_package(
     }
     # Public asset names drop the redundant "-msvc"/"-unknown" triple parts; BUILD-INFO keeps the full triple.
     package_name = f"studiofs-{version}-{target.removesuffix('-msvc').replace('-unknown-', '-')}"
+    if target.endswith("-linux-gnu"):
+        variants = json.loads(Path(__file__).with_name("linux-packages.json").read_text())
+        variant = variants[fuse_abi or "3"]
+        build_info["linux"] = variant["linux"]
+        package_name += variant["suffix"]
+    elif fuse_abi is not None:
+        raise ValueError("FUSE ABI only applies to Linux")
     output_dir.mkdir(parents=True, exist_ok=True)
     archive_path = output_dir / (f"{package_name}.zip" if target in WINDOWS_TARGETS else f"{package_name}.tar.gz")
 
@@ -198,6 +206,7 @@ def command_output(args: list[str], repo: Path) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, choices=TARGETS)
+    parser.add_argument("--fuse-abi", choices=("3", "4"))
     parser.add_argument("--notices", type=Path, default=Path("target/license-compliance"))
     parser.add_argument("--output-dir", type=Path, default=Path("target/release-assets"))
     args = parser.parse_args()
@@ -209,6 +218,7 @@ def main() -> int:
             args.target,
             args.notices,
             args.output_dir,
+            fuse_abi=args.fuse_abi,
             source_commit=command_output(["git", "rev-parse", "HEAD"], repo),
             rustc_version=command_output(["rustc", "-Vv"], repo),
         )
