@@ -66,6 +66,10 @@ Reruns accept identical bytes. To replace a different, trusted older StudioFS ex
 after unmounting, provide its SHA-256 with `-ReplaceSha256` or `--replace-sha256`.
 This authorizes running that file with `--version`. Never provide the hash of an unknown file.
 
+If an interrupted installation leaves a `.studiofs-install-*` folder beside the executable,
+wait for all installers to exit. Inspect the folder and remove only that abandoned staging
+directory. Rerunning the installer leaves other folders alone.
+
 ### Offline candidate checks
 
 Run `python3 -B -m unittest tools.release.test_install_cli tools.release.test_linux_runtime`.

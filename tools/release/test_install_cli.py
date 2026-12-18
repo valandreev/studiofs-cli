@@ -129,6 +129,22 @@ class Installer(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "native"):
                 cli.host(None)
 
+    def test_native_python_matches_windows(self):
+        def detect(handle, process, native):
+            process._obj.value = 0
+            native._obj.value = machine
+            return True
+        with patch.object(cli.ctypes, "windll", create=True) as dll:
+            dll.kernel32.IsWow64Process2.side_effect = detect
+            for machine, platform_tag, arch in [(0xaa64, "win-arm64", "aarch64"),
+                                                (0x8664, "win-amd64", "x86_64")]:
+                with patch("sysconfig.get_platform", return_value=platform_tag):
+                    self.assertEqual(cli.windows_arch(), arch)
+            machine = 0xaa64
+            with patch("sysconfig.get_platform", return_value="win-amd64"), self.assertRaisesRegex(
+                    ValueError, "native"):
+                cli.windows_arch()
+
     def test_zip_and_redirect(self):
         for duplicate in (True, False):
             data = io.BytesIO()

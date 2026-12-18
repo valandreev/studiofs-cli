@@ -14,7 +14,8 @@ From the [official repository](https://github.com/valandreev/studiofs-cli), down
 the source for a stable release containing the installer. Open its root folder in a terminal.
 Keep the entire `tools` folder together. Use native Python 3.9+ and your regular account.
 The installer downloads the newest stable GitHub package and checks both hashes and
-the executable version. The files are unsigned. Stop if system policy blocks execution.
+the executable version. The files are unsigned. If PowerShell policy blocks scripts, keep that policy in place.
+Use the manual download below or ask your administrator for an approved installation method.
 
 ```powershell
 .\tools\install.ps1

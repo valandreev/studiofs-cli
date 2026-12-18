@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import tempfile
 import urllib.request
@@ -97,7 +98,8 @@ def windows_arch():
     process, native = ctypes.c_ushort(), ctypes.c_ushort()
     require(hasattr(kernel, "IsWow64Process2") and
             kernel.IsWow64Process2(ctypes.c_void_p(-1), ctypes.byref(process), ctypes.byref(native))
-            and not process.value and native.value in (0x8664, 0xaa64) and sys.maxsize > 2**32,
+            and not process.value and sys.maxsize > 2**32
+            and sysconfig.get_platform() == {0x8664: "win-amd64", 0xaa64: "win-arm64"}.get(native.value),
             "Use native x64 or ARM64 Python on supported Windows")
     return "x86_64" if native.value == 0x8664 else "aarch64"
 
@@ -276,7 +278,7 @@ def install(directory, expected, assets, version):
         require(previous and tuple(map(int, previous[1].split("."))) < tuple(map(int, version.split("."))),
                 "Refusing to replace an unknown, same-version or newer existing executable. " + SEPARATE)
     directory.mkdir(parents=True, exist_ok=True)
-    staging = tempfile.TemporaryDirectory(dir=directory)
+    staging = tempfile.TemporaryDirectory(dir=directory, prefix=".studiofs-install-")
     tmp = staging.name
     activated = False
     try:
