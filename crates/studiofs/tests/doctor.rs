@@ -20,6 +20,13 @@ fn run(root: &Path, args: &[&str]) -> Output {
 fn doctor_missing_root_is_untouched() {
     let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
     let root = tmp.path().join("secret_marker");
+    let now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    };
+    let before = now_ms();
     let out = run(&root, &["demo", "--local-only", "--json"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stderr.is_empty());
@@ -28,6 +35,8 @@ fn doctor_missing_root_is_untouched() {
     assert!(!body.contains("secret_marker"));
     let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(doc["schema_version"], 1);
+    let observed = u128::from(doc["observed_at_unix_ms"].as_u64().unwrap());
+    assert!((before..=now_ms()).contains(&observed));
     assert_eq!(doc["result"], "fail");
     assert_eq!(doc["checks"][0]["id"], "local.volume_directory");
     assert_eq!(doc["checks"][2]["status"], "skipped");
@@ -46,6 +55,7 @@ fn doctor_existing_directory_is_incomplete_and_unchanged() {
     assert_eq!(out.status.code(), Some(3));
     let body = String::from_utf8(out.stdout).unwrap();
     assert!(body.contains("local.volume_directory") && body.contains("pass"));
+    assert!(body.contains("observed_at_unix_ms="));
     assert!(body.contains("unknown") && !body.contains("secret_marker"));
     assert!(out.stderr.is_empty());
     assert_eq!(fs::read_to_string(file).unwrap(), "secret_marker");
@@ -71,4 +81,45 @@ fn doctor_help_and_invalid_invocations() {
         );
     }
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn doctor_redacts_after_global_options() {
+    for prefix in [&["--log-level", "info"][..], &["--log-level=info"]] {
+        let out = studiofs_test_support::output_within(
+            Command::new(env!("CARGO_BIN_EXE_studiofs"))
+                .args(prefix)
+                .args(["doctor", "demo", "--secret_marker"]),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap().trim(),
+            "Invalid doctor arguments. See studiofs doctor --help"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_failed_streams_exit_two() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    for args in [&["--invalid"][..], &["demo", "--local-only"]] {
+        let full = || {
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap()
+        };
+        let status = Command::new(env!("CARGO_BIN_EXE_studiofs"))
+            .arg("doctor")
+            .args(args)
+            .env("STUDIOFS_CLIENT_ROOT", tmp.path())
+            .stdout(full())
+            .stderr(full())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(2));
+    }
 }

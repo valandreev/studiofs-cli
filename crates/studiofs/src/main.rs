@@ -134,7 +134,11 @@ fn main() -> anyhow::Result<()> {
     let cli = cli::Cli::try_parse().unwrap_or_else(|error| {
         // Clap may quote an unexpected argument containing credentials.
         if error.use_stderr() && cli::is_doctor_invocation() {
-            eprintln!("Invalid doctor arguments. See studiofs doctor --help");
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "Invalid doctor arguments. See studiofs doctor --help"
+            );
             std::process::exit(2);
         }
         error.exit()

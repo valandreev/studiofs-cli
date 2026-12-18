@@ -2,7 +2,7 @@
 
 Run `studiofs doctor myvolume --local-only` to inspect local evidence without
 DNS or service probes. Add `--json` for a single JSON object on stdout.
-Omit `--local-only` to include network checks. Use a local client root.
+Without `--local-only`, network checks currently report unavailable. Use a local client root.
 Doctor does not initialize a volume, open its database, acquire a controller
 lease, start a mount, attempt recovery, write logs or save a report.
 
@@ -13,10 +13,13 @@ No check certifies write access.
 
 ## Schema version 1
 
-`schema_version`, `local_only`, `elapsed_ms`, `result` and `checks` are the
+`schema_version`, `local_only`, `observed_at_unix_ms`, `elapsed_ms`, `result` and `checks` are the
 top-level fields. Checks appear in registration order. Each has a stable
 `id`, `status`, `severity`, `elapsed_ms`, machine-readable `reason`, safe
-`evidence` and suggested `action`. Times are monotonic durations in whole
+`evidence` and suggested `action`. The report header and JSON record `observed_at_unix_ms` at the end of collection
+using the wall clock in milliseconds since the Unix epoch (zero for a clock
+before the epoch). This does not indicate the freshness of a sync sample.
+Values of `elapsed_ms` are monotonic durations in whole
 milliseconds. A check without a measurement can take zero milliseconds.
 Treat reason codes as extensible. Do not parse the human-readable messages.
 
@@ -47,5 +50,8 @@ Each check gets up to two seconds within a ten-second total budget. A
 `check_timeout` allows the next check to run. On `overall_timeout` or Ctrl-C
 (`cancelled`), unfinished requested checks become unknown. Completed findings
 retain their original status. The deadlines require cooperative asynchronous
-checks. Like other local filesystem operations, an OS call stuck in the
-kernel can delay shutdown.
+checks. If Ctrl-C registration fails, checks continue under these deadlines.
+Before writing the report, doctor waits up to 100 ms for runtime shutdown.
+A timed-out filesystem read cannot be forcibly cancelled and may continue
+until process exit. The budgets exclude output and cannot bound a blocked
+output stream or kernel-level process teardown.

@@ -29,9 +29,10 @@ impl Report {
         }
         writeln!(
             out,
-            "Doctor {} ({} ms)",
+            "Doctor {} ({} ms, observed_at_unix_ms={})",
             self.result.label(),
-            self.elapsed_ms
+            self.elapsed_ms,
+            self.observed_at_unix_ms
         )?;
         for row in &self.checks {
             let f = &row.finding;
@@ -49,7 +50,19 @@ impl Report {
                 let age = sample
                     .age_ms
                     .map_or_else(|| "unknown".to_owned(), |ms| format!("{ms} ms"));
-                writeln!(out, "  Sample {:?}, age {age}", sample.validity)?;
+                use crate::diagnostics::model::Validity;
+                let validity = match sample.validity {
+                    Validity::Missing => "missing",
+                    Validity::Incompatible => "incompatible",
+                    Validity::Restarted => "restarted",
+                    Validity::Reset => "reset",
+                    Validity::Future => "future",
+                    Validity::Stale => "stale",
+                    Validity::Retained => "retained",
+                    Validity::Conflict => "conflict",
+                    Validity::Fresh => "fresh",
+                };
+                writeln!(out, "  Sample {validity}, age {age}")?;
             }
         }
         Ok(())

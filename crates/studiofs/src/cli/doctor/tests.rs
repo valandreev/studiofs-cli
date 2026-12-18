@@ -114,6 +114,9 @@ async fn shared_evidence_keeps_pending_and_unknown_distinct() {
     assert_eq!(report.exit(), 0);
     let json = serde_json::to_value(&report).unwrap();
     assert_eq!(json["result"], "warning");
+    let mut text = Vec::new();
+    report.write(&mut text, false).unwrap();
+    assert!(String::from_utf8(text).unwrap().contains("Sample fresh,"));
     assert_eq!(json["checks"][0]["sync_health"]["outbound"], "pending");
     let mixed = run(
         vec![
@@ -128,4 +131,46 @@ async fn shared_evidence_keeps_pending_and_unknown_distinct() {
     )
     .await;
     assert_eq!(mixed.exit(), 3);
+}
+
+#[tokio::test]
+async fn signal_error_does_not_cancel() {
+    let report = run(
+        vec![Check::local("ready", async { pass() })],
+        true,
+        DEFAULT_LIMITS,
+        interrupt(async { Err(io::Error::other("signal unavailable")) }),
+    )
+    .await;
+    assert_eq!(report.exit(), 0);
+}
+
+#[test]
+fn shutdown_returns_while_read_is_blocked() {
+    use std::sync::mpsc;
+    let (release, blocked) = mpsc::channel();
+    let (started, ready) = mpsc::channel();
+    let (finished, done) = mpsc::channel();
+    let bound = Duration::from_secs(2);
+    let worker = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.spawn_blocking(move || {
+            started.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(6)).unwrap();
+        });
+        ready.recv_timeout(bound).unwrap();
+        shutdown(runtime);
+        finished.send(handle).unwrap();
+    });
+    let result = done.recv_timeout(bound);
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    let handle = result.unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(handle)
+        .unwrap();
 }

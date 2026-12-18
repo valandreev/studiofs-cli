@@ -40,14 +40,14 @@ impl std::fmt::Debug for DoctorArgs {
 impl DoctorArgs {
     pub(super) fn execute(&self) -> i32 {
         if super::utils::validate_volume_name(&self.volume).is_err() {
-            eprintln!("doctor: invalid volume name");
+            let _ = writeln!(io::stderr(), "doctor: invalid volume name");
             return 2;
         }
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         else {
-            eprintln!("doctor: cannot start runtime");
+            let _ = writeln!(io::stderr(), "doctor: cannot start runtime");
             return 2;
         };
         let checks = vec![
@@ -57,16 +57,20 @@ impl DoctorArgs {
             Check::network("network.s3", network::s3()),
             Check::local("platform.driver", platform::driver()),
         ];
-        let report = runtime.block_on(run(checks, self.local_only, DEFAULT_LIMITS, async {
-            let _ = tokio::signal::ctrl_c().await;
-        }));
+        let report = runtime.block_on(run(
+            checks,
+            self.local_only,
+            DEFAULT_LIMITS,
+            interrupt(tokio::signal::ctrl_c()),
+        ));
+        shutdown(runtime);
         let mut out = io::stdout().lock();
         if report
             .write(&mut out, self.json)
             .and_then(|()| out.flush())
             .is_err()
         {
-            eprintln!("doctor: cannot write results");
+            let _ = writeln!(io::stderr(), "doctor: cannot write results");
             return 2;
         }
         report.exit()
@@ -160,6 +164,7 @@ struct Row {
 #[derive(Serialize)]
 struct Report {
     schema_version: u32,
+    observed_at_unix_ms: u128,
     local_only: bool,
     elapsed_ms: u128,
     result: Status,
@@ -208,7 +213,7 @@ async fn run(
         } else if began >= deadline {
             stopped("overall_timeout")
         } else {
-            // Poll in place. Dropping a losing future releases its owned resources.
+            // Poll in place. Blocking filesystem calls may survive cancellation.
             tokio::select! {
                 biased;
                 () = &mut cancel => {
@@ -232,9 +237,25 @@ async fn run(
         .unwrap_or(Status::Unknown);
     Report {
         schema_version: 1,
+        observed_at_unix_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
         local_only,
         elapsed_ms: start.elapsed().as_millis(),
         result,
         checks: rows,
+    }
+}
+
+fn shutdown(runtime: tokio::runtime::Runtime) {
+    // CLI only: main exits immediately after report output. An in-flight
+    // metadata syscall owns its path and can outlive the probe until exit.
+    runtime.shutdown_timeout(Duration::from_millis(100));
+}
+
+async fn interrupt(signal: impl Future<Output = io::Result<()>>) {
+    if signal.await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
