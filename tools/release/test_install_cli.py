@@ -90,6 +90,28 @@ def concurrent_install(root, approved, version, ready, resume):
 
 
 class Installer(PackageFixture):
+    @unittest.skipIf(os.name == "nt", "Unix advisory lock")
+    def test_activation_uses_writable_regular_lock_without_following_links(self):
+        import fcntl
+        import stat
+
+        flock = fcntl.flock
+
+        def require_writable(fd, mode):
+            self.assertTrue(stat.S_ISREG(os.fstat(fd).st_mode))
+            self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE, os.O_RDWR)
+            flock(fd, mode)
+
+        with patch.object(fcntl, "flock", require_writable), cli.activation_lock(self.root):
+            with self.assertRaisesRegex(ValueError, "another installer"), cli.activation_lock(self.root):
+                self.fail("second lock acquired")
+        lock = self.root / ".studiofs-install.lock"
+        lock.unlink()
+        lock.symlink_to(self.dest)
+        with self.assertRaises((ValueError, OSError)), cli.activation_lock(self.root):
+            self.fail("followed a symlink")
+        self.assertEqual(self.dest.read_bytes(), self.old)
+
     def test_concurrent_approved_replacements(self):
         self.package(binary=b"older")
         self.package(binary=b"newer", release="0.3.2")

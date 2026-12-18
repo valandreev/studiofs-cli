@@ -66,6 +66,10 @@ Reruns accept identical bytes. To replace a different, trusted older StudioFS ex
 after unmounting, provide its SHA-256 with `-ReplaceSha256` or `--replace-sha256`.
 This authorizes running that file with `--version`. Never provide the hash of an unknown file.
 
+Concurrent installers recheck the destination and activate under an operating system
+lock. Unix keeps an empty `.studiofs-install.lock` beside the installed executable.
+Windows uses a named mutex. If another installer holds the lock, retry after it exits.
+
 If an interrupted installation leaves a `.studiofs-install-*` folder beside the executable,
 wait for all installers to exit. Inspect the folder and remove only that abandoned staging
 directory. Rerunning the installer leaves other folders alone.

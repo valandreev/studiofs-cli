@@ -29,6 +29,10 @@ If PATH selects another copy, use the full path above or put the intended folder
 Install any missing prerequisites listed above before retrying. Unmount before updating or uninstalling. To uninstall, delete only `~/.local/bin/studiofs`. Keep shared PATH entries,
 drivers, configuration and caches. Manual download is an alternative.
 
+On macOS and Linux the installer keeps an empty `.studiofs-install.lock` file beside
+the executable to coordinate updates. You can delete it after uninstalling if no
+installer is running.
+
 **One-time Ubuntu 26.04 transition.** For a trusted source build of 0.3.0 only, skip
 `studiofs upgrade` this time. Unmount first. Set `bin` to the actual installation folder,
 confirm version 0.3.0 and `libfuse3.so.4`, then authorize replacement by hash. Wait for a

@@ -26,6 +26,10 @@ Install any missing prerequisites listed above before retrying. Unmount before u
 `studiofs upgrade`. To uninstall, delete only `~/.local/bin/studiofs`. Keep shared PATH entries,
 drivers, configuration and caches. Manual download is an alternative.
 
+On macOS and Linux the installer keeps an empty `.studiofs-install.lock` file beside
+the executable to coordinate updates. You can delete it after uninstalling if no
+installer is running.
+
 ## macFUSE first
 
 The main StudioFS option on macOS at present is **macFUSE**. That is what we will use below.

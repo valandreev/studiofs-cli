@@ -233,13 +233,17 @@ def current(path):
 
 @contextmanager
 def activation_lock(directory):
-    # Lock the stable directory identity. Replacement changes the executable's inode.
+    # Replacement changes the executable inode. Keep a stable lock identity.
     busy = "Cannot activate while another installer is running. Please retry."
     if os.name != "nt":
         import fcntl
 
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        # Exclusive flock on NFS can require a writable file descriptor.
+        # Never unlink the file here, since another process can have it open.
+        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(directory / ".studiofs-install.lock", flags, 0o600)
         try:
+            require(stat.S_ISREG(os.fstat(fd).st_mode), "Invalid installer lock file")
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
