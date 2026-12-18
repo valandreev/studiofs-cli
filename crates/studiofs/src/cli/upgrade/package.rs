@@ -5,6 +5,11 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::{Cursor, Read};
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(super) use linux::{native_target, probe};
+
 pub(super) fn target(os: &str, arch: &str) -> Result<&'static str> {
     Ok(match (os, arch) {
         ("windows", "x86_64") => "x86_64-pc-windows-msvc",
@@ -31,6 +36,7 @@ struct BuildInfo {
     version: String,
     target: String,
     binary_sha256: String,
+    linux: Option<serde_json::Value>,
 }
 
 pub(super) fn verify(
@@ -90,12 +96,22 @@ pub(super) fn verify(
     };
     let info: BuildInfo = serde_json::from_slice(&info)?;
     ensure!(
-        info.version == version.to_string() && info.target == target,
+        info.version == version.to_string() && info.target == target.trim_end_matches("-fuse4"),
         "Wrong StudioFS version or target"
     );
     ensure!(
         !binary.is_empty() && info.binary_sha256 == hex::encode(Sha256::digest(&binary)),
         "StudioFS executable SHA-256 mismatch"
     );
+    if target.contains("-linux-gnu") {
+        let variants: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../tools/release/linux-packages.json"
+        ))?;
+        let abi = if target.ends_with("-fuse4") { "4" } else { "3" };
+        ensure!(
+            info.linux.as_ref() == Some(&variants[abi]["linux"]),
+            "Wrong or missing Linux FUSE ABI or glibc requirements"
+        );
+    }
     Ok(binary)
 }

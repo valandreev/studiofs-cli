@@ -7,19 +7,43 @@ In this chapter, we will prepare the system, download StudioFS, and check that i
 
 ## Which Linux distribution should I use?
 
-StudioFS has been tested on **Ubuntu 24.04** and **Rocky Linux 9.4**. It should work on other Linux distributions, but we have not tested them; system package names and requirements may differ.
+**First update from a source build of 0.3.0 on Ubuntu 26.04 (ABI 4).**
+Skip `studiofs upgrade` this once. The old updater selects the ABI 3 archive
+even on an ABI 4-only system. Unmount first. Use the standalone installer or
+manually install the verified ABI 4 archive for your architecture. Confirm
+the installed hash and `studiofs --version` before resuming normal updates.
+
+From 0.3.1, use `uname -m` (x86_64 or aarch64), `ldconfig -p | grep libfuse3`
+and `getconf GNU_LIBC_VERSION` to choose the suffix after the architecture.
+
+| System | Suffix | System requirements |
+| --- | --- | --- |
+| Rocky Linux 9.4+ (9.x), Ubuntu 24.04 | `-linux-gnu.tar.gz` | `libfuse3.so.3`, FUSE ≥ 3.10.2, glibc ≥ 2.34 |
+| Ubuntu 26.04 | `-linux-gnu-fuse4.tar.gz` | `libfuse3.so.4`, FUSE ≥ 3.18.2, glibc ≥ 2.43 |
+
+Keep the ABI of a working installation. If the loader reports missing
+`FUSE_*`, `GLIBC_*` or library errors, check the archive and install the
+distribution's FUSE packages. Never symlink between ABIs. If verification
+fails, keep the existing binary and download the matching files again.
+
+Before replacing a working copy, verify the official archive with
+`sha256sum -c <archive>.sha256`. Extract to an empty directory. Compare
+`BUILD-INFO.json` (version, target and Linux requirements) with the selected
+release and `sha256sum ./studiofs` with `binary_sha256`. Run
+`LD_BIND_NOW=1 ./studiofs --version` and `./studiofs --help` there first.
+Stop on any error. Install binutils for the updater's `readelf` checks.
 
 You need administrator privileges to install system packages. Run StudioFS as your regular user.
 
 ## Installing system dependencies
 
-### Ubuntu 24.04
+### Ubuntu 24.04 / 26.04
 
 Open a terminal and run:
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y fuse3 libfuse3-3
+sudo apt-get install -y fuse3 binutils
 ```
 
 These are system libraries and tools needed to run the program and mount FUSE3.
@@ -29,7 +53,7 @@ These are system libraries and tools needed to run the program and mount FUSE3.
 The required packages come from the standard Rocky Linux repositories; EPEL and CRB are not needed.
 
 ```bash
-sudo dnf install -y fuse3 fuse3-libs
+sudo dnf install -y fuse3 fuse3-libs binutils
 ```
 
 If a package cannot be found, first check repository availability and your system version. Do not replace FUSE3 with the older FUSE2: StudioFS uses version 3.

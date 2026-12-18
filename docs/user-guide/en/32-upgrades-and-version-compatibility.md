@@ -2,6 +2,25 @@
 
 A volume is shared by every computer that mounts it, so one computer's StudioFS version can affect the others. This chapter explains how to check before you upgrade, how to read the report, and what to do when a computer cannot use a volume.
 
+**First update from a source build of 0.3.0 on Ubuntu 26.04 (ABI 4).**
+Skip `studiofs upgrade` this once. The old updater selects the ABI 3 archive
+even on an ABI 4-only system. Unmount first. Use the standalone installer or
+manually install the verified ABI 4 archive for your architecture. Confirm
+the installed hash and `studiofs --version` before resuming normal updates.
+
+From 0.3.1, use `uname -m` (x86_64 or aarch64), `ldconfig -p | grep libfuse3`
+and `getconf GNU_LIBC_VERSION` to choose the suffix after the architecture.
+
+| System | Suffix | System requirements |
+| --- | --- | --- |
+| Rocky Linux 9.4+ (9.x), Ubuntu 24.04 | `-linux-gnu.tar.gz` | `libfuse3.so.3`, FUSE ≥ 3.10.2, glibc ≥ 2.34 |
+| Ubuntu 26.04 | `-linux-gnu-fuse4.tar.gz` | `libfuse3.so.4`, FUSE ≥ 3.18.2, glibc ≥ 2.43 |
+
+Keep the ABI of a working installation. If the loader reports missing
+`FUSE_*`, `GLIBC_*` or library errors, check the archive and install the
+distribution's FUSE packages. Never symlink between ABIs. If verification
+fails, keep the existing binary and download the matching files again.
+
 From 0.3.0, check the [local executable](../../releases.md#update-the-installed-binary) with `studiofs upgrade --check` and install a newer stable release with `studiofs upgrade`. Use `studiofs mupdate <volume>` for metadata.
 
 Two rules apply to every upgrade:

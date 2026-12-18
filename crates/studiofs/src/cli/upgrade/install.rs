@@ -28,7 +28,17 @@ pub(super) fn exclusive(exe: &Path) -> Result<File> {
     Ok(file)
 }
 
+#[cfg(test)]
 pub(super) fn replace(exe: &Path, binary: &[u8], version: &semver::Version) -> Result<()> {
+    replace_checked(exe, binary, version, |_| Ok(()))
+}
+
+pub(super) fn replace_checked(
+    exe: &Path,
+    binary: &[u8],
+    version: &semver::Version,
+    validate: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
     let dir = exe.parent().context("Missing installation directory")?;
     // Use an ordinary file: Windows must not retain FILE_ATTRIBUTE_TEMPORARY after rename.
     let mut stage = tempfile::Builder::new().make_in(dir, |path| File::create_new(path))?;
@@ -43,6 +53,7 @@ pub(super) fn replace(exe: &Path, binary: &[u8], version: &semver::Version) -> R
     }
     stage.as_file().sync_all()?;
     let stage = stage.into_temp_path();
+    validate(&stage)?;
     #[cfg(windows)]
     {
         swap(exe, stage, version)?;
