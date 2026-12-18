@@ -32,16 +32,20 @@ def check_elf(header, dynamic, versions, arch, requirements):
                                     "libappindicator", "libayatana-appindicator", "libxdo.")) for lib in libraries),
             "unexpected graphical dependencies")
     for namespace in ("GLIBC", "FUSE"):
-        names = re.findall(r"Name: " + namespace + r"_([0-9.]+)", versions)
+        names = re.findall(r"Name: " + namespace + r"_(\S*)", versions)
         limit = requirements[namespace.lower() + "_min"]
         require(names and max(map(version_tuple, names)) <= version_tuple(limit),
                 f"missing or incompatible {namespace} requirements for {limit}")
-    require(("Name: FUSE_3.12 " in versions) == requirements["hard_worker_limit"],
-            "unexpected worker API")
+        if namespace == "FUSE":
+            require(((3, 12, 0) in map(version_tuple, names)) == requirements["hard_worker_limit"],
+                    "unexpected worker API")
 
 
 def version_tuple(value):
-    return tuple(map(int, value.split(".")))
+    require(re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", value), f"invalid Linux version {value}")
+    parts = tuple(map(int, value.split(".")))
+    require(max(parts) <= 0xffffffff, f"invalid Linux version {value}")
+    return parts + (0,) * (3 - len(parts))
 
 
 def extract(directory, arch, variant, version, commit):
@@ -66,8 +70,22 @@ def extract(directory, arch, variant, version, commit):
     return data
 
 
-def main(directory, arch, abi, version, commit, ref_type):
-    print(Path("/etc/os-release").read_text(), platform.machine())
+def check_os(image, distro, version):
+    if image == "rockylinux:9":
+        require(distro == "rocky" and re.fullmatch(r"9\.[0-9]+", version)
+                and version_tuple(version) >= (9, 4, 0), "expected supported Rocky 9.x")
+    elif image == "rockylinux/rockylinux:9.4":
+        require((distro, version) == ("rocky", "9.4"), "expected Rocky 9.4")
+    else:
+        require(image == f"ubuntu:{version}" and distro == "ubuntu", "wrong Ubuntu runtime")
+
+
+def main(directory, arch, abi, version, commit, ref_type, image):
+    os_release = Path("/etc/os-release").read_text()
+    print(os_release, platform.machine())
+    release = dict(line.split("=", 1) for line in os_release.splitlines()
+                   if "=" in line)
+    check_os(image, release["ID"].strip('"'), release["VERSION_ID"].strip('"'))
     require(platform.machine() == arch, "wrong runtime architecture")
     variant = json.loads(Path(__file__).with_name("linux-packages.json").read_text())[abi]
     data = extract(Path(directory), arch, variant, version, commit)

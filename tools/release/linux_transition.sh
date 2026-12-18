@@ -23,26 +23,10 @@ if [[ "$TRANSITION_ABI" == 4 ]]; then
 fi
 # Manual installation starts from a separate copy, never the old updater's output.
 cp "$TRANSITION_ORIGINAL" "$TRANSITION_CANDIDATE"
-PYTHONPATH=/src/tools/release python3 - "$3" <<'PY'
-import json, os, platform, sys
-from pathlib import Path
-import linux_runtime as runtime
-
-variant = json.loads(Path(runtime.__file__).with_name("linux-packages.json").read_text())[os.environ["TRANSITION_ABI"]]
-version = os.environ["TRANSITION_VERSION"]
-installed = Path(os.environ["TRANSITION_CANDIDATE"])
-stage = installed.with_suffix(".new")
-data = runtime.extract(Path("/assets"), platform.machine(), variant, version, sys.argv[1])
-stage.write_bytes(data)
-stage.chmod(0o755)
-runtime.require(runtime.run(stage, "--version") == "studiofs " + version, "bad staged version")
-runtime.run(stage, "--help")
-stage.replace(installed)
-runtime.require(installed.read_bytes() == data, "wrong installed hash")
-runtime.run("sha256sum", installed)
-runtime.require(runtime.run(installed, "--version") == "studiofs " + version, "bad installed version")
-PY
+export TRANSITION_NEGATIVE=/tmp/wrong-abi
+python3 /src/tools/release/linux_transition.py "$3"
 exercise_transition() {
+    cat /src/tools/release/linux_transition.rs >> "$tests"
     cargo test --locked -p studiofs --bin studiofs linux_release_transition -- --ignored --nocapture | tee /tmp/result
     grep -F 'test result: ok. 1 passed' /tmp/result
 }
@@ -52,8 +36,12 @@ fn transition_target(_: &Path) -> Result<String> {
     Ok(package::target("linux", std::env::consts::ARCH)?.to_owned())
 }
 RS
-cat /src/tools/release/linux_transition.rs >> "$tests"
 exercise_transition
 cd /tmp/current
+cat >> "$tests" <<'RS'
+fn transition_target(exe: &Path) -> Result<String> {
+    package::native_target(exe)
+}
+RS
 export TRANSITION_ORIGINAL=$TRANSITION_CANDIDATE
 exercise_transition

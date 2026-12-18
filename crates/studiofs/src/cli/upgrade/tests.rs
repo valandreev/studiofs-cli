@@ -449,18 +449,15 @@ fn linux_invalid_elf_is_never_installed() {
             Ok(bytes.clone())
         },
     );
-    assert!(result.is_err());
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid StudioFS ELF")
+    );
     assert!(std::process::Command::new(&exe).status().unwrap().success());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
-
-#[cfg(target_os = "linux")]
-fn transition_target(exe: &Path) -> Result<String> {
-    package::native_target(exe)
-}
-
-#[cfg(target_os = "linux")]
-include!("../../../../../tools/release/linux_transition.rs");
 
 #[test]
 fn linux_verified_archives_bind_both_variants_to_the_same_rust_triple() {

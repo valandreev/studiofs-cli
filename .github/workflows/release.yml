@@ -239,7 +239,7 @@ jobs:
           docker run --rm -v "$PWD/tools/release:/checks:ro" -v "$PWD/target/assets:/assets:ro" \
             ${{ matrix.image }} bash /checks/linux_container.sh runtime \
             python3 -u /checks/linux_runtime.py /assets ${{ matrix.arch }} ${{ matrix.abi }} \
-            "$version" "$GITHUB_SHA" "$GITHUB_REF_TYPE" 2>&1 | tee target/startup.log
+            "$version" "$GITHUB_SHA" "$GITHUB_REF_TYPE" "${{ matrix.image }}" 2>&1 | tee target/startup.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -250,12 +250,18 @@ jobs:
   linux-transition:
     if: github.ref_type == 'tag'
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        image: ['ubuntu:24.04', 'ubuntu:26.04']
         include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
           - image: ubuntu:24.04
             abi: 3
           - image: ubuntu:26.04
@@ -270,7 +276,7 @@ jobs:
           toolchain: 1.95.0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-x86_64-unknown-linux-gnu-fuse*
+          pattern: release-${{ matrix.arch }}-unknown-linux-gnu-fuse*
           path: target/assets
           merge-multiple: true
       - name: Exercise tagged updater, manual replacement and subsequent selection
@@ -283,7 +289,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: linux-transition-fuse${{ matrix.abi }}
+          name: linux-transition-${{ matrix.arch }}-fuse${{ matrix.abi }}
           path: target/transition.log
           if-no-files-found: error
 

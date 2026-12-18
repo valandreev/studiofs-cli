@@ -104,14 +104,30 @@ pub(super) fn verify(
         "StudioFS executable SHA-256 mismatch"
     );
     if target.contains("-linux-gnu") {
-        let variants: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../tools/release/linux-packages.json"
-        ))?;
-        let abi = if target.ends_with("-fuse4") { "4" } else { "3" };
         ensure!(
-            info.linux.as_ref() == Some(&variants[abi]["linux"]),
+            info.linux.as_ref() == Some(&linux_requirements(target)?),
             "Wrong or missing Linux FUSE ABI or glibc requirements"
         );
     }
     Ok(binary)
+}
+
+#[derive(Deserialize)]
+struct LinuxVariant {
+    suffix: String,
+    linux: serde_json::Value,
+}
+
+fn linux_variants() -> Result<impl Iterator<Item = LinuxVariant>> {
+    let variants: std::collections::BTreeMap<String, LinuxVariant> = serde_json::from_str(
+        include_str!("../../../../../tools/release/linux-packages.json"),
+    )?;
+    Ok(variants.into_values())
+}
+
+fn linux_requirements(target: &str) -> Result<serde_json::Value> {
+    let variant = linux_variants()?
+        .find(|variant| target.ends_with(&format!("-linux-gnu{}", variant.suffix)))
+        .context("Unknown Linux package variant")?;
+    Ok(variant.linux)
 }

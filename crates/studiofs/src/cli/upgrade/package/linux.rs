@@ -15,17 +15,21 @@ fn elf(path: &Path) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-fn fuse_suffix(elf: &str) -> Result<&'static str> {
+fn fuse_suffix(elf: &str) -> Result<String> {
     let mut libs = elf
         .lines()
         .filter(|line| line.contains("(NEEDED)") && line.contains("[libfuse"));
     let lib = libs.next().context("Missing libfuse3 dependency")?;
     ensure!(libs.next().is_none(), "Ambiguous libfuse3 dependencies");
-    match lib.split_whitespace().last() {
-        Some("[libfuse3.so.3]") => Ok(""),
-        Some("[libfuse3.so.4]") => Ok("-fuse4"),
-        _ => bail!("Unsupported libfuse3 ABI. Install the matching StudioFS Linux package"),
-    }
+    let soname = lib
+        .split_whitespace()
+        .last()
+        .and_then(|name| name.strip_prefix('[')?.strip_suffix(']'))
+        .context("Invalid libfuse3 dependency")?;
+    let variant = super::linux_variants()?
+        .find(|variant| variant.linux["fuse_soname"] == soname)
+        .context("Unsupported libfuse3 ABI. Install the matching StudioFS Linux package")?;
+    Ok(variant.suffix)
 }
 
 pub(in crate::cli::upgrade) fn native_target(exe: &Path) -> Result<String> {
@@ -33,7 +37,24 @@ pub(in crate::cli::upgrade) fn native_target(exe: &Path) -> Result<String> {
     Ok(format!("{target}{}", fuse_suffix(&elf(exe)?)?))
 }
 
-fn check_elf(elf: &str, target: &str) -> Result<()> {
+fn version_tuple(value: &str) -> Result<(u32, u32, u32)> {
+    let mut parts = value.split('.').map(|part| {
+        ensure!(
+            part.bytes().all(|b| b.is_ascii_digit()),
+            "Invalid Linux version {value}"
+        );
+        Ok(part.parse::<u32>()?)
+    });
+    let version = (
+        parts.next().context("Missing major")??,
+        parts.next().context("Missing minor")??,
+        parts.next().transpose()?.unwrap_or(0),
+    );
+    ensure!(parts.next().is_none(), "Invalid Linux version {value}");
+    Ok(version)
+}
+
+fn check_elf(elf: &str, target: &str) -> Result<serde_json::Value> {
     let machine = match target.split('-').next() {
         Some("x86_64") => "Advanced Micro Devices X86-64",
         Some("aarch64") => "AArch64",
@@ -51,39 +72,32 @@ fn check_elf(elf: &str, target: &str) -> Result<()> {
         target.ends_with(&format!("-linux-gnu{suffix}")),
         "Wrong libfuse3 ABI for this installation"
     );
-    let (glibc, fuse) = if suffix.is_empty() {
-        ((2, 34, 0), (3, 10, 2))
-    } else {
-        ((2, 43, 0), (3, 18, 2))
-    };
-    for (prefix, limit) in [("GLIBC_", glibc), ("FUSE_", fuse)] {
+    let requirements = super::linux_requirements(target)?;
+    for (prefix, key) in [("GLIBC_", "glibc_min"), ("FUSE_", "fuse_min")] {
+        let limit = version_tuple(
+            requirements[key]
+                .as_str()
+                .context("Missing Linux minimum")?,
+        )?;
         let mut found = false;
-        for name in elf.lines().filter_map(|line| {
-            line.split_once("Name: ")?
-                .1
-                .split_whitespace()
-                .next()?
-                .strip_prefix(prefix)
-        }) {
-            let mut parts = name.split('.').map(str::parse::<u32>);
-            let version = (
-                parts.next().context("Missing major")??,
-                parts.next().context("Missing minor")??,
-                parts.next().transpose()?.unwrap_or(0),
-            );
+        for name in elf
+            .split("Name: ")
+            .skip(1)
+            .filter_map(|line| line.split_whitespace().next()?.strip_prefix(prefix))
+        {
             ensure!(
-                parts.next().is_none() && version <= limit,
+                version_tuple(name)? <= limit,
                 "Unsupported {prefix}{name} requirement. Download the matching Linux archive"
             );
             found = true;
         }
         ensure!(found, "Missing {prefix} symbol requirements");
     }
-    Ok(())
+    Ok(requirements)
 }
 
 pub(in crate::cli::upgrade) fn probe(path: &Path, target: &str, version: &Version) -> Result<()> {
-    check_elf(&elf(path)?, target)?;
+    let requirements = check_elf(&elf(path)?, target)?;
     let host = Command::new("/usr/bin/getconf")
         .arg("GNU_LIBC_VERSION")
         .output()
@@ -93,13 +107,11 @@ pub(in crate::cli::upgrade) fn probe(path: &Path, target: &str, version: &Versio
         .trim()
         .strip_prefix("glibc ")
         .context("Expected GNU libc")?;
-    let minimum = if target.ends_with("-fuse4") {
-        "2.43"
-    } else {
-        "2.34"
-    };
+    let minimum = requirements["glibc_min"]
+        .as_str()
+        .context("Missing glibc minimum")?;
     ensure!(
-        Version::parse(&format!("{glibc}.0"))? >= Version::parse(&format!("{minimum}.0"))?,
+        version_tuple(glibc)? >= version_tuple(minimum)?,
         "This package requires glibc {minimum} or newer. Keep the installed version"
     );
     // Force resolution of even lazily bound symbols before the atomic rename.
@@ -143,6 +155,9 @@ mod tests {
                 assert_eq!(fuse_suffix(&header).unwrap(), suffix);
                 check_elf(&header, &target).unwrap();
                 for bad in [
+                    format!("{header}\nName: GLIBC_+2.1"),
+                    format!("{header}\nName: FUSE_PRIVATE"),
+                    format!("{header}\nName: GLIBC_2.1.1.1"),
                     header.replace(machine, "unknown"),
                     header.replace("(NEEDED)", ""),
                     header.replace(&format!("so.{abi}"), if abi == 3 { "so.4" } else { "so.3" }),

@@ -125,11 +125,18 @@ Windows users install [WinFsp](https://github.com/winfsp/winfsp/releases)
 separately, matching their machine architecture. The MSVC runtime must also be
 available; use Microsoft's supported Visual C++ Redistributable if needed.
 
-On Ubuntu 24.04, install the runtime packages from your distribution:
+On Ubuntu 24.04 and 26.04, install the distribution's FUSE runtime and
+binutils. The `fuse3` package pulls in the matching libfuse3 ABI.
 
 ```bash
 sudo apt-get update
-sudo apt-get install fuse3 libfuse3-3
+sudo apt-get install fuse3 binutils
+```
+
+On Rocky Linux 9.4 or newer in the 9.x series, run
+
+```bash
+sudo dnf install fuse3 fuse3-libs binutils
 ```
 
 Other distributions use their corresponding packages. StudioFS dynamically
@@ -258,8 +265,11 @@ The workflow first checks the license policy and generates release notices.
 Missing evidence fails before the seven build jobs start. Check the eight
 Linux startup logs in Actions for matching archive hashes across the three
 ABI 3 systems per architecture and for the Ubuntu 26.04 ABI 4 results.
-The tag run additionally exercises the v0.3.0 updater on Ubuntu 24.04 and
-26.04. Keep mounted smoke results and the Ubuntu worker comparison separate
+Only tag runs exercise transitions on Ubuntu 24.04 and 26.04 on both
+architectures. The tagged v0.3.0 updater provides the legacy control.
+Manual installation and the updated updater must reject a wrong-ABI payload
+with valid checksums and manifest, then verify the original hash and launch.
+Keep mounted smoke results and the Ubuntu worker comparison separate
 from startup evidence. After the build and runtime gates pass, the tag run creates a **draft**
 GitHub Release and uploads all archives, checksum files, linkage logs and the
 project source archive. A retry may update that draft; it refuses to overwrite

@@ -39,7 +39,7 @@ fn linux_release_transition() -> Result<()> {
                   {"name":modern},{"name":format!("{modern}.sha256")}]
     })])?;
     let selected = if tagged || abi == "3" { legacy } else { modern };
-    let update_fixture = |damage: bool| {
+    let update_fixture = |directory: &Path, damage: bool| {
         update_with_image(
             // Replay the same candidate as a newer release to test the new
             // selector independently of whether a later tag exists.
@@ -55,7 +55,7 @@ fn linux_release_transition() -> Result<()> {
                 let name = url.rsplit('/').next().unwrap();
                 println!("tagged={tagged} host ABI {abi} fetched {name}");
                 assert!(name == selected || name == format!("{selected}.sha256"));
-                let mut bytes = fs::read(assets.join(name))?;
+                let mut bytes = fs::read(directory.join(name))?;
                 if damage && name == selected {
                     bytes[0] ^= 1;
                 }
@@ -63,10 +63,23 @@ fn linux_release_transition() -> Result<()> {
             },
         )
     };
-    assert!(update_fixture(true).is_err());
+    assert!(update_fixture(&assets, true).is_err());
     assert_eq!(fs::read(&original)?, fs::read(&exe)?);
     assert!(launch()?.status.success());
-    update_fixture(false)?;
+    if !tagged {
+        let negative = std::path::PathBuf::from(std::env::var("TRANSITION_NEGATIVE")?);
+        let before = Sha256::digest(fs::read(&exe)?);
+        let error = update_fixture(&negative, false).unwrap_err();
+        assert!(
+            error.to_string().contains("Wrong libfuse3 ABI"),
+            "{error:#}"
+        );
+        assert_eq!(before, Sha256::digest(fs::read(&exe)?));
+        let retained = launch()?;
+        assert!(retained.status.success());
+        assert_eq!(retained.stdout, format!("studiofs {expected}\n").as_bytes());
+    }
+    update_fixture(&assets, false)?;
     let after = launch()?;
     println!(
         "installed {}, status {}, stdout {}, stderr {}",

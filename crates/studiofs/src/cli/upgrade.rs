@@ -243,7 +243,7 @@ fn update_with_image(
             package::probe(_stage, target, &version)?;
         }
         Ok(())
-    }).context("Cannot install StudioFS. Check write permissions in the executable directory and close other StudioFS processes")?;
+    })?;
     println!("Installed StudioFS {version}.");
     Ok(())
 }
