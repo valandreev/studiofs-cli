@@ -977,9 +977,6 @@ fn observe_large_history_status(
                         "invalid large-history status identity or lifecycle for {client}"
                     ))));
                 }
-                if now() >= deadline {
-                    return Err(timeout());
-                }
                 append_large_history_status(path, client, &sample)?;
                 return Ok(sample);
             }
@@ -2161,6 +2158,30 @@ mod tests {
     }
 
     #[test]
+    fn large_history_status_records_read_finishing_at_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status");
+        let clock = std::cell::Cell::new(Instant::now());
+        let deadline = clock.get() + Duration::from_millis(1);
+        let sample = observe_large_history_status(
+            &path,
+            "a",
+            "vol",
+            deadline,
+            || {
+                clock.set(deadline);
+                Ok(status_output("Name: vol\nLifecycle: Live"))
+            },
+            || clock.get(),
+            |_| panic!("successful read must not retry"),
+        )
+        .unwrap();
+        assert_eq!(sample.lifecycle, "Live");
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(record, json!({"client": "a", "sample": sample}));
+    }
+
+    #[test]
     fn large_history_status_gap_expires_at_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status");
@@ -2193,7 +2214,22 @@ mod tests {
         if let ClientControllerError::CommandFailed { stderr, .. } = &mut failure {
             *stderr = "unexpected failure".into();
         }
+        let mut wrong_output = busy_status();
+        if let ClientControllerError::CommandFailed { stdout, .. } = &mut wrong_output {
+            stdout.clear();
+        }
+        let mut wrong_client = busy_status();
+        if let ClientControllerError::CommandFailed { client, .. } = &mut wrong_client {
+            *client = "b".into();
+        }
+        let mut wrong_code = busy_status();
+        if let ClientControllerError::CommandFailed { status, .. } = &mut wrong_code {
+            *status = 2;
+        }
         for read in [
+            Err(wrong_output),
+            Err(wrong_client),
+            Err(wrong_code),
             Ok(status_output("Name: vol")),
             Ok(status_output(
                 "Name: vol\nLifecycle: Live\nLocal applied/target: invalid",
