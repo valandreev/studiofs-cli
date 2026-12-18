@@ -32,13 +32,15 @@ index under `meta/<volume>/cache/<uuid>`. For a custom cache, run
 As with `fsck --check-only`, supply the base directory. Doctor appends the
 volume UUID. The override must match the recorded writable cache and applies
 to storage, free space and the deep scan. It cannot override a live owner.
+Use the real directory path. Doctor cannot verify an explicit base without
+a saved location or when the base or UUID directory is a symbolic link.
 
 A different recorded location leaves storage and space unknown and skips
 the scan. If the expected cache is missing, doctor reports `index_missing`
 without creating it. A deep scan can still report metadata and scratch
-findings with incomplete payload coverage. A clean index cannot confirm publication. Keep
-metadata and cache together until unpublished work is safe. Seek recovery help
-before any reset, rebootstrap or repair.
+findings with incomplete payload coverage. A clean index cannot confirm
+publication. Keep metadata and cache together until unpublished work is
+safe. Seek recovery help before any reset, rebootstrap or repair.
 
 `storage` uses bytes and counts. Null means unknown. Stopped `dirty_bytes` and
 `dirty_objects` are index counters. Live `dirty_bytes` measures write-path dirty

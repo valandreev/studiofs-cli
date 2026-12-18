@@ -646,7 +646,15 @@ fn doctor_recorded_custom_cache() {
     fs::create_dir(&base).unwrap();
     let root = base.join(f.cache.file_name().unwrap());
     fs::rename(&f.cache, &root).unwrap();
+    // An existing, readable index alone cannot establish the association.
+    let unrecorded = f.doctor_at(true, Some(&base));
+    assert_eq!(unrecorded["local.storage"]["reason"], "cache_mismatch");
+    assert_eq!(unrecorded["local.consistency"]["reason"], "scan_busy");
     record_cache(&f, &root);
+    let wrong = f.doctor_at(true, Some(&f.root.path().join("wrong-base")));
+    assert_eq!(wrong["local.storage"]["reason"], "cache_mismatch");
+    assert_eq!(wrong["local.space"]["reason"], "space_unknown");
+    assert_eq!(wrong["local.consistency"]["reason"], "scan_busy");
     assert_eq!(f.doctor(true)["local.storage"]["reason"], "cache_mismatch");
     let rows = f.doctor_at(true, Some(&base));
     assert_eq!(rows["local.storage"]["reason"], "index_ready");
