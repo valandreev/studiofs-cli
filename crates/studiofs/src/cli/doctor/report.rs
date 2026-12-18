@@ -46,6 +46,43 @@ impl Report {
                 f.evidence,
                 f.action
             )?;
+            if let Some(s) = &f.storage {
+                let count =
+                    |n: Option<u64>| n.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+                writeln!(
+                    out,
+                    "  source={} index_ready={} dirty_bytes={} dirty_objects={} pinned_bytes={} pending_bytes={} pending_bytes_lower_bound={} pending_uploads={}",
+                    s.source,
+                    s.index_ready
+                        .map_or("unknown", |v| if v { "yes" } else { "no" }),
+                    count(s.dirty_bytes),
+                    count(s.dirty_objects.map(|n| n as u64)),
+                    count(s.pinned_bytes),
+                    count(s.pending_bytes),
+                    count(s.pending_bytes_lower_bound),
+                    count(s.pending_uploads)
+                )?;
+            }
+            if let Some(s) = &f.space {
+                writeln!(
+                    out,
+                    "  available_bytes={} total_bytes={}",
+                    s.available_bytes, s.total_bytes
+                )?;
+            }
+            if let Some(s) = &f.scan {
+                writeln!(
+                    out,
+                    "  metadata={} scratch={} payload={} reason={}",
+                    s.coverage.metadata,
+                    s.coverage.scratch,
+                    s.coverage.payload,
+                    s.reason.unwrap_or("none")
+                )?;
+                for finding in &s.findings {
+                    writeln!(out, "  {} count={}", finding.kind, finding.count)?;
+                }
+            }
             if let Some(sample) = &f.sync_health {
                 let age = sample
                     .age_ms

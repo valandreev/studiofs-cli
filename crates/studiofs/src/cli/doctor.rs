@@ -23,6 +23,12 @@ pub(super) struct DoctorArgs {
     /// Skip all network checks, including DNS
     #[arg(long)]
     local_only: bool,
+    /// Stopped cache base directory (the volume UUID is appended)
+    #[arg(long)]
+    cache_dir: Option<std::path::PathBuf>,
+    /// Scan stopped metadata and payload consistency without repair
+    #[arg(long)]
+    deep: bool,
     /// Print a versioned JSON report to stdout
     #[arg(long)]
     json: bool,
@@ -50,16 +56,25 @@ impl DoctorArgs {
             let _ = writeln!(io::stderr(), "doctor: cannot start runtime");
             return 2;
         };
+        let local = local::Checks::default();
         let config = network::Config::new(&self.volume);
         let checks = vec![
             Check::local(
                 "local.volume_directory",
-                local::directory(&self.volume, self.local_only),
+                local.directory(&self.volume, self.local_only),
             ),
-            Check::local("sync.outbound", async { local::sync(None) }),
+            Check::local(
+                "sync.outbound",
+                local.sample(&self.volume, self.cache_dir.as_deref()),
+            ),
             Check::network("network.metadata", config.metadata()),
             Check::network("network.s3", config.s3()),
             Check::local("platform.driver", platform::driver()),
+            Check::local("local.storage", local.storage()),
+            Check::local("local.space", local.space()),
+            Check::timed("local.consistency", |end| {
+                local.consistency(&self.volume, self.deep, end.into_std())
+            }),
         ];
         let report = runtime.block_on(run(
             checks,
@@ -100,6 +115,12 @@ struct Finding {
     action: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     sync_health: Option<SyncHealth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage: Option<local::Storage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    space: Option<local::Space>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan: Option<super::fsck::check::CheckReport>,
 }
 
 impl Finding {
@@ -122,6 +143,9 @@ impl Finding {
             evidence,
             action,
             sync_health: None,
+            storage: None,
+            space: None,
+            scan: None,
         }
     }
 
@@ -135,18 +159,27 @@ impl Finding {
     }
 }
 
+type Probe<'a> = Pin<Box<dyn Future<Output = Finding> + 'a>>;
+
 struct Check<'a> {
     id: &'static str,
     network: bool,
-    probe: Pin<Box<dyn Future<Output = Finding> + 'a>>,
+    probe: Box<dyn FnOnce(Instant) -> Probe<'a> + 'a>,
 }
 
 impl<'a> Check<'a> {
     fn local(id: &'static str, probe: impl Future<Output = Finding> + 'a) -> Self {
+        Self::timed(id, move |_| probe)
+    }
+
+    fn timed<F: Future<Output = Finding> + 'a>(
+        id: &'static str,
+        probe: impl FnOnce(Instant) -> F + 'a,
+    ) -> Self {
         Self {
             id,
             network: false,
-            probe: Box::pin(probe),
+            probe: Box::new(move |end| Box::pin(probe(end))),
         }
     }
     fn network(id: &'static str, probe: impl Future<Output = Finding> + 'a) -> Self {
@@ -217,6 +250,10 @@ async fn run(
         } else if began >= deadline {
             stopped("overall_timeout")
         } else {
+            // Reserve the last tenth of the remaining budget for the scanner
+            // to return partial findings before either hard timeout wins.
+            let budget = limits.per_check.min(deadline - began);
+            let cooperative_end = began + (budget - budget / 10);
             // Poll in place. Blocking filesystem calls may survive cancellation.
             tokio::select! {
                 biased;
@@ -226,7 +263,7 @@ async fn run(
                 }
                 () = sleep_until(deadline) => stopped("overall_timeout"),
                 () = sleep_until(began + limits.per_check) => stopped("check_timeout"),
-                finding = check.probe => finding,
+                finding = (check.probe)(cooperative_end) => finding,
             }
         };
         rows.push(Row {

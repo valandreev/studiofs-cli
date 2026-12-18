@@ -64,6 +64,7 @@ fn doctor_existing_directory_is_incomplete_and_unchanged() {
     assert_eq!(out.status.code(), Some(exit));
     assert!(body.contains("local.volume_directory") && body.contains("pass"));
     assert!(body.contains("observed_at_unix_ms="));
+    assert!(body.contains("metadata_missing") && body.contains("pending_bytes=unknown"));
     assert!(body.contains("unknown") && !body.contains("secret_marker"));
     assert!(out.stderr.is_empty());
     assert_eq!(fs::read_to_string(file).unwrap(), "secret_marker");
@@ -170,6 +171,27 @@ fn doctor_as_volume_preserves_parser_errors() {
     );
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--invalid-option"));
+}
+
+#[test]
+fn doctor_distinguishes_leftover_record_from_unreachable_owner() {
+    let root = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let mounts = root.path().join("mounts");
+    fs::create_dir_all(&mounts).unwrap();
+    fs::create_dir_all(root.path().join("meta/demo")).unwrap();
+    let record = mounts.join("demo.json");
+    let bytes = br#"{"volume":"demo","mount_point":"demo","status":"failed","pid":42,"instance_id":"secret_marker"}"#;
+    fs::write(&record, bytes).unwrap();
+    let lock = fs::File::create(mounts.join("demo.lock")).unwrap();
+    for reason in ["stale_record", "mount_failed"] {
+        let out = run(root.path(), &["demo", "--json", "--local-only"]);
+        let body = String::from_utf8(out.stdout).unwrap();
+        assert!(body.contains(reason) && !body.contains("secret_marker"));
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+        if reason == "stale_record" {
+            lock.try_lock().unwrap();
+        }
+    }
 }
 
 #[test]

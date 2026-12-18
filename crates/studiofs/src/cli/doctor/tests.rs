@@ -181,7 +181,8 @@ async fn blocked_resolver_respects_directory_deadline() {
     let (started, ready) = tokio::sync::oneshot::channel();
     let (finished, done) = tokio::sync::oneshot::channel();
     let bound = Duration::from_secs(3);
-    let probe = local::directory_with(move || {
+    let checks = local::Checks::default();
+    let probe = checks.directory_with(move || {
         started.send(()).unwrap();
         let released = blocked.recv_timeout(bound).is_ok();
         finished.send(released).unwrap();
@@ -209,4 +210,21 @@ async fn blocked_resolver_respects_directory_deadline() {
     let released = tokio::time::timeout(bound, done).await.unwrap().unwrap();
     assert_eq!(report.checks[0].finding.reason, "check_timeout");
     assert!(released);
+}
+
+#[tokio::test]
+async fn cooperative_deadline_precedes_both_hard_limits() {
+    for (per_check, overall) in [(1, 4), (4, 1)] {
+        let start = Instant::now();
+        let limits = Limits {
+            per_check: Duration::from_secs(per_check),
+            overall: Duration::from_secs(overall),
+        };
+        let check = Check::timed("scan", |end| async move {
+            assert!(end > start && end < start + Duration::from_secs(1));
+            pass()
+        });
+        let report = run(vec![check], true, limits, pending()).await;
+        assert_eq!(report.result, Status::Pass);
+    }
 }

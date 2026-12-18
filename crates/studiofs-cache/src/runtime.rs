@@ -47,6 +47,13 @@ pub mod layout;
 /// Platform-specific helpers used by the local payload runtime.
 #[path = "payload_platform.rs"]
 pub mod platform;
+
+/// Read (available bytes, total bytes) for the filesystem containing an
+/// existing cache path without opening or provisioning a payload runtime.
+pub fn filesystem_space(path: &Path) -> io::Result<(u64, u64)> {
+    let space = platform::filesystem_space(path)?;
+    Ok((space.available_bytes, space.total_bytes))
+}
 /// Startup reconciliation logic for repairing on-disk cache artifacts.
 #[path = "startup_recovery.rs"]
 pub mod reconcile;
@@ -2320,6 +2327,16 @@ mod tests {
     use crate::local::{LocalPayloadBackend, LocalPayloadBackendError, LocalPayloadLifecycleState};
     use crate::local::{LocalPayloadOrigin, LocalPayloadUploadState};
 
+    #[test]
+    fn filesystem_space_reads_existing_path_without_creating_missing_path() {
+        let root = studiofs_test_support::workspace_target_tempdir("cache-space-");
+        let (available, total) = filesystem_space(root.path()).unwrap();
+        assert!(total > 0 && available <= total);
+        let missing = root.path().join("missing");
+        assert!(filesystem_space(&missing).is_err());
+        assert!(!missing.exists());
+    }
+
     fn create_v3_marker(layout: &LocalPayloadLayout) {
         layout.provision().unwrap();
     }
@@ -2552,6 +2569,11 @@ mod tests {
                 backend.put(93, b"pinned!", true).unwrap();
                 backend.pin(93);
                 assert_eq!(backend.get(90).unwrap().as_ref(), b"blocked");
+                if operation == "eviction" {
+                    // Finish any in-flight read touch before eviction snapshots its
+                    // cutoff. Eviction drains any touches still queued.
+                    backend.access_touch.stop_and_join();
+                }
                 backend.payload_store.fail_next_remove_for_test(90);
                 let before = backend.payload_store.sync_barrier_snapshot();
 
