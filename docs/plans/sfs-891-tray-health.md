@@ -229,8 +229,7 @@ paths are needed.
 
 The user-supplied `AGENTS.md` requires focused validation and autonomous execution
 of an action request. Those rules take precedence over the broader suite
-instructions in `rust-best-practices/SKILL.md` and
-`test-driven-development/SKILL.md`, and the approval handoffs in
+instructions in `test-driven-development/SKILL.md` and the approval handoffs in
 `brainstorming/SKILL.md` and `writing-plans/SKILL.md`.
 
 Revision after independent review: use the existing queue snapshot counter to
