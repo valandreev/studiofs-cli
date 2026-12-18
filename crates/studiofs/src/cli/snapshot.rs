@@ -33,7 +33,7 @@ pub(crate) struct SnapshotArgs {
 
 #[derive(Debug, Args)]
 struct SnapshotRawArgs {
-    /// Name of the PostgreSQL-backed volume to operate on.
+    /// Name of the volume to operate on.
     #[arg(value_name = "VOLUME_NAME", allow_hyphen_values = true)]
     volume_name: String,
     #[arg(
@@ -51,7 +51,7 @@ enum SnapshotCommand {
     Create(CreateArgs),
     /// List snapshots for the named volume.
     List,
-    /// Inspect one snapshot by its PostgreSQL-allocated identifier.
+    /// Inspect one snapshot by its identifier.
     Inspect(InspectArgs),
     /// Request idempotent deletion of one snapshot.
     Delete(DeleteArgs),
@@ -224,7 +224,7 @@ pub(super) fn resolve_volume(client_root: &Path, volume_name: &str) -> Result<Re
     let path = meta_dir.join(format!("{volume_name}.db"));
     if !path.is_file() {
         return Err(anyhow!(
-            "no local metadata found for snapshot volume '{volume_name}'; initialize or discover this PostgreSQL-backed volume first; usage: studiofs snapshot <VOLUME_NAME> [OPTIONS] <COMMAND>"
+            "no local metadata found for snapshot volume '{volume_name}'; initialize or discover this volume first; usage: studiofs snapshot <VOLUME_NAME> [OPTIONS] <COMMAND>"
         ));
     }
     let (mut info, preserve_mounted_endpoint) = local_snapshot_identity(&path, volume_name)?;
@@ -251,7 +251,7 @@ pub(super) fn resolve_volume(client_root: &Path, volume_name: &str) -> Result<Re
         .map_err(|error| {
             snapshot_context_error(
                 &path,
-                format!("PostgreSQL volume identity validation failed: {error}"),
+                format!("shared volume identity validation failed: {error}"),
             )
         })?;
     Ok(ResolvedVolume {
@@ -338,7 +338,7 @@ fn create_snapshot(
     let entry = volume
         .engine
         .create_snapshot_v2(SnapshotOrigin::Manual, retention)
-        .map_err(|error| anyhow!("PostgreSQL could not register the manual snapshot: {error}"))?;
+        .map_err(|error| anyhow!("could not register the manual snapshot: {error}"))?;
     println!("Creating manual snapshot {}...", entry.snapshot_id);
     let worker = build_worker(volume)?;
     let cancel = CancellationToken::new();
@@ -365,7 +365,7 @@ fn create_snapshot(
         Err(error) => {
             if cancellation_requested.is_cancelled() {
                 return Err(anyhow!(
-                    "snapshot creation interrupted. Registration '{}' remains active in PostgreSQL; track it with 'studiofs snapshot {:?} inspect {}'",
+                    "snapshot creation interrupted. Registration '{}' remains active; track it with 'studiofs snapshot {:?} inspect {}'",
                     snapshot_id,
                     volume.context.volume_name,
                     snapshot_id
@@ -422,11 +422,11 @@ fn delete_snapshot(volume: &ResolvedVolume, snapshot_id: SnapshotId) -> Result<(
     Ok(())
 }
 
-/// Mounted clients evaluate daily policies only on PostgreSQL volumes.
+/// A mounted evaluator needs a shared policy store.
 fn ensure_daily_policy_runs(backend: MetadataBackend) -> Result<()> {
-    if backend != MetadataBackend::Postgres {
+    if backend == MetadataBackend::RedbLocal {
         return Err(anyhow!(
-            "daily snapshot policies run only on PostgreSQL volumes, so the policy was not changed; create snapshots with `studiofs snapshot <VOLUME_NAME> create` instead"
+            "daily snapshot policies require shared metadata, so the policy was not changed"
         ));
     }
     Ok(())
@@ -463,13 +463,23 @@ fn show_policy(volume: &ResolvedVolume, runtime: &Runtime) -> Result<()> {
         .block_on(store.load_policy())
         .map_err(|error| anyhow!("could not load snapshot policy: {error}"))?
     {
-        Some(record) => println!(
-            "Daily snapshots: {} {}\nRetention: {}\nGeneration: {}",
-            record.policy.daily_at(),
-            record.policy.timezone(),
-            format_retention(record.policy.retention()),
-            record.generation
-        ),
+        Some(record) => {
+            if !runtime
+                .block_on(store.policy_is_confirmed(record.generation))
+                .map_err(|error| anyhow!("could not check policy activation: {error}"))?
+            {
+                println!(
+                    "Warning: this schedule is inactive. Run `policy set` on a supporting client to confirm it, or `policy cancel` to remove it."
+                );
+            }
+            println!(
+                "Daily snapshots: {} {}\nRetention: {}\nGeneration: {}",
+                record.policy.daily_at(),
+                record.policy.timezone(),
+                format_retention(record.policy.retention()),
+                record.generation
+            );
+        }
         None => println!("Daily snapshots: disabled"),
     }
     Ok(())
@@ -684,7 +694,7 @@ fn parse_duration(value: &str) -> Result<Duration, String> {
 
 fn snapshot_context_error(path: &Path, error: impl std::fmt::Display) -> anyhow::Error {
     anyhow!(
-        "snapshot volume context at '{}' is unavailable: {error}; initialize or rediscover the named PostgreSQL-backed volume; usage: studiofs snapshot <VOLUME_NAME> [OPTIONS] <COMMAND>",
+        "snapshot volume context at '{}' is unavailable: {error}; initialize or rediscover the named volume; usage: studiofs snapshot <VOLUME_NAME> [OPTIONS] <COMMAND>",
         path.display()
     )
 }
@@ -792,7 +802,23 @@ mod tests {
         assert!(
             error
                 .to_string()
+                .contains("initialize or discover this volume")
+        );
+        assert!(
+            error
+                .to_string()
                 .contains("studiofs snapshot <VOLUME_NAME> [OPTIONS] <COMMAND>")
+        );
+    }
+
+    #[test]
+    fn snapshot_context_guidance_is_backend_neutral() {
+        let error =
+            super::snapshot_context_error(std::path::Path::new("volume.db"), "invalid identity");
+        assert!(
+            error
+                .to_string()
+                .contains("initialize or rediscover the named volume")
         );
     }
 
@@ -917,6 +943,7 @@ mod tests {
                 .contains("studiofs snapshot <VOLUME_NAME> [OPTIONS] <COMMAND>")
         );
         assert!(help.to_string().contains("policy"));
+        assert!(!help.to_string().contains("PostgreSQL"));
 
         let nested_help = parse_for_test(&["snapshot", "volume", "policy", "--help"])
             .err()
@@ -1073,9 +1100,9 @@ mod tests {
 
     #[test]
     fn daily_policy_is_refused_only_where_no_client_evaluates_it() {
-        let error = ensure_daily_policy_runs(MetadataBackend::RedisCompatible)
-            .expect_err("a Valkey volume must refuse a policy that never runs");
-        assert!(error.to_string().contains("the policy was not changed"));
+        ensure_daily_policy_runs(MetadataBackend::RedisCompatible)
+            .expect("Valkey evaluates policies");
+        assert!(ensure_daily_policy_runs(MetadataBackend::RedbLocal).is_err());
         ensure_daily_policy_runs(MetadataBackend::Postgres).expect("PostgreSQL evaluates policies");
     }
 
