@@ -1,8 +1,11 @@
 //! `studiofs fsck` — inspect and repair metadata inconsistencies.
 
+pub(crate) mod check;
+
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use clap::Args;
 use studiofs_cache::open_local_payload_backend;
@@ -121,6 +124,7 @@ type FsckResult<T> = std::result::Result<T, FsckError>;
 #[command(about = "Check and optionally repair metadata inconsistencies")]
 #[command(after_help = "\
 EXAMPLES:
+  studiofs fsck myvolume --check-only --json
   studiofs fsck myvolume
   studiofs fsck myvolume --repair
 ")]
@@ -131,6 +135,14 @@ pub(crate) struct FsckArgs {
     /// Override local cache base directory (defaults to `<meta-dir>/cache`)
     #[arg(long)]
     cache_dir: Option<PathBuf>,
+
+    /// Inspect existing local files without sync, recovery or prompts (exit 0 clean, 1 findings, 3 incomplete)
+    #[arg(long, conflicts_with = "repair")]
+    pub(super) check_only: bool,
+
+    /// Emit the versioned check-only report as JSON
+    #[arg(long, requires = "check_only")]
+    json: bool,
 
     /// Repair findings immediately without interactive confirmation
     #[arg(long)]
@@ -150,7 +162,14 @@ impl FsckArgs {
     }
 }
 
-fn scan_namespace(meta: &dyn MetaEngine) -> FsckResult<NamespaceScan> {
+fn check_deadline(deadline: Option<Instant>) -> FsckResult<()> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(FsckError::Message("inspection deadline reached".into()));
+    }
+    Ok(())
+}
+
+fn scan_namespace(meta: &dyn MetaEngine, deadline: Option<Instant>) -> FsckResult<NamespaceScan> {
     let mut scan = NamespaceScan::default();
     let reachable_inodes = &mut scan.reachable_inodes;
     let incoming_links = &mut scan.incoming_links;
@@ -161,6 +180,7 @@ fn scan_namespace(meta: &dyn MetaEngine) -> FsckResult<NamespaceScan> {
     reachable_inodes.insert(ROOT_INO);
 
     while let Some(parent) = stack.pop() {
+        check_deadline(deadline)?;
         if !visited_dirs.insert(parent) {
             continue;
         }
@@ -176,6 +196,7 @@ fn scan_namespace(meta: &dyn MetaEngine) -> FsckResult<NamespaceScan> {
         };
 
         for entry in entries {
+            check_deadline(deadline)?;
             let entry_ino = entry.ino;
             let entry_name = entry.name;
             match meta.get_attr(entry_ino) {
@@ -206,22 +227,29 @@ fn scan_namespace(meta: &dyn MetaEngine) -> FsckResult<NamespaceScan> {
     Ok(scan)
 }
 
+fn collect_scratch_metadata(
+    meta: &dyn MetaEngine,
+    report: &mut FsckReport,
+) -> FsckResult<Vec<ScratchPayloadObjectRef>> {
+    let scratch = meta.inspect_scratch_consistency()?;
+    report.scratch_dangling_dentries = scratch.dangling_dentries;
+    report.scratch_orphan_inodes = scratch.orphan_inodes;
+    report.scratch_orphan_aux_rows = scratch.orphan_aux_rows;
+    Ok(scratch.referenced_payload_objects)
+}
+
 fn collect_scratch_consistency(
     meta: &dyn MetaEngine,
     cache_path: Option<&Path>,
     report: &mut FsckReport,
 ) -> FsckResult<()> {
-    let scratch = meta.inspect_scratch_consistency()?;
-    report.scratch_dangling_dentries = scratch.dangling_dentries;
-    report.scratch_orphan_inodes = scratch.orphan_inodes;
-    report.scratch_orphan_aux_rows = scratch.orphan_aux_rows;
-
+    let references = collect_scratch_metadata(meta, report)?;
     let Some(cache_path) = cache_path else {
         return Ok(());
     };
     let detection = detect_cache_backends(cache_path)?;
     if !detection.index_exists {
-        report.scratch_entry_without_payload = scratch.referenced_payload_objects;
+        report.scratch_entry_without_payload = references;
         return Ok(());
     }
 
@@ -252,25 +280,72 @@ fn collect_scratch_consistency(
         .into_iter()
         .collect();
 
+    compare_payloads(
+        meta,
+        &detection.layout,
+        references,
+        &indexed_scratch_ids,
+        &all_indexed_ids,
+        report,
+        None,
+    )
+}
+
+fn payload_is_file(
+    layout: &studiofs_cache::runtime::LocalPayloadLayout,
+    id: u64,
+) -> std::io::Result<bool> {
+    // Walk from the selected cache root without following links in payload shards.
+    let mut path = layout.runtime_root.clone();
+    let relative = layout.payload_object_relative_path(id);
+    let mut components = relative.iter().peekable();
+    while let Some(component) = components.next() {
+        path.push(component);
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if components.peek().is_none() {
+            return Ok(metadata.is_file());
+        }
+        if metadata.is_symlink() {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
+fn compare_payloads(
+    meta: &dyn MetaEngine,
+    layout: &studiofs_cache::runtime::LocalPayloadLayout,
+    references: Vec<ScratchPayloadObjectRef>,
+    indexed_scratch_ids: &HashSet<u64>,
+    all_indexed_ids: &HashSet<u64>,
+    report: &mut FsckReport,
+    deadline: Option<Instant>,
+) -> FsckResult<()> {
+    check_deadline(deadline)?;
     let referenced_ids = meta.get_local_cache_referenced_object_ids()?;
 
     let mut payload_without_entry: Vec<u64> = indexed_scratch_ids
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|id| !referenced_ids.contains(id))
         .collect();
     payload_without_entry.sort_unstable();
-    report.scratch_payload_without_entry = payload_without_entry;
 
     let mut entry_without_payload = Vec::new();
-    for item in scratch.referenced_payload_objects {
-        let on_disk = detection
-            .layout
-            .payload_object_path(item.object_id)
-            .try_exists()?;
+    for item in references {
+        check_deadline(deadline)?;
+        let on_disk = payload_is_file(layout, item.object_id)?;
         if !all_indexed_ids.contains(&item.object_id) || !on_disk {
             entry_without_payload.push(item);
         }
     }
+    // Publish both categories only after the last filesystem read succeeds in budget.
+    check_deadline(deadline)?;
+    report.scratch_payload_without_entry = payload_without_entry;
     report.scratch_entry_without_payload = entry_without_payload;
     Ok(())
 }
@@ -280,27 +355,51 @@ fn collect_report_with_progress(
     cache_path: Option<&Path>,
     progress: bool,
 ) -> FsckResult<FsckReport> {
+    let mut report = collect_metadata(meta, progress, None)?;
+    if progress {
+        println!("  checking scratch table and local payload consistency...");
+    }
+    collect_scratch_consistency(meta, cache_path, &mut report)?;
+
+    Ok(report)
+}
+
+fn metadata_read<T>(
+    deadline: Option<Instant>,
+    read: impl FnOnce() -> Result<T, MetaError>,
+) -> FsckResult<T> {
+    check_deadline(deadline)?;
+    Ok(read()?)
+}
+
+fn collect_metadata(
+    meta: &dyn MetaEngine,
+    progress: bool,
+    deadline: Option<Instant>,
+) -> FsckResult<FsckReport> {
     if progress {
         println!("Collecting fsck inputs...");
         println!("  reading pending create records...");
     }
-    let pending_creates = meta.list_pending_creates()?;
+    let pending_creates = metadata_read(deadline, || meta.list_pending_creates())?;
     if progress {
         println!("  reading deferred delete records...");
     }
-    let deferred_deletes = meta.list_deferred_deletes()?;
+    let deferred_deletes = metadata_read(deadline, || meta.list_deferred_deletes())?;
     if progress {
         println!("  reading undo log records...");
     }
-    let undo_logs = meta.list_undo_logs()?;
+    let undo_logs = metadata_read(deadline, || meta.list_undo_logs())?;
     if progress {
         println!("  enumerating inode attributes...");
     }
-    let all_inodes = meta.list_inode_attrs()?;
+    let all_inodes = metadata_read(deadline, || meta.list_inode_attrs())?;
     if progress {
         println!("  scanning reachable namespace from root...");
     }
-    let scan = scan_namespace(meta)?;
+    check_deadline(deadline)?;
+    let scan = scan_namespace(meta, deadline)?;
+    check_deadline(deadline)?;
     let reachable_inodes = &scan.reachable_inodes;
     let incoming_links = &scan.incoming_links;
     let child_dir_counts = &scan.child_dir_counts;
@@ -321,6 +420,7 @@ fn collect_report_with_progress(
     };
 
     for attr in &all_inodes {
+        check_deadline(deadline)?;
         let ino = attr.ino;
         let kind = attr.kind;
         let nlink = attr.nlink;
@@ -344,17 +444,14 @@ fn collect_report_with_progress(
         }
     }
 
+    check_deadline(deadline)?;
     for row in undo_logs {
+        check_deadline(deadline)?;
         match row.kind {
             UndoLogKind::PendingCreate => report.undo_pending_create += 1,
             UndoLogKind::DeferredDelete => report.undo_deferred_delete += 1,
         }
     }
-
-    if progress {
-        println!("  checking scratch table and local payload consistency...");
-    }
-    collect_scratch_consistency(meta, cache_path, &mut report)?;
 
     Ok(report)
 }
@@ -931,6 +1028,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn expired_budget_prevents_metadata_read() {
+        let mut called = false;
+        let result = metadata_read(Some(Instant::now()), || {
+            called = true;
+            Ok(())
+        });
+        assert!(!called);
+        assert!(result.is_err());
+    }
+
     fn temp_engine() -> TestEngine {
         let dir = studiofs_test_support::workspace_target_tempdir("test-");
         let path = dir.path().join("fsck-test.db");
@@ -1134,6 +1242,7 @@ mod tests {
                 name,
                 cache_dir,
                 repair,
+                ..
             }) => {
                 assert_eq!(name, "vol");
                 assert!(cache_dir.is_none());

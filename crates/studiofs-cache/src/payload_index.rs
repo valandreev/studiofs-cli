@@ -282,7 +282,53 @@ fn normalize_upsert(mut update: CacheIndexUpsert) -> CacheIndexUpsert {
     update
 }
 
+/// Object identities from a stopped index. Retain the shared lock while the
+/// caller compares the snapshot with files on disk.
+pub struct InspectedObjects {
+    _db: ReadOnlyDatabase,
+    /// All payload object IDs, including scratch.
+    pub all: HashSet<u64>,
+    /// Only objects recorded with scratch origin.
+    pub scratch: HashSet<u64>,
+}
+
 impl CacheIndex {
+    /// Inspect existing rows without opening a writer, recovering or migrating.
+    /// Returns None if the caller's deadline interrupts the scan.
+    pub fn inspect_objects(
+        path: &Path,
+        deadline: Option<Instant>,
+    ) -> Result<Option<InspectedObjects>, CacheIndexError> {
+        let db = ReadOnlyDatabase::open(path).map_err(storage_error)?;
+        let txn = db.begin_read().map_err(storage_error)?;
+        Self::check_format(&txn)?;
+        let counters = txn.open_table(COUNTERS_TABLE).map_err(storage_error)?;
+        required_counter(&counters, COUNTER_INDEX_FORMAT)?;
+        Self::stats_from(&txn)?;
+        Self::dirty_object_count_from(&txn)?;
+        let payloads = txn
+            .open_table(PAYLOAD_OBJECTS_TABLE)
+            .map_err(storage_error)?;
+        let mut all = HashSet::new();
+        let mut scratch = HashSet::new();
+        for pair in payloads.iter().map_err(storage_error)? {
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Ok(None);
+            }
+            let (key, value) = pair.map_err(storage_error)?;
+            let id = key.value();
+            if decode_entry(value.value(), id)?.origin == LocalPayloadOrigin::Scratch {
+                scratch.insert(id);
+            }
+            all.insert(id);
+        }
+        Ok(Some(InspectedObjects {
+            _db: db,
+            all,
+            scratch,
+        }))
+    }
+
     /// Open (or create) a cache index database at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CacheIndexError> {
         Self::open_checked(path.as_ref(), true)
