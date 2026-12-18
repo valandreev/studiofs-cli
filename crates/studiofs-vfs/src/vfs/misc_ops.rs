@@ -236,12 +236,23 @@ impl StudioVfs {
         future: impl std::future::Future<Output = VfsResult<T>>,
     ) -> VfsResult<T> {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
-                return Err(VfsError::OperationNotSupported);
+            use tokio::runtime::RuntimeFlavor;
+            match handle.runtime_flavor() {
+                // LocalSet callers must dispatch the entire synchronous operation
+                // as documented on StudioVfs.
+                RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(|| handle.block_on(future))
+                }
+                // Blocking tasks have an ID but no worker index. Reject the
+                // scheduler (including spawned tasks) and bare block_on callers.
+                RuntimeFlavor::CurrentThread
+                    if tokio::runtime::worker_index().is_none()
+                        && tokio::task::try_id().is_some() =>
+                {
+                    handle.block_on(future)
+                }
+                _ => Err(VfsError::OperationNotSupported),
             }
-            // Runtime flavor alone cannot detect a LocalSet. Its callers must
-            // dispatch the whole synchronous operation as documented on StudioVfs.
-            tokio::task::block_in_place(|| handle.block_on(future))
         } else if let Some(handle) = self.state.mount_runtime.get() {
             // Platform dispatcher threads (libfuse, macFUSE, WinFSP) run
             // outside any Tokio context; tasks the operation spawns must land

@@ -3521,6 +3521,43 @@ fn local_set_dispatches_sync_rename_to_blocking_pool() {
 }
 
 #[test]
+fn current_thread_blocking_pool_renames_file() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "current-thread-rename");
+    let file = vfs.create(ROOT_INO, b"before", 0, 0, 0o644).unwrap();
+    let worker = vfs.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async move {
+        tokio::task::spawn_blocking(move || {
+            worker.rename(ROOT_INO, b"before", ROOT_INO, b"after", true)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    });
+    assert_eq!(vfs.lookup(ROOT_INO, b"after").unwrap().ino, file.ino);
+}
+
+#[test]
+fn current_thread_scheduler_task_rejects_sync_link() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "scheduler-link");
+    let file = vfs.create(ROOT_INO, b"source", 0, 0, 0o644).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let result =
+        runtime.block_on(runtime.spawn(async move { vfs.link(file.ino, ROOT_INO, b"alias") }));
+    assert!(matches!(
+        result.unwrap(),
+        Err(VfsError::OperationNotSupported)
+    ));
+}
+
+#[test]
 fn current_thread_sync_operation_returns_error() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "current-thread");

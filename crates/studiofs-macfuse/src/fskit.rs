@@ -3684,6 +3684,24 @@ mod tests {
         assert_eq!(crate::adapter::xattr_not_found_errno(), libc::ENOATTR);
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn fskit_blocking_reply_can_drive_sync_work_on_current_thread_runtime() {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        spawn_blocking_reply_task(&Handle::current(), (), move || {
+            // link and rmdir use this context to drive synchronous VFS work.
+            assert!(tokio::task::try_id().is_some());
+            assert!(tokio::runtime::worker_index().is_none());
+            Handle::current().block_on(async {
+                tokio::task::yield_now().await;
+                sender.send(()).unwrap();
+            });
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
+            .await
+            .expect("blocking reply timed out")
+            .expect("blocking reply task failed");
+    }
+
     #[test]
     fn fskit_blocking_namespace_work_runs_off_dispatch_thread() {
         let runtime = tokio::runtime::Runtime::new().expect("create test runtime");

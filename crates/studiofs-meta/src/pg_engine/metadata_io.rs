@@ -99,49 +99,53 @@ pub(super) async fn read_bootstrap_checkpoint_and_decode_with_pool(
         command_timeout,
         "bootstrap checkpoint descriptor",
         |client| {
-            Box::pin(async move {
-                let tx = client
-                    .build_transaction()
-                    .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
-                    .read_only(true)
-                    .start()
-                    .await
-                    .map_err(|error| {
-                        PgMetaEngine::classify_pg_error(
-                            "postgres bootstrap checkpoint transaction start failed",
-                            error,
-                        )
-                    })?;
-                let read = async {
-                    let (descriptor, checkpoint) = read_checkpoint(&tx, volume_id).await?;
-                    super::check_volume_read_policy(&tx, volume_id, Some(&descriptor)).await?;
-                    Ok((descriptor, checkpoint))
-                }
-                .await;
-                runtime::finish_pooled_transaction(
-                    tx,
-                    read,
-                    |error| {
-                        matches!(
-                            error,
-                            MetaError::InvalidCheckpointDescriptor { .. }
-                                | MetaError::BootstrapCheckpointDescriptorMissing
-                                | MetaError::NeedCompatibleCheckpoint { .. }
-                                | MetaError::UnsupportedCheckpointEncoding { .. }
-                        ) || super::volume_protocol::is_volume_read_policy_rejection(error)
-                    },
-                    |error| {
-                        PgMetaEngine::classify_pg_error(
-                            "postgres bootstrap checkpoint transaction finish failed",
-                            error,
-                        )
-                    },
-                )
-                .await
-            })
+            Box::pin(checkpoint_transaction(client, async move |tx| {
+                let (descriptor, checkpoint) = read_checkpoint(tx, volume_id).await?;
+                super::check_volume_read_policy(tx, volume_id, Some(&descriptor)).await?;
+                Ok((descriptor, checkpoint))
+            }))
         },
     )
     .await?
+}
+
+async fn checkpoint_transaction<T>(
+    client: &mut tokio_postgres::Client,
+    read: impl AsyncFnOnce(&tokio_postgres::Transaction<'_>) -> MetaResult<T>,
+) -> MetaResult<MetaResult<T>> {
+    let tx = client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .await
+        .map_err(|error| {
+            PgMetaEngine::classify_pg_error(
+                "postgres bootstrap checkpoint transaction start failed",
+                error,
+            )
+        })?;
+    let read = read(&tx).await;
+    runtime::finish_pooled_transaction(
+        tx,
+        read,
+        |error| {
+            matches!(
+                error,
+                MetaError::InvalidCheckpointDescriptor { .. }
+                    | MetaError::BootstrapCheckpointDescriptorMissing
+                    | MetaError::NeedCompatibleCheckpoint { .. }
+                    | MetaError::UnsupportedCheckpointEncoding { .. }
+            ) || super::volume_protocol::is_volume_read_policy_rejection(error)
+        },
+        |error| {
+            PgMetaEngine::classify_pg_error(
+                "postgres bootstrap checkpoint transaction finish failed",
+                error,
+            )
+        },
+    )
+    .await
 }
 
 /// Select and validate a serving checkpoint using the caller's PostgreSQL snapshot.
@@ -1078,6 +1082,98 @@ mod tests {
         ChunkId, InodeAttr, PayloadRef, PayloadRefState, SliceId, SliceOrder, SliceRange,
         SliceRecord,
     };
+
+    #[derive(Clone, Copy)]
+    enum FailAt {
+        Start,
+        Commit,
+        Rollback,
+    }
+
+    async fn assert_checkpoint_transaction_failure(stage: FailAt) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+        async fn read_query(peer: &mut DuplexStream) -> Vec<u8> {
+            assert_eq!(peer.read_u8().await.unwrap(), b'Q');
+            let len = peer.read_u32().await.unwrap();
+            let mut sql = vec![0; (len - 4) as usize];
+            peer.read_exact(&mut sql).await.unwrap();
+            sql
+        }
+
+        let (socket, mut peer) = tokio::io::duplex(1024);
+        peer.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+            .await
+            .unwrap();
+        let (mut client, connection) = tokio_postgres::Config::new()
+            .user("test")
+            .connect_raw(socket, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+
+        let server = async {
+            // Consume startup, then acknowledge only commands before the fault.
+            let len = peer.read_u32().await.unwrap();
+            let mut startup = vec![0; (len - 4) as usize];
+            peer.read_exact(&mut startup).await.unwrap();
+            assert!(
+                read_query(&mut peer)
+                    .await
+                    .starts_with(b"START TRANSACTION")
+            );
+            if !matches!(stage, FailAt::Start) {
+                peer.write_all(b"C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T")
+                    .await
+                    .unwrap();
+                let sql = read_query(&mut peer).await;
+                match stage {
+                    FailAt::Commit => assert_eq!(sql, b"COMMIT\0"),
+                    FailAt::Rollback => assert_eq!(sql, b"ROLLBACK\0"),
+                    FailAt::Start => unreachable!(),
+                }
+            }
+            // PostgreSQL ErrorResponse with admin_shutdown and a synthetic URI.
+            let fields = b"SERROR\0C57P01\0Mpostgresql://redaction.invalid/checkpoint\0\0";
+            peer.write_u8(b'E').await.unwrap();
+            peer.write_u32(u32::try_from(fields.len() + 4).unwrap())
+                .await
+                .unwrap();
+            peer.write_all(fields).await.unwrap();
+            peer.write_all(b"Z\0\0\0\x05I").await.unwrap();
+        };
+        let operation = checkpoint_transaction(&mut client, async |_| match stage {
+            FailAt::Start => panic!("unexpected checkpoint read"),
+            FailAt::Commit => Ok(()),
+            FailAt::Rollback => Err(MetaError::BootstrapCheckpointDescriptorMissing),
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                (_, result) = async { tokio::join!(server, operation) } => result,
+                _ = connection => panic!("connection ended before transaction failure"),
+            }
+        })
+        .await
+        .expect("checkpoint transaction timed out");
+        let Err(MetaError::RemoteUnavailable(detail)) = result else {
+            panic!("expected an outer remote-unavailable error");
+        };
+        assert!(detail == "shared metadata operation failed");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_transaction_start_failure_is_redacted() {
+        assert_checkpoint_transaction_failure(FailAt::Start).await;
+    }
+
+    #[tokio::test]
+    async fn checkpoint_transaction_commit_failure_is_redacted() {
+        assert_checkpoint_transaction_failure(FailAt::Commit).await;
+    }
+
+    #[tokio::test]
+    async fn checkpoint_transaction_rollback_failure_is_redacted() {
+        assert_checkpoint_transaction_failure(FailAt::Rollback).await;
+    }
 
     #[tokio::test]
     async fn closed_checkpoint_query_is_remote_unavailable() {
