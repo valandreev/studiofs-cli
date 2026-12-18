@@ -961,7 +961,7 @@ fn observe_large_history_status(
             format!("large-history status deadline elapsed for {client}"),
         ))
     };
-    while now() < deadline {
+    loop {
         match read() {
             Ok(output) => {
                 let sample = parse_large_history_status(&output.stdout)?;
@@ -990,6 +990,9 @@ fn observe_large_history_status(
                     break;
                 }
                 wait(remaining.min(LARGE_HISTORY_POLL_INTERVAL));
+                if now() >= deadline {
+                    break;
+                }
             }
             Err(error) => return Err(error.into()),
         }
@@ -2179,6 +2182,54 @@ mod tests {
         assert_eq!(sample.lifecycle, "Live");
         let record: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(record, json!({"client": "a", "sample": sample}));
+    }
+
+    #[test]
+    fn large_history_status_expired_deadline_accepts_first_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status");
+        let deadline = Instant::now();
+        let sample = observe_large_history_status(
+            &path,
+            "a",
+            "vol",
+            deadline,
+            || Ok(status_output("Name: vol\nLifecycle: Live")),
+            || deadline + Duration::from_millis(1),
+            |_| panic!("expired observation must not wait"),
+        )
+        .unwrap();
+        assert_eq!(sample.lifecycle, "Live");
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(record, json!({"client": "a", "sample": sample}));
+    }
+
+    #[test]
+    fn large_history_status_expired_deadline_records_one_busy_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status");
+        let deadline = Instant::now();
+        let mut reads = 0;
+        let result = observe_large_history_status(
+            &path,
+            "a",
+            "vol",
+            deadline,
+            || {
+                reads += 1;
+                assert_eq!(reads, 1);
+                Err(busy_status())
+            },
+            || deadline + Duration::from_millis(1),
+            |_| panic!("expired observation must not wait"),
+        );
+        assert_eq!(reads, 1);
+        assert!(matches!(result, Err(ScenarioError::Io(e)) if e.kind()==io::ErrorKind::TimedOut));
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            record,
+            json!({"client": "a", "gap": "diagnostics_unavailable", "exit_status": 1})
+        );
     }
 
     #[test]
