@@ -181,7 +181,9 @@ fn status_missing_metadata_is_noncreating() {
     assert!(output.status.success());
     let report = String::from_utf8_lossy(&output.stdout);
     assert!(report.starts_with("Local durability: unknown"));
-    assert!(report.contains("local metadata missing"));
+    assert!(
+        report.contains("Next: local metadata not found, check the volume name and client root")
+    );
     assert!(!report.contains("synchronized"));
     assert!(!dir.path().join("meta").exists());
     assert!(!dir.path().join("mounts").exists());

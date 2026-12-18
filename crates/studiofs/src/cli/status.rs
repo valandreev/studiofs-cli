@@ -845,7 +845,7 @@ pub fn run(
                 summary::render(
                     &sample,
                     None,
-                    Some("local metadata missing, check the volume name and client root")
+                    Some("local metadata not found, check the volume name and client root")
                 )
             );
             return Ok(());
