@@ -371,6 +371,22 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                                     next_wake_at: next_snapshot_policy_poll(now),
                                 });
                             };
+                            // A peer may have resolved the same local time under different rules.
+                            let existing_slot = async |local_date: jiff::civil::Date, next_wake_at| {
+                                let row = tx.query_one(
+                                    "SELECT snapshot_id IS NOT NULL, slot_kind = 'skipped_dst_gap' FROM snapshot_policy_slots WHERE vol = $1 AND generation = $2 AND local_date = $3 AND daily_at = $4",
+                                    &[&volume_id, &generation, &local_date, &policy.policy.daily_at()],
+                                ).await.map_err(|_| pg_failure("load claimed snapshot policy slot"))?;
+                                if row.get::<_, bool>(0) {
+                                    Ok(SnapshotPolicyEvaluation::Followed { next_wake_at })
+                                } else if !row.get::<_, bool>(1) {
+                                    Err(pg_failure("claimed snapshot policy slot is incomplete"))
+                                } else if matches!(slot, SnapshotPolicySlot::SkippedDstGap { .. }) {
+                                    Ok(SnapshotPolicyEvaluation::NoPolicy { next_wake_at })
+                                } else {
+                                    Ok(SnapshotPolicyEvaluation::SkippedDstGap { next_wake_at })
+                                }
+                            };
                             match slot {
                                 SnapshotPolicySlot::SkippedDstGap { local_date } => {
                                     let next_wake_at = next_snapshot_policy_wake(&policy.policy, local_date, now);
@@ -382,9 +398,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                                         .await
                                         .map_err(|_| pg_failure("record skipped snapshot policy slot"))?;
                                     if inserted == 0 {
-                                        return Ok(SnapshotPolicyEvaluation::NoPolicy {
-                                            next_wake_at,
-                                        });
+                                        return existing_slot(local_date, next_wake_at).await;
                                     }
                                     Ok(SnapshotPolicyEvaluation::SkippedDstGap {
                                         next_wake_at,
@@ -399,22 +413,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                                     .await
                                     .map_err(|_| pg_failure("claim snapshot policy slot"))?;
                                     if inserted == 0 {
-                                        let settled = tx
-                                            .query_one(
-                                                "SELECT slot_kind = 'skipped_dst_gap' OR snapshot_id IS NOT NULL FROM snapshot_policy_slots WHERE vol = $1 AND generation = $2 AND local_date = $3 AND daily_at = $4",
-                                                &[&volume_id, &generation, &local_date, &policy.policy.daily_at()],
-                                            )
-                                            .await
-                                            .map_err(|_| pg_failure("load claimed snapshot policy slot"))?
-                                            .get::<_, bool>(0);
-                                        if !settled {
-                                            return Err(pg_failure(
-                                                "claimed snapshot policy slot is incomplete",
-                                            ));
-                                        }
-                                        return Ok(SnapshotPolicyEvaluation::Followed {
-                                            next_wake_at: next_snapshot_policy_poll(now),
-                                        });
+                                        return existing_slot(local_date, next_snapshot_policy_poll(now)).await;
                                     }
                                     let entry = snapshot_control::capture_snapshot_in_transaction(
                                         &tx,

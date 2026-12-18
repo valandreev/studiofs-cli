@@ -665,9 +665,12 @@ impl SnapshotPolicyStore for RedisSnapshotBackend {
                                 });
                             }
                             // Another evaluator may have used different time zone rules.
-                            SnapOutcome::Done(
-                                EvaluateReply::Followed | EvaluateReply::AlreadySkipped,
-                            ) => {
+                            SnapOutcome::Done(EvaluateReply::AlreadySkipped) => {
+                                return Ok(SnapshotPolicyEvaluation::SkippedDstGap {
+                                    next_wake_at: poll,
+                                });
+                            }
+                            SnapOutcome::Done(EvaluateReply::Followed) => {
                                 return Ok(SnapshotPolicyEvaluation::Followed {
                                     next_wake_at: poll,
                                 });

@@ -9141,7 +9141,21 @@ mod wu6 {
             .evaluate_due_slot(&context, &lease, now)
             .await
             .unwrap();
-        assert!(matches!(result, SnapshotPolicyEvaluation::Followed { .. }));
+        if gap {
+            assert_eq!(
+                result,
+                SnapshotPolicyEvaluation::Followed {
+                    next_wake_at: "2027-03-15T06:30:00Z".parse().unwrap(),
+                }
+            );
+        } else {
+            assert_eq!(
+                result,
+                SnapshotPolicyEvaluation::SkippedDstGap {
+                    next_wake_at: now.checked_add(Duration::from_secs(30)).unwrap(),
+                }
+            );
+        }
         assert_eq!(hash_len(pool, &vol.keys.snap_jobs).await, 0);
         let tomorrow = now.checked_add(Duration::from_secs(86400)).unwrap();
         let result = backend

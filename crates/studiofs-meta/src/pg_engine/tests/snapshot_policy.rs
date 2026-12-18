@@ -192,7 +192,7 @@ fn policy_slot_claim_and_job_insert_are_one_transaction() {
     .expect("valid policy");
     let evaluator =
         SnapshotPolicyEvaluatorId::new("policy-evaluator-a").expect("valid evaluator identity");
-    let now = "2026-08-14T03:00:00Z".parse::<Timestamp>().unwrap();
+    let now = "2027-03-14T12:00:00Z".parse::<Timestamp>().unwrap();
 
     run_async(async {
         SnapshotPolicyStore::set_policy(&*engine, &policy, None)
@@ -239,13 +239,15 @@ fn policy_slot_claim_and_job_insert_are_one_transaction() {
         assert_eq!(engine.command_pool_stats().discarded, discarded);
         // A previous evaluator saw a gap at yesterday's local time.
         client.execute(
-            "INSERT INTO snapshot_policy_slots (vol, generation, local_date, daily_at, slot_kind) VALUES ($1, 1, '2026-08-13', '02:30', 'skipped_dst_gap')",
+            "INSERT INTO snapshot_policy_slots (vol, generation, local_date, daily_at, slot_kind) VALUES ($1, 1, '2027-03-13', '02:30', 'skipped_dst_gap')",
             &[&volume.volume_id],
         ).await.unwrap();
         let yesterday = now - jiff::SignedDuration::from_hours(24);
         let settled = SnapshotPolicyStore::evaluate_due_slot(&*engine, &context, &reclaimed, yesterday)
             .await.expect("respect the recorded skip");
-        assert!(matches!(settled, SnapshotPolicyEvaluation::Followed { .. }));
+        assert_eq!(settled, SnapshotPolicyEvaluation::SkippedDstGap {
+            next_wake_at: yesterday + jiff::SignedDuration::from_secs(30),
+        });
 
         let first = SnapshotPolicyStore::evaluate_due_slot(&*engine, &context, &reclaimed, now)
             .await
@@ -285,6 +287,15 @@ fn policy_slot_claim_and_job_insert_are_one_transaction() {
         SnapshotPolicyStore::evaluate_due_slot(&*engine, &context, &reclaimed, yesterday)
             .await.expect_err("a due row still requires a snapshot link");
 
+        client.execute(
+            "UPDATE snapshot_policies SET timezone = 'America/New_York', latest_completed_slot = '2027-03-13 12:00:00+00' WHERE vol = $1",
+            &[&volume.volume_id],
+        ).await.unwrap();
+        let gap = SnapshotPolicyStore::evaluate_due_slot(&*engine, &context, &reclaimed, now)
+            .await.expect("follow the job despite the local gap");
+        assert_eq!(gap, SnapshotPolicyEvaluation::Followed {
+            next_wake_at: "2027-03-15T06:30:00Z".parse().unwrap(),
+        });
         connection_task.abort();
         Ok(())
     })
