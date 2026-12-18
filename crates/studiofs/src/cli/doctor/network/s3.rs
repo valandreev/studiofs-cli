@@ -147,8 +147,13 @@ mod tests {
     async fn dns_and_connection_failures_are_distinct() {
         struct FailedLookup;
         impl reqwest::dns::Resolve for FailedLookup {
-            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
-                Box::pin(async { Err(std::io::Error::from_raw_os_error(11001).into()) })
+            fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let error = match name.as_str() {
+                    "example.invalid" => std::io::Error::from_raw_os_error(11001),
+                    "refused.invalid" => std::io::ErrorKind::ConnectionRefused.into(),
+                    _ => panic!("unexpected hostname"),
+                };
+                Box::pin(async move { Err(error.into()) })
             }
         }
         let client = Client::builder()
@@ -163,13 +168,13 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(transport(error), Failure::Dns);
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let error = client
-            .head(format!("http://{}", socket.local_addr().unwrap()))
+            .head("http://refused.invalid")
             .send()
             .await
             .unwrap_err();
+        assert!(error.is_connect());
+        assert!(!error.is_timeout());
         assert_eq!(transport(error), Failure::Connection);
     }
 

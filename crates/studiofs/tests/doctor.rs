@@ -738,20 +738,21 @@ async fn doctor_valkey_read_evidence() {
 async fn doctor_postgres_refusal_and_locked_configuration() {
     use studiofs_meta::{MetadataBackend, PostgresConfig, RedbMetaEngine};
     let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let mut info = sample(String::new());
     info.metadata.backend = MetadataBackend::Postgres;
     info.metadata.postgres = Some(PostgresConfig {
         url: format!(
             "postgres://user@{}/postgres?sslmode=disable",
-            socket.local_addr().unwrap()
+            listener.local_addr().unwrap()
         ),
         volume_id: 1,
     });
     fixture(tmp.path(), &info);
-    let report = || {
-        let out = run(tmp.path(), &["demo", "--json"]);
+    let root = tmp.path().to_owned();
+    let report = move || {
+        let out = run(&root, &["demo", "--json"]);
         serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
     };
     let writer = RedbMetaEngine::open(tmp.path().join("meta/demo/demo.db")).unwrap();
@@ -759,8 +760,23 @@ async fn doctor_postgres_refusal_and_locked_configuration() {
     for index in [2, 3] {
         assert_eq!(doc["checks"][index]["reason"], "configuration_unavailable");
     }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     drop(writer);
-    assert_eq!(report()["checks"][2]["reason"], "connection_failed");
+
+    // Close during startup instead of relying on the OS to refuse a port promptly.
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let server = async {
+        drop(listener.accept().await.unwrap());
+    };
+    let (doc, served) = tokio::join!(
+        tokio::task::spawn_blocking(report),
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+    );
+    served.unwrap();
+    assert_eq!(doc.unwrap()["checks"][2]["reason"], "connection_failed");
 }
 
 #[test]
