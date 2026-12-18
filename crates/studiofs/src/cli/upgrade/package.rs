@@ -5,6 +5,11 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::{Cursor, Read};
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(super) use linux::{native_target, probe};
+
 pub(super) fn target(os: &str, arch: &str) -> Result<&'static str> {
     Ok(match (os, arch) {
         ("windows", "x86_64") => "x86_64-pc-windows-msvc",
@@ -31,6 +36,7 @@ struct BuildInfo {
     version: String,
     target: String,
     binary_sha256: String,
+    linux: Option<serde_json::Value>,
 }
 
 pub(super) fn verify(
@@ -90,12 +96,38 @@ pub(super) fn verify(
     };
     let info: BuildInfo = serde_json::from_slice(&info)?;
     ensure!(
-        info.version == version.to_string() && info.target == target,
+        info.version == version.to_string() && info.target == target.trim_end_matches("-fuse4"),
         "Wrong StudioFS version or target"
     );
     ensure!(
         !binary.is_empty() && info.binary_sha256 == hex::encode(Sha256::digest(&binary)),
         "StudioFS executable SHA-256 mismatch"
     );
+    if target.contains("-linux-gnu") {
+        ensure!(
+            info.linux.as_ref() == Some(&linux_requirements(target)?),
+            "Wrong or missing Linux FUSE ABI or glibc requirements"
+        );
+    }
     Ok(binary)
+}
+
+#[derive(Deserialize)]
+struct LinuxVariant {
+    suffix: String,
+    linux: serde_json::Value,
+}
+
+fn linux_variants() -> Result<impl Iterator<Item = LinuxVariant>> {
+    let variants: std::collections::BTreeMap<String, LinuxVariant> = serde_json::from_str(
+        include_str!("../../../../../tools/release/linux-packages.json"),
+    )?;
+    Ok(variants.into_values())
+}
+
+fn linux_requirements(target: &str) -> Result<serde_json::Value> {
+    let variant = linux_variants()?
+        .find(|variant| target.ends_with(&format!("-linux-gnu{}", variant.suffix)))
+        .context("Unknown Linux package variant")?;
+    Ok(variant.linux)
 }

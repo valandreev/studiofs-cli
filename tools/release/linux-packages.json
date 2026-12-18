@@ -1,0 +1,10 @@
+{
+  "3": {
+    "suffix": "",
+    "linux": {"fuse_soname": "libfuse3.so.3", "fuse_min": "3.10.2", "glibc_min": "2.34", "hard_worker_limit": false}
+  },
+  "4": {
+    "suffix": "-fuse4",
+    "linux": {"fuse_soname": "libfuse3.so.4", "fuse_min": "3.18.2", "glibc_min": "2.43", "hard_worker_limit": true}
+  }
+}
