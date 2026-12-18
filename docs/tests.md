@@ -436,7 +436,11 @@ target/debug/studiofs-e2e run snapshot-valkey-daily --studiofs-bin "$PWD/target/
 target/debug/studiofs-e2e run snapshot-valkey-mixed --studiofs-bin "$PWD/target/debug/studiofs" --meta-backend valkey --infra compose --retain always --run-id "mixed-$(date +%s)"
 ```
 
-The daily scenario checks restart and handoff. The mixed scenario checks
+The daily scenario checks restart and handoff. After cancelling the schedule,
+it holds a separate read-only snapshot mount past the 30-second retention
+period. It verifies that the payload stays readable through expiry and that
+cleanup removes the artifact record, cut and lease after unmounting.
+The mixed scenario checks
 policy replacement by the legacy writer. Both are opt-in and excluded from
 Linux full E2E, the release gate and the shared backend matrix.
 
