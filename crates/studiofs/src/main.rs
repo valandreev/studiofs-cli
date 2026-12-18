@@ -131,9 +131,20 @@ pub(crate) fn ensure_test_diagnostics_log_filter() {
 fn main() -> anyhow::Result<()> {
     use clap::Parser;
 
-    let cli = cli::Cli::parse();
+    let cli = cli::Cli::try_parse().unwrap_or_else(|error| {
+        // Clap may quote an unexpected argument containing credentials.
+        if error.use_stderr() && cli::is_doctor_invocation() {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "Invalid doctor arguments. See studiofs doctor --help"
+            );
+            std::process::exit(2);
+        }
+        error.exit()
+    });
     // Avoid log creation, platform runtime loading and upgrade cleanup.
-    if let Some(exit) = cli.local_fsck_exit()? {
+    if let Some(exit) = cli.read_only_exit()? {
         std::process::exit(exit);
     }
 

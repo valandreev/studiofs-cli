@@ -11,6 +11,7 @@ pub mod compatibility;
 pub mod compression;
 pub mod destroy;
 pub mod discovery;
+mod doctor;
 pub mod dump_load;
 pub mod fsck;
 pub mod init;
@@ -144,9 +145,30 @@ pub(crate) struct Cli {
     command: Commands,
 }
 
+pub(crate) fn is_doctor_invocation() -> bool {
+    use clap::CommandFactory;
+    let command = Cli::command();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--log-level" {
+            args.next();
+        } else if arg == "doctor" {
+            return true;
+        } else if arg
+            .to_str()
+            .is_some_and(|name| command.find_subcommand(name).is_some())
+        {
+            // Once another command is selected, doctor may be its volume name.
+            return false;
+        }
+    }
+    false
+}
+
 impl Cli {
-    pub(crate) fn local_fsck_exit(&self) -> anyhow::Result<Option<i32>> {
+    pub(crate) fn read_only_exit(&self) -> anyhow::Result<Option<i32>> {
         match &self.command {
+            Commands::Doctor(args) => Ok(Some(args.execute())),
             Commands::Fsck(args) if args.check_only => args.check().map(Some),
             _ => Ok(None),
         }
@@ -210,6 +232,8 @@ enum Commands {
     Umount(umount::UmountArgs),
     Perf(perf::PerfArgs),
     Scratch(scratch::ScratchArgs),
+    /// Diagnose a volume without mounting or repairing it
+    Doctor(doctor::DoctorArgs),
     Status(status::StatusArgs),
     Settings(settings::SettingsArgs),
     Snapshot(snapshot::SnapshotArgs),
@@ -241,6 +265,7 @@ impl Commands {
             Self::Umount(args) => args.dispatch(),
             Self::Perf(args) => args.dispatch(),
             Self::Scratch(args) => args.dispatch(),
+            Self::Doctor(_) => anyhow::bail!("doctor requires read-only startup"),
             Self::Status(args) => args.dispatch(),
             Self::Settings(args) => args.dispatch(),
             Self::Snapshot(args) => args.dispatch(),

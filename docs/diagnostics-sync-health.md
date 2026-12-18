@@ -5,6 +5,8 @@ Use **outbound** to answer “Has this mount published my work?” Only
 change the answer immediately. This observation is neither a barrier nor a
 promise that any other client has applied your changes.
 
+See [doctor](doctor.md) for how the CLI reports missing sync evidence.
+
 The shared [classifier](../crates/studiofs/src/diagnostics/model.rs) consumes
 a Health observation and a caller-supplied clock. It reads no files and makes
 no service calls. Its JSON `schema_version` is 1, independent of diagnostics
