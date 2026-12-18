@@ -3,6 +3,27 @@
 
 On a Mac, StudioFS starts in the terminal too. Once mounted, you will work with a folder in Finder, your editing application, or your compositor, but first you need to install two separate things: **macFUSE**, which helps macOS mount the filesystem, and **StudioFS** itself.
 
+## Install from the terminal
+
+Install and approve macFUSE first as described below. Use an Apple Silicon Mac.
+
+From the [official repository](https://github.com/valandreev/studiofs-cli), download and unpack
+the source for a stable release containing the installer. Open its root folder in a terminal.
+Keep the entire `tools` folder together. Use native Python 3.9+ and your regular account.
+The installer downloads the newest stable GitHub package and checks both hashes and
+the executable version. The files are unsigned. Stop if system policy blocks execution.
+
+```sh
+sh tools/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+"$HOME/.local/bin/studiofs" --version
+```
+
+Add the export line to your shell profile to keep the PATH change. Repeating the command
+checks the same release. Unmount before updating or uninstalling. For ordinary updates use
+`studiofs upgrade`. To uninstall, delete only `~/.local/bin/studiofs`. Keep shared PATH entries,
+drivers, configuration and caches. Manual download is an alternative.
+
 ## macFUSE first
 
 The main StudioFS option on macOS at present is **macFUSE**. That is what we will use below.
@@ -21,7 +42,7 @@ Regular macFUSE 5.4 was tested on macOS 27 Golden Gate and macOS 26 Tahoe. On a 
 
 ## Downloading StudioFS
 
-Open the [StudioFS releases page](https://github.com/valandreev/studiofs-cli/releases) and download the build for your Mac—**Apple silicon** or **Intel**. Extract it if it is packaged in an archive. In the `install` command, replace `/path/to/studiofs` with the path to the downloaded executable:
+Open the [StudioFS releases page](https://github.com/valandreev/studiofs-cli/releases) and download the build for your Mac—**Apple silicon** (there is no Intel package). Extract it if it is packaged in an archive. In the `install` command, replace `/path/to/studiofs` with the path to the downloaded executable:
 
 ```bash
 mkdir -p "$HOME/.local/bin"

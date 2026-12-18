@@ -5,6 +5,28 @@ On an editing workstation, StudioFS consists of two parts: the `studiofs.exe` ap
 
 The steps below use **PowerShell on Windows itself**, not inside WSL. The examples target Windows x64. Support for other architectures in the code does not by itself confirm that a specific build is ready for your computer.
 
+## Install with PowerShell
+
+First install WinFsp 2026+ as described below and Microsoft's Visual C++ Redistributable
+for your CPU (x64 or experimental ARM64).
+
+From the [official repository](https://github.com/valandreev/studiofs-cli), download and unpack
+the source for a stable release containing the installer. Open its root folder in a terminal.
+Keep the entire `tools` folder together. Use native Python 3.9+ and your regular account.
+The installer downloads the newest stable GitHub package and checks both hashes and
+the executable version. The files are unsigned. Stop if system policy blocks execution.
+
+```powershell
+.\tools\install.ps1
+$studiofsBin = Join-Path $env:LOCALAPPDATA 'Programs\StudioFS'
+& (Join-Path $studiofsBin 'studiofs.exe') --version
+```
+
+Add `$studiofsBin` to your user Path as described below. Repeat the command to verify the
+same release. For later updates unmount first and use `studiofs upgrade`. To uninstall,
+unmount, delete only `studiofs.exe` from that folder and remove the Path entry you added.
+WinFsp, volumes, settings and cache stay in place. The manual download below is optional.
+
 ## Install WinFSP first
 
 Download and install **WinFSP 2026 or later** from the [official WinFSP repository’s releases page](https://github.com/winfsp/winfsp/releases). StudioFS uses several newer WinFSP features, so earlier versions are not supported. Windows may ask for administrator privileges because this installs a file system driver. If the installer asks you to restart, do so before checking StudioFS. On a workstation with restricted permissions, ask an administrator to handle this step.

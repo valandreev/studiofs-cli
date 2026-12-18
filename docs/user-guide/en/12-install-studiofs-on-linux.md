@@ -5,11 +5,49 @@ On Linux, StudioFS mounts storage through **FUSE3**. This component lets the pro
 
 In this chapter, we will prepare the system, download StudioFS, and check that it starts. Creating a volume and actually mounting the storage come in the next chapters. The folder for our future drive will be empty for now—that is normal; the media has not arrived yet.
 
+## Install from the terminal
+
+Install the distribution's FUSE3 and binutils packages first (see below). The tray and
+its desktop integration are optional. **Before replacing a working copy, read both
+Linux warnings below**, including the Ubuntu 24.04 worker limit change.
+
+From the [official repository](https://github.com/valandreev/studiofs-cli), download and unpack
+the source for a stable release containing the installer. Open its root folder in a terminal.
+Keep the entire `tools` folder together. Use native Python 3.9+ and your regular account.
+The installer downloads the newest stable GitHub package and checks both hashes and
+the executable version. The files are unsigned. Stop if system policy blocks execution.
+
+```sh
+sh tools/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+"$HOME/.local/bin/studiofs" --version
+```
+
+Add the export line to your shell profile to keep the PATH change. Repeating the command
+checks the same release. Unmount before updating or uninstalling. For ordinary updates use
+`studiofs upgrade`. To uninstall, delete only `~/.local/bin/studiofs`. Keep shared PATH entries,
+drivers, configuration and caches. Manual download is an alternative.
+
+**One-time Ubuntu 26.04 transition.** For a trusted source build of 0.3.0 only, skip
+`studiofs upgrade` this time. Unmount first. Set `bin` to the actual installation folder,
+confirm version 0.3.0 and `libfuse3.so.4`, then authorize replacement by hash. Wait for a
+stable release with a matching ABI 4 package. Compare the final hash with the installer output.
+
+```sh
+bin="$HOME/.local/bin"
+"$bin/studiofs" --version
+readelf -dW "$bin/studiofs" | grep libfuse
+sha256sum "$bin/studiofs"
+sh tools/install.sh --dir "$bin" --replace-sha256 "$(sha256sum "$bin/studiofs" | cut -d' ' -f1)"
+sha256sum "$bin/studiofs"
+"$bin/studiofs" --version
+```
+
 ## Which Linux distribution should I use?
 
 **First update from a source build of 0.3.0 on Ubuntu 26.04 (ABI 4).**
 Skip `studiofs upgrade` this once. The old updater selects the ABI 3 archive
-even on an ABI 4-only system. Unmount first. Manually install
+even on an ABI 4-only system. Unmount first. Use the installer above or manually install
 the verified ABI 4 archive for your architecture. Confirm
 the installed hash and `studiofs --version` before resuming normal updates.
 
