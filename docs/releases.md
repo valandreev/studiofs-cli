@@ -56,19 +56,32 @@ that ship only `libfuse3.so.4`, such as Ubuntu 26.04. No 32-bit x86 or Intel mac
 
 **First update from a source build of 0.3.0 on Ubuntu 26.04 (ABI 4).**
 Skip `studiofs upgrade` this once. The old updater selects the ABI 3 archive
-even on an ABI 4-only system. Unmount first. Use the standalone installer or
-manually install the verified ABI 4 archive for your architecture. Confirm
+even on an ABI 4-only system. Unmount first. Manually install
+the verified ABI 4 archive for your architecture. Confirm
 the installed hash and `studiofs --version` before resuming normal updates.
 
-From 0.3.1, use `uname -m` (x86_64 or aarch64), `ldconfig -p | grep libfuse3`
-and `getconf GNU_LIBC_VERSION` to choose the suffix after the architecture.
+**Ubuntu 24.04 breaking change — before upgrading.** A previous binary may
+mount with `STUDIOFS_LINUX_FUSE_WORKER_THREADS` set. The Rocky-built ABI 3
+package rejects that override at mount time even if `--version` succeeds.
+Unset it in the launch environment only if limiting idle workers alone is
+acceptable. Peak memory use can rise. If you need a hard worker cap, keep
+the working binary or build locally with libfuse headers ≥ 3.12.
+
+Check `uname -m` (x86_64 or aarch64), `getconf GNU_LIBC_VERSION` and
+`ldconfig -p | grep libfuse3`. Use the distribution default only for a
+fresh installation.
+
+For upgrades, run `readelf -dW /path/to/studiofs` (from `binutils`) with
+the actual path of the working executable. Match its ELF `NEEDED` entry
+(`libfuse3.so.3` or `libfuse3.so.4`) even if both libraries are installed.
+Stop if the dependency is missing or ambiguous.
 
 | System | Suffix | System requirements |
 | --- | --- | --- |
 | Rocky Linux 9.4+ (9.x), Ubuntu 24.04 | `-linux-gnu.tar.gz` | `libfuse3.so.3`, FUSE ≥ 3.10.2, glibc ≥ 2.34 |
 | Ubuntu 26.04 | `-linux-gnu-fuse4.tar.gz` | `libfuse3.so.4`, FUSE ≥ 3.18.2, glibc ≥ 2.43 |
 
-Keep the ABI of a working installation. If the loader reports missing
+If the loader reports missing
 `FUSE_*`, `GLIBC_*` or library errors, check the archive and install the
 distribution's FUSE packages. Never symlink between ABIs. If verification
 fails, keep the existing binary and download the matching files again.
@@ -79,12 +92,6 @@ Before replacing a working copy, verify the official archive with
 release and `sha256sum ./studiofs` with `binary_sha256`. Run
 `LD_BIND_NOW=1 ./studiofs --version` and `./studiofs --help` there first.
 Stop on any error. Install binutils for the updater's `readelf` checks.
-
-The shared ABI 3 package uses the pre-3.12 worker loop even on Ubuntu 24.04.
-It limits idle workers only (`hard_worker_limit=false`). Unset
-`STUDIOFS_LINUX_FUSE_WORKER_THREADS` or the mount will reject the override.
-Peak worker count and memory use can increase under load. For a hard cap,
-use the ABI 4 package on Ubuntu 26.04 or build with native 3.12+ headers.
 
 ## Update the installed binary
 
@@ -269,8 +276,24 @@ Only tag runs exercise transitions on Ubuntu 24.04 and 26.04 on both
 architectures. The tagged v0.3.0 updater provides the legacy control.
 Manual installation and the updated updater must reject a wrong-ABI payload
 with valid checksums and manifest, then verify the original hash and launch.
-Keep mounted smoke results and the Ubuntu worker comparison separate
-from startup evidence. After the build and runtime gates pass, the tag run creates a **draft**
+
+Record mounted checks separately from startup logs. On Ubuntu 24.04, use
+a test volume and an empty mountpoint. Set `old` and `new` to the full executable paths and set
+`volume` and `mountpoint` accordingly. Check foreground mounts from a second terminal.
+
+1. With the previous Ubuntu build, run
+   `STUDIOFS_LINUX_FUSE_WORKER_THREADS=4 "$old" mount "$volume" "$mountpoint"`.
+   Expect a mount with a hard cap of four. Verify with `mountpoint "$mountpoint"`,
+   read a test file and unmount with `fusermount3 -u "$mountpoint"`.
+2. Confirm `"$new" --version` succeeds with the Rocky ABI 3 package. Repeat
+   the mount command with `"$new"`. Expect a libfuse 3.12+ hard-limit error
+   and no mount. Check with `mountpoint "$mountpoint"`.
+3. Run `env -u STUDIOFS_LINUX_FUSE_WORKER_THREADS "$new" mount "$volume" "$mountpoint"`.
+   Expect a working mount with `hard_worker_limit=false` and only an idle
+   worker limit (twice available parallelism, capped at `max_background`).
+   Repeat the mountpoint, read and unmount checks. Save both builds' logs.
+
+After the build and runtime gates pass, the tag run creates a **draft**
 GitHub Release and uploads all archives, checksum files, linkage logs and the
 project source archive. A retry may update that draft; it refuses to overwrite
 an already published release. No personal access token is required.

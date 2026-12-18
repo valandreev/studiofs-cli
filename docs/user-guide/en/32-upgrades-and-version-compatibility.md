@@ -4,19 +4,32 @@ A volume is shared by every computer that mounts it, so one computer's StudioFS 
 
 **First update from a source build of 0.3.0 on Ubuntu 26.04 (ABI 4).**
 Skip `studiofs upgrade` this once. The old updater selects the ABI 3 archive
-even on an ABI 4-only system. Unmount first. Use the standalone installer or
-manually install the verified ABI 4 archive for your architecture. Confirm
+even on an ABI 4-only system. Unmount first. Manually install
+the verified ABI 4 archive for your architecture. Confirm
 the installed hash and `studiofs --version` before resuming normal updates.
 
-From 0.3.1, use `uname -m` (x86_64 or aarch64), `ldconfig -p | grep libfuse3`
-and `getconf GNU_LIBC_VERSION` to choose the suffix after the architecture.
+**Ubuntu 24.04 breaking change — before upgrading.** A previous binary may
+mount with `STUDIOFS_LINUX_FUSE_WORKER_THREADS` set. The Rocky-built ABI 3
+package rejects that override at mount time even if `--version` succeeds.
+Unset it in the launch environment only if limiting idle workers alone is
+acceptable. Peak memory use can rise. If you need a hard worker cap, keep
+the working binary or build locally with libfuse headers ≥ 3.12.
+
+Check `uname -m` (x86_64 or aarch64), `getconf GNU_LIBC_VERSION` and
+`ldconfig -p | grep libfuse3`. Use the distribution default only for a
+fresh installation.
+
+For upgrades, run `readelf -dW /path/to/studiofs` (from `binutils`) with
+the actual path of the working executable. Match its ELF `NEEDED` entry
+(`libfuse3.so.3` or `libfuse3.so.4`) even if both libraries are installed.
+Stop if the dependency is missing or ambiguous.
 
 | System | Suffix | System requirements |
 | --- | --- | --- |
 | Rocky Linux 9.4+ (9.x), Ubuntu 24.04 | `-linux-gnu.tar.gz` | `libfuse3.so.3`, FUSE ≥ 3.10.2, glibc ≥ 2.34 |
 | Ubuntu 26.04 | `-linux-gnu-fuse4.tar.gz` | `libfuse3.so.4`, FUSE ≥ 3.18.2, glibc ≥ 2.43 |
 
-Keep the ABI of a working installation. If the loader reports missing
+If the loader reports missing
 `FUSE_*`, `GLIBC_*` or library errors, check the archive and install the
 distribution's FUSE packages. Never symlink between ABIs. If verification
 fails, keep the existing binary and download the matching files again.
