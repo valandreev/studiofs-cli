@@ -146,6 +146,26 @@ fn build_signed_headers_at(
     Ok(out)
 }
 
+pub(super) fn signed_head(
+    url: &reqwest::Url,
+    info: &studiofs_meta::FormatInfo,
+) -> anyhow::Result<Vec<(String, String)>> {
+    build_signed_headers(
+        SignedRequest {
+            method: "HEAD",
+            endpoint_url: url.as_str(),
+            path: url.path(),
+            query: "",
+            body: &[],
+        },
+        SigningCredentials {
+            access_key: &info.access_key,
+            secret_key: &info.secret_key,
+            region: studiofs_data::store::effective_s3_region(&info.region),
+        },
+    )
+}
+
 pub(crate) async fn bucket_create(
     endpoint: &str,
     bucket: &str,

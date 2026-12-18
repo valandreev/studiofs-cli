@@ -25,6 +25,9 @@ pub mod probe;
 /// Isolated low-level macFUSE session and reply boundary.
 pub mod low_level;
 
+/// Whether this bridge was built with MFMount.framework support.
+pub const FSKIT_AVAILABLE: bool = cfg!(studiofs_fskit);
+
 mod adapter;
 #[cfg(studiofs_fskit)]
 mod fskit;

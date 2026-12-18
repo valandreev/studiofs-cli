@@ -98,6 +98,22 @@ fn read_studiofs_config_from_path(path: &Path) -> anyhow::Result<StudioFsConfig>
         .map_err(|e| anyhow::anyhow!("failed to parse config file '{}': {e}", path.display()))
 }
 
+// Avoid directories' account lookup fallback when HOME is absent in offline mode.
+#[cfg(target_os = "linux")]
+pub(super) fn doctor_allow_other() -> anyhow::Result<bool> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+        })
+        .ok_or_else(|| anyhow::anyhow!("no local config root"))?;
+    let config = load_studiofs_config_from_path(&base.join("studiofs").join(CONFIG_FILE_NAME))?;
+    Ok(config.allow_other.unwrap_or(false))
+}
+
 fn load_studiofs_config_from_path(path: &Path) -> anyhow::Result<StudioFsConfig> {
     let mut config = read_studiofs_config_from_path(path)?;
     strip_removed_public_settings(&mut config);
