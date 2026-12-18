@@ -277,17 +277,24 @@ architectures. The tagged v0.3.0 updater provides the legacy control.
 Manual installation and the updated updater must reject a wrong-ABI payload
 with valid checksums and manifest, then verify the original hash and launch.
 
-Record mounted checks separately from startup logs. On Ubuntu 24.04, use
-a test volume and an empty mountpoint. Set `old` and `new` to the full executable paths and set
-`volume` and `mountpoint` accordingly. Check foreground mounts from a second terminal.
+Record mounted checks separately from startup logs. On Ubuntu 24.04, set
+`old` and `new` to the full executable paths. In both terminals, set `volume`
+to the test volume name and `parent` to the same empty directory's absolute
+path. Then set `mountpoint="$parent/$volume"` in both terminals. StudioFS
+appends the volume name unless the path already ends with it. Use this
+final path for every mount, check and unmount.
+
+Run foreground mounts in the first terminal. Check and unmount them from
+the second. Wait for the foreground command to exit before the next step.
 
 1. With the previous Ubuntu build, run
    `STUDIOFS_LINUX_FUSE_WORKER_THREADS=4 "$old" mount "$volume" "$mountpoint"`.
    Expect a mount with a hard cap of four. Verify with `mountpoint "$mountpoint"`,
    read a test file and unmount with `fusermount3 -u "$mountpoint"`.
-2. Confirm `"$new" --version` succeeds with the Rocky ABI 3 package. Repeat
-   the mount command with `"$new"`. Expect a libfuse 3.12+ hard-limit error
-   and no mount. Check with `mountpoint "$mountpoint"`.
+2. Confirm `"$new" --version` succeeds with the Rocky ABI 3 package. Run
+   `STUDIOFS_LINUX_FUSE_WORKER_THREADS=4 "$new" mount "$volume" "$mountpoint"`.
+   Expect a libfuse 3.12+ hard-limit error. Confirm that
+   `mountpoint "$mountpoint"` reports no mount.
 3. Run `env -u STUDIOFS_LINUX_FUSE_WORKER_THREADS "$new" mount "$volume" "$mountpoint"`.
    Expect a working mount with `hard_worker_limit=false` and only an idle
    worker limit (twice available parallelism, capped at `max_background`).
