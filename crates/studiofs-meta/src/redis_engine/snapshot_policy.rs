@@ -343,7 +343,7 @@ enum EvaluateReply {
     Created,
     Followed,
     Skipped,
-    NoSlot,
+    AlreadySkipped,
 }
 
 fn decode_evaluate(value: Value) -> SharedMetadataResult<SnapOutcome<EvaluateReply>> {
@@ -364,7 +364,7 @@ fn decode_evaluate(value: Value) -> SharedMetadataResult<SnapOutcome<EvaluateRep
             }
             "none" => {
                 exact(&fields, 0, OP_EVALUATE)?;
-                SnapOutcome::Done(EvaluateReply::NoSlot)
+                SnapOutcome::Done(EvaluateReply::AlreadySkipped)
             }
             _ => return Err(malformed(OP_EVALUATE, "unknown reply tag")),
         },
@@ -604,7 +604,10 @@ impl SnapshotPolicyStore for RedisSnapshotBackend {
                         SnapOutcome::Done(EvaluateReply::Skipped) => {
                             Ok(SnapshotPolicyEvaluation::SkippedDstGap { next_wake_at })
                         }
-                        SnapOutcome::Done(EvaluateReply::NoSlot) => {
+                        SnapOutcome::Done(EvaluateReply::Followed) => {
+                            Ok(SnapshotPolicyEvaluation::Followed { next_wake_at })
+                        }
+                        SnapOutcome::Done(EvaluateReply::AlreadySkipped) => {
                             Ok(SnapshotPolicyEvaluation::NoPolicy { next_wake_at })
                         }
                         SnapOutcome::Done(_) => Err(SnapshotPortError::from_backend(
@@ -661,7 +664,10 @@ impl SnapshotPolicyStore for RedisSnapshotBackend {
                                     next_wake_at: poll,
                                 });
                             }
-                            SnapOutcome::Done(EvaluateReply::Followed) => {
+                            // Another evaluator may have used different time zone rules.
+                            SnapOutcome::Done(
+                                EvaluateReply::Followed | EvaluateReply::AlreadySkipped,
+                            ) => {
                                 return Ok(SnapshotPolicyEvaluation::Followed {
                                     next_wake_at: poll,
                                 });
@@ -827,7 +833,7 @@ mod tests {
         );
         assert_eq!(
             decode_evaluate(reply(&["none"])).unwrap(),
-            SnapOutcome::Done(EvaluateReply::NoSlot)
+            SnapOutcome::Done(EvaluateReply::AlreadySkipped)
         );
         assert_eq!(
             decode_evaluate(reply(&["err", "SNAP_POLICY_STALE"])).unwrap(),

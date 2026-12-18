@@ -111,6 +111,10 @@ Daily snapshots run on PostgreSQL and, starting with StudioFS 0.3.1, on Valkey o
 
 StudioFS 0.3.1 uses IANA 2026f for daily schedules. In `America/Vancouver` on December 15, 2026, a snapshot scheduled for 01:01 is due at 08:01 UTC. Clients using IANA 2025b (including 0.2.x and 0.3.0) calculate 09:01 UTC.
 
+For example, in Vancouver on March 14, 2027, older rules skip 02:30 when the clocks move forward. Under the new rules, 02:30 exists. For the same policy generation, StudioFS 0.3.1 honors whichever result was recorded first. A skipped slot stays skipped, and a captured slot never produces a second snapshot. The next day has its own slot.
+
+If newer rules skip a time that older rules consider due, earlier PostgreSQL clients may retry that slot. Earlier releases did not run daily schedules on Valkey.
+
 The writable mount holding the evaluator lease calculates when the snapshot is due. If another mount takes over, the time can change from day to day. With the same policy generation, both clients share one slot for the local date and scheduled time. To keep timing consistent, update all writable mounts that can run the policy or use UTC for a fixed UTC schedule.
 
 You can set one daily policy for the volume. For example, create snapshots every day at 02:30 Kyiv time and retain ready snapshots for two weeks:

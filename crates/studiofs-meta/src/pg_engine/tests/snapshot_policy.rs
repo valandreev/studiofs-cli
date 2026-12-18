@@ -237,6 +237,16 @@ fn policy_slot_claim_and_job_insert_are_one_transaction() {
             assert!(error.to_string().contains("stale_evaluator_lease"), "{error}");
         }
         assert_eq!(engine.command_pool_stats().discarded, discarded);
+        // A previous evaluator saw a gap at yesterday's local time.
+        client.execute(
+            "INSERT INTO snapshot_policy_slots (vol, generation, local_date, daily_at, slot_kind) VALUES ($1, 1, '2026-08-13', '02:30', 'skipped_dst_gap')",
+            &[&volume.volume_id],
+        ).await.unwrap();
+        let yesterday = now - jiff::SignedDuration::from_hours(24);
+        let settled = SnapshotPolicyStore::evaluate_due_slot(&*engine, &context, &reclaimed, yesterday)
+            .await.expect("respect the recorded skip");
+        assert!(matches!(settled, SnapshotPolicyEvaluation::Followed { .. }));
+
         let first = SnapshotPolicyStore::evaluate_due_slot(&*engine, &context, &reclaimed, now)
             .await
             .expect("evaluate due slot");
@@ -266,7 +276,15 @@ fn policy_slot_claim_and_job_insert_are_one_transaction() {
             crate::snapshot_ports::SnapshotPortError::from_backend("evaluate snapshot policy slot", ""),
         );
         assert_eq!(engine.command_pool_stats().discarded, discarded);
-        assert_eq!(client.query_one("SELECT count(*) FROM snapshot_policy_slots WHERE vol = $1", &[&volume.volume_id]).await.unwrap().get::<_, i64>(0), 1);
+        assert_eq!(client.query_one("SELECT count(*) FROM snapshot_policy_slots WHERE vol = $1", &[&volume.volume_id]).await.unwrap().get::<_, i64>(0), 2);
+
+        client.execute(
+            "UPDATE snapshot_policy_slots SET slot_kind = 'due', due_at = $2 WHERE vol = $1 AND slot_kind = 'skipped_dst_gap'",
+            &[&volume.volume_id, &yesterday],
+        ).await.unwrap();
+        SnapshotPolicyStore::evaluate_due_slot(&*engine, &context, &reclaimed, yesterday)
+            .await.expect_err("a due row still requires a snapshot link");
+
         connection_task.abort();
         Ok(())
     })

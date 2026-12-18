@@ -9095,6 +9095,83 @@ mod wu6 {
         .await;
     }
 
+    async fn conflicting_slot(vol: Arc<LiveVolume>, gap: bool) {
+        let (adapter, _session, _lease) = snapshot_source(&vol).await;
+        let backend = snapshot_backend(&adapter);
+        let policy = SnapshotDailyPolicy::new(
+            Time::new(2, 30, 0, 0).unwrap(),
+            if gap {
+                "America/New_York"
+            } else {
+                "America/Vancouver"
+            },
+            Duration::from_secs(86400),
+        )
+        .unwrap();
+        backend.set_policy(&policy, None).await.unwrap();
+        let context =
+            SnapshotVolumeContext::new(VOLUME_ID, "t1043-volume", vol.uuid.clone()).unwrap();
+        let owner = SnapshotPolicyEvaluatorId::new("evaluator-a").unwrap();
+        let lease = backend
+            .claim_evaluator_lease(&context, &owner, Duration::from_secs(60))
+            .await
+            .unwrap();
+        let pool = vol.pool.as_ref();
+        let cutoff = "2027-03-13T12:00:00Z".parse::<Timestamp>().unwrap();
+        hset(
+            pool,
+            &vol.keys.snap_policy,
+            &[("activation_ms", &cutoff.as_millisecond().to_string())],
+        )
+        .await;
+        // Model the opposite decision made with different time zone rules.
+        let prior = if gap {
+            r#"{"kind":"due","snapshot_id":"vol.x"}"#
+        } else {
+            r#"{"kind":"skipped"}"#
+        };
+        hset(
+            pool,
+            &vol.keys.snap_policy_slots,
+            &[("1:2027-03-14:02:30:00", prior)],
+        )
+        .await;
+        let now = "2027-03-14T12:00:00Z".parse::<Timestamp>().unwrap();
+        let result = backend
+            .evaluate_due_slot(&context, &lease, now)
+            .await
+            .unwrap();
+        assert!(matches!(result, SnapshotPolicyEvaluation::Followed { .. }));
+        assert_eq!(hash_len(pool, &vol.keys.snap_jobs).await, 0);
+        let tomorrow = now.checked_add(Duration::from_secs(86400)).unwrap();
+        let result = backend
+            .evaluate_due_slot(&context, &lease, tomorrow)
+            .await
+            .unwrap();
+        assert!(matches!(result, SnapshotPolicyEvaluation::Created { .. }));
+        assert_eq!(hash_len(pool, &vol.keys.snap_jobs).await, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
+    async fn snapshot_v2_redis_conflicting_slot_due() {
+        let Some(server) = DisposableRedisServer::start("snapshot_v2_redis_conflicting_slot_due")
+        else {
+            return;
+        };
+        run_live(server.url(), |vol| conflicting_slot(vol, false)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Docker daemon for disposable Valkey 9.2.1"]
+    async fn snapshot_v2_redis_conflicting_slot_gap() {
+        let Some(server) = DisposableRedisServer::start("snapshot_v2_redis_conflicting_slot_gap")
+        else {
+            return;
+        };
+        run_live(server.url(), |vol| conflicting_slot(vol, true)).await;
+    }
+
     async fn evaluate_idempotent_scenario(vol: Arc<LiveVolume>) {
         let (adapter, _session, _lease) = snapshot_source(&vol).await;
         let backend = snapshot_backend(&adapter);

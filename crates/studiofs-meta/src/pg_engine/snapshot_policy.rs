@@ -399,15 +399,15 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                                     .await
                                     .map_err(|_| pg_failure("claim snapshot policy slot"))?;
                                     if inserted == 0 {
-                                        let linked = tx
+                                        let settled = tx
                                             .query_one(
-                                                "SELECT snapshot_id IS NOT NULL FROM snapshot_policy_slots WHERE vol = $1 AND generation = $2 AND local_date = $3 AND daily_at = $4",
+                                                "SELECT slot_kind = 'skipped_dst_gap' OR snapshot_id IS NOT NULL FROM snapshot_policy_slots WHERE vol = $1 AND generation = $2 AND local_date = $3 AND daily_at = $4",
                                                 &[&volume_id, &generation, &local_date, &policy.policy.daily_at()],
                                             )
                                             .await
                                             .map_err(|_| pg_failure("load claimed snapshot policy slot"))?
                                             .get::<_, bool>(0);
-                                        if !linked {
+                                        if !settled {
                                             return Err(pg_failure(
                                                 "claimed snapshot policy slot is incomplete",
                                             ));
