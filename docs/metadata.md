@@ -206,12 +206,14 @@ To prevent accidental data corruption or inconsistent states when a volume is de
 - **New shared mount**: PostgreSQL or the Redis-compatible controller must be
   reachable and authorize the volume read, including after a crash. A timeout
   or refusal leaves the local root available for a later attempt.
-- **Running mount**: network failures leave local work available. Every 15 seconds
+- **Running live mount**: network failures leave local work available. Every 15 seconds
   the heartbeat checks access on a fresh connection. Only a rejected login or
   an explicit denial of this volume's UUID read requests graceful shutdown,
   preserving pending work. Denied commands and publications report errors.
   A denied subscription retries while replication polling continues.
   A fresh client still needs its checkpoint, startup target and write authority.
+- **Detached snapshot**: the same access rules apply. A successful heartbeat
+  lookup that reports a missing or different volume UUID also requests shutdown.
 - **Discover**: a new client cannot complete checkpoint-first bootstrap without
   a valid remote checkpoint, but an already imported local checkpoint remains a
   recoverable local/read-only state for a later catch-up attempt.

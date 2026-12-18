@@ -63,7 +63,7 @@ heartbeat so pooled connections cannot indefinitely hide account changes.
 For live mounts, only a rejected login on that connection or an explicit
 denial of the volume UUID read triggers graceful unmount. A snapshot mount
 repeats admission on its own heartbeat and also unmounts if the controller
-returns a different volume UUID.
+successfully reports a different or missing volume UUID.
 
 If the controller denies a subscription,
 the listener retries and polling continues. Denials of individual commands or

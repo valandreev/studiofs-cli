@@ -101,6 +101,37 @@ mod snapshot;
 #[cfg(feature = "postgres")]
 pub use snapshot::SnapshotAccessMonitor;
 
+#[cfg(feature = "postgres")]
+pub(crate) fn admit_snapshot(local: &str, result: MetaResult<Option<String>>) -> MetaResult<()> {
+    admit(local, result?.ok_or(MetaError::ControllerAccessDenied))
+}
+
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) fn assert_snapshot_absence(result: MetaResult<Option<String>>) {
+    let access = MountAccess::default();
+    for error in [
+        MetaError::Storage("missing".into()),
+        MetaError::RemoteUnavailable(String::new()),
+        MetaError::Timeout(String::new()),
+        crate::shared_metadata::SharedMetadataError::NotFound {
+            resource: "unrelated",
+        }
+        .into_meta_error(),
+    ] {
+        access.observe_snapshot_probe(&admit_snapshot("original", Err(error)));
+        assert!(!access.is_revoked());
+    }
+    let missing = admit_snapshot("original", result);
+    access.observe_snapshot_probe(&missing);
+    assert!(access.is_revoked());
+    let (tx, rx) = std::sync::mpsc::channel();
+    access.on_revoked(move || tx.send(()).unwrap());
+    access.observe_snapshot_probe(&missing);
+    access.observe_snapshot_probe(&Ok(()));
+    assert!(access.is_revoked());
+    assert_eq!(rx.try_iter().count(), 1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

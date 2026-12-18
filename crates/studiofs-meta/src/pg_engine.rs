@@ -1434,12 +1434,12 @@ impl PgMetaEngine {
         let (backend, id) = Self::shared_backend(info, 1, timeout, timeout)?;
         let uuid = info.uuid.clone();
         Self::run_async_once(async move {
-            let result = tokio::time::timeout(timeout, backend.fetch_remote_uuid(id))
+            let result = tokio::time::timeout(timeout, backend.lookup_remote_uuid(id))
                 .await
                 .map_err(|_| {
                     MetaError::Timeout("snapshot controller access check timed out".into())
                 })?;
-            crate::mount_access::admit(&uuid, result)
+            crate::mount_access::admit_snapshot(&uuid, result)
         })
     }
 
