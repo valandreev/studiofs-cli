@@ -2999,6 +2999,8 @@ struct MetricsState {
     macfuse_open_cache_exceeds_memory_direct_io: AtomicU64,
     zeroio_replay_failures: AtomicU64,
     zeroio_publish_failures: AtomicU64,
+    scratch_status_calls: AtomicU64,
+    upload_length_lookups: AtomicU64,
     runtime_event_sequence: AtomicU64,
     runtime_events: OrderedMutex<VecDeque<VfsRuntimeEvent>>,
 }
@@ -3214,6 +3216,8 @@ impl MetricsState {
             macfuse_open_cache_exceeds_memory_direct_io: AtomicU64::new(0),
             zeroio_replay_failures: AtomicU64::new(0),
             zeroio_publish_failures: AtomicU64::new(0),
+            scratch_status_calls: AtomicU64::new(0),
+            upload_length_lookups: AtomicU64::new(0),
             runtime_event_sequence: AtomicU64::new(0),
             runtime_events: OrderedMutex::new(VecDeque::new(), LockTier::Metrics),
         }
@@ -5456,6 +5460,24 @@ impl StudioVfs {
             .collect()
     }
 
+    /// Read a bounded tail without cloning event titles or arbitrary JSON payloads.
+    pub fn recent_runtime_event_headers(&self, limit: usize) -> Vec<VfsRuntimeEvent> {
+        let events = self.state.metrics.runtime_events.lock();
+        events
+            .iter()
+            .skip(events.len().saturating_sub(limit))
+            .filter(|event| event.kind.len() <= 128 && event.subsystem.len() <= 128)
+            .map(|event| VfsRuntimeEvent {
+                sequence: event.sequence,
+                generated_unix_ms: event.generated_unix_ms,
+                subsystem: event.subsystem.clone(),
+                kind: event.kind.clone(),
+                title: String::new(),
+                fields: serde_json::Value::Null,
+            })
+            .collect()
+    }
+
     /// Reset diagnostics counters and event history for fresh observability baselines.
     pub fn reset_diagnostics_observability(&self) {
         let kernel_invalidator = self.kernel_invalidator.read().clone();
@@ -7390,7 +7412,20 @@ impl StudioVfs {
         self.cached_store.remove_hot_upload_batch(object_ids);
     }
 
-    /// Return upload queue and throughput statistics for diagnostics.
+    /// Cumulative scratch walks and per-object length lookups by diagnostics.
+    pub fn diagnostics_scan_counts(&self) -> (u64, u64) {
+        (
+            self.state
+                .metrics
+                .scratch_status_calls
+                .load(Ordering::Relaxed),
+            self.state
+                .metrics
+                .upload_length_lookups
+                .load(Ordering::Relaxed),
+        )
+    }
+
     /// Pending upload bytes from recorded payload lengths. Only operations
     /// queued without one fall back to the local payload index.
     pub(crate) fn pending_upload_bytes(
@@ -7401,6 +7436,10 @@ impl StudioVfs {
             .unknown_len_object_ids
             .iter()
             .map(|&object_id| {
+                self.state
+                    .metrics
+                    .upload_length_lookups
+                    .fetch_add(1, Ordering::Relaxed);
                 self.local_payload_backend
                     .object_stats(object_id)
                     .map(|stats| stats.payload_len)
@@ -7411,7 +7450,18 @@ impl StudioVfs {
 
     /// Returns the current upload counters and throughput metrics.
     pub fn upload_stats(&self) -> VfsUploadStats {
-        let pending = self.cached_store.pending_upload_summary();
+        self.collect_upload_stats(self.cached_store.pending_upload_summary())
+    }
+
+    /// Aggregate-only queue view for polling. Bytes include recorded lengths only.
+    pub fn health_upload_stats(&self) -> VfsUploadStats {
+        self.collect_upload_stats(self.cached_store.pending_upload_totals())
+    }
+
+    fn collect_upload_stats(
+        &self,
+        pending: studiofs_cache::PendingUploadSummary,
+    ) -> VfsUploadStats {
         let pending_upload_bytes = self.pending_upload_bytes(&pending);
         let oldest_pending_upload_age_ms = pending
             .oldest_created_unix_ms
@@ -9358,6 +9408,15 @@ impl StudioVfs {
 
     /// Snapshot write-path observability counters and metrics.
     pub fn write_path_observability_snapshot(&self) -> VfsWritePathObservabilitySnapshot {
+        self.collect_write_path(true)
+    }
+
+    /// Polling must never ask the bridge to enumerate outstanding writes by inode.
+    pub fn health_write_path(&self) -> VfsWritePathObservabilitySnapshot {
+        self.collect_write_path(false)
+    }
+
+    fn collect_write_path(&self, detailed: bool) -> VfsWritePathObservabilitySnapshot {
         let elapsed = self.write_path_started_at.elapsed();
         macro_rules! load_metric {
             ($field:ident) => {
@@ -9645,7 +9704,11 @@ impl StudioVfs {
         let (dirty_slice_count, frozen_slice_count) = self.pending_local_dirty_slice_counts();
         let writer_stack_dirty_bytes = self.state.writer_stack.total_dirty_bytes();
         let total_dirty_bytes = pending_local_dirty_bytes.saturating_add(writer_stack_dirty_bytes);
-        let upload_stats = self.upload_stats();
+        let upload_stats = if detailed {
+            self.upload_stats()
+        } else {
+            self.health_upload_stats()
+        };
         let foreground_reads = self.foreground_read_protection_stats();
         let cache_pipeline_metrics = self.cached_store.cache_pipeline_metrics();
         let fetch_metrics = &self.fetch_scheduler.metrics;
@@ -10180,7 +10243,11 @@ impl StudioVfs {
             linux_fuse_open_cache: self.state.linux_fuse_open_cache.lock().clone(),
             fuse_invalidation: self.state.fuse_invalidation_snapshot.lock().clone(),
             fuse_connection: self.state.fuse_connection_snapshot.lock().clone(),
-            fuse_async_write: self.fuse_async_write_snapshot(),
+            fuse_async_write: if detailed {
+                self.fuse_async_write_snapshot()
+            } else {
+                Default::default()
+            },
             fuse_async_read: self.state.fuse_async_read_snapshot.lock().clone(),
             landing_zone: VfsWritePathLandingZoneStats {
                 accepted_writes: landing_zone_stats.accepted_writes,

@@ -220,6 +220,21 @@ impl From<VfsRuntimeEvent> for DiagnosticsRecentEvent {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EventHeader {
+    pub sequence: u64,
+    pub generated_unix_ms: u64,
+    pub subsystem: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct RuntimeSummary {
+    pub schema_version: u32,
+    #[serde(flatten)]
+    pub health: DiagnosticsHealthSnapshot,
+}
+
 pub(crate) trait DiagnosticsDataSource: Send + Sync + 'static {
     fn session_info(&self) -> DiagnosticsSessionInfo;
     fn snapshot_format_info(&self) -> Result<FormatInfo> {
@@ -229,6 +244,9 @@ pub(crate) trait DiagnosticsDataSource: Send + Sync + 'static {
     }
     fn health_snapshot(&self) -> DiagnosticsHealthSnapshot;
     fn runtime_snapshot(&self) -> DiagnosticsRuntimeSnapshot;
+    fn event_headers(&self, _limit: usize) -> Vec<EventHeader> {
+        Vec::new()
+    }
     fn set_payload_limits(
         &self,
         _upload_mbps: Option<u64>,

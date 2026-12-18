@@ -1201,6 +1201,11 @@ impl CachedStore {
         self.upload_queue.pending_summary()
     }
 
+    /// Aggregate-only view. Bytes exclude unknown lengths and no IDs are copied.
+    pub fn pending_upload_totals(&self) -> crate::upload_queue::PendingUploadSummary {
+        self.upload_queue.summary(false)
+    }
+
     /// Returns the p95 and maximum pending-upload age in milliseconds.
     pub fn pending_upload_age_stats_ms(&self) -> (u64, u64) {
         self.upload_queue.pending_age_stats_ms(now_unix_ms())

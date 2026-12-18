@@ -412,7 +412,8 @@ where
         let lease_manager_for_request = lease_manager.clone();
         let investigation_store_for_request = investigation_store.clone();
         let profiling_for_request = profiling.clone();
-        let response = tokio::task::spawn_blocking(move || {
+        let summary = matches!(request, DiagnosticsRequest::RuntimeSummary { .. });
+        let execute = move || {
             execute_request(
                 request,
                 &auth_token_for_request,
@@ -421,9 +422,29 @@ where
                 investigation_store_for_request.as_deref(),
                 profiling_for_request.as_deref(),
             )
-        })
-        .await
-        .map_err(|error| anyhow!("diagnostics request task failed: {error}"))?;
+        };
+        if summary {
+            // A summary is the last frame on a collector connection. Drop the
+            // JoinSet to abort queued work on disconnect or deadline. Running
+            // blocking calls only read aggregates and the fixed event tail.
+            let serve = async {
+                let mut tasks = tokio::task::JoinSet::new();
+                tasks.spawn_blocking(move || encode_summary(&execute()));
+                let task = tasks.join_next().await.context("missing summary task")?;
+                let frame = task.context("summary task failed")??;
+                writer.write_all(&frame).await?;
+                writer.flush().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::select! {
+                biased;
+                _ = reader.fill_buf() => return Ok(()),
+                result = tokio::time::timeout(collector::DEADLINE,serve) => return result.unwrap_or(Ok(())),
+            }
+        }
+        let response = tokio::task::spawn_blocking(execute)
+            .await
+            .map_err(|error| anyhow!("diagnostics request task failed: {error}"))?;
         writer
             .write_all(serde_json::to_string(&response)?.as_bytes())
             .await?;
@@ -431,6 +452,24 @@ where
         writer.flush().await?;
     }
     Ok(())
+}
+
+fn encode_summary(response: &DiagnosticsResponse) -> Result<Vec<u8>> {
+    // Serialize into a fixed slice so a single oversized field cannot grow
+    // an intermediate String before the response budget is checked.
+    let mut frame = vec![0; collector::FRAME_LIMIT];
+    let mut output = std::io::Cursor::new(&mut frame[..collector::FRAME_LIMIT - 1]);
+    if serde_json::to_writer(&mut output, response).is_err() {
+        frame = serde_json::to_vec(&DiagnosticsResponse::Error {
+            code: "response_too_large".into(),
+            message: "runtime summary exceeded the response limit".into(),
+        })?;
+    } else {
+        let length = output.position() as usize;
+        frame.truncate(length);
+    }
+    frame.push(b'\n');
+    Ok(frame)
 }
 
 pub(super) enum FrameReadError {

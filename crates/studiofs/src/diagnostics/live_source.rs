@@ -51,6 +51,32 @@ impl ProcessMetricsSampler {
 }
 
 impl LiveMountDiagnosticsSource {
+    fn collect_health(&self, detailed: bool) -> DiagnosticsHealthSnapshot {
+        let generated_unix_ms = now_unix_millis();
+        let synchronization = self.vfs.synchronization_state_snapshot();
+        DiagnosticsHealthSnapshot {
+            generated_unix_ms,
+            ingress: self.vfs.ingress_stats(),
+            upload: if detailed {
+                self.vfs.upload_stats()
+            } else {
+                self.vfs.health_upload_stats()
+            },
+            file_sessions: synchronization.file_sessions.clone(),
+            foreground_reads: synchronization.foreground_reads.clone(),
+            coherence: synchronization.coherence,
+            write_path: if detailed {
+                self.vfs.write_path_observability_snapshot()
+            } else {
+                self.vfs.health_write_path()
+            },
+            synchronization: DiagnosticsSynchronizationSnapshot {
+                state: synchronization,
+            },
+            sync_safety: self.vfs.sync_safety_snapshot().into(),
+        }
+    }
+
     pub(crate) fn new(
         format_info: &FormatInfo,
         mount_point: &str,
@@ -99,25 +125,24 @@ impl DiagnosticsDataSource for LiveMountDiagnosticsSource {
     }
 
     fn health_snapshot(&self) -> DiagnosticsHealthSnapshot {
-        let generated_unix_ms = now_unix_millis();
-        let synchronization = self.vfs.synchronization_state_snapshot();
-        DiagnosticsHealthSnapshot {
-            generated_unix_ms,
-            ingress: self.vfs.ingress_stats(),
-            upload: self.vfs.upload_stats(),
-            file_sessions: synchronization.file_sessions.clone(),
-            foreground_reads: synchronization.foreground_reads.clone(),
-            coherence: synchronization.coherence,
-            write_path: self.vfs.write_path_observability_snapshot(),
-            synchronization: DiagnosticsSynchronizationSnapshot {
-                state: synchronization,
-            },
-            sync_safety: self.vfs.sync_safety_snapshot().into(),
-        }
+        self.collect_health(false)
+    }
+
+    fn event_headers(&self, limit: usize) -> Vec<EventHeader> {
+        self.vfs
+            .recent_runtime_event_headers(limit)
+            .into_iter()
+            .map(|event| EventHeader {
+                sequence: event.sequence,
+                generated_unix_ms: event.generated_unix_ms,
+                kind: event.kind,
+                subsystem: event.subsystem,
+            })
+            .collect()
     }
 
     fn runtime_snapshot(&self) -> DiagnosticsRuntimeSnapshot {
-        let health = self.health_snapshot();
+        let health = self.collect_health(true);
         // An unreadable quota is reported as absent, so leave a trace that
         // tells it apart from an unlimited volume.
         let logical_quota = self.vfs.logical_quota_status().unwrap_or_else(|error| {

@@ -1,0 +1,366 @@
+use super::*;
+use model::{Outbound, Validity};
+use studiofs_vfs::VfsSyncSafetyState;
+
+fn reader(root: &Path) -> LocalEvidenceReader {
+    LocalEvidenceReader::new(root, "demo", "uuid", Some(MetadataBackend::Postgres))
+}
+
+fn sample(time: u64, generation: u64, count: u64) -> serde_json::Value {
+    let mut h = DiagnosticsHealthSnapshot {
+        generated_unix_ms: time,
+        ..Default::default()
+    };
+    h.sync_safety.state = VfsSyncSafetyState::Safe;
+    h.sync_safety.generation = Some(generation);
+    h.upload.completed_uploads = count;
+    serde_json::to_value(h).unwrap()
+}
+
+#[test]
+fn collector_counter_continuity() {
+    let mut r = reader(Path::new("."));
+    let mut d = sample_discovery(5);
+    let first = r.observe(&d, sample(500, 5, 8), 500);
+    assert_eq!(first.health.outbound, Outbound::Synchronized);
+    assert_eq!(first.delta, Counters::default());
+    let next = r.observe(&d, sample(510, 6, 10), 510);
+    assert_eq!(next.delta.completed_uploads, Some(2));
+    assert_eq!(
+        r.observe(&d, sample(520, 7, 1), 520).health.validity,
+        Validity::Reset
+    );
+    assert_eq!(
+        r.observe(&d, sample(530, 6, 2), 530).health.validity,
+        Validity::Reset
+    );
+    d.started_unix_ms = 535;
+    let restart = r.observe(&d, sample(540, 7, 3), 540);
+    assert_eq!(restart.health.validity, Validity::Restarted);
+    assert_eq!(restart.delta, Counters::default());
+    assert_eq!(
+        r.observe(&d, sample(550, 7, 4), 550).health.validity,
+        Validity::Fresh
+    );
+}
+
+#[test]
+fn collector_older_missing_malformed_and_stale() {
+    let mut r = reader(Path::new("."));
+    let d = sample_discovery(5);
+    let mut value = sample(500, 5, 1);
+    value["upload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("completed_uploads");
+    value.as_object_mut().unwrap().remove("sync_safety");
+    let older = r.observe(&d, value, 500);
+    assert_eq!(older.counters.completed_uploads, None);
+    assert_eq!(older.health.outbound, Outbound::Unknown);
+    let stale = r.observe(&d, sample(600, 8, 99), 2601);
+    assert_eq!(stale.health.validity, Validity::Stale);
+    assert_eq!(stale.health.age_ms, Some(2001));
+    assert_eq!(stale.delta, Counters::default());
+    let fresh = r.observe(&d, sample(2700, 6, 2), 2700);
+    assert_eq!(fresh.health.validity, Validity::Fresh);
+    assert_eq!(
+        r.observe(&d, sample(100, 3, 3), 300).health.outbound,
+        Outbound::Unknown
+    );
+    assert_eq!(
+        r.observe(&d, serde_json::json!({}), 300).health.outbound,
+        Outbound::Unknown
+    );
+}
+
+#[test]
+fn collector_stats_require_version_units_and_time() {
+    let stats = |input: &str| {
+        retained_stats(input, 350).map(|s| {
+            assert_eq!(s.source, Source::Retained);
+            assert_eq!(s.age_ms, Some(50));
+            s.value
+        })
+    };
+    let input = "gauge system.generated_unix_ms ms 300\ncounter vfs_write.accepted_bytes bytes 8\n";
+    assert_eq!(stats(input), None);
+    let input = format!("gauge system.schema_version count 1\n{input}");
+    assert_eq!(stats(&input).unwrap().accepted_bytes, Some(8));
+    assert_eq!(
+        stats(&input.replace("bytes 8", "count 8"))
+            .unwrap()
+            .accepted_bytes,
+        None
+    );
+    assert_eq!(stats(&input.replace("count 1", "count 2")), None);
+    assert_eq!(stats("gauge system.schema_version count 1"), None);
+}
+
+fn record(dir: &Path, point: &str, cache: &str) -> (fs::File, LocalDiagnosticsDiscovery) {
+    let mut d = sample_discovery(5);
+    d.read_only = true;
+    d.pid = std::process::id();
+    d.mount_point = point.into();
+    d.cache_path = cache.into();
+    let stem = utils::sanitize_mount_point(point);
+    d.endpoint = endpoint_for(dir, &stem, d.pid);
+    let r = utils::MountRecordInfo {
+        pid: d.pid,
+        volume: d.volume.clone(),
+        mount_point: point.into(),
+        cache_path: Some(cache.into()),
+        status: utils::MountRecordStatus::Mounted,
+        diagnostics: Some(d.clone()),
+        ..Default::default()
+    };
+    let lock = fs::File::create(dir.join(format!("{stem}.lock"))).unwrap();
+    lock.lock().unwrap();
+    fs::write(
+        dir.join(format!("{stem}.json")),
+        serde_json::to_vec(&r).unwrap(),
+    )
+    .unwrap();
+    (lock, d)
+}
+
+#[tokio::test]
+async fn collector_noncreating_locked_unique_live_only() {
+    let root = tempfile::tempdir().unwrap();
+    let r = reader(root.path());
+    assert!(r.select().await.is_none());
+    assert!(!r.mounts.exists());
+    fs::create_dir(&r.mounts).unwrap();
+    let (_snapshot, _) = record(
+        &r.mounts,
+        "A:",
+        r"cache\snapshot-v2\mount-runtime\smount-42",
+    );
+    assert!(r.select().await.is_none());
+    let (lock, d) = record(&r.mounts, "B:", "cache");
+    assert_eq!(r.select().await, Some(d));
+    let (other, _) = record(&r.mounts, "C:", "cache");
+    assert!(r.select().await.is_none());
+    drop((lock, other));
+    assert!(r.select().await.is_none());
+}
+
+async fn receive<S: AsyncBufRead + Unpin>(r: &mut S) -> serde_json::Value {
+    serde_json::from_str(&read_frame_line(r, 65536).await.ok().flatten().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn collector_authenticates_session_before_health_on_same_stream() {
+    let d = sample_discovery(5);
+    let (client, peer) = tokio::io::duplex(65536);
+    let mut peer = BufReader::new(peer);
+    let server = async {
+        let req = receive(&mut peer).await;
+        assert_eq!(req["type"], "session_info");
+        assert!(req["auth_token"] == d.auth_token);
+        let mut session = serde_json::to_value(&d).unwrap();
+        session["volume_uuid"] = "different".into();
+        let response = serde_json::json!({"type":"session_info","session":session});
+        peer.get_mut()
+            .write_all(format!("{response}\n").as_bytes())
+            .await
+            .unwrap();
+        assert!(peer.fill_buf().await.unwrap().is_empty());
+    };
+    let (result, ()) = tokio::join!(exchange(client, &d, None, Duration::from_secs(1)), server);
+    assert!(result.is_none());
+}
+
+#[tokio::test]
+async fn collector_timeout_closes_stream_and_disconnect_ends_read() {
+    let d = sample_discovery(5);
+    let (client, peer) = tokio::io::duplex(65536);
+    let mut peer = BufReader::new(peer);
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        exchange(client, &d, None, Duration::from_millis(20)),
+    )
+    .await;
+    assert!(matches!(result, Ok(None)));
+    receive(&mut peer).await;
+    assert!(peer.fill_buf().await.unwrap().is_empty());
+    let (client, peer) = tokio::io::duplex(65536);
+    drop(peer);
+    assert!(
+        exchange(client, &d, None, Duration::from_secs(1))
+            .await
+            .is_none()
+    );
+}
+
+#[test]
+fn collector_bounded_detail_is_distinct_from_expert_scan() {
+    let request =
+        serde_json::json!({"type":"runtime_summary","auth_token":"fixture","limit":10000});
+    let request = serde_json::from_value::<DiagnosticsRequest>(request).expect("bounded request");
+    let source = super::super::tests::static_source();
+    let response = execute_request(
+        request,
+        "fixture",
+        &source,
+        &ControllerLeaseManager::default(),
+        None,
+        None,
+    );
+    let wire = serde_json::to_value(response).unwrap();
+    assert_eq!(wire["type"], "runtime_summary");
+    assert_eq!(wire["snapshot"]["schema_version"], 2);
+    assert!(wire["snapshot"].get("zeroio").is_none());
+    assert!(wire["snapshot"].get("scratch_status").is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn collector_live_read_only_authenticated_poll_and_detail() {
+    let root = tempfile::tempdir().unwrap();
+    let mut reader = reader(root.path());
+    fs::create_dir(&reader.mounts).unwrap();
+    let (_lock, d) = record(&reader.mounts, "live", "cache");
+    let LocalDiagnosticsEndpoint::UnixSocket { path } = &d.endpoint;
+    let listener = UnixListener::bind(path).unwrap();
+    let server = async {
+        for expected in ["health", "runtime_summary"] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let first = receive(&mut stream).await;
+            assert_eq!(first["type"], "session_info");
+            assert!(first["auth_token"] == d.auth_token);
+            let session = serde_json::json!({"type":"session_info","session":d});
+            stream
+                .get_mut()
+                .write_all(format!("{session}\n").as_bytes())
+                .await
+                .unwrap();
+            let second = receive(&mut stream).await;
+            assert!(second["auth_token"] == d.auth_token);
+            assert_eq!(second["type"], expected);
+            let now = now_unix_millis();
+            let mut health = sample(now, 8, 1);
+            let reply = if expected == "health" {
+                serde_json::json!({"type":"health","health":health})
+            } else {
+                assert_eq!(second["limit"], EVENT_LIMIT);
+                health["schema_version"] = 2.into();
+                serde_json::json!({"type":"runtime_summary","snapshot":health,"events":[{"sequence":2,"generated_unix_ms":now-8000,"subsystem":"upload","kind":"completed"}]})
+            };
+            stream
+                .get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    };
+    let read = async {
+        let live = reader.health().await;
+        assert_eq!(live.outbound, Outbound::Synchronized);
+        let detail = reader.details(usize::MAX).await.unwrap();
+        assert_eq!(detail.observation.health.validity, Validity::Fresh);
+        assert_eq!(detail.events.len(), 1);
+        assert!(detail.events[0].age_ms.unwrap() >= 8000);
+    };
+    tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(read, server) })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn collector_cancellation_drops_stream_and_caps_unterminated_frames() {
+    let d = sample_discovery(5);
+    let (client, peer) = tokio::io::duplex(4096);
+    let mut peer = BufReader::new(peer);
+    let mut pending = Box::pin(exchange(client, &d, Some(5), DEADLINE));
+    tokio::select! {
+        _=receive(&mut peer)=>{},
+        _=&mut pending=>panic!("ended before cancellation")
+    }
+    drop(pending);
+    assert!(
+        tokio::time::timeout(DEADLINE, peer.fill_buf())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    for data in [
+        vec![b' '; FRAME_LIMIT],
+        b"{}".to_vec(),
+        b"{invalid}\n".to_vec(),
+    ] {
+        let (client, mut peer) = tokio::io::duplex(FRAME_LIMIT + 1);
+        peer.write_all(&data).await.unwrap();
+        if data.len() != FRAME_LIMIT {
+            peer.shutdown().await.unwrap();
+        }
+        let response = tokio::time::timeout(
+            DEADLINE,
+            frame(
+                &mut BufReader::new(client),
+                DiagnosticsRequest::SessionInfo {
+                    auth_token: String::new(),
+                },
+            ),
+        )
+        .await;
+        assert!(matches!(response, Ok(None)));
+    }
+}
+
+#[test]
+fn collector_retained_runtime_and_events_preserve_age_and_missing_counters() {
+    let snapshot =
+        br#"{"schema_version":2,"generated_unix_ms":40,"upload":{"completed_uploads":0}}"#;
+    let reading = retained_runtime(snapshot, 100).unwrap();
+    assert_eq!(reading.source, Source::Retained);
+    assert_eq!(reading.age_ms, Some(60));
+    assert_eq!(reading.value.completed_uploads, Some(0));
+    assert_eq!(reading.value.completed_bytes, None);
+    assert!(retained_runtime(br#"{"schema_version":3,"generated_unix_ms":40}"#, 100).is_none());
+    assert!(retained_runtime(br#"{"generated_unix_ms":40}"#, 100).is_none());
+    let event =
+        serde_json::json!({"sequence":1,"generated_unix_ms":10,"subsystem":"io","kind":"flush"});
+    let events = serde_json::to_vec(&[&event]).unwrap();
+    assert_eq!(retained_events(&events, 100).unwrap()[0].age_ms, Some(90));
+    assert!(
+        retained_events(
+            &serde_json::to_vec(&vec![event; EVENT_LIMIT + 1]).unwrap(),
+            100
+        )
+        .is_none()
+    );
+    assert!(retained_events(b"[{}]", 100).is_none());
+}
+
+#[tokio::test]
+async fn collector_rejects_unproven_or_changed_record_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let r = reader(root.path());
+    fs::create_dir(&r.mounts).unwrap();
+    let (_lock, _) = record(&r.mounts, "live", "cache");
+    let path = r.mounts.join("live.json");
+    let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (key, bad) in [
+        ("/volume", Value::from("other")),
+        ("/pid", Value::from(0)),
+        ("/status", Value::from("starting")),
+        ("/diagnostics/protocol_version", Value::from(6)),
+        ("/diagnostics/volume_uuid", Value::from("different")),
+        ("/diagnostics/mount_point", Value::from("different")),
+        ("/diagnostics/auth_token", Value::from("")),
+        ("/diagnostics/session_id", Value::from("")),
+    ] {
+        let mut changed = original.clone();
+        *changed.pointer_mut(key).unwrap() = bad;
+        fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(r.select().await.is_none(), "{key}");
+    }
+    fs::write(&path, vec![b' '; RECORD_LIMIT as usize + 1]).unwrap();
+    assert!(r.select().await.is_none());
+    let mut marked = original;
+    marked["diagnostics"]["snapshot_id"] = Value::from("snapshot");
+    fs::write(&path, serde_json::to_vec(&marked).unwrap()).unwrap();
+    assert!(r.select().await.is_none());
+}
