@@ -121,16 +121,19 @@ pub(super) fn run(
     let tick = |conn: &mut redis::Connection, instant: &str, previous: i64| -> io::Result<i64> {
         write_time(instant)?;
         let mut token = 0;
-        wait("mounted evaluator did not finish expected tick", || {
-            token = conn
-                .hget::<_, _, Option<i64>>(key, "fencing_token")
-                .map_err(db)?
-                .unwrap_or_default();
-            Ok(token > previous
-                && clock
-                    .with_extension(format!("{token}-{}", time(instant)?))
-                    .is_file())
-        })?;
+        wait(
+            "missing evaluator clock marker (debug CLI required)",
+            || {
+                token = conn
+                    .hget::<_, _, Option<i64>>(key, "fencing_token")
+                    .map_err(db)?
+                    .unwrap_or_default();
+                Ok(token > previous
+                    && clock
+                        .with_extension(format!("{token}-{}", time(instant)?))
+                        .is_file())
+            },
+        )?;
         Ok(token)
     };
     let mut empty = |conn: &mut redis::Connection,
@@ -219,24 +222,26 @@ pub(super) fn run(
     if mixed {
         let owner: String = conn.hget(key, "owner").map_err(db)?;
         use studiofs_meta::redis_engine::snapshot_policy::{EvaluateRequest, evaluate_cmd};
-        let command = evaluate_cmd(
-            keys.snapshot_policy_evaluate_keys(),
-            &EvaluateRequest {
-                owner: &owner,
-                token: first,
-                generation: 1,
-                slot_field: "1:2026-12-17:09:00:00",
-                kind: "due",
-                due_ms: &time("2026-12-17T09:00:00Z")?.to_string(),
-                candidate: &format!("{volume}.2026-12-17T09-00-00.000Z"),
-                retention_secs: 14 * 86400,
-            },
-        );
-        let rejected: Vec<String> = command.query(&mut conn).map_err(db)?;
-        ensure(
-            rejected == ["err", "SNAP_POLICY_STALE"],
-            "stale work was admitted",
-        )?;
+        for (request_generation, failure) in [
+            (1, "stale work was admitted"),
+            (generation, "unconfirmed work was admitted"),
+        ] {
+            let command = evaluate_cmd(
+                keys.snapshot_policy_evaluate_keys(),
+                &EvaluateRequest {
+                    owner: &owner,
+                    token: first,
+                    generation: request_generation,
+                    slot_field: &format!("{request_generation}:2026-12-17:09:00:00"),
+                    kind: "due",
+                    due_ms: &time("2026-12-17T09:00:00Z")?.to_string(),
+                    candidate: &format!("{volume}.2026-12-17T09-00-00.000Z"),
+                    retention_secs: 14 * 86400,
+                },
+            );
+            let rejected: Vec<String> = command.query(&mut conn).map_err(db)?;
+            ensure(rejected == ["err", "SNAP_POLICY_STALE"], failure)?;
+        }
     } else {
         write_time("2026-12-17T12:00:00Z")?;
         run_cli_command(&config, &a, context, "confirm", &set)?;
@@ -386,6 +391,7 @@ pub(super) fn run(
             "due":due, "jobs":expected, "ready":expected, "snapshot":records[0].0,
             "outage_slot":(!mixed).then_some("2026-12-20T09:00:00Z"),
             "stale_request_rejected":mixed,
+            "unconfirmed_request_rejected":mixed,
         }))?,
     )?;
     Ok(())
@@ -397,6 +403,42 @@ pub(super) fn validate(
 ) -> Result<Vec<String>, ScenarioError> {
     let summary: serde_json::Value =
         serde_json::from_slice(&fs::read(context.scenario_dir.join("validation.json"))?)?;
+    validate_summary(&summary, kind)?;
+    Ok(vec![format!(
+        "artifacts/scenarios/{}/validation.json",
+        kind.name()
+    )])
+}
+
+fn validate_summary(summary: &serde_json::Value, kind: SnapshotV2Kind) -> io::Result<()> {
+    if kind == SnapshotV2Kind::Mixed {
+        ensure(
+            summary["stale_request_rejected"] == true
+                && summary["unconfirmed_request_rejected"] == true,
+            "missing mixed policy rejection evidence",
+        )?;
+        let mut previous = 0;
+        let mut leases = 0;
+        for row in summary["observations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row["generation"] == 2)
+        {
+            let token = row["token"].as_i64().unwrap_or_default();
+            ensure(
+                row.get("cutoff").is_some_and(serde_json::Value::is_null)
+                    && token > 0
+                    && token >= previous,
+                "invalid inactive generation observation",
+            )?;
+            if token > previous {
+                leases += 1;
+                previous = token;
+            }
+        }
+        ensure(leases >= 3, "missing inactive generation handoffs")?;
+    }
     let expected = if kind == SnapshotV2Kind::Mixed { 1 } else { 2 };
     ensure(
         summary["scenario"] == kind.name()
@@ -406,9 +448,51 @@ pub(super) fn validate(
                 .as_array()
                 .is_some_and(|rows| rows.len() >= 5),
         "invalid policy evidence",
-    )?;
-    Ok(vec![format!(
-        "artifacts/scenarios/{}/validation.json",
-        kind.name()
-    )])
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mixed_summary() -> serde_json::Value {
+        json!({"scenario":SnapshotV2Kind::Mixed.name(), "ready":1,"jobs":1,
+            "stale_request_rejected":true,"unconfirmed_request_rejected":true,
+            "observations":[{"generation":1,"token":1},
+                {"generation":2,"token":1,"cutoff":null},
+                {"generation":2,"token":1,"cutoff":null},
+                {"generation":2,"token":2,"cutoff":null},
+                {"generation":2,"token":3,"cutoff":null}]})
+    }
+
+    #[test]
+    fn mixed_requires_both_rejections() {
+        let mut summary = mixed_summary();
+        validate_summary(&summary, SnapshotV2Kind::Mixed).unwrap();
+        for field in ["unconfirmed_request_rejected", "stale_request_rejected"] {
+            summary[field] = json!(false);
+            assert!(
+                validate_summary(&summary, SnapshotV2Kind::Mixed).is_err(),
+                "{field}"
+            );
+            summary[field] = json!(true);
+        }
+    }
+
+    #[test]
+    fn mixed_requires_advancing_inactive_tokens() {
+        for (field, value) in [
+            ("token", 2),
+            ("token", 1),
+            ("generation", 3),
+            ("cutoff", 42),
+        ] {
+            let mut summary = mixed_summary();
+            summary["observations"][4][field] = json!(value);
+            assert!(
+                validate_summary(&summary, SnapshotV2Kind::Mixed).is_err(),
+                "{field} {value}"
+            );
+        }
+    }
 }
