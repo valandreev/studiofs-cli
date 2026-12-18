@@ -446,25 +446,35 @@ Linux full E2E, the release gate and the shared backend matrix.
 
 ### Daily snapshot timezone handoff (SFS-1227)
 
-Use Linux FUSE, Python 3.11+, Docker and two debug CLIs. Build the baseline
-from `a9fe8ce5d` in a separate checkout and set `BASELINE` to that executable.
-It supports the policy clock and Valkey activation with IANA 2025b. Released
-0.2.8 lacks that clock and cannot serve as this fixture.
+Use Linux FUSE, Docker Compose and two debug CLIs. Build the pre-update
+fixture from `a9fe8ce5d` in a separate checkout. It supports the controlled
+policy clock and Valkey activation with IANA 2025b. Released 0.2.8 lacks
+the clock. Its PostgreSQL handoff is a separate historical check below.
+No released legacy Valkey evaluator exists.
 
 ```bash
-cargo build --locked -p studiofs
-mkdir -p target/e2e-runs
-python3 tools/test_successor/check_tzdb_handoff.py "$BASELINE" target/debug/studiofs > target/e2e-runs/tzdb.log
+export STUDIOFS_E2E_TZDB_BASELINE=/absolute/path/to/pre-update/target/debug/studiofs
+cargo build --locked -p studiofs -p studiofs-e2e --bin studiofs --bin studiofs-e2e
+stamp=$(date +%s)
+for backend in postgres valkey; do
+  for order in old-first new-first; do
+    target/debug/studiofs-e2e run "snapshot-tzdb-$order" \
+      --studiofs-bin "$PWD/target/debug/studiofs" --meta-backend "$backend" \
+      --infra compose --timeout 5m --retain always --run-id "tzdb-$backend-$order-$stamp" || exit 1
+  done
+done
 ```
 
-The check starts fresh PostgreSQL or Valkey and RustFS containers per order.
-It sets one 01:01 Vancouver policy and switches binaries after the December 15,
-2026 snapshot. Only the policy clock advances. A new evaluator token and
-clock marker prove the second mount evaluated the same date after both UTC
-deadlines. The first snapshot ID must survive. December 16 must still have
-one slot, one completed job and one Ready snapshot at the second evaluator's
-deadline (08:01Z for 2026f, 09:01Z for 2025b). Check for exit status zero,
-both binary hashes and four teardown confirmations in the log.
+Each opt-in run sets one 01:01 America/Vancouver policy and switches clients
+after the December 15, 2026 snapshot. Only the policy clock advances. The
+new owner, higher fencing token and clock marker prove evaluation at 09:02Z
+after both deadlines. The first ID must survive and December 16 must have
+no early slot one minute before the second client's deadline (08:01Z for
+2026f, 09:01Z for 2025b). Check all four exits and cleanup reports under
+`target/e2e-runs/<run-id>/`. Inspect client logs and
+`artifacts/scenarios/<scenario>/validation.json` for both SHA-256 hashes,
+the four observations, generation 1 local slot keys, UTC due times and one
+completed job and Ready snapshot per day.
 
 ### Supported-Release Forward-Compatibility Matrix
 
@@ -906,7 +916,8 @@ An earlier run on `749f34646` moved the PostgreSQL clock 600 s ahead, through
 libfaketime in its container only. The second slot did not start when the server
 clock reached it, only when the client clock did.
 
-To repeat the handoff:
+These steps reproduce only the historical PostgreSQL handoff between
+0.2.8 and 0.3.0. Both clients used IANA 2025b.
 
 1. Create a volume with 0.2.8 on disposable PostgreSQL and RustFS. The
    PostgreSQL server must hold only this volume.
@@ -920,12 +931,12 @@ To repeat the handoff:
    the slot, run the same command with the new PID and `<yesterday-UTC> <today-UTC>`.
    The first snapshot ID must be the same in both outputs.
 
-**Time zone rules.** Both releases contain the IANA 2025b rules, which place
+**Historical 0.3.0 time zone rules.** The IANA 2025b rules place
 03:12 in Vancouver at 11:12Z in December 2026. The 2026f rules place it at
 10:12Z. 0.3.0 keeps 2025b so that old and new clients compute the same slot.
 
-**Daily policies on Valkey.** No release runs them: a mounted client needs the
-PostgreSQL configuration to start the evaluator. A 0.2.8 client stored a policy
+**Daily policies on Valkey through 0.3.0.** Neither release ran them.
+The evaluator required PostgreSQL configuration to start. A 0.2.8 client stored a policy
 but took no lease within 120 s and created no snapshot. There is no handoff to
 check. On Valkey 9.2.1 with commit `2fe741eb7`, `policy set` returned an error and
 left a policy stored by 0.2.8 unchanged, and `policy cancel` removed it. A manual

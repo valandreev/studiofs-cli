@@ -168,6 +168,8 @@ const FULL_E2E_OPT_IN_SCENARIOS: &[&str] = &[
     // Both require a debug policy clock and a separate 0.2.8 writer.
     "snapshot-valkey-daily",
     "snapshot-valkey-mixed",
+    "snapshot-tzdb-old-first",
+    "snapshot-tzdb-new-first",
 ];
 
 #[test]
