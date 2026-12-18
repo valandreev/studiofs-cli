@@ -123,8 +123,11 @@ health byte count is a lower bound. The same queue sample supplies `upload`,
 supplies aggregate write gauges without enumerating inodes. When
 `write_path.fuse_async_write_available` is false, ignore the placeholder
 write gauges. Either explicit limitation prevents a synchronized verdict.
-Older v5 producers can omit both markers. Full runtime diagnostics can resolve unknown lengths
-from the payload index and include per-inode bridge state.
+Older v5 producers can omit both markers. Full runtime diagnostics include
+per-inode bridge state and look up missing lengths in the payload index.
+If a lookup fails, the full runtime count uses the block size as an estimate.
+When `pending_upload_bytes_complete` is false, that count can exceed the
+actual pending bytes.
 
 ### Explicit detail
 
