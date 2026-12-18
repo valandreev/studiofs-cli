@@ -1,9 +1,6 @@
 //! Detached snapshot mount admission, access heartbeat and credential refresh.
 use super::{MetaError, MetaResult, MountAccess};
-use crate::{
-    PgMetaEngine,
-    schema::{FormatInfo, MetadataBackend},
-};
+use crate::{PgMetaEngine, schema::FormatInfo};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
@@ -29,11 +26,11 @@ impl SnapshotAccessMonitor {
             }
             // A format read is not an access probe. A failed refresh keeps
             // the last known pair and cannot revoke the mount.
-            if info.metadata.backend == MetadataBackend::Postgres
-                && let Ok((_, Some(shared))) = crate::read_remote_snapshot_format_info(&info)
-            {
-                refresh(&info, shared, &*observer);
-            }
+            refresh(
+                &info,
+                || crate::read_remote_snapshot_format_info(&info).ok()?.1,
+                &*observer,
+            );
             true
         })
     }
@@ -62,8 +59,13 @@ impl SnapshotAccessMonitor {
     }
 }
 
-fn refresh(info: &FormatInfo, shared: FormatInfo, observer: &dyn Fn(&str, &str)) {
-    if shared.uuid == info.uuid
+fn refresh(
+    info: &FormatInfo,
+    read: impl FnOnce() -> Option<FormatInfo>,
+    observer: &dyn Fn(&str, &str),
+) {
+    if let Some(shared) = read()
+        && shared.uuid == info.uuid
         && shared.name == info.name
         && crate::ensure_supported_format_version(&shared).is_ok()
     {
@@ -85,6 +87,7 @@ impl Drop for SnapshotAccessMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::MetadataBackend;
 
     #[test]
     fn snapshot_monitor_joins_and_releases_its_state() {
@@ -97,7 +100,7 @@ mod tests {
 
     #[test]
     fn snapshot_refresh_only_delivers_matching_credentials() {
-        let info = FormatInfo::new(
+        let mut info = FormatInfo::new(
             "demo".into(),
             "id".into(),
             crate::FormatInfoDataStore {
@@ -118,10 +121,15 @@ mod tests {
         let observe = |a: &str, b: &str| delivered.set(a == "rotated" && b == "updated");
         let mut wrong = shared.clone();
         wrong.uuid.clear();
-        refresh(&info, wrong, &observe);
-        assert!(!delivered.get());
-        refresh(&info, shared, &observe);
-        assert!(delivered.get());
-        assert_eq!(info.endpoint, "mounted");
+        for backend in [MetadataBackend::Postgres, MetadataBackend::RedisCompatible] {
+            info.metadata.backend = backend;
+            delivered.set(false);
+            refresh(&info, || None, &observe);
+            refresh(&info, || Some(wrong.clone()), &observe);
+            assert!(!delivered.get());
+            refresh(&info, || Some(shared.clone()), &observe);
+            assert!(delivered.get(), "no credential refresh for {backend:?}");
+            assert_eq!(info.endpoint, "mounted");
+        }
     }
 }
