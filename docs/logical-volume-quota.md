@@ -6,7 +6,7 @@ The quota policy defines an optional maximum for logical file data in one volume
 
 Run `studiofs quota my-volume 100G` to set the limit, `studiofs quota my-volume` to read the shared policy, or `studiofs quota my-volume unlimited` to remove it. Short and long size suffixes use powers of 1024: `100G` and `100GB` both mean 107374182400 bytes. The administrative command requires the volume's PostgreSQL settings write privileges. It checks volume identity and the settings revision. A concurrent change requires a retry.
 
-Use `studiofs status my-volume` to see exact local logical usage, capacity and free space for a configured volume. A mounted client reports its applied policy and accepted writes. Different clients can report different numbers during replication lag.
+Use `studiofs status my-volume --verbose` to see exact local logical usage, capacity and free space for a configured volume. A mounted client reports its applied policy and accepted writes. Different clients can report different numbers during replication lag.
 
 Upgrade all writing clients before enabling a quota. Unlimited settings retain the historical tag-19 encoding. A configured limit uses tag 20 and a versioned JSON revision key, so an older settings writer fails when decoding it. An offline older client can continue working from its pre-upgrade view until it reconnects.
 

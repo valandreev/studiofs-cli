@@ -3521,6 +3521,105 @@ fn local_set_dispatches_sync_rename_to_blocking_pool() {
 }
 
 #[test]
+fn current_thread_blocking_pool_renames_file() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "current-thread-rename");
+    let file = vfs.create(ROOT_INO, b"before", 0, 0, 0o644).unwrap();
+    let worker = vfs.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async move {
+        tokio::task::spawn_blocking(move || {
+            worker.rename(ROOT_INO, b"before", ROOT_INO, b"after", true)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    });
+    assert_eq!(vfs.lookup(ROOT_INO, b"after").unwrap().ino, file.ino);
+}
+
+#[test]
+fn current_thread_blocking_pool_nested_handle_links_file() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "nested-link");
+    let file = vfs.create(ROOT_INO, b"before", 0, 0, 0o644).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    runtime.spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(async {
+            tx.send(vfs.link(file.ino, ROOT_INO, b"alias")).unwrap();
+        });
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+    runtime.shutdown_background();
+    result.unwrap().unwrap();
+}
+
+#[test]
+fn current_thread_blocking_pool_drives_timer_without_scheduler() {
+    for enable_time in [true, false] {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "undriven-timer");
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        if enable_time {
+            builder.enable_time();
+        }
+        let runtime = builder.build().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || {
+            tx.send(vfs.run_sync_future(async {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                Ok(())
+            }))
+            .unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        runtime.shutdown_background();
+        result.unwrap().unwrap();
+    }
+}
+
+#[test]
+fn current_thread_blocking_pool_uses_registered_multithread_mount() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (mount, vfs, _meta) = make_test_vfs(&tmp, "pool-mount-runtime");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = vfs.clone();
+    runtime.spawn_blocking(move || {
+        tx.send(worker.run_sync_future(async { Ok(tokio::runtime::Handle::current().id()) }))
+            .unwrap();
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+    runtime.shutdown_background();
+    assert_eq!(result.unwrap().unwrap(), mount.handle().id());
+}
+
+#[test]
+fn current_thread_scheduler_task_rejects_sync_link() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "scheduler-link");
+    let file = vfs.create(ROOT_INO, b"source", 0, 0, 0o644).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let result =
+        runtime.block_on(runtime.spawn(async move { vfs.link(file.ino, ROOT_INO, b"alias") }));
+    assert!(matches!(
+        result.unwrap(),
+        Err(VfsError::OperationNotSupported)
+    ));
+}
+
+#[test]
 fn current_thread_sync_operation_returns_error() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "current-thread");
@@ -4654,6 +4753,15 @@ fn local_metadata_compaction_worker_observes_sticky_shutdown() {
         result.is_ok(),
         "a previously cancelled shutdown token must stop the worker promptly"
     );
+}
+
+#[test]
+fn snapshot_cleanup_is_disabled_on_read_only_mounts() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_unstarted_read_only_test_vfs(&tmp, "cleanup-read-only");
+    assert!(vfs.snapshot_cleanup_worker.is_none());
+    assert!(vfs.snapshot_worker.is_none());
+    assert!(vfs.snapshot_policy_evaluator.is_none());
 }
 
 #[test]
@@ -28000,6 +28108,33 @@ fn reset_diagnostics_observability_notifies_kernel_invalidator() {
     vfs.reset_diagnostics_observability();
 
     assert!(invalidator.reset_requested.load(AtomicOrdering::Acquire));
+}
+
+#[test]
+fn reset_uses_aggregate_async_write_sampler_and_preserves_legacy_baseline() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_test_vfs(&tmp, "reset-aggregate-async-write");
+    let measured = || {
+        Some(VfsFuseAsyncWriteSnapshot {
+            completed_writes: 7,
+            pending_writes: 2,
+            ..Default::default()
+        })
+    };
+    vfs.set_fuse_async_write_sampler(move |detailed| {
+        assert!(!detailed, "reset should not enumerate inodes");
+        measured()
+    });
+    vfs.reset_diagnostics_observability();
+    let aggregate = vfs.health_write_path().fuse_async_write;
+    assert_eq!(aggregate.completed_writes, 0);
+    assert_eq!(aggregate.pending_writes, 2);
+
+    vfs.set_fuse_async_write_snapshot_source(measured);
+    vfs.reset_diagnostics_observability();
+    let legacy = vfs.write_path_observability_snapshot().fuse_async_write;
+    assert_eq!(legacy.completed_writes, 0);
+    assert_eq!(legacy.pending_writes, 2);
 }
 
 #[test]

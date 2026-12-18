@@ -1,0 +1,27 @@
+name: Windows installer
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-installer.yml'
+      - 'tools/install.ps1'
+      - 'tools/release/*install*.py'
+      - 'tools/release/linux_runtime.py'
+      - 'tools/release/linux-packages.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare WinFsp on the disposable runner
+        run: choco install winfsp -y
+      - name: Verify installer decisions and the native PowerShell entry point
+        run: python -B -m unittest -v tools.release.test_install_cli tools.release.test_windows_installer

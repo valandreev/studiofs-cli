@@ -637,6 +637,21 @@ impl SnapshotPolicyEvaluator {
                         Err(error) => break Err(error),
                     }
                 }
+                // Drive only policy decisions in debug mounted scenarios. Lease
+                // expiry and worker timestamps must keep using real time.
+                #[cfg(debug_assertions)]
+                let tick = std::env::var_os("STUDIOFS_SNAPSHOT_TEST_CLOCK")
+                    .map(std::path::PathBuf::from)
+                    .and_then(|path| {
+                        let instant = std::fs::read_to_string(&path)
+                            .ok()?
+                            .trim()
+                            .parse::<Timestamp>()
+                            .ok()?;
+                        Some((path, instant))
+                    });
+                #[cfg(debug_assertions)]
+                let now = tick.as_ref().map_or(now, |(_, instant)| *instant);
                 let evaluation = await_policy(
                     self.policies.evaluate_due_slot(&self.volume, &lease, now),
                     &cancel,
@@ -646,6 +661,15 @@ impl SnapshotPolicyEvaluator {
                     Ok(evaluation) => evaluation,
                     Err(error) => break Err(error),
                 };
+                #[cfg(debug_assertions)]
+                if let Some((path, instant)) = tick {
+                    let marker = path.with_extension(format!(
+                        "{}-{}",
+                        lease.fencing_token,
+                        instant.as_millisecond()
+                    ));
+                    let _ = std::fs::File::create_new(marker);
+                }
                 let next_wake_at = match evaluation {
                     SnapshotPolicyEvaluation::NoPolicy { next_wake_at }
                     | SnapshotPolicyEvaluation::Created { next_wake_at }
@@ -658,6 +682,14 @@ impl SnapshotPolicyEvaluator {
                         .checked_add(SNAPSHOT_POLICY_EVALUATOR_MAX_POLL)
                         .unwrap_or(Timestamp::MAX),
                 );
+                #[cfg(debug_assertions)]
+                let deadline = if std::env::var_os("STUDIOFS_SNAPSHOT_TEST_CLOCK").is_some() {
+                    sleep_now
+                        .checked_add(Duration::from_millis(250))
+                        .unwrap_or(deadline)
+                } else {
+                    deadline
+                };
                 match await_policy(self.clock.sleep_until(deadline, cancel.clone()), &cancel).await
                 {
                     Ok(()) => {}

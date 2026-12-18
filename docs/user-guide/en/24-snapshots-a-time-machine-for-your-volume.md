@@ -7,13 +7,13 @@ This time machine has a very practical purpose: find the file you need and copy 
 
 ## What exactly goes into a snapshot?
 
-A snapshot captures the volume's state from the shared metadata in PostgreSQL. It covers **the entire volume**, rather than a selected folder. Its contents are tied to data in object storage.
+A snapshot captures the volume's state from the shared metadata in PostgreSQL, Valkey, or Redis. It covers **the entire volume**, rather than a selected folder. Its contents are tied to data in object storage.
 
 The distinction we already know matters here: locally saved changes may not yet have been published for other clients. A snapshot does not automatically gather everything in your computer's local cache. Before an important checkpoint, save your work in the application and wait for data uploads and metadata synchronization to finish. If a project consists of several related files, let the application finish writing them; if necessary, close the project and agree on a pause with your colleagues.
 
 **A snapshot does not turn saving a project with multiple files into one indivisible operation.** If the application is in the middle of rewriting its parts, the captured state may not be usable in that application.
 
-The commands below require the named volume to be configured with PostgreSQL access. Creating and reading a snapshot also require access to object storage.
+The commands below require access to the named volume’s shared metadata backend. Creating and reading a snapshot also require access to object storage.
 
 ## Creating a checkpoint
 
@@ -79,11 +79,11 @@ A `-` means there is no value for that field. For example, a manual snapshot wit
 
 `Creating` does not mean ready yet; `Failed` indicates unsuccessful creation, while `Deleting` and `Deleted` refer to deletion. Do not try to mount a snapshot just because its identifier has appeared in the list.
 
-If you interrupt `create` with Ctrl+C, its registration remains in PostgreSQL. Check that identifier with `inspect` before creating another snapshot. Interrupting a terminal command and canceling a job are different things.
+If you interrupt `create` with Ctrl+C, its registration remains in the shared metadata store. Check that identifier with `inspect` before creating another snapshot. Interrupting a terminal command and canceling a job are different things.
 
 ## Opening the past as a separate drive
 
-Unmount the live volume first. If it is mounted with the same client root, `studiofs smount` fails with `local redb database is already open`. This also happens in 0.2.8.
+You can keep the live volume mounted with the same client root. Choose a separate mount point for the snapshot. Either view can be unmounted first. If the live mount’s diagnostics are unavailable, restart the live mount with a current client or unmount it and retry.
 
 Use `smount` for a ready snapshot. This is where the volume name **is required**, followed by the snapshot identifier and a separate mount point.
 
@@ -99,15 +99,15 @@ On Linux or macOS, use a separate directory you have prepared, for example:
 studiofs smount projectfs projectfs.2026-08-12T14-07-09.482Z /mnt/snapshot
 ```
 
-Choose a path your user can access; do not mount the snapshot over the working volume. If needed, you can set a separate cache with `--cache-dir <path>`.
+Choose a path your user can access; do not mount the snapshot over the working volume. If needed, you can set a separate cache with `--cache-dir <path>`. Add `--detach` to run the snapshot mount in the background.
 
 `smount` always opens the snapshot **read-only**. You can browse files on this drive and copy them elsewhere, but you cannot modify, rename, or delete them.
 
-To recover a file, copy it from the snapshot to a separate folder on an ordinary drive. Unmount the snapshot before remounting the working volume with this client root. Check that it is the version you need before replacing the current file. For a project with multiple files, copy the required set together and check it in the appropriate application. There is no separate command here to roll back the entire volume.
+To recover a file, copy it from the snapshot to a separate folder on the live volume or another drive. Check that it is the version you need before replacing the current file. For a project with multiple files, copy the required set together and check it in the appropriate application. There is no separate command here to roll back the entire volume.
 
 ## Daily snapshots without calendar reminders
 
-Daily policies run only on PostgreSQL. On Valkey or Redis, 0.3.0 refuses `policy set`. You can still use `policy show`, `policy cancel` and manual snapshots.
+Daily snapshots run on PostgreSQL and, starting with StudioFS 0.3.1, on Valkey or Redis. Keep a supporting client mounted with write access. On Valkey or Redis, `policy show` warns when an older client saved an inactive schedule. Run `policy set` again to confirm it or `policy cancel` to remove it. Even an identical replacement by an older client needs confirmation. If you confirm a 09:00 schedule at noon, the first eligible snapshot is tomorrow at 09:00. After an outage, a client can catch up on the latest eligible slot.
 
 Both 0.2.x and 0.3.0 use IANA 2025b so clients agree on the same daily slot. Local times can be off where rules changed later. In `America/Vancouver`, daily snapshots run one hour late from November 2026.
 
@@ -148,7 +148,7 @@ Double-check the identifier before deleting. A copy of a file you still need to 
 
 A snapshot helps you retrieve an older version while the necessary metadata, objects, and volume key material remain available. It depends on the same infrastructure and does not create an independent copy of all the data somewhere else.
 
-Losing PostgreSQL, the required S3 objects, or key material can cost you both your working files and the ability to use snapshots. Those situations call for backups and a tested recovery procedure. That is the subject of the next chapter.
+Losing the shared metadata, the required S3 objects, or key material can cost you both your working files and the ability to use snapshots. Those situations call for backups and a tested recovery procedure. That is the subject of the next chapter.
 
 ---
 

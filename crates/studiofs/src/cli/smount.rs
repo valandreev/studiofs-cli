@@ -11,12 +11,12 @@ EXAMPLE:
   studiofs smount myvolume myvolume.2026-08-12T14-07-09.482Z /mnt/snapshot
 
 The snapshot must already be in the Ready lifecycle state. The mount owns a
-renewable PostgreSQL lease for its lifetime and rejects all mutations.")]
+renewable snapshot lease for its lifetime and rejects all mutations.")]
 pub(crate) struct SmountArgs {
     /// Volume name used to locate the local metadata context.
     volume: String,
 
-    /// PostgreSQL-allocated snapshot identifier.
+    /// Controller-allocated snapshot identifier.
     #[arg(value_parser = SnapshotId::parse)]
     snapshot_id: SnapshotId,
 
@@ -26,16 +26,21 @@ pub(crate) struct SmountArgs {
     /// Disk cache directory used for the snapshot mount.
     #[arg(long)]
     cache_dir: Option<PathBuf>,
+
+    /// Run the snapshot mount in the background.
+    #[arg(short = 'd', long)]
+    detach: bool,
 }
 
 impl SmountArgs {
     pub(crate) fn dispatch(self) -> anyhow::Result<()> {
-        let command = crate::cli::mount::MountCommand::from_snapshot_args(
+        let mut command = crate::cli::mount::MountCommand::from_snapshot_args(
             self.volume,
             self.snapshot_id,
             self.mount_point,
             self.cache_dir,
         )?;
+        command.detach = self.detach;
         #[cfg(windows)]
         crate::cli::winfsp_bootstrap::ensure_mountmgr_bootstrap()?;
 
@@ -63,6 +68,7 @@ mod tests {
                 snapshot_id,
                 mount_point,
                 cache_dir,
+                detach: false,
             }) => {
                 assert_eq!(volume, "myvolume");
                 assert_eq!(snapshot_id.as_str(), "myvolume.2026-08-12T14-07-09.482Z");
@@ -70,6 +76,20 @@ mod tests {
                 assert_eq!(cache_dir, None);
             }
             other => panic!("expected Smount command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn smount_accepts_detached_launch() {
+        for flag in ["-d", "--detach"] {
+            crate::cli::parse_for_test(&[
+                "smount",
+                "myvolume",
+                "myvolume.2026-08-12T14-07-09.482Z",
+                "/mnt/snapshot",
+                flag,
+            ])
+            .expect("snapshot mounts support detached launch");
         }
     }
 

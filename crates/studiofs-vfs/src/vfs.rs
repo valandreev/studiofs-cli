@@ -2999,6 +2999,8 @@ struct MetricsState {
     macfuse_open_cache_exceeds_memory_direct_io: AtomicU64,
     zeroio_replay_failures: AtomicU64,
     zeroio_publish_failures: AtomicU64,
+    scratch_status_calls: AtomicU64,
+    upload_length_lookups: AtomicU64,
     runtime_event_sequence: AtomicU64,
     runtime_events: OrderedMutex<VecDeque<VfsRuntimeEvent>>,
 }
@@ -3214,6 +3216,8 @@ impl MetricsState {
             macfuse_open_cache_exceeds_memory_direct_io: AtomicU64::new(0),
             zeroio_replay_failures: AtomicU64::new(0),
             zeroio_publish_failures: AtomicU64::new(0),
+            scratch_status_calls: AtomicU64::new(0),
+            upload_length_lookups: AtomicU64::new(0),
             runtime_event_sequence: AtomicU64::new(0),
             runtime_events: OrderedMutex::new(VecDeque::new(), LockTier::Metrics),
         }
@@ -3555,7 +3559,7 @@ impl PrefetchedWriterStackObjectIds {
     }
 }
 
-type FuseAsyncWriteSource = Box<dyn Fn() -> Option<VfsFuseAsyncWriteSnapshot> + Send + Sync>;
+type FuseAsyncWriteSource = Box<dyn Fn(bool) -> Option<VfsFuseAsyncWriteSnapshot> + Send + Sync>;
 
 #[derive(Default)]
 struct FuseAsyncWriteDiagnostics {
@@ -4205,6 +4209,16 @@ type RetainedRestoreHook = Arc<
         + Sync,
 >;
 
+/// Write-path counters and measurement coverage from the same observation.
+pub struct WritePathSample {
+    /// Counters shared with the detailed observability API.
+    pub snapshot: VfsWritePathObservabilitySnapshot,
+    /// Whether the adapter supplied async write gauges.
+    pub fuse_async_write_available: bool,
+    /// Whether every queued upload had a recorded length.
+    pub pending_upload_bytes_complete: bool,
+}
+
 /// The core VFS - satisfies filesystem operations using metadata + data + cache.
 ///
 /// # Synchronous mutations
@@ -4214,8 +4228,8 @@ type RetainedRestoreHook = Arc<
 /// where in-place blocking is allowed. Direct calls from a Tokio `LocalSet`
 /// can panic even on a multi-thread runtime. From a local task, move the
 /// entire synchronous call into `tokio::task::spawn_blocking` and await it.
-/// The synchronous bridge returns `VfsError::OperationNotSupported` on a
-/// current-thread runtime.
+/// On a current-thread runtime, use the same blocking-pool dispatch.
+/// Calling directly on its scheduler returns `VfsError::OperationNotSupported`.
 pub struct StudioVfs {
     ignore_rules: ignore_rules::IgnoreRules,
     /// Preferred metadata execution boundary for hot-path call sites.
@@ -5456,6 +5470,24 @@ impl StudioVfs {
             .collect()
     }
 
+    /// Read a bounded tail without cloning event titles or arbitrary JSON payloads.
+    pub fn recent_runtime_event_headers(&self, limit: usize) -> Vec<VfsRuntimeEvent> {
+        let events = self.state.metrics.runtime_events.lock();
+        events
+            .iter()
+            .skip(events.len().saturating_sub(limit))
+            .filter(|event| event.kind.len() <= 128 && event.subsystem.len() <= 128)
+            .map(|event| VfsRuntimeEvent {
+                sequence: event.sequence,
+                generated_unix_ms: event.generated_unix_ms,
+                subsystem: event.subsystem.clone(),
+                kind: event.kind.clone(),
+                title: String::new(),
+                fields: serde_json::Value::Null,
+            })
+            .collect()
+    }
+
     /// Reset diagnostics counters and event history for fresh observability baselines.
     pub fn reset_diagnostics_observability(&self) {
         let kernel_invalidator = self.kernel_invalidator.read().clone();
@@ -5473,7 +5505,8 @@ impl StudioVfs {
             let mut baseline = diagnostics
                 .source
                 .as_ref()
-                .and_then(|(_, source)| source())
+                // Legacy sources can only supply a detailed snapshot.
+                .and_then(|(_, source)| source(false).or_else(|| source(true)))
                 .unwrap_or_else(|| diagnostics.raw.clone());
             baseline.pending_writes_per_inode.clear();
             diagnostics.raw = baseline.clone();
@@ -7390,7 +7423,20 @@ impl StudioVfs {
         self.cached_store.remove_hot_upload_batch(object_ids);
     }
 
-    /// Return upload queue and throughput statistics for diagnostics.
+    /// Cumulative scratch walks and per-object length lookups by diagnostics.
+    pub fn diagnostics_scan_counts(&self) -> (u64, u64) {
+        (
+            self.state
+                .metrics
+                .scratch_status_calls
+                .load(Ordering::Relaxed),
+            self.state
+                .metrics
+                .upload_length_lookups
+                .load(Ordering::Relaxed),
+        )
+    }
+
     /// Pending upload bytes from recorded payload lengths. Only operations
     /// queued without one fall back to the local payload index.
     pub(crate) fn pending_upload_bytes(
@@ -7401,6 +7447,10 @@ impl StudioVfs {
             .unknown_len_object_ids
             .iter()
             .map(|&object_id| {
+                self.state
+                    .metrics
+                    .upload_length_lookups
+                    .fetch_add(1, Ordering::Relaxed);
                 self.local_payload_backend
                     .object_stats(object_id)
                     .map(|stats| stats.payload_len)
@@ -7411,7 +7461,29 @@ impl StudioVfs {
 
     /// Returns the current upload counters and throughput metrics.
     pub fn upload_stats(&self) -> VfsUploadStats {
-        let pending = self.cached_store.pending_upload_summary();
+        self.sample_upload_stats(true).0
+    }
+
+    /// Aggregate-only queue view for polling. Bytes include recorded lengths only.
+    pub fn health_upload_stats(&self) -> VfsUploadStats {
+        self.sample_upload_stats(false).0
+    }
+
+    fn sample_upload_stats(&self, detailed: bool) -> (VfsUploadStats, bool) {
+        let (pending, unknown) = if detailed {
+            let summary = self.cached_store.pending_upload_summary();
+            let unknown = summary.unknown_len_object_ids.len();
+            (summary, unknown)
+        } else {
+            self.cached_store.pending_upload_totals()
+        };
+        (self.collect_upload_stats(pending), unknown == 0)
+    }
+
+    fn collect_upload_stats(
+        &self,
+        pending: studiofs_cache::PendingUploadSummary,
+    ) -> VfsUploadStats {
         let pending_upload_bytes = self.pending_upload_bytes(&pending);
         let oldest_pending_upload_age_ms = pending
             .oldest_created_unix_ms
@@ -8958,6 +9030,15 @@ impl StudioVfs {
         &self,
         source: impl Fn() -> Option<VfsFuseAsyncWriteSnapshot> + Send + Sync + 'static,
     ) -> u64 {
+        self.set_fuse_async_write_sampler(move |detailed| if detailed { source() } else { None })
+    }
+
+    /// As for the snapshot source, but false requests aggregate gauges only.
+    /// The sampler must omit all per-inode work in that mode.
+    pub fn set_fuse_async_write_sampler(
+        &self,
+        source: impl Fn(bool) -> Option<VfsFuseAsyncWriteSnapshot> + Send + Sync + 'static,
+    ) -> u64 {
         let mut diagnostics = self.state.fuse_async_write_diagnostics.lock();
         diagnostics.next_source_id += 1;
         let id = diagnostics.next_source_id;
@@ -9008,7 +9089,11 @@ impl StudioVfs {
     fn fuse_async_write_snapshot(&self) -> VfsFuseAsyncWriteSnapshot {
         // Keep sampling and baseline application serialized with diagnostics resets.
         let diagnostics = self.state.fuse_async_write_diagnostics.lock();
-        if let Some(snapshot) = diagnostics.source.as_ref().and_then(|(_, source)| source()) {
+        if let Some(snapshot) = diagnostics
+            .source
+            .as_ref()
+            .and_then(|(_, source)| source(true))
+        {
             Self::apply_fuse_async_write_reset_baseline(snapshot, &diagnostics.baseline)
         } else {
             diagnostics.current.clone()
@@ -9358,6 +9443,37 @@ impl StudioVfs {
 
     /// Snapshot write-path observability counters and metrics.
     pub fn write_path_observability_snapshot(&self) -> VfsWritePathObservabilitySnapshot {
+        self.sample_write_path(true).snapshot
+    }
+
+    /// Polling must never ask the bridge to enumerate outstanding writes by inode.
+    pub fn health_write_path(&self) -> VfsWritePathObservabilitySnapshot {
+        self.sample_write_path(false).snapshot
+    }
+
+    /// Sample diagnostics with optional per-inode details and upload length estimates.
+    pub fn sample_write_path(&self, detailed: bool) -> WritePathSample {
+        let (fuse_async_write, available) = if detailed {
+            (self.fuse_async_write_snapshot(), true)
+        } else {
+            let diagnostics = self.state.fuse_async_write_diagnostics.lock();
+            if let Some((_, source)) = &diagnostics.source {
+                match source(false) {
+                    Some(snapshot) => (
+                        Self::apply_fuse_async_write_reset_baseline(
+                            snapshot,
+                            &diagnostics.baseline,
+                        ),
+                        true,
+                    ),
+                    None => (Default::default(), false),
+                }
+            } else if diagnostics.current.pending_writes_per_inode.is_empty() {
+                (diagnostics.current.clone(), true)
+            } else {
+                (Default::default(), false)
+            }
+        };
         let elapsed = self.write_path_started_at.elapsed();
         macro_rules! load_metric {
             ($field:ident) => {
@@ -9645,7 +9761,7 @@ impl StudioVfs {
         let (dirty_slice_count, frozen_slice_count) = self.pending_local_dirty_slice_counts();
         let writer_stack_dirty_bytes = self.state.writer_stack.total_dirty_bytes();
         let total_dirty_bytes = pending_local_dirty_bytes.saturating_add(writer_stack_dirty_bytes);
-        let upload_stats = self.upload_stats();
+        let (upload_stats, pending_upload_bytes_complete) = self.sample_upload_stats(detailed);
         let foreground_reads = self.foreground_read_protection_stats();
         let cache_pipeline_metrics = self.cached_store.cache_pipeline_metrics();
         let fetch_metrics = &self.fetch_scheduler.metrics;
@@ -9761,11 +9877,11 @@ impl StudioVfs {
                 .fetch_max(current, Ordering::Relaxed);
             usize::try_from(previous.max(current)).unwrap_or(usize::MAX)
         };
-        VfsWritePathObservabilitySnapshot {
+        let snapshot = VfsWritePathObservabilitySnapshot {
             publisher_pid: std::process::id(),
             generated_unix_ms: now_unix_millis(),
             uptime_secs: elapsed.as_secs_f64(),
-            pending_uploads: self.pending_upload_count(),
+            pending_uploads: upload_stats.pending_uploads,
             backend_tag: self.write_path_backend_tag.clone(),
             flush_barrier_calls,
             flush_barrier_calls_per_sec: Self::per_second(flush_barrier_calls, elapsed),
@@ -10180,7 +10296,7 @@ impl StudioVfs {
             linux_fuse_open_cache: self.state.linux_fuse_open_cache.lock().clone(),
             fuse_invalidation: self.state.fuse_invalidation_snapshot.lock().clone(),
             fuse_connection: self.state.fuse_connection_snapshot.lock().clone(),
-            fuse_async_write: self.fuse_async_write_snapshot(),
+            fuse_async_write,
             fuse_async_read: self.state.fuse_async_read_snapshot.lock().clone(),
             landing_zone: VfsWritePathLandingZoneStats {
                 accepted_writes: landing_zone_stats.accepted_writes,
@@ -10495,6 +10611,11 @@ impl StudioVfs {
                 sync_group_min_bytes: self.local_sync_group_min_bytes,
             },
             allocator: None,
+        };
+        WritePathSample {
+            snapshot,
+            fuse_async_write_available: available,
+            pending_upload_bytes_complete,
         }
     }
 

@@ -1,6 +1,8 @@
 //! TCP/TLS connection, bounded command pool, dedicated Pub/Sub subscribers,
 //! and the same-connection `WAITAOF` durable-write primitive.
 
+pub(crate) mod doctor;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};

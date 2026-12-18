@@ -114,6 +114,23 @@ fn run_scenario_selection_expands_numeric_ranges() {
 }
 
 #[test]
+fn snapshot_registration_preserves_numbered_scenarios() {
+    let cli = Cli::try_parse_from(["studiofs-e2e", "run", "--scenario", "25-28"]).unwrap();
+    let Commands::Run(args) = cli.command else {
+        panic!("expected run command");
+    };
+    assert_eq!(
+        args.scenario_names(),
+        [
+            "snapshot-manual-recovery",
+            "snapshot-materializer-takeover",
+            "mounted-worker-concurrency",
+            "mounted-concurrent-mkdir-merge-convergence",
+        ]
+    );
+}
+
+#[test]
 fn run_scenario_selection_expands_comma_separated_numbers() {
     let cli = Cli::try_parse_from(["studiofs-e2e", "run", "--scenario", "2,5,10"]).unwrap();
     let Commands::Run(args) = cli.command else {
@@ -148,7 +165,22 @@ const FULL_E2E_OPT_IN_SCENARIOS: &[&str] = &[
     "redis-multi-client-smoke",
     "redis-transport-failure-handling",
     "mounted-metadata-access-revocation-valkey",
+    // Both require a debug policy clock and a separate 0.2.8 writer.
+    "snapshot-valkey-daily",
+    "snapshot-valkey-mixed",
 ];
+
+#[test]
+fn snapshot_valkey_scenarios_are_individually_selectable() {
+    for name in ["snapshot-valkey-daily", "snapshot-valkey-mixed"] {
+        let cli =
+            Cli::try_parse_from(["studiofs-e2e", "run", name, "--meta-backend", "valkey"]).unwrap();
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        assert_eq!(args.scenario_names(), [name]);
+    }
+}
 
 #[test]
 fn full_e2e_selects_every_registered_scenario() {

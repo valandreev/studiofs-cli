@@ -32,6 +32,10 @@ pub mod contract_harness;
 pub mod engine;
 mod mount_access;
 pub use mount_access::MountAccess;
+#[cfg(feature = "postgres")]
+pub use mount_access::SnapshotAccessMonitor;
+#[cfg(any(feature = "postgres", feature = "redis"))]
+pub mod doctor;
 /// Internal metadata event-log payloads used for replication and recovery.
 pub mod events;
 /// Metadata protection snapshots for standalone object cleanup.

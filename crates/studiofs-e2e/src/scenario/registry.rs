@@ -106,6 +106,9 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
             RedisTransportFailureHandling.definition(),
             MetadataAccessRevocation::Postgres.definition(),
             MetadataAccessRevocation::Valkey.definition(),
+            SnapshotV2Scenario::new(SnapshotV2Kind::SharedRoot).definition(),
+            SnapshotV2Scenario::new(SnapshotV2Kind::Daily).definition(),
+            SnapshotV2Scenario::new(SnapshotV2Kind::Mixed).definition(),
         ]
     })
 }
@@ -113,14 +116,16 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
 /// Selector that expands to every registered scenario of the release E2E gate.
 pub const RELEASE_GATE_SELECTOR: &str = "release-gate";
 
-/// Registered scenarios the `release-gate` selector leaves out. The fixture
-/// capture and the Janitor benchmark are opt-in tools. The forward-compat matrix
-/// migrates the shared PostgreSQL irreversibly, so `tools/release/e2e_gate.py`
-/// runs it in its own sandbox. The Valkey access-revocation scenario needs a
-/// Valkey run, which the gate's `valkey` step provides.
 const PUBLISHED_VOLUME_FIXTURE_CAPTURE: &str = "published-volume-fixture-capture";
 
-const RELEASE_GATE_EXCLUDED: [&str; 6] = [
+/// Fixture capture and the Janitor benchmark are opt-in. The release gate
+/// runs the forward-compat matrix in its own sandbox because it migrates
+/// PostgreSQL irreversibly. Redis scenarios need separate Valkey runs.
+/// Both Valkey snapshot scenarios require a debug clock and a 0.2.8 writer,
+/// so they also stay outside the release gate's Valkey step.
+const RELEASE_GATE_EXCLUDED: [&str; 8] = [
+    "snapshot-valkey-daily",
+    "snapshot-valkey-mixed",
     PUBLISHED_VOLUME_FIXTURE_CAPTURE,
     "janitor-live-benchmark",
     MOUNTED_FORWARD_COMPAT_MATRIX,
@@ -312,6 +317,11 @@ pub(crate) fn resolve_scenario(name: &str) -> Option<Box<dyn Scenario>> {
         | "large-history-cold-bootstrap"
         | "large-history-catchup" => Some(Box::new(AdvancedMountedScenario::new(
             AdvancedMountedKind::LargeHistoryColdBootstrap,
+        ))),
+        "snapshot-valkey-daily" => Some(Box::new(SnapshotV2Scenario::new(SnapshotV2Kind::Daily))),
+        "snapshot-valkey-mixed" => Some(Box::new(SnapshotV2Scenario::new(SnapshotV2Kind::Mixed))),
+        "snapshot-shared-root" => Some(Box::new(SnapshotV2Scenario::new(
+            SnapshotV2Kind::SharedRoot,
         ))),
         SNAPSHOT_MANUAL_RECOVERY => Some(Box::new(SnapshotV2Scenario::new(
             SnapshotV2Kind::ManualRecovery,

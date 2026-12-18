@@ -325,6 +325,22 @@ impl SharedBackendHandle {
     /// Reads the authoritative remote volume UUID even before a checkpoint has
     /// populated shared `format_info`.
     pub(super) async fn fetch_remote_uuid(&self, volume_id: i64) -> MetaResult<String> {
+        self.lookup_remote_uuid(volume_id)
+            .await?
+            .ok_or_else(|| match self {
+                Self::Postgres { .. } => {
+                    MetaError::Storage(format!("volume id {volume_id} not found in postgres"))
+                }
+                #[cfg(feature = "redis")]
+                Self::Redis { .. } => SharedMetadataError::NotFound {
+                    resource: "redis volume metadata",
+                }
+                .into_meta_error(),
+            })
+    }
+
+    /// Only a successful lookup can establish that the volume disappeared.
+    pub(super) async fn lookup_remote_uuid(&self, volume_id: i64) -> MetaResult<Option<String>> {
         match self {
             Self::Postgres {
                 command_pool,
@@ -346,13 +362,7 @@ impl SharedBackendHandle {
                                         e,
                                     )
                                 })?;
-                            let row = row.ok_or_else(|| {
-                                MetaError::Storage(format!(
-                                    "volume id {} not found in postgres",
-                                    volume_id
-                                ))
-                            })?;
-                            Ok(row.get::<_, String>(0))
+                            postgres_uuid(row)
                         })
                     },
                 )
@@ -368,7 +378,7 @@ impl SharedBackendHandle {
                     tokio_util::sync::CancellationToken::new(),
                 );
                 adapter
-                    .fetch_volume_uuid(volume_id, &ctx)
+                    .lookup_volume_uuid(volume_id, &ctx)
                     .await
                     .map_err(SharedMetadataError::into_meta_error)
             }
@@ -418,4 +428,17 @@ impl SharedBackendHandle {
             }
         }
     }
+}
+
+fn postgres_uuid(row: Option<tokio_postgres::Row>) -> MetaResult<Option<String>> {
+    row.map(|row| {
+        row.try_get(0)
+            .map_err(|_| MetaError::Storage("invalid postgres volume uuid".into()))
+    })
+    .transpose()
+}
+
+#[test]
+fn snapshot_uuid_absence_postgres() {
+    crate::mount_access::assert_snapshot_absence(postgres_uuid(None));
 }

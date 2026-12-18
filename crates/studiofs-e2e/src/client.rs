@@ -1313,6 +1313,18 @@ impl<E: ClientProcessExecutor> MultiClientController<E> {
         Ok(output)
     }
 
+    pub(crate) fn status_with_timeout(
+        &self,
+        client: &str,
+        timeout: Duration,
+    ) -> Result<ClientCommandOutput, ClientControllerError> {
+        let index = self.client_index(client)?;
+        let command = self.status_command(index)?;
+        let output = self.executor.run_with_timeout(&command, timeout)?;
+        ensure_success(&command, &output)?;
+        Ok(output)
+    }
+
     /// Runs an arbitrary `studiofs` CLI command in a named client's isolated environment.
     pub fn run_cli(
         &self,
@@ -3517,14 +3529,11 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn restart_until_lifecycle_ready_does_not_require_mount_io() {
-        let temp = studiofs_test_support::workspace_target_tempdir("test-");
-        let probes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let config = ClientControllerConfig {
+    #[cfg(any(unix, windows))]
+    fn isolated_client_config(root: &Path) -> ClientControllerConfig {
+        ClientControllerConfig {
             studiofs_bin: PathBuf::from("studiofs"),
-            sandbox: temp.path().to_path_buf(),
+            sandbox: root.to_path_buf(),
             volume_name: "projectfs".to_string(),
             meta_dsn: "postgres://127.0.0.1:1/studiofs".to_string(),
             s3: S3Config {
@@ -3537,12 +3546,38 @@ mod tests {
             mount_ready_timeout: Duration::from_millis(100),
             mount_exit_timeout: Duration::ZERO,
             poll_interval: Duration::ZERO,
-            mount_points: vec![temp.path().join("mount")],
+            mount_points: vec![root.join("mount")],
             client_env_overrides: BTreeMap::new(),
             mount_arg_overrides: BTreeMap::new(),
             client_bin_overrides: BTreeMap::new(),
             tls_ca_file: None,
-        };
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_history_status_times_out_hung_cli() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = studiofs_test_support::workspace_target_tempdir("status-timeout-");
+        let mut config = isolated_client_config(temp.path());
+        config.studiofs_bin = temp.path().join("studiofs");
+        fs::write(&config.studiofs_bin, "#!/bin/sh\nexec sleep 3\n").unwrap();
+        fs::set_permissions(&config.studiofs_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut controller = MultiClientController::new(config, SystemClientProcessExecutor);
+        controller.create_clients(["client-a"]).unwrap();
+        let result = controller.status_with_timeout("client-a", Duration::from_millis(100));
+        assert!(
+            matches!(result, Err(ClientControllerError::Io(e)) if e.kind() == io::ErrorKind::TimedOut)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restart_until_lifecycle_ready_does_not_require_mount_io() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let probes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let config = isolated_client_config(temp.path());
         let mut controller = MultiClientController::new(
             config,
             ReadinessProbeExecutor {

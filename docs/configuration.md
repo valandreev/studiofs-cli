@@ -248,7 +248,15 @@ Notes:
 - If mount still fails after the registry setup, especially immediately after a WinFSP install or upgrade, refresh the WinFSP runtime state before retrying. Restart the WinFSP service stack or reboot Windows if needed.
 - On Windows, WinFSP uses the adaptive metadata-cache policy by default. `STUDIOFS_WINFSP_METADATA_CACHE_POLICY=conservative` is the rollback/benchmark mode; unknown values also fail safe to conservative. Adaptive mounts use `FileInfoTimeout=max` and 60-second directory, volume, security/name, stream, and extended-attribute timeouts. The individual `STUDIOFS_WINFSP_*_TIMEOUT_MS` variables override those defaults. These timeout fields are mount-time settings; coherence health gates new read-only file-cache admission through `Create.Opened.DisableCache`, while unsafe transitions retire known state and enqueue root/inode invalidations. Queue acceptance and native delivery remain observable and bounded, so directory/name cache retirement is not claimed to be instantaneous. Write-capable file handles always disable the WinFSP/Windows file cache. Regular-file cache-manager identity includes the committed content epoch so remote same-inode overwrites do not reuse stale cached file data. On Windows, WinFSP `FlushAndPurgeOnCleanup` is disabled by default so clean read-only handles can survive close/reopen cycles; enable it only for targeted stale-cache regression experiments.
 - `STUDIOFS_DAEMON_MOUNT_POINT` is not used for Windows mounts.
-- `--detach` runs the mount as a background daemon. It returns once the daemon reports `live` (write authority granted) or `degraded`, waiting up to 10 seconds after the native mount attaches. A fresh client rejects new files and writes with `EACCES` until startup sync reaches `live`; if that takes longer, `--detach` returns with `status: mounted`. Whenever it returns without `live` on a writable mount, it prints that write access is not granted yet.
+- `--detach` starts a background daemon. If the daemon is still running but has
+  not reported attachment within 60 seconds, the command exits with an error.
+  The mount may still complete. Check the reported PID, mount point and daemon
+  log before retrying.
+- After attachment, `--detach` waits up to 10 seconds for `live` (write authority
+  granted) or `degraded`. If the wait expires, it returns with `status: mounted`.
+  A fresh client rejects new files and writes with `EACCES` until startup sync
+  reaches `live`. For a writable mount, the command warns when write access
+  is still pending.
 - `--foreground` and `--detach` are mutually exclusive; providing both returns a CLI argument conflict error.
 - `--cache-size` uses the shared size parser and accepts fractional values (for example `1.5GB`); the value must be greater than `0`.
 - `--read-buffer` uses the same size parser and is rounded up to MiB units for VFS config.
@@ -816,8 +824,8 @@ retains:
 ### Snapshot v2 operator workflow
 
 Snapshot commands require an explicit volume name and validate that volume's
-name, immutable UUID, and numeric volume ID in PostgreSQL before reading or
-changing snapshot state. They never infer a current volume from the client root
+name, immutable UUID, and numeric volume ID against the configured shared
+metadata backend before reading or changing snapshot state. They never infer a current volume from the client root
 or use local redb as catalog authority, and do not accept a directory root or
 caller-selected snapshot ID for creation. Unknown or invalid volume names
 produce an actionable error without falling back to another volume.
@@ -830,7 +838,7 @@ studiofs snapshot <volume-name> delete <snapshot-id>
 studiofs snapshot <volume-name> policy set --daily-at <HH:MM> [--timezone <IANA zone>] --retention <duration>
 studiofs snapshot <volume-name> policy show
 studiofs snapshot <volume-name> policy cancel
-studiofs smount <volume-name> <snapshot-id> <mount-point>
+studiofs smount [--cache-dir <path>] [--detach] <volume-name> <snapshot-id> <mount-point>
 ```
 
 Manual creation waits for the shared materializer to publish `Ready`; a
@@ -838,13 +846,27 @@ terminal failure is returned as a nonzero command result. `list` and `inspect`
 show origin, captured cut, lifecycle, creation state, Ready time, expiry,
 artifact checksum, and the latest redacted failure. `smount` is the only public
 snapshot mount form and is always read-only; unmount it with ordinary `umount`.
+If `smount --detach` reports that startup is still pending, the command has
+exited with an error but the background process may still mount the snapshot.
+Check the reported PID, mount point and daemon log before retrying.
+
 An omitted policy timezone is persisted as `UTC`. Retention durations use
 integer values with `s`, `m`, `h`, `d`, or `w` suffixes (for example `7d`).
 
-Daily policies run only on PostgreSQL volumes. On a Valkey or Redis volume no
-mounted client evaluates them, so `policy set` returns an error and changes
-nothing. `policy show` and `policy cancel` still work there, for a policy that an
-older release stored. Manual snapshots work on every shared backend.
+Daily snapshots run on PostgreSQL and, starting with StudioFS 0.3.1, on Valkey
+or Redis. Keep a supporting client mounted with write access. On Valkey or
+Redis, `policy show` warns when an older client saved an inactive schedule. Run
+`policy set` again to confirm it or `policy cancel` to remove it. Even an
+identical replacement by an older client needs confirmation. If you confirm a
+09:00 schedule at noon, the first eligible snapshot is tomorrow at 09:00. After
+an outage, a client can catch up on the latest eligible slot. The scheduled
+instant must be strictly later than confirmation, so confirming at exactly 09:00
+also skips that day. Manual snapshots work on every shared backend.
+
+On Valkey and Redis, the account running `policy set` and each mounted client
+that evaluates daily schedules need permission to run `EVAL` and the commands
+in the [policy script](architecture/redis-metadata-keyspace-protocol.md#snapshot-policy-confirmation).
+Showing or cancelling a schedule does not require `EVAL`.
 
 ## Multi-Client Workflow
 

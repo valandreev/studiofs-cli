@@ -698,12 +698,20 @@ impl UploadQueue {
 
     /// Summarize the pending upload ops from incrementally maintained totals.
     pub fn pending_summary(&self) -> PendingUploadSummary {
+        self.summary(true).0
+    }
+
+    pub(crate) fn summary(&self, include_unknown_ids: bool) -> (PendingUploadSummary, usize) {
         let state = self.pending_state.lock();
         let totals = &state.totals;
-        PendingUploadSummary {
+        let summary = PendingUploadSummary {
             count: state.by_object.len(),
             payload_bytes: totals.payload_bytes,
-            unknown_len_object_ids: totals.unknown_len_object_ids.iter().copied().collect(),
+            unknown_len_object_ids: if include_unknown_ids {
+                totals.unknown_len_object_ids.iter().copied().collect()
+            } else {
+                Vec::new()
+            },
             oldest_created_unix_ms: totals.created_unix_ms.keys().next().copied(),
             retrying: totals.retrying,
             retry_count_sum: totals.retry_count_sum,
@@ -713,7 +721,8 @@ impl UploadQueue {
                 .next_back()
                 .copied()
                 .unwrap_or(0),
-        }
+        };
+        (summary, totals.unknown_len_object_ids.len())
     }
 
     #[cfg(test)]
@@ -1437,6 +1446,15 @@ mod tests {
         assert_eq!(queue.pending_age_stats_ms(now), (ages[1], ages[2]));
         assert_eq!(queue.pending_count(), 3);
         assert_eq!(summary, queue.pending_summary_by_scan());
+        let (aggregate, unknown_len_count) = queue.summary(false);
+        assert_eq!(unknown_len_count, 1);
+        assert_eq!(
+            aggregate,
+            PendingUploadSummary {
+                unknown_len_object_ids: Vec::new(),
+                ..summary.clone()
+            }
+        );
 
         for op in snapshot {
             assert!(queue.complete(&op));

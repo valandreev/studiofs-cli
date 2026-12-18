@@ -1,3 +1,4 @@
+pub(crate) mod doctor;
 use crate::shared_metadata::error::RedactedBackendMessage;
 use crate::{MetaError, MetaResult};
 use rustls::pki_types::ServerName;

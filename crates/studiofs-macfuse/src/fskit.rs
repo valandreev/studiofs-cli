@@ -3684,6 +3684,24 @@ mod tests {
         assert_eq!(crate::adapter::xattr_not_found_errno(), libc::ENOATTR);
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn fskit_blocking_reply_has_blocking_pool_context_on_current_thread_runtime() {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        spawn_blocking_reply_task(&Handle::current(), (), move || {
+            // Context probe only. VFS tests exercise the synchronous bridge.
+            assert!(tokio::task::try_id().is_some());
+            assert!(tokio::runtime::worker_index().is_none());
+            Handle::current().block_on(async {
+                tokio::task::yield_now().await;
+                sender.send(()).unwrap();
+            });
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
+            .await
+            .expect("blocking reply timed out")
+            .expect("blocking reply task failed");
+    }
+
     #[test]
     fn fskit_blocking_namespace_work_runs_off_dispatch_thread() {
         let runtime = tokio::runtime::Runtime::new().expect("create test runtime");
@@ -3719,6 +3737,91 @@ mod tests {
         release_result.expect("release blocking task");
         worker_result.expect("join blocking task caller");
         assert_ne!(dispatch_thread, entered_thread);
+    }
+
+    #[test]
+    fn fskit_link_current_thread_round_trip() {
+        use std::io::{Read, Write};
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        use studiofs_vfs::contract_harness::{CONTRACT_ROOT_INO as ROOT, ContractVfsFixture};
+
+        // A timed-out reply must also close the channel and bound the wait
+        // for a blocking LINK handler when the test unwinds.
+        struct LinkCleanup<'a> {
+            control: &'a FsKitControl,
+            runtime: Option<tokio::runtime::Runtime>,
+        }
+
+        impl Drop for LinkCleanup<'_> {
+            fn drop(&mut self) {
+                self.control.close();
+                if let Some(runtime) = self.runtime.take() {
+                    runtime.shutdown_timeout(Duration::from_secs(2));
+                }
+            }
+        }
+
+        let fixture = ContractVfsFixture::new("fskit-link-current-thread").unwrap();
+        let vfs = fixture.vfs();
+        let original = vfs.create(ROOT, b"original", 501, 20, 0o644).unwrap();
+        let runtime = crate::test_support::dormant_runtime();
+        let (server, mut peer) = UnixStream::pair().expect("create FUSE transport");
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .expect("bound LINK reply wait");
+        // SAFETY: ownership of the valid socket FD transfers to the channel.
+        let channel =
+            NonNull::new(unsafe { MFChannelCreateWithDeviceFileDescriptor(server.into_raw_fd()) })
+                .expect("create channel");
+        let control = FsKitControl::new(channel, None);
+        let handle = runtime.handle().clone();
+        let _cleanup = LinkCleanup {
+            control: &control,
+            runtime: Some(runtime),
+        };
+        let dispatcher = FsKitDispatcher::new(
+            Arc::new(CallbackState::new(fixture.vfs(), handle.clone(), false)),
+            handle,
+            Arc::clone(&control),
+        );
+
+        let alias = b"alias\0";
+        let mut header = read_copy::<FuseInHeader>(&[0; size_of::<FuseInHeader>()], 0).unwrap();
+        header.len = (size_of::<FuseInHeader>() + size_of::<FuseLinkIn>() + alias.len()) as u32;
+        header.opcode = FUSE_LINK;
+        header.unique = 1219;
+        header.nodeid = ROOT;
+        let mut frame = encode_copy(header);
+        frame.extend_from_slice(&encode_copy(FuseLinkIn {
+            oldnodeid: original.ino,
+        }));
+        frame.extend_from_slice(alias);
+        peer.write_all(&frame).expect("send LINK");
+
+        let receive_channel = control.retained_channel().expect("retain channel");
+        // SAFETY: the retained channel stays alive for this bounded wait.
+        let ready = unsafe { MFChannelWaitForNextMessage(receive_channel.as_ptr(), 1000) };
+        assert!(ready > 0, "LINK frame was not delivered: {ready}");
+        let message = FsKitMessage::receive(&receive_channel).expect("receive LINK");
+        drop(receive_channel);
+        dispatcher.dispatch(message);
+
+        let mut reply_header = [0_u8; size_of::<FuseOutHeader>()];
+        peer.read_exact(&mut reply_header)
+            .expect("read LINK reply header");
+        let reply_header =
+            read_copy::<FuseOutHeader>(&reply_header, 0).expect("decode LINK reply header");
+        assert_eq!(reply_header.unique, 1219);
+        assert_eq!(reply_header.error, 0);
+        assert_eq!(
+            reply_header.len as usize,
+            size_of::<FuseOutHeader>() + size_of::<FuseEntryOut>()
+        );
+        let mut body = [0_u8; size_of::<FuseEntryOut>()];
+        peer.read_exact(&mut body).expect("read LINK entry");
+        let entry = read_copy::<FuseEntryOut>(&body, 0).expect("decode LINK entry");
+        assert_eq!(entry.nodeid, original.ino);
+        assert_eq!(vfs.lookup(ROOT, b"alias").unwrap().ino, original.ino);
     }
 
     /// Sends one SETATTR frame through a live channel and returns the reply.

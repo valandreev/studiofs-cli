@@ -57,6 +57,22 @@ impl MountAccess {
         )
     }
 
+    #[cfg(feature = "postgres")]
+    pub(crate) fn observe_probe(&self, result: &MetaResult<()>) {
+        if matches!(result, Err(MetaError::ControllerAccessDenied)) {
+            self.revoke();
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    fn observe_snapshot_probe(&self, result: &MetaResult<()>) {
+        if matches!(result, Err(MetaError::UuidMismatch { .. })) {
+            self.revoke();
+        } else {
+            self.observe_probe(result);
+        }
+    }
+
     pub(crate) fn revoke(&self) {
         let previous = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -80,9 +96,110 @@ pub(crate) fn admit(local: &str, result: MetaResult<String>) -> MetaResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "postgres")]
+mod snapshot;
+#[cfg(feature = "postgres")]
+pub use snapshot::SnapshotAccessMonitor;
+
+#[cfg(feature = "postgres")]
+pub(crate) fn admit_snapshot(local: &str, result: MetaResult<Option<String>>) -> MetaResult<()> {
+    // A blank identity cannot prove access, even if the local value matches.
+    // Compare nonblank identifiers exactly as supplied by the controller.
+    let remote = result?
+        .filter(|uuid| !uuid.trim().is_empty())
+        .ok_or_else(|| MetaError::UuidMismatch {
+            local: local.to_owned(),
+            remote: String::new(),
+        })?;
+    admit(local, Ok(remote))
+}
+
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) fn assert_snapshot_absence(result: MetaResult<Option<String>>) {
+    let access = MountAccess::default();
+    for error in [
+        MetaError::Storage("missing".into()),
+        MetaError::RemoteUnavailable(String::new()),
+        MetaError::Timeout(String::new()),
+        crate::shared_metadata::SharedMetadataError::NotFound {
+            resource: "unrelated",
+        }
+        .into_meta_error(),
+    ] {
+        access.observe_snapshot_probe(&admit_snapshot("original", Err(error)));
+        assert!(!access.is_revoked());
+    }
+    let missing = admit_snapshot("original", result);
+    assert!(matches!(
+        &missing,
+        Err(MetaError::UuidMismatch { local, remote }) if local == "original" && remote.is_empty()
+    ));
+    access.observe_snapshot_probe(&missing);
+    assert!(access.is_revoked());
+    let (tx, rx) = std::sync::mpsc::channel();
+    access.on_revoked(move || tx.send(()).unwrap());
+    access.observe_snapshot_probe(&missing);
+    access.observe_snapshot_probe(&Ok(()));
+    assert!(access.is_revoked());
+    assert_eq!(rx.try_iter().count(), 1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn snapshot_admission_requires_a_nonblank_exact_identity() {
+        for blank in ["", " ", "\t\n"] {
+            for (local, remote) in [(blank, blank), (blank, "volume"), ("volume", blank)] {
+                assert!(matches!(
+                    admit_snapshot(local, Ok(Some(remote.into()))),
+                    Err(MetaError::UuidMismatch { .. })
+                ));
+            }
+        }
+        assert!(admit_snapshot("volume", Ok(Some("volume".into()))).is_ok());
+        assert!(matches!(
+            admit_snapshot("volume", Ok(Some(" volume".into()))),
+            Err(MetaError::UuidMismatch { .. })
+        ));
+        assert!(matches!(
+            admit_snapshot("", Err(MetaError::Timeout(String::new()))),
+            Err(MetaError::Timeout(_))
+        ));
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn snapshot_access_identity_change_revokes_once() {
+        let access = MountAccess::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        access.on_revoked(move || tx.send(()).unwrap());
+        access.observe_snapshot_probe(&Err(MetaError::Timeout(String::new())));
+        assert!(!access.is_revoked());
+        let mismatch = admit("original", Ok("replacement".into()));
+        access.observe_snapshot_probe(&mismatch);
+        assert!(access.is_revoked());
+        access.observe_snapshot_probe(&mismatch);
+        access.observe_snapshot_probe(&Ok(()));
+        assert!(access.is_revoked());
+        assert_eq!(rx.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn snapshot_access_outage_then_denial() {
+        let access = MountAccess::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        access.on_revoked(move || tx.send(()).unwrap());
+        access.observe_snapshot_probe(&Err(MetaError::Timeout(String::new())));
+        assert!(!access.is_revoked());
+        access.observe_snapshot_probe(&Ok(()));
+        access.observe_snapshot_probe(&Err(MetaError::ControllerAccessDenied));
+        rx.try_recv().unwrap();
+        assert!(access.is_revoked());
+    }
 
     #[test]
     fn mount_access_requires_positive_identity_proof() {

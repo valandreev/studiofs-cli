@@ -201,9 +201,15 @@ An unavailable controller, a timeout or an explicit denial refuses the mount.
 There is no offline grace period. Local-only volumes need no controller.
 
 A running mount continues through transient outages. Only the dedicated
-heartbeat check can initiate graceful unmount for lost access. The controller
-must explicitly reject authentication on a fresh connection or deny the UUID
-read for this volume. A denied subscription leaves fallback polling active.
+heartbeat check can initiate graceful unmount for lost access. It requests
+shutdown if the controller rejects authentication on a fresh connection or
+denies the UUID read for this volume. Snapshot admission requires an exact
+match with a nonblank volume UUID. The snapshot heartbeat also revokes access
+when a successful lookup returns a different, empty or whitespace-only UUID,
+no PostgreSQL row, or a nil Valkey HGET reply. This applies to foreground and
+background snapshot mounts, even before the bridge attaches.
+Malformed replies, timeouts and credential refresh failures do not revoke access.
+A denied subscription leaves fallback polling active.
 Other command errors, publication failures, file ACL failures and replication
 policy fences leave the mount in place.
 Retain the journal, local metadata and unpublished payloads so a later

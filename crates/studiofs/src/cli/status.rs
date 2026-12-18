@@ -1,9 +1,11 @@
 //! `studiofs status` — show filesystem status.
 
+mod summary;
 use crate::cli::WRITE_PATH_OBSERVABILITY_FILE;
 use crate::cli::cache_layout::describe_cache_layout_state;
 use crate::cli::compatibility;
 use crate::cli::utils::format_bytes;
+use crate::diagnostics::{LocalDiagnosticsDiscovery, collector::LocalEvidenceReader};
 use clap::Args;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -42,7 +44,7 @@ impl Verbosity {
 }
 
 #[derive(Debug, Args)]
-#[command(about = "Show volume status, PostgreSQL metadata binding, and local counters")]
+#[command(about = "Show local durability, shared publication and volume status")]
 #[command(after_help = "\
 EXAMPLES:
   studiofs status myvolume
@@ -57,13 +59,13 @@ pub(crate) struct StatusArgs {
     #[arg(long)]
     cache_dir: Option<PathBuf>,
 
-    /// Include mounted write-path bottleneck metrics when available
+    /// Include expert metrics, scratch details and bounded PostgreSQL size lookup
     #[arg(long)]
     verbose: bool,
 }
 
 impl StatusArgs {
-    pub(crate) fn dispatch(self) -> anyhow::Result<()> {
+    pub(crate) fn dispatch(&self) -> anyhow::Result<()> {
         let meta_dir = super::utils::get_default_meta_dir(&self.name)?;
         let verbosity = if self.verbose {
             Verbosity::Verbose
@@ -80,11 +82,8 @@ fn detect_backends_or_warn(
 ) -> Option<LocalPayloadRuntimeDetection> {
     match detector(cache_path) {
         Ok(detection) => Some(detection),
-        Err(error) => {
-            eprintln!(
-                "warning: failed to inspect cache backend contract at '{}': {error}",
-                cache_path.display()
-            );
+        Err(_) => {
+            eprintln!("warning: failed to inspect cache backend contract");
             None
         }
     }
@@ -303,14 +302,49 @@ fn print_scratch_status_section(
 }
 
 fn mounted_runtime_snapshot(
-    volume_name: &str,
+    discovery: &LocalDiagnosticsDiscovery,
 ) -> Option<crate::diagnostics::DiagnosticsRuntimeSnapshot> {
-    let discovery = crate::diagnostics::discover_local_sessions()
-        .ok()?
-        .into_iter()
-        .find(|session| session.volume == volume_name)?;
-    let client = crate::diagnostics::LocalDiagnosticsClient::new(discovery);
-    crate::runtime_bridge::block_on(async move { client.runtime_snapshot().await }).ok()
+    let client = crate::diagnostics::LocalDiagnosticsClient::new(discovery.clone());
+    let snapshot = crate::runtime_bridge::block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), client.runtime_snapshot()).await?
+    })
+    .ok()?;
+    // Legacy Health may omit the PID, but runtime details require a matching publisher.
+    (snapshot.write_path.publisher_pid == discovery.pid
+        && snapshot.generated_unix_ms >= discovery.started_unix_ms
+        && snapshot.generated_unix_ms <= current_unix_ms())
+    .then_some(snapshot)
+}
+
+fn print_summary(
+    name: &str,
+    local: Option<(&str, MetadataBackend)>,
+    unavailable: &str,
+    verbosity: Verbosity,
+) -> Option<LocalDiagnosticsDiscovery> {
+    let evidence = super::utils::get_client_root().ok().and_then(|root| {
+        crate::runtime_bridge::block_on(async {
+            Ok::<_, std::io::Error>(
+                LocalEvidenceReader::status_sample(&root, name, local.map(|(uuid, _)| uuid)).await,
+            )
+        })
+        .ok()
+        .flatten()
+    });
+    let raw = evidence.as_ref().map(|(_, health)| health);
+    let sample = summary::classify(raw, local.map(|(_, backend)| backend), current_unix_ms());
+    println!(
+        "{}",
+        summary::render(&sample, raw, raw.is_none().then_some(unavailable))
+    );
+    if let Some(h) = raw {
+        let pg = &h.synchronization.state.pg_sync;
+        if verbosity.is_verbose() {
+            print_pg_sync_diagnostics(pg);
+        }
+        println!("  {}", format_payload_limit_status(&h.upload));
+    }
+    evidence.map(|(d, _)| d)
 }
 
 fn format_page(page: Option<&PgSyncPageDiagnostics>) -> String {
@@ -369,41 +403,59 @@ fn format_last_successful_sync(timestamp: Option<i64>, now_ms: u64) -> String {
 fn format_sync_backend(backend: Option<MetadataBackend>) -> &'static str {
     match backend {
         Some(MetadataBackend::Postgres) => "PostgreSQL",
-        Some(MetadataBackend::RedisCompatible) => "Redis-compatible",
+        Some(MetadataBackend::RedisCompatible) => "Valkey / Redis-compatible",
         Some(MetadataBackend::RedbLocal) => "local redb only",
         // Diagnostics served by a mounted process that predates the field.
         None => "unknown",
     }
 }
 
-fn print_pg_sync_diagnostics(diagnostics: &PgSyncDiagnostics) {
-    println!("\nPostgreSQL Sync");
-    println!("────────────────");
-    println!("  Lifecycle:              {:?}", diagnostics.lifecycle);
-    if let Some(target) = diagnostics.startup_target_version {
-        println!(
-            "  Local applied/target:   {}/{}",
-            format_version(diagnostics.local_applied_version),
-            target
-        );
-        println!(
-            "  Target remaining:       {}",
+fn format_sync_progress(diagnostics: &PgSyncDiagnostics) -> String {
+    let applied = format_version(diagnostics.local_applied_version);
+    let cursor = match diagnostics.startup_target_version {
+        Some(target) => format!(
+            "  Local applied/target:   {applied}/{target}\n  Target remaining:       {}",
             format_version(diagnostics.remaining_version_distance)
-        );
-    } else {
-        println!(
-            "  Local applied version:  {}",
-            format_version(diagnostics.local_applied_version)
-        );
-    }
-    println!(
-        "  Remote head:            {}",
-        format_version(diagnostics.remote_head_version)
-    );
-    println!(
-        "  Checkpoint version:     {}",
-        format_version(diagnostics.checkpoint.checkpoint_version)
-    );
+        ),
+        None => format!("  Local applied version:  {applied}"),
+    };
+    let checkpoint = &diagnostics.checkpoint;
+    format!(
+        concat!(
+            "{} Sync\n────────────────\n",
+            "  Lifecycle:              {:?}\n",
+            "{}\n",
+            "  Remote head:            {}\n",
+            "  Checkpoint version:     {}\n",
+            "  Checkpoint payload:     {}\n",
+            "  Checkpoint timings:     build={}, publish={}, total={}\n",
+            "  Current page:           {}\n",
+            "  Last page:              {}\n",
+            "  Source connected:       {}"
+        ),
+        format_sync_backend(diagnostics.backend),
+        diagnostics.lifecycle,
+        cursor,
+        format_version(diagnostics.remote_head_version),
+        format_version(checkpoint.checkpoint_version),
+        checkpoint
+            .last_checkpoint_payload_bytes
+            .map(format_bytes)
+            .unwrap_or_else(|| "unknown".to_string()),
+        format_optional_duration_us(checkpoint.last_checkpoint_build_duration_us),
+        format_optional_duration_us(checkpoint.last_checkpoint_publish_duration_us),
+        format_optional_duration_us(checkpoint.last_checkpoint_total_duration_us),
+        format_page(diagnostics.current_page.as_ref()),
+        format_page(diagnostics.last_page.as_ref()),
+        if diagnostics.source_connected {
+            "yes"
+        } else {
+            "no"
+        },
+    )
+}
+
+fn print_pg_sync_diagnostics(diagnostics: &PgSyncDiagnostics) {
     let refresh_state = if diagnostics.checkpoint.refresh_needed {
         "needed"
     } else {
@@ -414,28 +466,6 @@ fn print_pg_sync_diagnostics(diagnostics: &PgSyncDiagnostics) {
     } else {
         println!("  Checkpoint refresh:     {refresh_state}");
     }
-    println!(
-        "  Checkpoint payload:     {}",
-        diagnostics
-            .checkpoint
-            .last_checkpoint_payload_bytes
-            .map(format_bytes)
-            .unwrap_or_else(|| "unknown".to_string())
-    );
-    println!(
-        "  Checkpoint timings:     build={}, publish={}, total={}",
-        format_optional_duration_us(diagnostics.checkpoint.last_checkpoint_build_duration_us),
-        format_optional_duration_us(diagnostics.checkpoint.last_checkpoint_publish_duration_us),
-        format_optional_duration_us(diagnostics.checkpoint.last_checkpoint_total_duration_us),
-    );
-    println!(
-        "  Current page:           {}",
-        format_page(diagnostics.current_page.as_ref())
-    );
-    println!(
-        "  Last page:              {}",
-        format_page(diagnostics.last_page.as_ref())
-    );
     println!(
         "  Write authority:        {}",
         if diagnostics.write_authority {
@@ -451,14 +481,6 @@ fn print_pg_sync_diagnostics(diagnostics: &PgSyncDiagnostics) {
         "  Metadata backend:       {}",
         format_sync_backend(diagnostics.backend)
     );
-    println!(
-        "  Source connected:       {}",
-        if diagnostics.source_connected {
-            "yes"
-        } else {
-            "no"
-        }
-    );
     println!("  Sync errors:            {}", diagnostics.sync_errors);
     println!(
         "  Last successful sync:   {}",
@@ -466,11 +488,11 @@ fn print_pg_sync_diagnostics(diagnostics: &PgSyncDiagnostics) {
     );
     println!(
         "  Last sync error:        {}",
-        diagnostics
-            .last_sync_error
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| "none".to_string())
+        if diagnostics.last_sync_error.is_some() {
+            "present (redacted)"
+        } else {
+            "none"
+        }
     );
     println!(
         "  Rebootstrap required:   {}",
@@ -574,7 +596,11 @@ fn format_fuse_async_write_diagnostics(snapshot: &VfsFuseAsyncWriteSnapshot) -> 
     let mut lines = Vec::with_capacity(if has_profile_knobs { 6 } else { 5 });
     lines.push(format!(
         "  FUSE async writes:        {mode} (profile: {})",
-        snapshot.linux_fuse_profile
+        match snapshot.linux_fuse_profile.as_ref() {
+            profile @ ("direct" | "adaptive" | "kernel" | "raw-macfuse-like" | "conservative"
+            | "high-throughput") => profile,
+            _ => "unknown",
+        }
     ));
     if has_profile_knobs {
         lines.push(format!(
@@ -633,85 +659,37 @@ fn read_write_path_observability(
     cache_path: &Path,
 ) -> Option<(PathBuf, VfsWritePathObservabilitySnapshot)> {
     let metrics_path = cache_path.join(WRITE_PATH_OBSERVABILITY_FILE);
-    let bytes = match std::fs::read(&metrics_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            eprintln!(
-                "warning: failed to read mounted write-path metrics '{}': {error}",
-                metrics_path.display()
-            );
-            return None;
-        }
-    };
-    match serde_json::from_slice::<VfsWritePathObservabilitySnapshot>(&bytes) {
-        Ok(snapshot) => Some((metrics_path, snapshot)),
-        Err(error) => {
-            eprintln!(
-                "warning: failed to parse mounted write-path metrics '{}': {error}",
-                metrics_path.display()
-            );
-            None
-        }
+    use std::io::Read;
+    let metadata = std::fs::symlink_metadata(&metrics_path).ok()?;
+    if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        return None;
     }
+    let file = std::fs::File::open(&metrics_path).ok()?;
+    let snapshot = serde_json::from_reader(file.take(1024 * 1024)).ok()?;
+    Some((metrics_path, snapshot))
 }
 
 fn read_write_path_observability_from_cache_root(
     cache_root: &Path,
+    volume_uuid: Option<&str>,
 ) -> Option<(PathBuf, VfsWritePathObservabilitySnapshot)> {
-    let mut best = read_write_path_observability(cache_root);
-    let entries = match std::fs::read_dir(cache_root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return best,
-        Err(error) => {
-            eprintln!(
-                "warning: failed to scan cache root for mounted write-path metrics '{}': {error}",
-                cache_root.display()
-            );
-            return best;
-        }
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        if let Some(candidate) = read_write_path_observability(&path) {
-            let replace = best
-                .as_ref()
-                .map(|(_, current)| candidate.1.generated_unix_ms > current.generated_unix_ms)
-                .unwrap_or(true);
-            if replace {
-                best = Some(candidate);
-            }
-        }
-    }
-    best
+    let uuid = volume_uuid?;
+    uuid::Uuid::parse_str(uuid).ok()?;
+    read_write_path_observability(&cache_root.join(uuid))
 }
 
-fn print_mounted_write_path_fallback(
-    mounted_write_path: Option<(PathBuf, VfsWritePathObservabilitySnapshot)>,
-) {
-    println!("\nMounted Write Path");
-    println!("──────────────────");
-    let Some((metrics_path, snapshot)) = mounted_write_path else {
-        println!("  Metrics file:              unavailable");
-        println!("  Hint:                      check --cache-dir or wait for mounted publisher");
-        return;
-    };
-
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0);
-    let snapshot_age_ms = now_ms.saturating_sub(snapshot.generated_unix_ms);
-
+fn print_cached_header(metrics_path: &Path, generated: u64) {
     println!("  Metrics file:              {}", metrics_path.display());
-    if let Some(volume_path) = metrics_volume_path(&metrics_path) {
+    if let Some(volume_path) = metrics_volume_path(metrics_path) {
         println!("  Metrics volume:            {}", volume_path.display());
     }
+    let Some(snapshot_age_ms) = current_unix_ms()
+        .checked_sub(generated)
+        .filter(|_| generated != 0)
+    else {
+        println!("  Snapshot age:              unknown");
+        return;
+    };
     println!("  Snapshot age:              {}ms", snapshot_age_ms);
     println!(
         "  Snapshot freshness:        {}",
@@ -720,7 +698,20 @@ fn print_mounted_write_path_fallback(
     if let Some(warning) = stale_snapshot_warning(snapshot_age_ms) {
         println!("  Warning:                   {warning}");
     }
-    println!("  Backend tag:               {}", snapshot.backend_tag);
+}
+
+fn print_mounted_write_path_fallback(
+    mounted_write_path: Option<(PathBuf, VfsWritePathObservabilitySnapshot)>,
+) {
+    println!("\nCached Write Path (historical only)");
+    println!("──────────────────");
+    let Some((metrics_path, snapshot)) = mounted_write_path else {
+        println!("  Metrics file:              unavailable");
+        println!("  Hint:                      check --cache-dir or wait for mounted publisher");
+        return;
+    };
+
+    print_cached_header(&metrics_path, snapshot.generated_unix_ms);
     println!("  Uptime:                    {:.1}s", snapshot.uptime_secs);
     println!("  {}", format_payload_limit_status(&snapshot.upload));
     println!(
@@ -792,10 +783,16 @@ const REMOTE_METADATA_SIZE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Metadata-backend lines for `status`. Redis has no size query yet, so it
 /// reports the volume id and a typed gap; no URL is printed.
 fn format_meta_backend_lines(metadata: &MetadataConfig, remote_size: Option<u64>) -> Vec<String> {
-    if let Some(pg) = &metadata.postgres {
+    let heading = format!(
+        "\n  Meta backend: {}",
+        format_sync_backend(Some(metadata.backend))
+    );
+    if metadata.backend == MetadataBackend::Postgres
+        && let Some(pg) = &metadata.postgres
+    {
         let size = remote_size.map_or_else(|| "unavailable".to_owned(), format_bytes);
         return vec![
-            "\n  Meta backend: Postgres".to_owned(),
+            heading,
             format!("  Postgres vol:  {}", pg.volume_id),
             format!("  Postgres size: {size}"),
         ];
@@ -805,12 +802,12 @@ fn format_meta_backend_lines(metadata: &MetadataConfig, remote_size: Option<u64>
             .shared_volume_id()
             .map_or_else(|| "unknown".to_owned(), |id| id.to_string());
         return vec![
-            "\n  Meta backend: Redis".to_owned(),
-            format!("  Redis vol:     {volume}"),
-            "  Redis size:    not available for Redis-backed volumes yet".to_owned(),
+            heading,
+            format!("  Valkey vol:    {volume}"),
+            "  Valkey size:   unavailable".to_owned(),
         ];
     }
-    vec![format!("\n  Meta backend: {:?}", metadata.backend)]
+    vec![heading]
 }
 
 fn read_remote_metadata_size(pg: &studiofs_meta::schema::PostgresConfig) -> anyhow::Result<u64> {
@@ -842,79 +839,56 @@ pub fn run(
     let local = match RedbMetaEngine::open_read_only(&db_path) {
         Ok(local) => local,
         Err(MetaError::NotFormatted) => {
-            println!("✗ Volume '{}' not found at {:?}", name, db_path);
-            println!("  Run `studiofs init {}` first.", name);
+            let sample = summary::classify(None, None, current_unix_ms());
+            println!(
+                "{}",
+                summary::render(
+                    &sample,
+                    None,
+                    Some("local metadata not found, check the volume name and client root")
+                )
+            );
             return Ok(());
         }
         Err(error @ MetaError::RedbDatabaseBusy) => {
-            if let Some(snapshot) = mounted_runtime_snapshot(name) {
-                eprintln!(
-                    "warning: failed to open volume metadata at '{}': {error}",
-                    db_path.display()
-                );
-                println!("StudioFS Volume Status");
-                println!("──────────────────────");
-                println!("  Name:       {}", name);
-                println!("  Metadata:   {:?}", db_path);
-                println!(
-                    "  Warning:    metadata DB is locked; showing mounted process diagnostics"
-                );
-                if let Some(quota) = snapshot.logical_quota {
-                    println!(
-                        "  Logical quota: {} used / {} total / {} free bytes",
-                        quota.used_bytes, quota.limit_bytes, quota.free_bytes
-                    );
+            let Some(session) = print_summary(
+                name,
+                None,
+                "metadata busy and diagnostics unavailable, keep the cache and check the mount",
+                verbosity,
+            ) else {
+                return Err(error.into());
+            };
+            println!("  Name:       {name}");
+            println!("  Metadata:   busy (mounted)");
+            if verbosity.is_verbose() {
+                if let Some(snapshot) = mounted_runtime_snapshot(&session) {
+                    if let Some(quota) = snapshot.logical_quota {
+                        println!(
+                            "  Logical quota: {} used / {} total / {} free bytes",
+                            quota.used_bytes, quota.limit_bytes, quota.free_bytes
+                        );
+                    }
+                    if let Some(scrub) = snapshot.cache_scrub {
+                        println!("{}", format_cache_scrub(&scrub, current_unix_ms()));
+                    }
+                    let fallback = snapshot
+                        .scratch_auto_promote
+                        .as_ref()
+                        .map_or(&[][..], |s| s.over_limit_directories.as_slice());
+                    print_scratch_status_section(name, snapshot.scratch_status.as_ref(), fallback);
+                } else {
+                    println!("  Runtime detail unavailable");
                 }
-                print_pg_sync_diagnostics(&snapshot.synchronization.state.pg_sync);
-                if let Some(scrub) = snapshot.cache_scrub {
-                    println!("{}", format_cache_scrub(&scrub, current_unix_ms()));
-                }
-                let over_limit_fallback = snapshot
-                    .scratch_auto_promote
-                    .as_ref()
-                    .map_or(&[][..], |auto_promote| {
-                        auto_promote.over_limit_directories.as_slice()
-                    });
-                print_scratch_status_section(
-                    name,
-                    snapshot.scratch_status.as_ref(),
-                    over_limit_fallback,
-                );
-                let cache_root = cache_dir
+                let base = cache_dir
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| meta_dir.join("cache"));
-                let mounted_write_path = read_write_path_observability_from_cache_root(&cache_root);
-                if verbosity.is_verbose() {
-                    print_mounted_write_path_fallback(mounted_write_path);
-                } else if let Some((_, snapshot)) = &mounted_write_path {
-                    println!("\n  {}", format_payload_limit_status(&snapshot.upload));
-                }
-                return Ok(());
+                print_mounted_write_path_fallback(read_write_path_observability_from_cache_root(
+                    &base,
+                    Some(&session.volume_uuid),
+                ));
             }
-            let cache_root = cache_dir
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| meta_dir.join("cache"));
-            if verbosity.is_verbose()
-                && let Some(metrics) = read_write_path_observability_from_cache_root(&cache_root)
-            {
-                eprintln!(
-                    "warning: failed to open volume metadata at '{}': {error}",
-                    db_path.display()
-                );
-                println!("StudioFS Volume Status");
-                println!("──────────────────────");
-                println!("  Name:       {}", name);
-                println!("  Metadata:   {:?}", db_path);
-                println!(
-                    "  Warning:    metadata DB is locked; showing mounted write-path metrics only"
-                );
-                println!("\nLocal Cache");
-                println!("───────────");
-                println!("  Root:                {}", cache_root.display());
-                print_mounted_write_path_fallback(Some(metrics));
-                return Ok(());
-            }
-            return Err(error.into());
+            return Ok(());
         }
         Err(error) => return Err(error.into()),
     };
@@ -928,14 +902,21 @@ pub fn run(
         scratch_status,
     ) = {
         let engine: &dyn MetaEngine = &local;
-        let format_info = engine.get_format_info()?;
+        let format_info = engine
+            .get_format_info()
+            .map_err(|_| anyhow::anyhow!("cannot read local volume format"))?;
+        anyhow::ensure!(
+            format_info.name == name && uuid::Uuid::parse_str(&format_info.uuid).is_ok(),
+            "local volume identity unavailable"
+        );
         studiofs_meta::ensure_supported_format_version(&format_info)?;
         let (_, local_compatibility) = local.upgrade_and_cutover_state()?;
 
         let total_inodes = engine.get_counter(counters::TOTAL_INODES)?;
         let used_space = engine.get_counter(counters::USED_SPACE)?;
         let next_inode = engine.get_counter(counters::NEXT_INODE)?;
-        let logical_quota = if let Some(store) = engine.retained_store()
+        let logical_quota = if verbosity.is_verbose()
+            && let Some(store) = engine.retained_store()
             && let Some(limit) = store.volume_settings()?.logical_quota_bytes
         {
             let used = engine.logical_usage(&Default::default())?;
@@ -944,10 +925,12 @@ pub fn run(
         } else {
             None
         };
-        let scratch_status = studiofs_vfs::inspect_scratch_status(
-            engine,
-            studiofs_vfs::scratch_promote_entry_limit_from_env(),
-        );
+        let scratch_status = verbosity.is_verbose().then(|| {
+            studiofs_vfs::inspect_scratch_status(
+                engine,
+                studiofs_vfs::scratch_promote_entry_limit_from_env(),
+            )
+        });
         (
             format_info,
             local_compatibility,
@@ -962,21 +945,31 @@ pub fn run(
     // querying PostgreSQL, so a mount started meanwhile is not blocked.
     drop(local);
 
-    let remote_size = format_info.metadata.postgres.as_ref().and_then(|pg| {
-        read_remote_metadata_size(pg)
-            .inspect_err(|error| eprintln!("warning: remote metadata size is unavailable: {error}"))
-            .ok()
-    });
+    print_summary(
+        name,
+        Some((&format_info.uuid, format_info.metadata.backend)),
+        "volume stopped or diagnostics unavailable, check the mount and refresh status",
+        verbosity,
+    );
+    let remote_size = format_info
+        .metadata
+        .postgres
+        .as_ref()
+        .filter(|_| {
+            verbosity.is_verbose() && format_info.metadata.backend == MetadataBackend::Postgres
+        })
+        .and_then(|pg| {
+            read_remote_metadata_size(pg)
+                .inspect_err(|_| eprintln!("warning: remote metadata size is unavailable"))
+                .ok()
+        });
 
     let cache_path = local_cache_path(meta_dir, cache_dir, &format_info.uuid);
     let cache_backend_detection = detect_backends(&cache_path);
     let cache_usage = match scan_cache_usage(cache_backend_detection.as_ref()) {
         Ok(stats) => stats,
-        Err(error) => {
-            eprintln!(
-                "warning: failed to read local cache index at '{}': {error}",
-                cache_path.display()
-            );
+        Err(_) => {
+            eprintln!("warning: failed to read local cache index");
             None
         }
     };
@@ -992,9 +985,6 @@ pub fn run(
     println!("──────────────────────");
     println!("  Name:       {}", format_info.name);
     println!("  UUID:       {}", format_info.uuid);
-    println!("  Endpoint:   {}", format_info.endpoint);
-    println!("  Bucket:     {}", format_info.bucket);
-    println!("  Data prefix: {}", format_info.data_prefix);
     println!(
         "  Block size: {} MiB",
         format_info.block_size / (1024 * 1024)
@@ -1116,35 +1106,20 @@ pub fn run(
     }
 
     match scratch_status {
-        Ok(scratch_status) => {
+        None => (),
+        Some(Ok(scratch_status)) => {
             print_scratch_status_section(name, Some(&scratch_status), &[]);
         }
-        Err(error) => {
-            eprintln!("warning: failed to inspect scratch status: {error}");
+        Some(Err(_)) => {
+            eprintln!("warning: failed to inspect scratch status");
         }
     }
 
     if verbosity.is_verbose() {
-        println!("\nMounted Write Path");
+        println!("\nCached Write Path (historical only)");
         println!("──────────────────");
         if let Some((metrics_path, snapshot)) = mounted_write_path {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .and_then(|d| u64::try_from(d.as_millis()).ok())
-                .unwrap_or(0);
-            let snapshot_age_ms = now_ms.saturating_sub(snapshot.generated_unix_ms);
-
-            println!("  Metrics file:              {}", metrics_path.display());
-            println!("  Snapshot age:              {}ms", snapshot_age_ms);
-            println!(
-                "  Snapshot freshness:        {}",
-                snapshot_freshness(snapshot_age_ms)
-            );
-            if let Some(warning) = stale_snapshot_warning(snapshot_age_ms) {
-                println!("  Warning:                   {warning}");
-            }
-            println!("  Backend tag:               {}", snapshot.backend_tag);
+            print_cached_header(&metrics_path, snapshot.generated_unix_ms);
             println!("  Uptime:                    {:.1}s", snapshot.uptime_secs);
             println!(
                 "  flush barrier calls:       {} ({:.2}/s)",
@@ -1305,7 +1280,11 @@ pub fn run(
             );
             println!(
                 "  local_cache_io model/calls: {}/{}",
-                snapshot.local_cache_io.execution_model, snapshot.local_cache_io.calls
+                match snapshot.local_cache_io.execution_model.as_str() {
+                    model @ "inline-runtime-worker-with-blocking-isolation" => model,
+                    _ => "unknown",
+                },
+                snapshot.local_cache_io.calls
             );
             println!(
                 "  local_cache_io handoff total/avg/max: {}/{}/{}",
@@ -1422,7 +1401,7 @@ mod tests {
         );
         assert_eq!(
             format_sync_backend(Some(MetadataBackend::RedisCompatible)),
-            "Redis-compatible"
+            "Valkey / Redis-compatible"
         );
         assert_eq!(
             format_sync_backend(Some(MetadataBackend::RedbLocal)),
@@ -1795,7 +1774,7 @@ mod tests {
     }
 
     #[test]
-    fn read_write_path_observability_from_cache_root_finds_uuid_child_snapshot() {
+    fn read_write_path_observability_status_rejects_unidentified_sibling_metrics() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let older_dir = tmp.path().join(Uuid::new_v4().to_string());
         let newer_dir = tmp.path().join(Uuid::new_v4().to_string());
@@ -1822,9 +1801,12 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = read_write_path_observability_from_cache_root(tmp.path()).expect("metrics");
-        assert_eq!(loaded.1.backend_tag, "newer");
-        assert_eq!(loaded.0, newer_dir.join(WRITE_PATH_OBSERVABILITY_FILE));
+        assert!(read_write_path_observability_from_cache_root(tmp.path(), None).is_none());
+        let selected = older_dir.file_name().unwrap().to_str();
+        let (path, snapshot) =
+            read_write_path_observability_from_cache_root(tmp.path(), selected).unwrap();
+        assert_eq!(path, older_dir.join(WRITE_PATH_OBSERVABILITY_FILE));
+        assert_eq!(snapshot.generated_unix_ms, 100);
     }
 
     #[test]
@@ -1873,7 +1855,7 @@ mod tests {
     fn status_meta_backend_lines_cover_postgres_and_redis_without_urls() {
         let pg = studiofs_meta::schema::shared_metadata_config("postgres://u:SECRETPW@db/x", 7);
         let pg_lines = format_meta_backend_lines(&pg, None);
-        assert_eq!(pg_lines[0], "\n  Meta backend: Postgres");
+        assert_eq!(pg_lines[0], "\n  Meta backend: PostgreSQL");
         assert!(
             pg_lines.contains(&"  Postgres vol:  7".to_owned()),
             "{pg_lines:?}"
@@ -1888,9 +1870,9 @@ mod tests {
         assert_eq!(
             redis_lines,
             vec![
-                "\n  Meta backend: Redis".to_owned(),
-                "  Redis vol:     9".to_owned(),
-                "  Redis size:    not available for Redis-backed volumes yet".to_owned(),
+                "\n  Meta backend: Valkey / Redis-compatible".to_owned(),
+                "  Valkey vol:    9".to_owned(),
+                "  Valkey size:   unavailable".to_owned(),
             ]
         );
         assert!(!redis_lines.join("\n").contains("SECRETPW"));

@@ -311,7 +311,9 @@ impl Drop for RangeDownloadBudget<'_> {
     fn drop(&mut self) {
         let bytes = *self.frame_bytes.get_mut();
         if bytes != 0 {
-            self.store.payload_throttle.retain_download(bytes);
+            self.store
+                .payload_throttle
+                .retain_download(bytes, self.foreground);
         }
     }
 }
@@ -673,6 +675,15 @@ fn is_loopback_ipv6(addr: Ipv6Addr) -> bool {
     addr.is_loopback() || addr.to_ipv4().is_some_and(|ipv4| ipv4.is_loopback())
 }
 
+/// Signing region used by mounted requests and read-only diagnostics.
+pub fn effective_s3_region(region: &str) -> &str {
+    if region.is_empty() {
+        "us-east-1"
+    } else {
+        region
+    }
+}
+
 /// Validate and normalize an S3-compatible endpoint according to StudioFS'
 /// transport policy.
 ///
@@ -860,11 +871,7 @@ impl DataStore {
             log_path_style_endpoint_once(&config.endpoint);
         }
 
-        let region = if config.region.is_empty() {
-            "us-east-1"
-        } else {
-            &config.region
-        };
+        let region = effective_s3_region(&config.region);
         let builder = builder.region(region);
 
         fn env_u64(key: &str, default: u64) -> u64 {
@@ -3924,6 +3931,27 @@ mod tests {
             admitted,
             "sending must not charge a second budget"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_prefetch_budget_yields_to_foreground() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw).unwrap();
+        let key = "prefetch";
+        store.op.write(key, vec![0u8; 125_000]).await.unwrap();
+        store.set_payload_limits(None, Some(1));
+        let budget = store
+            .acquire_download_range_budget(&(0..125_000), false)
+            .await
+            .unwrap();
+        budget.read_frames(key, 0..125_000).await.unwrap();
+        drop(budget);
+
+        let start = tokio::time::Instant::now();
+        store.charge_download_bytes(125_000, true).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        store.charge_download_bytes(125_000, false).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
     }
 
     #[tokio::test(start_paused = true)]
