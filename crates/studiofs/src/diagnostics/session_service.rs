@@ -826,6 +826,28 @@ pub(super) fn dispatch_protocol(
                 health: Box::new(health),
             },
         ),
+        DiagnosticsRequest::RuntimeSummary {
+            auth_token: provided,
+            limit,
+        } => authorized_response(
+            &provided,
+            auth_token,
+            || {
+                let snapshot = RuntimeSummary {
+                    schema_version: DIAGNOSTICS_RUNTIME_SNAPSHOT_SCHEMA_VERSION,
+                    health: service.health_snapshot()?,
+                };
+                let events = service
+                    .deps
+                    .source
+                    .event_headers(limit.min(collector::EVENT_LIMIT));
+                Ok((snapshot, events))
+            },
+            |(snapshot, events)| DiagnosticsResponse::RuntimeSummary {
+                snapshot: Box::new(snapshot),
+                events,
+            },
+        ),
         DiagnosticsRequest::RuntimeSnapshot {
             auth_token: provided,
         } => authorized_response(

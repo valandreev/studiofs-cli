@@ -1201,6 +1201,12 @@ impl CachedStore {
         self.upload_queue.pending_summary()
     }
 
+    /// Returns recorded totals and the count of unknown lengths under the same lock.
+    /// The summary omits object IDs to keep polling independent of queue size.
+    pub fn pending_upload_totals(&self) -> (crate::upload_queue::PendingUploadSummary, usize) {
+        self.upload_queue.summary(false)
+    }
+
     /// Returns the p95 and maximum pending-upload age in milliseconds.
     pub fn pending_upload_age_stats_ms(&self) -> (u64, u64) {
         self.upload_queue.pending_age_stats_ms(now_unix_ms())
