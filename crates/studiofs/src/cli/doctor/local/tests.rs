@@ -106,7 +106,7 @@ async fn same_authenticated_health_drives_storage_and_sync() {
                 );
                 live_sample(reader, &relative.join("meta/demo"), &uuid).await
             } else {
-                probe(&relative, "demo", None).await
+                probe(&relative, "demo", None, &OnceCell::new()).await
             };
             assert!(
                 evidence.outbound.sync_health.is_some(),
@@ -151,7 +151,10 @@ async fn same_authenticated_health_drives_storage_and_sync() {
     }
     drop(socket);
     assert_eq!(
-        probe(&relative, "demo", None).await.storage.reason,
+        probe(&relative, "demo", None, &OnceCell::new())
+            .await
+            .storage
+            .reason,
         "mount_unreachable"
     );
 }
@@ -174,7 +177,7 @@ fn snapshot_owner_does_not_hide_regular_mount() {
         locks.push(lock);
     }
     assert!(matches!(
-        mount::discover(root.path(), "demo"),
+        mount::discover(root.path(), "demo").0,
         Mount::Active(None)
     ));
 }

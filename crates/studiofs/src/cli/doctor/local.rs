@@ -26,6 +26,7 @@ pub(super) struct Checks {
     disk: OnceCell<PathBuf>,
     // For destination exclusion only. Never probe this unverified path.
     recorded: OnceCell<PathBuf>,
+    mount_paths: OnceCell<Vec<PathBuf>>,
     scan: Cell<bool>,
 }
 impl Checks {
@@ -33,8 +34,14 @@ impl Checks {
         self.dir.get()?.parent()?.parent()
     }
 
-    pub(super) fn recorded_cache(&self) -> Option<&Path> {
-        self.recorded.get().map(PathBuf::as_path)
+    pub(super) fn recorded_paths(&self) -> Option<impl Iterator<Item = &Path>> {
+        Some(
+            self.mount_paths
+                .get()?
+                .iter()
+                .chain(self.recorded.get())
+                .map(PathBuf::as_path),
+        )
     }
 
     pub(super) async fn directory(&self, volume: &str, local_only: bool) -> Finding {
@@ -87,7 +94,7 @@ impl Checks {
             disk,
             recorded,
             scan,
-        } = probe(root, volume, base).await;
+        } = probe(root, volume, base, &self.mount_paths).await;
         if let Some(path) = recorded {
             let _ = self.recorded.set(path);
         }
@@ -328,11 +335,22 @@ impl Evidence {
     }
 }
 
-async fn probe(root: &Path, volume: &str, base: Option<&Path>) -> Evidence {
+async fn probe(
+    root: &Path,
+    volume: &str,
+    base: Option<&Path>,
+    mount_paths: &OnceCell<Vec<PathBuf>>,
+) -> Evidence {
     let path = root.to_owned();
     let name = volume.to_owned();
     let mount = tokio::task::spawn_blocking(move || mount::discover(&path, &name))
         .await
+        .map(|(owner, paths)| {
+            if !matches!(owner, Mount::Uncertain) {
+                let _ = mount_paths.set(paths);
+            }
+            owner
+        })
         .unwrap_or(Mount::Uncertain);
     let dir = root.join("meta").join(volume);
     match mount {

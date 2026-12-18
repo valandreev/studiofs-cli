@@ -50,7 +50,9 @@ save notice and policy go to stderr so stdout remains one JSON object.
 
 Doctor stages the file in the destination directory and will not replace an
 existing file or symlink. Use a real directory as the immediate parent.
-Doctor also refuses to save if it cannot determine the client root.
+Doctor rejects destinations under known mounts and caches even when Health
+is unavailable. It also refuses to save if it cannot determine the client root
+or complete mount discovery.
 If saving fails, Doctor still prints the checks,
 reports the failure on stderr and exits 2. Check permissions and free space,
 then choose a new name. A successful save preserves the diagnostic exit code.

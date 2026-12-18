@@ -103,7 +103,7 @@ impl DoctorArgs {
             {
                 let _ = writeln!(
                     io::stderr(),
-                    "doctor: cannot save report. Choose a new file in a writable directory outside the client root and cache. Check free space."
+                    "doctor: cannot save report. Choose a new file in a writable directory outside mounts, the client root and caches. Check free space."
                 );
                 return 2;
             }

@@ -4,7 +4,11 @@ use crate::{
     cli::utils,
     diagnostics::collector::{ENTRY_LIMIT, RECORD_LIMIT, is_snapshot},
 };
-use std::{fs, io::Read, path::Path};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 pub(super) enum Mount {
     Absent,
@@ -14,11 +18,13 @@ pub(super) enum Mount {
     Uncertain,
 }
 
-pub(super) fn discover(root: &Path, volume: &str) -> Mount {
-    inspect(root, volume).unwrap_or(Mount::Uncertain)
+pub(super) fn discover(root: &Path, volume: &str) -> (Mount, Vec<PathBuf>) {
+    let mut excluded = Vec::new();
+    let owner = inspect(root, volume, &mut excluded).unwrap_or(Mount::Uncertain);
+    (owner, excluded)
 }
 
-fn inspect(root: &Path, volume: &str) -> Option<Mount> {
+fn inspect(root: &Path, volume: &str, excluded: &mut Vec<PathBuf>) -> Option<Mount> {
     let dir = root.join("mounts");
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -49,6 +55,15 @@ fn inspect(root: &Path, volume: &str) -> Option<Mount> {
             return None;
         }
         let raw: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        // Names only. Never open paths supplied by a record. Even a different
+        // volume or snapshot can be the destination of this report.
+        for field in [&raw, &raw["diagnostics"]] {
+            for key in ["mount_point", "cache_path"] {
+                if let Some(name) = field[key].as_str().filter(|name| !name.is_empty()) {
+                    excluded.push(PathBuf::from(name));
+                }
+            }
+        }
         if is_snapshot(&raw) || is_snapshot(&raw["diagnostics"]) {
             continue;
         }

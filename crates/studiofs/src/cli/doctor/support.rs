@@ -115,14 +115,16 @@ pub(super) fn destination(
     let parent = directory.canonicalize()?;
     let destination = parent.join(name);
 
-    // A stopped client records its canonical cache path. A live owner can
-    // supply a path too. Compare names only, even in local-only mode.
-    if let Some(recorded) = local.recorded_cache().and_then(normalize_path_for_compare)
-        && destination
+    // Compare whole ancestors, including Windows drive roots, without
+    // resolving or probing any path supplied by a mount or cache record.
+    for recorded in local.recorded_paths().ok_or_else(invalid)? {
+        let recorded = normalize_path_for_compare(recorded).ok_or_else(invalid)?;
+        if destination
             .ancestors()
             .any(|p| normalize_path_for_compare(p).as_ref() == Some(&recorded))
-    {
-        return Err(invalid());
+        {
+            return Err(invalid());
+        }
     }
     let root = local.client_root().ok_or_else(invalid)?;
     for protected in std::iter::once(root).chain(cache) {

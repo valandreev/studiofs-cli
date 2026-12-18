@@ -992,3 +992,70 @@ fn support_report_rejects_redirected_parent() {
     assert!(!path.exists());
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn support_report_protects_locked_mount_and_cache_without_health() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let home = tmp.path().canonicalize().unwrap();
+    let root = home.join("client");
+    let records = root.join("mounts");
+    let mount = home.join("volume");
+    let cache = home.join("custom");
+    let safe = home.join("volume-other");
+    for dir in [
+        &records,
+        &root.join("meta/demo"),
+        &mount.join("docs"),
+        &cache.join("data"),
+        &safe,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let stem = mount
+        .to_str()
+        .unwrap()
+        .trim_start_matches(r"\\?\")
+        .replace(['/', '\\', ':'], "_")
+        .trim_matches('_')
+        .to_lowercase();
+    let lock = fs::File::create(records.join(format!("{stem}.lock"))).unwrap();
+    lock.lock().unwrap();
+    fs::write(records.join(format!("{stem}.json")), serde_json::json!({
+        "volume":"demo","mount_point":mount,"cache_path":cache,"pid":std::process::id(),"status":"live"
+    }).to_string()).unwrap();
+    let save = |dir: &Path| {
+        let dest = dir.join("report.json");
+        let out = run(
+            &root,
+            &[
+                "demo",
+                "--local-only",
+                "--json",
+                "--report",
+                dest.to_str().unwrap(),
+            ],
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("mount_unreachable"));
+        (out.status.code() == Some(2), dest.exists())
+    };
+    assert_eq!(save(&safe), (false, true));
+    assert_eq!(
+        [save(&mount.join("docs")), save(&cache.join("data"))],
+        [(true, false); 2]
+    );
+}
+
+#[test]
+fn support_report_rejects_incomplete_mount_discovery() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("doctor-");
+    let root = tmp.path().join("client");
+    fs::create_dir_all(root.join("mounts")).unwrap();
+    fs::write(root.join("mounts/invalid.json"), "{").unwrap();
+    let path = tmp.path().join("report.json");
+    let out = run(
+        &root,
+        &["demo", "--local-only", "--report", path.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!path.exists());
+}
