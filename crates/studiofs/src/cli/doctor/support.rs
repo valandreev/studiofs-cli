@@ -87,19 +87,23 @@ impl Report {
         before_stage();
         #[cfg(unix)]
         let (mut staged, stage) = pinned::create(&destination.directory)?;
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let stage = windows_stage::create(&destination.directory)?;
+        #[cfg(windows)]
+        let mut staged = &stage.file;
+        #[cfg(not(any(unix, windows)))]
         let mut staged = tempfile::NamedTempFile::new_in(&destination.parent)?;
         serde_json::to_writer_pretty(&mut staged, &self.support_json())?;
         writeln!(staged)?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         staged.sync_all()?;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         staged.as_file().sync_all()?;
         before_publish();
         destination.verify()?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         stage.publish(&destination.name)?;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         #[expect(
             clippy::disallowed_methods,
             reason = "std rename can replace files. Both names use a canonical directory and Windows path failures are reported"
@@ -140,6 +144,8 @@ impl Destination {
 
 #[cfg(unix)]
 mod pinned;
+#[cfg(windows)]
+mod windows_stage;
 
 pub(super) fn destination(
     path: &Path,
