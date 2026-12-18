@@ -71,7 +71,7 @@ Sample: live, age 250 ms, fresh
 
 An accepted write can still be in memory. `observed` records activity and gives no guarantee for a particular file. Even after an S3 upload finishes, PostgreSQL or Valkey may still need to publish the change. Only `synchronized at sample time` confirms this mount’s outbound work at that instant. Catch-up describes incoming changes on this mount. Other computers may still be behind.
 
-Depending on the availability of the local database and diagnostics from the mounted process, the command shows information about the volume, metadata, cache, and synchronization. `--verbose` adds detailed write-path metrics when available. The mounted process may keep the local database open; in that case, the command may report a lock warning and show the available diagnostics from that process instead of a full report. That warning alone does not prove database corruption.
+When the mounted process holds the local database open, `status` reports `busy (mounted)` and reads diagnostics from that process. This is normal for an active mount. Use `--verbose` for detailed write metrics when available.
 
 If metadata is busy and mount diagnostics are unavailable, StudioFS cannot verify the volume UUID. Even with `--verbose`, it skips cached details to avoid showing another volume’s data.
 
