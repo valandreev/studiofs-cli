@@ -103,12 +103,14 @@ pub use snapshot::SnapshotAccessMonitor;
 
 #[cfg(feature = "postgres")]
 pub(crate) fn admit_snapshot(local: &str, result: MetaResult<Option<String>>) -> MetaResult<()> {
-    // A successful lookup without a UUID is an identity failure, even
-    // when the caller's own UUID is empty. Preserve authentication errors.
-    let remote = result?.ok_or_else(|| MetaError::UuidMismatch {
-        local: local.to_owned(),
-        remote: String::new(),
-    })?;
+    // A blank identity cannot prove access, even if the local value matches.
+    // Compare nonblank identifiers exactly as supplied by the controller.
+    let remote = result?
+        .filter(|uuid| !uuid.trim().is_empty())
+        .ok_or_else(|| MetaError::UuidMismatch {
+            local: local.to_owned(),
+            remote: String::new(),
+        })?;
     admit(local, Ok(remote))
 }
 
@@ -145,6 +147,28 @@ pub(crate) fn assert_snapshot_absence(result: MetaResult<Option<String>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn snapshot_admission_requires_a_nonblank_exact_identity() {
+        for blank in ["", " ", "\t\n"] {
+            for (local, remote) in [(blank, blank), (blank, "volume"), ("volume", blank)] {
+                assert!(matches!(
+                    admit_snapshot(local, Ok(Some(remote.into()))),
+                    Err(MetaError::UuidMismatch { .. })
+                ));
+            }
+        }
+        assert!(admit_snapshot("volume", Ok(Some("volume".into()))).is_ok());
+        assert!(matches!(
+            admit_snapshot("volume", Ok(Some(" volume".into()))),
+            Err(MetaError::UuidMismatch { .. })
+        ));
+        assert!(matches!(
+            admit_snapshot("", Err(MetaError::Timeout(String::new()))),
+            Err(MetaError::Timeout(_))
+        ));
+    }
 
     #[cfg(feature = "postgres")]
     #[test]
