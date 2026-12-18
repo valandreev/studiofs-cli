@@ -120,9 +120,8 @@ Read these entry points as needed:
 
 ## Rust, concurrency, and platform work
 
-- Use the `rust-best-practices` skill for Rust changes and review. Keep workspace
-  lints in the root `Cargo.toml`; use `#[expect(..., reason = "...")]` for
-  justified production exceptions.
+- Keep workspace lints in the root `Cargo.toml`. Use
+  `#[expect(..., reason = "...")]` for justified production exceptions.
 - Prefer typed `Result` errors, narrow ownership, and explicit async lifecycle.
   Join or otherwise own background tasks before releasing resources they retain.
 - Follow the lock order implemented and documented by
