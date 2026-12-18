@@ -379,22 +379,132 @@ pub(super) fn run(
         conn.hlen::<_, usize>(&keys.snap_jobs).map_err(db)? == expected,
         "cancelled policy created a job",
     )?;
+    let mut summary = json!({
+        "scenario":kind.name(),
+        "legacy":version.trim(),
+        "legacy_sha256":bytes_sha256(&fs::read(&old.studiofs_bin)?),
+        "client_sha256":bytes_sha256(&fs::read(&config.studiofs_bin)?),
+        "observations":evidence,
+        "token":third, "generation":generation, "cutoff":cutoff,
+        "due":due, "jobs":expected, "ready":expected, "snapshot":records[0].0,
+        "outage_slot":(!mixed).then_some("2026-12-20T09:00:00Z"),
+        "stale_request_rejected":mixed,
+        "unconfirmed_request_rejected":mixed,
+    });
+    if kind == SnapshotV2Kind::Daily {
+        summary["expiry"] = mounted_expiry(context, &config, c, &keys, &mut conn)?;
+    }
     fs::write(
         context.scenario_dir.join("validation.json"),
-        serde_json::to_vec_pretty(&json!({
-            "scenario":kind.name(),
-            "legacy":version.trim(),
-            "legacy_sha256":bytes_sha256(&fs::read(&old.studiofs_bin)?),
-            "client_sha256":bytes_sha256(&fs::read(&config.studiofs_bin)?),
-            "observations":evidence,
-            "token":third, "generation":generation, "cutoff":cutoff,
-            "due":due, "jobs":expected, "ready":expected, "snapshot":records[0].0,
-            "outage_slot":(!mixed).then_some("2026-12-20T09:00:00Z"),
-            "stale_request_rejected":mixed,
-            "unconfirmed_request_rejected":mixed,
-        }))?,
+        serde_json::to_vec_pretty(&summary)?,
     )?;
     Ok(())
+}
+
+fn mounted_expiry(
+    context: &ScenarioContext,
+    config: &ClientControllerConfig,
+    controller: &MultiClientController<SystemClientProcessExecutor>,
+    keys: &VolumeKeys,
+    conn: &mut redis::Connection,
+) -> Result<serde_json::Value, ScenarioError> {
+    let writer = controller.client_at(0)?;
+    let peer = controller.client_at(1)?;
+    let client = snapshot_mount_client(controller)?;
+    let marker = b"daily snapshot expiry probe\n";
+    write_file_sync(&writer.mount_point.join(RECOVERY_FILE), marker)?;
+    wait_for_checksum(
+        &peer.mount_point.join(RECOVERY_FILE),
+        &bytes_sha256(marker),
+        SNAPSHOT_STATE_TIMEOUT,
+    )?;
+    let output = run_cli_command(
+        config,
+        writer,
+        context,
+        "expiry-create",
+        &["snapshot", &config.volume_name, "create", "--ttl", "30s"],
+    )?;
+    let id =
+        parse_snapshot_id(&output).ok_or_else(|| io::Error::other("missing expiry snapshot id"))?;
+    let mount = snapshot_mount_path(context, &config.volume_name)?;
+    cleanup_stale_mount_before_remount(&mount)?;
+    let mut process = spawn_snapshot_mount(config, client, context, &id, &mount)?;
+    let mut evidence = json!({"id":id});
+    let path = context.scenario_dir.join("expiry.json");
+    let mut token = String::new();
+    let result = (|| {
+        wait_for_snapshot_mount(&mut process, &mount, SNAPSHOT_MOUNT_READY_TIMEOUT)?;
+        // This isolated volume has only one smount. Bind its token to this
+        // snapshot and sample all expiry predicates in one Valkey transaction.
+        token = conn.hget(&keys.snap_mounts, "seq").map_err(db)?;
+        wait("snapshot did not expire under its mount lease", || {
+            let (raw, lease, (seconds, micros), artifact, cut): (
+                String,
+                String,
+                (i64, i64),
+                bool,
+                Option<i64>,
+            ) = redis::pipe()
+                .atomic()
+                .hget(&keys.snap_cat, &id)
+                .hget(&keys.snap_mounts, &token)
+                .cmd("TIME")
+                .hexists(&keys.snap_art, &id)
+                .zscore(&keys.snap_cuts, &id)
+                .query(conn)
+                .map_err(db)?;
+            let cat: serde_json::Value = serde_json::from_str(&raw)?;
+            let lease: serde_json::Value = serde_json::from_str(&lease)?;
+            let ms = |v: &serde_json::Value| {
+                v["expires_ms"]
+                    .as_str()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .ok_or_else(|| io::Error::other("missing expiry"))
+            };
+            let now = seconds * 1000 + micros / 1000;
+            let expires = ms(&cat)?;
+            let until = ms(&lease)?;
+            evidence = json!({"id":id,"lease_token":token,"held":cat["lifecycle"], "expires_ms":expires,
+                "server_ms":now,"lease_until_ms":until,"artifact":artifact,"pinned":cut.is_some()});
+            fs::write(&path, serde_json::to_vec_pretty(&evidence)?)?;
+            ensure(
+                lease["snapshot_id"] == id && until > now && artifact && cut.is_some(),
+                "lost live snapshot lease, artifact or cut",
+            )?;
+            if cat["lifecycle"] == "ready" {
+                return Ok(false);
+            }
+            ensure(
+                cat["lifecycle"] == "deleting" && now >= expires,
+                "unexpected lifecycle before expiry",
+            )?;
+            Ok(true)
+        })?;
+        ensure(
+            fs::read(mount.join(RECOVERY_FILE))? == marker,
+            "expired snapshot payload changed",
+        )?;
+        evidence["readable"] = json!(true);
+        Ok(())
+    })();
+    finish_snapshot_with_cleanup(client, context, config, &mount, &mut process, result)?;
+    wait("expired snapshot cleanup incomplete", || {
+        let raw: String = conn.hget(&keys.snap_cat, &id).map_err(db)?;
+        let cat: serde_json::Value = serde_json::from_str(&raw)?;
+        let artifact: bool = conn.hexists(&keys.snap_art, &id).map_err(db)?;
+        let cut: Option<i64> = conn.zscore(&keys.snap_cuts, &id).map_err(db)?;
+        let lease_exists: bool = conn.hexists(&keys.snap_mounts, &token).map_err(db)?;
+        let score: Option<i64> = conn.zscore(&keys.snap_mounts_exp, &token).map_err(db)?;
+        let removed = !lease_exists && score.is_none();
+        evidence["released"] = cat["lifecycle"].clone();
+        evidence["artifact_removed"] = json!(!artifact);
+        evidence["pin_removed"] = json!(cut.is_none());
+        evidence["lease_removed"] = json!(removed);
+        fs::write(&path, serde_json::to_vec_pretty(&evidence)?)?;
+        Ok(cat["lifecycle"] == "deleted" && !artifact && cut.is_none() && removed)
+    })?;
+    Ok(evidence)
 }
 
 pub(super) fn validate(
@@ -439,6 +549,31 @@ fn validate_summary(summary: &serde_json::Value, kind: SnapshotV2Kind) -> io::Re
         }
         ensure(leases >= 3, "missing inactive generation handoffs")?;
     }
+    if kind == SnapshotV2Kind::Daily {
+        let e = &summary["expiry"];
+        let times = (
+            e["expires_ms"].as_i64(),
+            e["server_ms"].as_i64(),
+            e["lease_until_ms"].as_i64(),
+        );
+        ensure(
+            e["id"].as_str().is_some_and(|id| !id.is_empty())
+                && matches!(times, (Some(exp),Some(now),Some(until)) if exp > 0 && exp <= now && now < until)
+                && e["held"] == "deleting"
+                && e["released"] == "deleted"
+                && [
+                    "artifact",
+                    "pinned",
+                    "readable",
+                    "artifact_removed",
+                    "pin_removed",
+                    "lease_removed",
+                ]
+                .iter()
+                .all(|field| e[*field] == true),
+            "invalid mounted expiry evidence",
+        )?;
+    }
     let expected = if kind == SnapshotV2Kind::Mixed { 1 } else { 2 };
     ensure(
         summary["scenario"] == kind.name()
@@ -454,6 +589,29 @@ fn validate_summary(summary: &serde_json::Value, kind: SnapshotV2Kind) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_requires_live_expiry_and_cleanup() {
+        let mut summary = json!({
+            "scenario": SnapshotV2Kind::Daily.name(), "ready":2, "jobs":2,
+            "observations":[1,2,3,4,5],
+            "expiry":{"id":"manual", "expires_ms":10, "server_ms":11,
+                "lease_until_ms":12, "held":"deleting", "artifact":true,
+                "pinned":true, "readable":true, "released":"deleted",
+                "artifact_removed":true, "pin_removed":true, "lease_removed":true}
+        });
+        let validate = |s: &serde_json::Value| validate_summary(s, SnapshotV2Kind::Daily);
+        validate(&summary).unwrap();
+        for field in summary["expiry"].as_object().unwrap().keys() {
+            let mut broken = summary.clone();
+            broken["expiry"][field] = json!(null);
+            assert!(validate(&broken).is_err(), "{field}");
+        }
+        summary["expiry"]["lease_until_ms"] = json!(11);
+        assert!(validate(&summary).is_err());
+        summary["expiry"]["server_ms"] = json!(9);
+        assert!(validate(&summary).is_err());
+    }
 
     fn mixed_summary() -> serde_json::Value {
         json!({"scenario":SnapshotV2Kind::Mixed.name(), "ready":1,"jobs":1,
