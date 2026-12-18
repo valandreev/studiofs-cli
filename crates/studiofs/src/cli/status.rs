@@ -305,10 +305,7 @@ fn print_scratch_status_section(
 fn mounted_runtime_snapshot(
     volume_name: &str,
 ) -> Option<crate::diagnostics::DiagnosticsRuntimeSnapshot> {
-    let discovery = crate::diagnostics::discover_local_sessions()
-        .ok()?
-        .into_iter()
-        .find(|session| session.volume == volume_name)?;
+    let discovery = super::utils::live_mount_discovery(volume_name).ok()??;
     let client = crate::diagnostics::LocalDiagnosticsClient::new(discovery);
     crate::runtime_bridge::block_on(async move { client.runtime_snapshot().await }).ok()
 }

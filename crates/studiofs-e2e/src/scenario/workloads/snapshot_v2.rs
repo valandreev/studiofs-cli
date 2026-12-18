@@ -528,15 +528,40 @@ fn run_manual_recovery(
             &version_1_sha256,
             SNAPSHOT_MOUNT_READY_TIMEOUT,
         );
-        let cleanup = run_cli_command(
-            config,
-            &writer,
-            context,
-            "unmounted-umount",
-            &["umount", &snapshot_mount.display().to_string()],
-        );
-        read?;
-        cleanup?;
+        let result = read.and_then(|()| {
+            use super::metadata_access_revocation::MetadataAccessRevocation;
+            controller.unmount("client-b")?;
+            let compose = super::smoke_outage::compose_control_from_manifest(context)?;
+            let gate = match config.meta_backend() {
+                MetaBackend::Postgres => MetadataAccessRevocation::Postgres,
+                MetaBackend::Valkey => MetadataAccessRevocation::Valkey,
+            };
+            let probe = gate.revoke(&compose).and_then(|()| {
+                let deadline = Instant::now() + Duration::from_secs(45);
+                while mount_point_is_active(&snapshot_mount)? {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::other(
+                            "snapshot stayed mounted after controller revocation",
+                        )
+                        .into());
+                    }
+                    thread::sleep(SNAPSHOT_POLL_INTERVAL);
+                }
+                Ok(())
+            });
+            gate.restore(&compose)?;
+            probe
+        });
+        if result.is_err() {
+            let _ = run_cli_command(
+                config,
+                &writer,
+                context,
+                "unmounted-umount",
+                &["umount", &snapshot_mount.display().to_string()],
+            );
+        }
+        result?;
     }
     Ok(())
 }

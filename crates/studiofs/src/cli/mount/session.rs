@@ -114,6 +114,7 @@ pub(crate) struct MountSession {
 }
 
 struct PreparedForegroundRuntime {
+    _snapshot_access: Option<studiofs_meta::SnapshotAccessMonitor>,
     access: Arc<MountAccess>,
     cache_path: PathBuf,
     cache_path_str: String,
@@ -1352,19 +1353,26 @@ impl MountPlan {
 
         let prepared_foreground = (|| -> anyhow::Result<PreparedForegroundRuntime> {
             let mut data_config = DataStoreConfig::from(&format_info);
-            if let MountSource::Live { source_meta, .. } = &source {
-                let credentials = studiofs_data::S3CredentialHolder::new(
-                    format_info.access_key.clone(),
-                    format_info.secret_key.clone(),
-                );
-                let observed = credentials.clone();
-                source_meta.register_shared_s3_credentials_observer(Arc::new(
-                    move |access_key, secret_key| {
-                        observed.replace(access_key.to_owned(), secret_key.to_owned());
-                    },
-                ));
-                data_config.rotating_credentials = Some(credentials);
-            }
+            let credentials = studiofs_data::S3CredentialHolder::new(
+                format_info.access_key.clone(),
+                format_info.secret_key.clone(),
+            );
+            data_config.rotating_credentials = Some(credentials.clone());
+            let observer: studiofs_meta::engine::SharedS3CredentialsObserver =
+                Arc::new(move |key, secret| {
+                    credentials.replace(key.to_owned(), secret.to_owned());
+                });
+            let snapshot_access = match &source {
+                MountSource::Live { source_meta, .. } => {
+                    source_meta.register_shared_s3_credentials_observer(observer);
+                    None
+                }
+                MountSource::Snapshot { .. } => Some(studiofs_meta::SnapshotAccessMonitor::start(
+                    format_info.clone(),
+                    access.clone(),
+                    observer,
+                )?),
+            };
             let memory_cache_budget_bytes = initial_cache_bytes();
             let snapshot_owner = self
                 .command
@@ -1583,6 +1591,7 @@ impl MountPlan {
 
             snapshot_runtime_dir_guard.disarm();
             Ok(PreparedForegroundRuntime {
+                _snapshot_access: snapshot_access,
                 access,
                 cache_path,
                 cache_path_str,

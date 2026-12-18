@@ -830,7 +830,7 @@ studiofs snapshot <volume-name> delete <snapshot-id>
 studiofs snapshot <volume-name> policy set --daily-at <HH:MM> [--timezone <IANA zone>] --retention <duration>
 studiofs snapshot <volume-name> policy show
 studiofs snapshot <volume-name> policy cancel
-studiofs smount <volume-name> <snapshot-id> <mount-point>
+studiofs smount [--cache-dir <path>] [--detach] <volume-name> <snapshot-id> <mount-point>
 ```
 
 Manual creation waits for the shared materializer to publish `Ready`; a

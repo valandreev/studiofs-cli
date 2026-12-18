@@ -56,7 +56,7 @@ In the examples, `projectfs` is your volume name and `Z:` is an available Window
 | Promote a scratch path to tracked | `studiofs scratch promote --volume projectfs -- renders/tmp` | The same chapter |
 | Restore an orphaned scratch entry | `studiofs scratch restore --volume projectfs <orphan>` | The same chapter |
 
-[Unmount the live volume first](24-snapshots-a-time-machine-for-your-volume.md) if it uses the same client root. For a snapshot, copy its actual identifier from the list. For example, if it is `projectfs.2026-08-12T14-07-09.482Z`:
+You can [mount a snapshot](24-snapshots-a-time-machine-for-your-volume.md) alongside the live volume using the same client root. For a snapshot, copy its actual identifier from the list. For example, if it is `projectfs.2026-08-12T14-07-09.482Z`:
 
 ```powershell
 studiofs snapshot projectfs inspect projectfs.2026-08-12T14-07-09.482Z

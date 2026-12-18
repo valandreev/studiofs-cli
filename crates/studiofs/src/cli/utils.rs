@@ -488,14 +488,59 @@ pub(super) fn update_mount_record_at(
     write_json_file_atomically(path, &record).map_err(MountRecordUpdateError::Other)
 }
 
-pub(crate) fn active_mount_record_for_volume(volume: &str) -> Result<Option<MountRecordInfo>> {
-    active_mount_record_matching(volume, |_| true)
+pub(super) fn is_snapshot_runtime(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("smount-"))
+        && path
+            .parent()
+            .is_some_and(|parent| parent.ends_with("snapshot-v2/mount-runtime"))
 }
 
-pub(super) fn active_mount_record_matching(
+// Live cache roots end in the volume UUID, including read-only live mounts.
+pub(super) fn is_live_session(session: &crate::diagnostics::LocalDiagnosticsDiscovery) -> bool {
+    let path = Path::new(&session.cache_path);
+    !session.volume_uuid.is_empty()
+        && !is_snapshot_runtime(path)
+        && path.file_name().and_then(|name| name.to_str()) == Some(&session.volume_uuid)
+}
+
+pub(super) fn live_mount_discovery(
     volume: &str,
+) -> Result<Option<crate::diagnostics::LocalDiagnosticsDiscovery>> {
+    let Some(record) = active_mount_record_matching(volume, true, |record| {
+        !record
+            .cache_path
+            .as_deref()
+            .is_some_and(|path| is_snapshot_runtime(Path::new(path)))
+    })?
+    else {
+        return Ok(None);
+    };
+    let discovery = record
+        .diagnostics
+        .ok_or_else(super::snapshot::diagnostics_unavailable)?;
+    if discovery.volume != volume
+        || !is_live_session(&discovery)
+        || discovery.pid != record.pid
+        || discovery.mount_point != record.mount_point
+        || record.cache_path.as_ref() != Some(&discovery.cache_path)
+    {
+        return Err(super::snapshot::diagnostics_unavailable());
+    }
+    Ok(Some(discovery))
+}
+
+pub(crate) fn active_mount_record_for_volume(volume: &str) -> Result<Option<MountRecordInfo>> {
+    active_mount_record_matching(volume, false, |_| true)
+}
+
+fn active_mount_record_matching(
+    volume: &str,
+    unique: bool,
     accept: impl Fn(&MountRecordInfo) -> bool,
 ) -> Result<Option<MountRecordInfo>> {
+    let mut found = None;
     let mounts_dir = get_mounts_dir()?;
     for entry in std::fs::read_dir(mounts_dir)? {
         let entry = match entry {
@@ -517,10 +562,15 @@ pub(super) fn active_mount_record_matching(
             && accept(&record)
             && mount_is_active(&record.mount_point)?
         {
-            return Ok(Some(record));
+            if !unique {
+                return Ok(Some(record));
+            }
+            if found.replace(record).is_some() {
+                anyhow::bail!("multiple active live mounts for volume '{volume}'");
+            }
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 fn mount_record_is_active_candidate(record: &MountRecordInfo) -> bool {

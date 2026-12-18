@@ -1427,6 +1427,22 @@ impl PgMetaEngine {
         })
     }
 
+    // A new lazy backend per probe forces fresh authentication on both
+    // controllers. No live redb, session registration or replication writer.
+    pub(crate) fn check_snapshot_access(info: &FormatInfo) -> MetaResult<()> {
+        let timeout = Self::default_connect_timeout();
+        let (backend, id) = Self::shared_backend(info, 1, timeout, timeout)?;
+        let uuid = info.uuid.clone();
+        Self::run_async_once(async move {
+            let result = tokio::time::timeout(timeout, backend.fetch_remote_uuid(id))
+                .await
+                .map_err(|_| {
+                    MetaError::Timeout("snapshot controller access check timed out".into())
+                })?;
+            crate::mount_access::admit(&uuid, result)
+        })
+    }
+
     // Existing connections can remain authenticated after an account is disabled.
     // A separate checkout must authenticate again, even on an otherwise idle mount.
     pub(crate) fn recheck_mount_access(&self) -> MetaResult<()> {
@@ -1444,9 +1460,7 @@ impl PgMetaEngine {
                 })?
         });
         // Only this fresh authentication and volume read can revoke a running mount.
-        if matches!(result, Err(MetaError::ControllerAccessDenied)) {
-            access.revoke();
-        }
+        access.observe_probe(&result);
         result
     }
 

@@ -57,6 +57,13 @@ impl MountAccess {
         )
     }
 
+    #[cfg(feature = "postgres")]
+    pub(crate) fn observe_probe(&self, result: &MetaResult<()>) {
+        if matches!(result, Err(MetaError::ControllerAccessDenied)) {
+            self.revoke();
+        }
+    }
+
     pub(crate) fn revoke(&self) {
         let previous = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -80,9 +87,28 @@ pub(crate) fn admit(local: &str, result: MetaResult<String>) -> MetaResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "postgres")]
+mod snapshot;
+#[cfg(feature = "postgres")]
+pub use snapshot::SnapshotAccessMonitor;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn snapshot_access_outage_then_denial() {
+        let access = MountAccess::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        access.on_revoked(move || tx.send(()).unwrap());
+        access.observe_probe(&Err(MetaError::Timeout(String::new())));
+        assert!(!access.is_revoked());
+        access.observe_probe(&Ok(()));
+        access.observe_probe(&Err(MetaError::ControllerAccessDenied));
+        rx.try_recv().unwrap();
+        assert!(access.is_revoked());
+    }
 
     #[test]
     fn mount_access_requires_positive_identity_proof() {

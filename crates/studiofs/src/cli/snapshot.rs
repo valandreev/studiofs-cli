@@ -272,7 +272,7 @@ fn apply_shared_s3_settings(info: &mut FormatInfo, shared: FormatInfo, preserve_
     info.region = shared.region;
 }
 
-fn diagnostics_unavailable() -> anyhow::Error {
+pub(super) fn diagnostics_unavailable() -> anyhow::Error {
     anyhow!(
         "mounted volume metadata service is unavailable; restart the live mount with current diagnostics support or unmount it and retry"
     )
@@ -306,34 +306,10 @@ pub(super) fn local_snapshot_identity(
     Ok((info, preserve_mounted_endpoint))
 }
 
-fn is_snapshot_runtime(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("smount-"))
-        && path
-            .parent()
-            .is_some_and(|parent| parent.ends_with("snapshot-v2/mount-runtime"))
-}
-
 pub(super) fn mounted_format_info(volume_name: &str) -> Result<Option<FormatInfo>> {
-    // Snapshot mounts have their own per-owner runtime. They never own the
-    // live database, even when their discovery record sorts first.
-    let Some(record) = crate::cli::utils::active_mount_record_matching(volume_name, |record| {
-        !record
-            .cache_path
-            .as_deref()
-            .is_some_and(|path| is_snapshot_runtime(Path::new(path)))
-    })?
-    else {
+    let Some(discovery) = super::utils::live_mount_discovery(volume_name)? else {
         return Ok(None);
     };
-    let discovery = record.diagnostics.ok_or_else(diagnostics_unavailable)?;
-    if discovery.volume != volume_name
-        || discovery.pid != record.pid
-        || discovery.mount_point != record.mount_point
-    {
-        return Err(diagnostics_unavailable());
-    }
     let expected_uuid = discovery.volume_uuid.clone();
     let info = crate::runtime_bridge::block_on(async move {
         crate::diagnostics::LocalDiagnosticsClient::new(discovery)
@@ -824,11 +800,15 @@ mod tests {
     fn snapshot_runtime_is_distinct_from_read_only_live_cache() {
         let root = std::path::Path::new("custom-cache");
         let runtime = root.join("snapshot-v2/mount-runtime");
-        assert!(super::is_snapshot_runtime(
+        assert!(crate::cli::utils::is_snapshot_runtime(
             &runtime.join("smount-123-owner")
         ));
-        assert!(!super::is_snapshot_runtime(&runtime.join("volume-uuid")));
-        assert!(!super::is_snapshot_runtime(&root.join("smount-123-owner")));
+        assert!(!crate::cli::utils::is_snapshot_runtime(
+            &runtime.join("volume-uuid")
+        ));
+        assert!(!crate::cli::utils::is_snapshot_runtime(
+            &root.join("smount-123-owner")
+        ));
     }
 
     #[test]
