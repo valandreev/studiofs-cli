@@ -7,13 +7,13 @@ This time machine has a very practical purpose: find the file you need and copy 
 
 ## What exactly goes into a snapshot?
 
-A snapshot captures the volume's state from the shared metadata in PostgreSQL. It covers **the entire volume**, rather than a selected folder. Its contents are tied to data in object storage.
+A snapshot captures the volume's state from the shared metadata in PostgreSQL, Valkey, or Redis. It covers **the entire volume**, rather than a selected folder. Its contents are tied to data in object storage.
 
 The distinction we already know matters here: locally saved changes may not yet have been published for other clients. A snapshot does not automatically gather everything in your computer's local cache. Before an important checkpoint, save your work in the application and wait for data uploads and metadata synchronization to finish. If a project consists of several related files, let the application finish writing them; if necessary, close the project and agree on a pause with your colleagues.
 
 **A snapshot does not turn saving a project with multiple files into one indivisible operation.** If the application is in the middle of rewriting its parts, the captured state may not be usable in that application.
 
-The commands below require the named volume to be configured with PostgreSQL access. Creating and reading a snapshot also require access to object storage.
+The commands below require access to the named volume’s shared metadata backend. Creating and reading a snapshot also require access to object storage.
 
 ## Creating a checkpoint
 
@@ -79,7 +79,7 @@ A `-` means there is no value for that field. For example, a manual snapshot wit
 
 `Creating` does not mean ready yet; `Failed` indicates unsuccessful creation, while `Deleting` and `Deleted` refer to deletion. Do not try to mount a snapshot just because its identifier has appeared in the list.
 
-If you interrupt `create` with Ctrl+C, its registration remains in PostgreSQL. Check that identifier with `inspect` before creating another snapshot. Interrupting a terminal command and canceling a job are different things.
+If you interrupt `create` with Ctrl+C, its registration remains in the shared metadata store. Check that identifier with `inspect` before creating another snapshot. Interrupting a terminal command and canceling a job are different things.
 
 ## Opening the past as a separate drive
 
@@ -148,7 +148,7 @@ Double-check the identifier before deleting. A copy of a file you still need to 
 
 A snapshot helps you retrieve an older version while the necessary metadata, objects, and volume key material remain available. It depends on the same infrastructure and does not create an independent copy of all the data somewhere else.
 
-Losing PostgreSQL, the required S3 objects, or key material can cost you both your working files and the ability to use snapshots. Those situations call for backups and a tested recovery procedure. That is the subject of the next chapter.
+Losing the shared metadata, the required S3 objects, or key material can cost you both your working files and the ability to use snapshots. Those situations call for backups and a tested recovery procedure. That is the subject of the next chapter.
 
 ---
 

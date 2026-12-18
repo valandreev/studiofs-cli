@@ -437,7 +437,7 @@ target/debug/studiofs-e2e run snapshot-valkey-mixed --studiofs-bin "$PWD/target/
 ```
 
 The daily scenario checks restart and handoff. After cancelling the schedule,
-it holds a separate read-only snapshot mount past the 30-second retention
+it holds a separate read-only snapshot mount past the 60-second retention
 period. It verifies that the payload stays readable through expiry and that
 cleanup removes the artifact record, cut and lease after unmounting.
 The mixed scenario checks

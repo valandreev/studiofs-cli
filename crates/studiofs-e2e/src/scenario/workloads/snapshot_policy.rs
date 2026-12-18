@@ -19,10 +19,25 @@ fn ensure(ok: bool, detail: &str) -> io::Result<()> {
         Err(io::Error::other(detail))
     }
 }
-fn wait(detail: &str, mut check: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
+
+const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(85);
+
+const EXPIRY_TTL: Duration = Duration::from_secs(SNAPSHOT_MOUNT_READY_TIMEOUT.as_secs() + 15);
+const EXPIRY_TIMEOUT: Duration =
+    Duration::from_secs(EXPIRY_TTL.as_secs() + OBSERVATION_TIMEOUT.as_secs());
+
+fn wait(detail: &str, check: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
+    wait_with_timeout(OBSERVATION_TIMEOUT, detail, check)
+}
+
+fn wait_with_timeout(
+    timeout: Duration,
+    detail: &str,
+    mut check: impl FnMut() -> io::Result<bool>,
+) -> io::Result<()> {
     let start = Instant::now();
     while !check()? {
-        ensure(start.elapsed() < Duration::from_secs(85), detail)?;
+        ensure(start.elapsed() < timeout, detail)?;
         thread::sleep(SNAPSHOT_POLL_INTERVAL);
     }
     Ok(())
@@ -401,6 +416,17 @@ pub(super) fn run(
     Ok(())
 }
 
+fn expiry_create_args(volume: &str) -> [String; 5] {
+    [
+        "snapshot",
+        volume,
+        "create",
+        "--ttl",
+        &format!("{}s", EXPIRY_TTL.as_secs()),
+    ]
+    .map(String::from)
+}
+
 fn mounted_expiry(
     context: &ScenarioContext,
     config: &ClientControllerConfig,
@@ -423,7 +449,9 @@ fn mounted_expiry(
         writer,
         context,
         "expiry-create",
-        &["snapshot", &config.volume_name, "create", "--ttl", "30s"],
+        &expiry_create_args(&config.volume_name)
+            .each_ref()
+            .map(String::as_str),
     )?;
     let id =
         parse_snapshot_id(&output).ok_or_else(|| io::Error::other("missing expiry snapshot id"))?;
@@ -438,49 +466,53 @@ fn mounted_expiry(
         // This isolated volume has only one smount. Bind its token to this
         // snapshot and sample all expiry predicates in one Valkey transaction.
         token = conn.hget(&keys.snap_mounts, "seq").map_err(db)?;
-        wait("snapshot did not expire under its mount lease", || {
-            let (raw, lease, (seconds, micros), artifact, cut): (
-                String,
-                String,
-                (i64, i64),
-                bool,
-                Option<i64>,
-            ) = redis::pipe()
-                .atomic()
-                .hget(&keys.snap_cat, &id)
-                .hget(&keys.snap_mounts, &token)
-                .cmd("TIME")
-                .hexists(&keys.snap_art, &id)
-                .zscore(&keys.snap_cuts, &id)
-                .query(conn)
-                .map_err(db)?;
-            let cat: serde_json::Value = serde_json::from_str(&raw)?;
-            let lease: serde_json::Value = serde_json::from_str(&lease)?;
-            let ms = |v: &serde_json::Value| {
-                v["expires_ms"]
-                    .as_str()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .ok_or_else(|| io::Error::other("missing expiry"))
-            };
-            let now = seconds * 1000 + micros / 1000;
-            let expires = ms(&cat)?;
-            let until = ms(&lease)?;
-            evidence = json!({"id":id,"lease_token":token,"held":cat["lifecycle"], "expires_ms":expires,
+        wait_with_timeout(
+            EXPIRY_TIMEOUT,
+            "snapshot did not expire under its mount lease",
+            || {
+                let (raw, lease, (seconds, micros), artifact, cut): (
+                    String,
+                    String,
+                    (i64, i64),
+                    bool,
+                    Option<i64>,
+                ) = redis::pipe()
+                    .atomic()
+                    .hget(&keys.snap_cat, &id)
+                    .hget(&keys.snap_mounts, &token)
+                    .cmd("TIME")
+                    .hexists(&keys.snap_art, &id)
+                    .zscore(&keys.snap_cuts, &id)
+                    .query(conn)
+                    .map_err(db)?;
+                let cat: serde_json::Value = serde_json::from_str(&raw)?;
+                let lease: serde_json::Value = serde_json::from_str(&lease)?;
+                let ms = |v: &serde_json::Value| {
+                    v["expires_ms"]
+                        .as_str()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .ok_or_else(|| io::Error::other("missing expiry"))
+                };
+                let now = seconds * 1000 + micros / 1000;
+                let expires = ms(&cat)?;
+                let until = ms(&lease)?;
+                evidence = json!({"id":id,"lease_token":token,"held":cat["lifecycle"], "expires_ms":expires,
                 "server_ms":now,"lease_until_ms":until,"artifact":artifact,"pinned":cut.is_some()});
-            fs::write(&path, serde_json::to_vec_pretty(&evidence)?)?;
-            ensure(
-                lease["snapshot_id"] == id && until > now && artifact && cut.is_some(),
-                "lost live snapshot lease, artifact or cut",
-            )?;
-            if cat["lifecycle"] == "ready" {
-                return Ok(false);
-            }
-            ensure(
-                cat["lifecycle"] == "deleting" && now >= expires,
-                "unexpected lifecycle before expiry",
-            )?;
-            Ok(true)
-        })?;
+                fs::write(&path, serde_json::to_vec_pretty(&evidence)?)?;
+                ensure(
+                    lease["snapshot_id"] == id && until > now && artifact && cut.is_some(),
+                    "lost live snapshot lease, artifact or cut",
+                )?;
+                if cat["lifecycle"] == "ready" {
+                    return Ok(false);
+                }
+                ensure(
+                    cat["lifecycle"] == "deleting" && now >= expires,
+                    "unexpected lifecycle before expiry",
+                )?;
+                Ok(true)
+            },
+        )?;
         ensure(
             fs::read(mount.join(RECOVERY_FILE))? == marker,
             "expired snapshot payload changed",
@@ -589,6 +621,20 @@ fn validate_summary(summary: &serde_json::Value, kind: SnapshotV2Kind) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiry_create_covers_slow_mount_and_cleanup() {
+        let args = expiry_create_args("probe");
+        assert_eq!(&args[..4], ["snapshot", "probe", "create", "--ttl"]);
+        let ttl = Duration::from_secs(args[4].strip_suffix('s').unwrap().parse().unwrap());
+        let slow_start = SNAPSHOT_MOUNT_READY_TIMEOUT - Duration::from_secs(1);
+        assert!(
+            ttl > slow_start,
+            "{ttl:?} expires before readiness at {slow_start:?}"
+        );
+        assert!(ttl >= SNAPSHOT_MOUNT_READY_TIMEOUT + Duration::from_secs(15));
+        assert!(EXPIRY_TIMEOUT >= ttl + OBSERVATION_TIMEOUT);
+    }
 
     #[test]
     fn daily_requires_live_expiry_and_cleanup() {
