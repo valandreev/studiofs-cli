@@ -84,7 +84,7 @@ studiofs quota myvolume unlimited    # remove the limit
 
 Sizes use powers of 1024: `500G` and `500GB` mean the same. Update every
 computer that writes to the volume before setting a limit. Mounted clients
-apply the change after replication; `studiofs status myvolume` shows this
+apply the change after replication; `studiofs status myvolume --verbose` shows this
 computer's usage, limit and free space.
 
 A file counts at its logical length, including sparse holes; trashed files

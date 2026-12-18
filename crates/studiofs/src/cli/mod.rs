@@ -168,6 +168,7 @@ pub(crate) fn is_doctor_invocation() -> bool {
 impl Cli {
     pub(crate) fn read_only_exit(&self) -> anyhow::Result<Option<i32>> {
         match &self.command {
+            Commands::Status(args) => args.dispatch().map(|()| Some(0)),
             Commands::Doctor(args) => Ok(Some(args.execute())),
             Commands::Fsck(args) if args.check_only => args.check().map(Some),
             _ => Ok(None),

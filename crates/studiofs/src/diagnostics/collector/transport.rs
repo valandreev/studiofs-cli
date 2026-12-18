@@ -25,6 +25,35 @@ impl LocalEvidenceReader {
         if self.volume.is_empty() || self.uuid.is_empty() {
             return None;
         }
+        self.select_record(Some(&self.uuid)).await
+    }
+
+    /// A busy redb may leave status with only the volume name. Resolve a
+    /// unique active record, then pin its UUID for both checks around Health.
+    /// Never expose an unverified record to cache or expert detail readers.
+    pub(crate) async fn status_sample(
+        root: &Path,
+        volume: &str,
+        uuid: Option<&str>,
+    ) -> Option<(LocalDiagnosticsDiscovery, DiagnosticsHealthSnapshot)> {
+        tokio::time::timeout(DEADLINE, async {
+            let mut reader = Self::new(root, volume, uuid.unwrap_or_default(), None);
+            if uuid.is_none() {
+                reader.uuid = reader.select_record(None).await?.volume_uuid;
+            }
+            let (session, value) = reader.request(None).await?;
+            let health: DiagnosticsHealthSnapshot = serde_json::from_value(value).ok()?;
+            (health.generated_unix_ms >= session.started_unix_ms
+                && (health.write_path.publisher_pid == 0
+                    || health.write_path.publisher_pid == session.pid))
+                .then_some((session, health))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn select_record(&self, uuid: Option<&str>) -> Option<LocalDiagnosticsDiscovery> {
         let mut entries = tokio::fs::read_dir(&self.mounts).await.ok()?;
         let mut selected = None;
         for _ in 0..ENTRY_LIMIT {
@@ -82,7 +111,7 @@ impl LocalEvidenceReader {
                 if !discovery.is_null()
                     && (discovery["volume"].as_str()? != volume
                         || discovery["volume_uuid"].as_str()?.trim().is_empty()
-                        || discovery["volume_uuid"].as_str()? == self.uuid)
+                        || discovery["volume_uuid"].as_str() == uuid)
                 {
                     return None;
                 }
@@ -113,7 +142,8 @@ impl LocalEvidenceReader {
                 || d.pid == 0
                 || d.pid != r.pid
                 || d.volume != self.volume
-                || d.volume_uuid != self.uuid
+                || d.volume_uuid.trim().is_empty()
+                || uuid.is_some_and(|id| d.volume_uuid != id)
                 || d.mount_point.is_empty()
                 || d.mount_point != r.mount_point
                 || d.cache_path.is_empty()
