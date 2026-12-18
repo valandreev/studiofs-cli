@@ -311,7 +311,9 @@ impl Drop for RangeDownloadBudget<'_> {
     fn drop(&mut self) {
         let bytes = *self.frame_bytes.get_mut();
         if bytes != 0 {
-            self.store.payload_throttle.retain_download(bytes);
+            self.store
+                .payload_throttle
+                .retain_download(bytes, self.foreground);
         }
     }
 }
@@ -3924,6 +3926,27 @@ mod tests {
             admitted,
             "sending must not charge a second budget"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_prefetch_budget_yields_to_foreground() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let store = DataStore::with_operator_for_test(&encrypted_test_config(), raw).unwrap();
+        let key = "prefetch";
+        store.op.write(key, vec![0u8; 125_000]).await.unwrap();
+        store.set_payload_limits(None, Some(1));
+        let budget = store
+            .acquire_download_range_budget(&(0..125_000), false)
+            .await
+            .unwrap();
+        budget.read_frames(key, 0..125_000).await.unwrap();
+        drop(budget);
+
+        let start = tokio::time::Instant::now();
+        store.charge_download_bytes(125_000, true).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        store.charge_download_bytes(125_000, false).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
     }
 
     #[tokio::test(start_paused = true)]

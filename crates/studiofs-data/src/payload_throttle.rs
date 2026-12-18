@@ -76,7 +76,7 @@ impl PayloadThrottle {
             .await
     }
 
-    pub(crate) fn retain_download(&self, bytes: u64) {
+    pub(crate) fn retain_download(&self, bytes: u64, foreground: bool) {
         let mut queue = self
             .download
             .state
@@ -84,12 +84,8 @@ impl PayloadThrottle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         queue.credit_front();
         if queue.limit_mbps != 0 {
-            // Preserve the turn of already queued foreground requests.
-            if let Some(last) = queue.waiters.iter_mut().rfind(|w| w.foreground) {
-                last.unpaid_after += bytes as f64;
-            } else {
-                queue.unpaid += bytes as f64;
-            }
+            let index = queue.insertion_index(foreground);
+            queue.retain_at(index, foreground, bytes as f64);
         }
         drop(queue);
         self.download.changed.notify_waiters();
@@ -113,7 +109,8 @@ struct Queue {
     limit_mbps: u64,
     // Abandoned completed traffic drains even while idle. Only the live
     // head needs a timer, regardless of the number of cancelled callers.
-    unpaid: f64,
+    foreground_unpaid: f64,
+    background_unpaid: f64,
     next_id: u64,
     waiters: VecDeque<Waiter>,
     last_update: Option<Instant>,
@@ -124,19 +121,52 @@ struct Waiter {
     foreground: bool,
     remaining: f64,
     // Coalesce abandoned charges between live tickets without a task or
-    // queue entry per cancellation. Later requests cannot skip this debt.
+    // queue entry per cancellation. Only higher priority traffic may skip this debt.
     unpaid_after: f64,
 }
 
 impl Queue {
+    fn insertion_index(&self, foreground: bool) -> usize {
+        if foreground {
+            self.waiters.partition_point(|waiter| waiter.foreground)
+        } else {
+            self.waiters.len()
+        }
+    }
+
+    // Keep debt after its same-class predecessor, or at the head of its
+    // class even when no live waiter remains.
+    fn retain_at(&mut self, index: usize, foreground: bool, bytes: f64) {
+        if index > 0 && self.waiters[index - 1].foreground == foreground {
+            self.waiters[index - 1].unpaid_after += bytes;
+        } else if foreground {
+            self.foreground_unpaid += bytes;
+        } else {
+            self.background_unpaid += bytes;
+        }
+    }
+
+    fn unpaid_before(&self, foreground: bool) -> f64 {
+        if foreground {
+            self.foreground_unpaid
+        } else {
+            self.foreground_unpaid + self.background_unpaid
+        }
+    }
+
     // Settle at the actual handoff, even if the preempted task is polled much later.
     fn credit_front(&mut self) {
         let now = Instant::now();
         if let Some(last) = self.last_update.replace(now) {
             let elapsed = now.duration_since(last).as_secs_f64();
             let credit = elapsed * self.limit_mbps as f64 * 125_000.0;
-            let available = (credit - self.unpaid).max(0.0);
-            self.unpaid = (self.unpaid - credit).max(0.0);
+            let mut available = (credit - self.foreground_unpaid).max(0.0);
+            self.foreground_unpaid = (self.foreground_unpaid - credit).max(0.0);
+            if self.waiters.front().is_none_or(|w| !w.foreground) {
+                let paid = available.min(self.background_unpaid);
+                self.background_unpaid -= paid;
+                available -= paid;
+            }
             if let Some(front) = self.waiters.front_mut() {
                 front.remaining = (front.remaining - available).max(0.0);
             }
@@ -164,7 +194,8 @@ impl Direction {
         queue.credit_front();
         queue.limit_mbps = mbps;
         if mbps == 0 {
-            queue.unpaid = 0.0;
+            queue.foreground_unpaid = 0.0;
+            queue.background_unpaid = 0.0;
             for waiter in &mut queue.waiters {
                 waiter.unpaid_after = 0.0;
                 waiter.remaining = 0.0;
@@ -203,13 +234,8 @@ impl Direction {
                 remaining: bytes as f64,
                 unpaid_after: 0.0,
             };
-            if foreground {
-                let insert = queue.waiters.iter().position(|waiter| !waiter.foreground);
-                let index = insert.unwrap_or(queue.waiters.len());
-                queue.waiters.insert(index, waiter);
-            } else {
-                queue.waiters.push_back(waiter);
-            }
+            let index = queue.insertion_index(foreground);
+            queue.waiters.insert(index, waiter);
             id
         };
         if foreground {
@@ -244,7 +270,7 @@ impl Direction {
                         .waiters
                         .front()
                         .filter(|waiter| waiter.id == ticket_id)
-                        .map(|waiter| queue.unpaid + waiter.remaining),
+                        .map(|waiter| queue.unpaid_before(waiter.foreground) + waiter.remaining),
                 )
             };
             if rate == 0 {
@@ -305,11 +331,7 @@ impl WaitTicket<'_> {
             if matches!(self.charge, Charge::Completed) && waiter.remaining >= 1.0 {
                 unpaid += waiter.remaining;
             }
-            if index == 0 {
-                queue.unpaid += unpaid;
-            } else {
-                queue.waiters[index - 1].unpaid_after += unpaid;
-            }
+            queue.retain_at(index, waiter.foreground, unpaid);
         }
         drop(queue);
         self.direction.changed.notify_waiters();
@@ -326,6 +348,72 @@ impl Drop for WaitTicket<'_> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_prefetch_preserves_queued_background_turns() {
+        let throttle = PayloadThrottle::new(0, 1);
+        let start = Instant::now();
+        let mut first = Box::pin(throttle.acquire_download(125_000, false));
+        assert!(futures::poll!(&mut first).is_pending());
+        throttle.retain_download(125_000, false);
+        let mut second = Box::pin(throttle.acquire_download(125_000, false));
+        assert!(futures::poll!(&mut second).is_pending());
+
+        assert!(first.await);
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        assert!(second.await);
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unlimited_mode_clears_cancelled_prefetch_debt() {
+        let throttle = PayloadThrottle::new(0, 1);
+        throttle.retain_download(125_000, false);
+        throttle.set_limits(None, Some(0));
+        throttle.set_limits(None, Some(1));
+
+        let start = Instant::now();
+        assert!(throttle.acquire_download(125_000, false).await);
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_prefetch_behind_foreground_stays_background() {
+        let throttle = PayloadThrottle::new(0, 1);
+        let mut first = Box::pin(throttle.acquire_download(125_000, true));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut prefetch = Box::pin(throttle.acquire_download(125_000, false));
+        assert!(futures::poll!(&mut prefetch).is_pending());
+        for _ in 0..1000 {
+            let mut charge = Box::pin(throttle.settle_download(125, false));
+            assert!(futures::poll!(&mut charge).is_pending());
+        }
+        assert_eq!(throttle.download.state.lock().unwrap().waiters.len(), 2);
+        drop(prefetch);
+        let start = Instant::now();
+        assert!(first.await);
+        assert!(throttle.acquire_download(125_000, true).await);
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        assert!(throttle.acquire_download(125_000, false).await);
+        assert_eq!(start.elapsed(), Duration::from_secs(4));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_prefetch_at_front_keeps_only_unpaid_bytes() {
+        let throttle = PayloadThrottle::new(0, 1);
+        let mut charge = Box::pin(throttle.settle_download(250_000, false));
+        assert!(futures::poll!(&mut charge).is_pending());
+        tokio::time::advance(Duration::from_millis(500)).await;
+        drop(charge);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        throttle.set_limits(None, Some(2));
+
+        let start = Instant::now();
+        assert!(throttle.acquire_download(125_000, true).await);
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+        assert!(throttle.acquire_download(125_000, false).await);
+        assert_eq!(start.elapsed(), Duration::from_millis(1500));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn abandoned_charges_preserve_live_turns_and_follow_rate_changes() {
@@ -345,12 +433,12 @@ mod tests {
         throttle.set_limits(None, Some(2));
         assert!(throttle.acquire_download(125_000, true).await);
         assert_eq!(started.elapsed(), Duration::from_millis(2250));
-        throttle.retain_download(125_000);
+        throttle.retain_download(125_000, true);
         throttle.set_limits(None, Some(0));
         throttle.set_limits(None, Some(1));
         assert!(throttle.acquire_download(125_000, true).await);
         assert_eq!(started.elapsed(), Duration::from_millis(3250));
-        throttle.retain_download(125_000);
+        throttle.retain_download(125_000, true);
         throttle.cancel();
         assert!(!throttle.settle_download(125_000, true).await);
     }
