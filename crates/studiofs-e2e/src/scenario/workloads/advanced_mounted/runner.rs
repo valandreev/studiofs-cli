@@ -946,12 +946,14 @@ fn large_history_status_unavailable(error: &ClientControllerError, expected_clie
         ])
 }
 
+const LARGE_HISTORY_STATUS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+
 fn observe_large_history_status(
     path: &Path,
     client: &str,
     volume: &str,
     deadline: Instant,
-    mut read: impl FnMut() -> Result<crate::client::ClientCommandOutput, ClientControllerError>,
+    mut read: impl FnMut(Duration) -> Result<crate::client::ClientCommandOutput, ClientControllerError>,
     mut now: impl FnMut() -> Instant,
     mut wait: impl FnMut(Duration),
 ) -> Result<LargeHistoryStatusSample, ScenarioError> {
@@ -961,8 +963,9 @@ fn observe_large_history_status(
             format!("large-history status deadline elapsed for {client}"),
         ))
     };
+    let mut budget = deadline.saturating_duration_since(now());
     loop {
-        match read() {
+        match read(budget.min(LARGE_HISTORY_STATUS_ATTEMPT_TIMEOUT)) {
             Ok(output) => {
                 let sample = parse_large_history_status(&output.stdout)?;
                 let mut names = output
@@ -990,7 +993,8 @@ fn observe_large_history_status(
                     break;
                 }
                 wait(remaining.min(LARGE_HISTORY_POLL_INTERVAL));
-                if now() >= deadline {
+                budget = deadline.saturating_duration_since(now());
+                if budget.is_zero() {
                     break;
                 }
             }
@@ -1134,7 +1138,7 @@ pub(in crate::scenario) fn run_large_history_cold_bootstrap_body(
             client,
             &volume_name,
             deadline,
-            || controller.status(client),
+            |timeout| controller.status_with_timeout(client, timeout),
             Instant::now,
             thread::sleep,
         )
@@ -2137,6 +2141,7 @@ mod tests {
     fn large_history_status_gap_requires_fresh_sample() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status");
+        let start = Instant::now();
         let mut reads = [
             Err(busy_status()),
             Ok(status_output("Name: vol\nLifecycle: CatchingUp")),
@@ -2146,9 +2151,12 @@ mod tests {
             &path,
             "a",
             "vol",
-            Instant::now() + Duration::from_secs(10),
-            || reads.next().unwrap(),
-            Instant::now,
+            start + Duration::from_secs(60),
+            |timeout| {
+                assert_eq!(timeout, Duration::from_secs(15));
+                reads.next().unwrap()
+            },
+            || start,
             |_| {},
         )
         .unwrap();
@@ -2171,7 +2179,8 @@ mod tests {
             "a",
             "vol",
             deadline,
-            || {
+            |timeout| {
+                assert_eq!(timeout, Duration::from_millis(1));
                 clock.set(deadline);
                 Ok(status_output("Name: vol\nLifecycle: Live"))
             },
@@ -2194,7 +2203,10 @@ mod tests {
             "a",
             "vol",
             deadline,
-            || Ok(status_output("Name: vol\nLifecycle: Live")),
+            |timeout| {
+                assert!(timeout.is_zero());
+                Ok(status_output("Name: vol\nLifecycle: Live"))
+            },
             || deadline + Duration::from_millis(1),
             |_| panic!("expired observation must not wait"),
         )
@@ -2210,17 +2222,23 @@ mod tests {
         let path = dir.path().join("status");
         let deadline = Instant::now();
         let mut reads = 0;
+        let checked = std::cell::Cell::new(false);
         let result = observe_large_history_status(
             &path,
             "a",
             "vol",
             deadline,
-            || {
+            |timeout| {
+                assert!(timeout.is_zero());
+                assert!(checked.get(), "compute remaining budget before first read");
                 reads += 1;
                 assert_eq!(reads, 1);
                 Err(busy_status())
             },
-            || deadline + Duration::from_millis(1),
+            || {
+                checked.set(true);
+                deadline + Duration::from_millis(1)
+            },
             |_| panic!("expired observation must not wait"),
         );
         assert_eq!(reads, 1);
@@ -2244,7 +2262,10 @@ mod tests {
             "a",
             "vol",
             start + budget,
-            || Err(busy_status()),
+            |timeout| {
+                assert_eq!(timeout, budget - elapsed.get());
+                Err(busy_status())
+            },
             || start + elapsed.get(),
             |d| {
                 assert!(!d.is_zero());
@@ -2296,7 +2317,7 @@ mod tests {
                     "a",
                     "vol",
                     Instant::now() + Duration::from_secs(10),
-                    || read.take().unwrap(),
+                    |_| read.take().unwrap(),
                     Instant::now,
                     |_| panic!("hard failure")
                 )
