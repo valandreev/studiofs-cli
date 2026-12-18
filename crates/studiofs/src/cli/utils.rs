@@ -20,7 +20,7 @@ where
     get_client_root_with_home(read_var, home::home_dir)
 }
 
-fn get_client_root_with_home<F, H>(read_var: F, home_dir: H) -> Result<PathBuf>
+pub(super) fn get_client_root_with_home<F, H>(read_var: F, home_dir: H) -> Result<PathBuf>
 where
     F: FnOnce(&str) -> Option<OsString>,
     H: FnOnce() -> Option<PathBuf>,
