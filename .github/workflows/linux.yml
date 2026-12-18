@@ -62,6 +62,7 @@ jobs:
           python3 tools/release/test_e2e_gate.py
           python3 tools/release/test_package.py
           python3 tools/release/test_linux_runtime.py
+          python3 -B -m unittest tools.release.test_install_cli
           cargo test -p studiofs-meta --features test-successor --lib -- version:: test_successor
           if cargo check -p studiofs --release --features test-successor > target/test-successor-release-check.log 2>&1; then
             echo 'release profile accepted the test-successor feature' >&2
