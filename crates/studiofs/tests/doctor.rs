@@ -209,6 +209,15 @@ fn sample(endpoint: String) -> studiofs_meta::FormatInfo {
 
 #[tokio::test]
 async fn doctor_only_heads_configured_bucket_and_marker() {
+    check_heads(false).await;
+}
+
+#[tokio::test]
+async fn doctor_bare_loopback_heads() {
+    check_heads(true).await;
+}
+
+async fn check_heads(bare: bool) {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -218,7 +227,15 @@ async fn doctor_only_heads_configured_bucket_and_marker() {
     http.set_nonblocking(true).unwrap();
     let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     unused.set_nonblocking(true).unwrap();
-    let mut info = sample(format!("http://{}", http.local_addr().unwrap()));
+    let address = http.local_addr().unwrap();
+    let mut info = sample(if bare {
+        address.to_string()
+    } else {
+        format!("http://{address}")
+    });
+    if !bare {
+        info.region.clear();
+    }
     info.metadata.postgres = Some(studiofs_meta::PostgresConfig {
         url: format!("postgres://{}", unused.local_addr().unwrap()),
         volume_id: 1,
@@ -248,6 +265,10 @@ async fn doctor_only_heads_configured_bucket_and_marker() {
                 assert!(bytes.len() < 16384);
             }
             let line = String::from_utf8(bytes).unwrap();
+            assert!(line.lines().any(|header| {
+                header.to_ascii_lowercase().starts_with("authorization:")
+                    && header.contains("/us-east-1/s3/aws4_request")
+            }));
             paths.push(line.lines().next().unwrap().to_string());
             let status = if paths.len() == 1 {
                 "200 OK"
@@ -589,6 +610,12 @@ async fn doctor_valkey_read_evidence() {
         ("layout", "metadata_missing"),
         ("denied", "permission_denied"),
         ("volume", "metadata_missing"),
+        ("partial", "metadata_durability_unknown"),
+        ("persistence", "metadata_durability_unknown"),
+        ("appendfsync", "metadata_durability_unknown"),
+        ("no-appendfsync-on-rewrite", "metadata_durability_unknown"),
+        ("disabled", "metadata_unsupported"),
+        ("complete", "metadata_readable"),
         ("readonly", "metadata_read_only"),
         ("unsupported", "metadata_unsupported"),
     ] {
@@ -624,6 +651,19 @@ async fn doctor_valkey_read_evidence() {
                             format!("${}\r\n{facts}\r\n", facts.len())
                         }
                     },
+                    "INFO" if args[1] == "memory" && case != "readonly" => {
+                        "+maxmemory_policy:noeviction\r\n".into()
+                    }
+                    "INFO" | "CONFIG" if case == "partial" => "-NOPERM private-error\r\n".into(),
+                    "INFO" if args[1] == "persistence" && case != "persistence" => {
+                        format!("+aof_enabled:{}\r\n", u8::from(case != "disabled"))
+                    }
+                    "CONFIG" if args[2] == "appendfsync" && case != args[2] => {
+                        "*2\r\n+appendfsync\r\n+always\r\n".into()
+                    }
+                    "CONFIG" if args[2] == "no-appendfsync-on-rewrite" && case != args[2] => {
+                        "*2\r\n+no-appendfsync-on-rewrite\r\n+no\r\n".into()
+                    }
                     "INFO" | "CONFIG" => "-NOPERM private-error\r\n".into(),
                     "HGETALL" if case == "layout" => "*0\r\n".into(),
                     "HGETALL" if case == "denied" => "-NOPERM private-error\r\n".into(),

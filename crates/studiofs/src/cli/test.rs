@@ -161,7 +161,7 @@ pub(super) fn signed_head(
         SigningCredentials {
             access_key: &info.access_key,
             secret_key: &info.secret_key,
-            region: &info.region,
+            region: studiofs_data::store::effective_s3_region(&info.region),
         },
     )
 }

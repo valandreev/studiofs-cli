@@ -96,6 +96,15 @@ pub(crate) async fn inspect(info: &FormatInfo) -> Result<(), Failure> {
         if matches!(admission, RedisAdmission::ReadOnly { .. }) {
             return Err(Failure::ReadOnly);
         }
+        if facts.aof_enabled != Some(true)
+            || facts.appendfsync.is_none()
+            || !facts
+                .no_appendfsync_on_rewrite
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case("no"))
+        {
+            return Err(Failure::DurabilityUnknown);
+        }
         Ok(())
     };
     tokio::select! {

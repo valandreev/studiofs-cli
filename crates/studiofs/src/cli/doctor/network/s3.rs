@@ -86,7 +86,9 @@ fn outcome(bucket: u16, marker: Option<u16>) -> Result<Finding, Failure> {
 }
 
 pub(super) async fn inspect(info: &FormatInfo) -> Result<Finding, Failure> {
-    let mut url = Url::parse(&info.endpoint).map_err(|_| Failure::Configuration)?;
+    let endpoint = studiofs_data::normalize_s3_endpoint_transport(&info.endpoint)
+        .map_err(|_| Failure::Configuration)?;
+    let mut url = Url::parse(&endpoint).map_err(|_| Failure::Configuration)?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()

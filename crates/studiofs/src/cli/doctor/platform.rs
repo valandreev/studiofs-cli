@@ -30,14 +30,25 @@ fn inspect() -> Finding {
         );
     }
     match crate::cli::settings::doctor_allow_other() {
-        Ok(true) if studiofs_linux_fuse::check_allow_other_permitted().is_err() => {
-            return Finding::new(
-                Status::Fail,
-                "allow_other_denied",
-                "Linux FUSE does not permit the saved allow_other setting.",
-                "Disable allow_other or ask the administrator to review user_allow_other in /etc/fuse.conf.",
-            );
-        }
+        Ok(true) => match studiofs_linux_fuse::inspect_allow_other() {
+            Ok(studiofs_linux_fuse::AllowOtherPermission::Permitted) => {}
+            Ok(studiofs_linux_fuse::AllowOtherPermission::Deferred) => {
+                return Finding::new(
+                    Status::Unknown,
+                    "allow_other_unknown",
+                    "Only fusermount3 may be able to read the FUSE configuration.",
+                    "Ask the administrator to verify user_allow_other in /etc/fuse.conf.",
+                );
+            }
+            Err(_) => {
+                return Finding::new(
+                    Status::Fail,
+                    "allow_other_denied",
+                    "Linux FUSE does not permit the saved allow_other setting.",
+                    "Disable allow_other or ask the administrator to review user_allow_other in /etc/fuse.conf.",
+                );
+            }
+        },
         Err(_) => {
             return Finding::new(
                 Status::Unknown,
@@ -103,18 +114,7 @@ fn inspect() -> Finding {
         };
     }
     let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let field = |name: &str| {
-        status
-            .lines()
-            .find_map(|s| s.strip_prefix(name))
-            .map(str::trim)
-    };
-    let admin = field("CapEff:")
-        .and_then(|s| u64::from_str_radix(s, 16).ok())
-        .is_some_and(|caps| caps & (1 << 21) != 0);
-    if !admin
-        && (helper.uid() != 0 || helper.mode() & 0o4000 == 0 || field("NoNewPrivs:") != Some("0"))
-    {
+    if !mount_privileges(&status, helper.uid(), helper.mode()) {
         return Finding::new(
             Status::Unknown,
             "mount_permission_unknown",
@@ -277,4 +277,49 @@ fn winfsp_version() -> Option<(u32, u32)> {
             .dwFileVersionMS;
         Some((version >> 16, version & 0xffff))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn mount_privileges(status: &str, uid: u32, mode: u32) -> bool {
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|s| s.strip_prefix(name))
+            .map(str::trim)
+    };
+    const CAP_SYS_ADMIN: u64 = 1 << 21;
+    let has_admin = |name| {
+        field(name)
+            .and_then(|s| u64::from_str_radix(s, 16).ok())
+            .is_some_and(|caps| caps & CAP_SYS_ADMIN != 0)
+    };
+    has_admin("CapEff:")
+        || (uid == 0
+            && mode & 0o4000 != 0
+            && field("NoNewPrivs:") == Some("0")
+            && has_admin("CapBnd:"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn doctor_helper_privileges() {
+    let base = "CapEff: 0\nNoNewPrivs: 0\n";
+    let allowed = format!("{base}CapBnd: 200000");
+    assert!(mount_privileges(&allowed, 0, 0o4755));
+    assert!(mount_privileges("CapEff: 200000", 1000, 0o755));
+    assert!(!mount_privileges(&allowed, 1000, 0o4755));
+    assert!(!mount_privileges(&allowed, 0, 0o755));
+    assert!(!mount_privileges(
+        &allowed.replace("Privs: 0", "Privs: 1"),
+        0,
+        0o4755
+    ));
+    for mask in ["0", "invalid", ""] {
+        assert!(!mount_privileges(
+            &format!("{base}CapBnd: {mask}"),
+            0,
+            0o4755
+        ));
+    }
+    assert!(!mount_privileges(base, 0, 0o4755));
 }

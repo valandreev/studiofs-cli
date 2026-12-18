@@ -86,16 +86,7 @@ pub(crate) async fn inspect(info: &FormatInfo) -> Result<(), Failure> {
         }
         let (_, pending) = migrations::registered_schema_status(&tx, false)
             .await
-            .map_err(|error| match error {
-                MetaError::UpgradeRequired { .. } | MetaError::RepairRequired(_) => {
-                    Failure::Incompatible
-                }
-                MetaError::Storage(detail) if detail.ends_with("(SQLSTATE 42501)") => {
-                    Failure::Permission
-                }
-                MetaError::Timeout(_) => Failure::Timeout,
-                _ => Failure::Inconclusive,
-            })?;
+            .map_err(schema_failure)?;
         if !pending.is_empty() {
             return Err(Failure::Incompatible);
         }
@@ -105,4 +96,34 @@ pub(crate) async fn inspect(info: &FormatInfo) -> Result<(), Failure> {
         result = read => result,
         _ = connection => Err(Failure::Connection),
     }
+}
+
+fn schema_failure(error: MetaError) -> Failure {
+    match error {
+        MetaError::UpgradeRequired { .. } | MetaError::RepairRequired(_) => Failure::Incompatible,
+        MetaError::Storage(detail) if detail.ends_with("(SQLSTATE 42501)") => Failure::Permission,
+        MetaError::Storage(detail) if detail.ends_with("(SQLSTATE 57014)") => Failure::Timeout,
+        MetaError::RemoteUnavailable(_) => Failure::Connection,
+        MetaError::Timeout(_) => Failure::Timeout,
+        _ => Failure::Inconclusive,
+    }
+}
+
+#[test]
+fn doctor_schema_failures() {
+    assert_eq!(
+        schema_failure(MetaError::Storage("opaque (SQLSTATE 42501)".into())),
+        Failure::Permission
+    );
+    assert_eq!(
+        schema_failure(MetaError::Storage("opaque (SQLSTATE 57014)".into())),
+        Failure::Timeout
+    );
+}
+#[test]
+fn doctor_schema_disconnect() {
+    assert_eq!(
+        schema_failure(MetaError::RemoteUnavailable("opaque".into())),
+        Failure::Connection
+    );
 }

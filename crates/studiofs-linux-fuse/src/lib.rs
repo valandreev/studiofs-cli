@@ -314,14 +314,36 @@ impl From<AllowOtherPreflightError> for io::Error {
 /// [`FUSE_CONF_PATH`]; without it `fusermount3` rejects the mount with a
 /// generic message, so callers should run this before mounting.
 pub fn check_allow_other_permitted() -> Result<(), AllowOtherPreflightError> {
-    // SAFETY: `geteuid` has no preconditions.
-    let euid = unsafe { libc::geteuid() };
-    check_allow_other_config(euid, Path::new(FUSE_CONF_PATH))
+    if inspect_allow_other()? == AllowOtherPermission::Deferred {
+        tracing::warn!(
+            path = FUSE_CONF_PATH,
+            "cannot read FUSE configuration to preflight allow_other; deferring to fusermount3"
+        );
+    }
+    Ok(())
 }
 
-fn check_allow_other_config(euid: u32, path: &Path) -> Result<(), AllowOtherPreflightError> {
+/// Evidence available before invoking the privileged mount helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowOtherPermission {
+    /// Root or a matching configuration directive.
+    Permitted,
+    /// Only the helper may be able to read the configuration.
+    Deferred,
+}
+
+/// Inspect the current user's permission without invoking the helper.
+pub fn inspect_allow_other() -> Result<AllowOtherPermission, AllowOtherPreflightError> {
+    // SAFETY: `geteuid` has no preconditions.
+    check_allow_other_config(unsafe { libc::geteuid() }, Path::new(FUSE_CONF_PATH))
+}
+
+fn check_allow_other_config(
+    euid: u32,
+    path: &Path,
+) -> Result<AllowOtherPermission, AllowOtherPreflightError> {
     if euid == 0 {
-        return Ok(());
+        return Ok(AllowOtherPermission::Permitted);
     }
     let contents = match std::fs::read(path) {
         // fusermount3 parses bytes; non-UTF-8 comments must not hide the keyword.
@@ -330,11 +352,7 @@ fn check_allow_other_config(euid: u32, path: &Path) -> Result<(), AllowOtherPref
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             // Setuid-root fusermount3 can read a config this user cannot
             // (for example 0640 root:fuse), so let it make the decision.
-            tracing::warn!(
-                path = %path.display(),
-                "cannot read FUSE configuration to preflight allow_other; deferring to fusermount3"
-            );
-            return Ok(());
+            return Ok(AllowOtherPermission::Deferred);
         }
         Err(source) => {
             return Err(AllowOtherPreflightError::UnreadableConfig {
@@ -344,7 +362,7 @@ fn check_allow_other_config(euid: u32, path: &Path) -> Result<(), AllowOtherPref
         }
     };
     if fuse_conf_allows_other(&contents) {
-        Ok(())
+        Ok(AllowOtherPermission::Permitted)
     } else {
         Err(AllowOtherPreflightError::MissingUserAllowOther {
             path: path.to_path_buf(),
@@ -436,8 +454,10 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
             .expect("make fuse.conf unreadable");
 
-        super::check_allow_other_config(1000, &path)
-            .expect("unreadable config defers to setuid fusermount3");
+        assert_eq!(
+            super::check_allow_other_config(1000, &path).unwrap(),
+            super::AllowOtherPermission::Deferred
+        );
     }
 
     #[test]

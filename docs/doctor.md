@@ -32,12 +32,16 @@ this read and both network checks, including name resolution.
 * Redis-compatible volumes use the configured server’s admission facts, layout
   registry and volume hash. Unsupported admission fails. If only read-only
   admission is established, Doctor reports unknown and suggests which server
-  settings and grants to verify. No PostgreSQL connection is needed. A local-only
+  settings and grants to verify. Even with `noeviction` confirmed, missing
+  `INFO persistence` or `CONFIG GET` evidence for AOF and fsync settings
+  leaves durability unknown. Doctor does not test write access.
+  No PostgreSQL connection is needed. A local-only
   metadata backend skips the metadata service check.
 * S3 receives at most two signed HEAD requests, for the bucket and the
   `<volume>/.studiofs-volume` marker. Doctor follows no redirects, lists no
   objects and reads no object bodies. It honors the same proxy environment
-  variables as the data client. Bucket inspection can be denied while
+  variables as the data client, uses `us-east-1` for an empty region and
+  accepts bare host-port addresses only for loopback endpoints. Bucket inspection can be denied while
   marker headers remain readable. HTTP 401 indicates an authentication failure.
   A HEAD response of 403 cannot distinguish bad credentials or signing from
   policy denial and cannot establish marker existence. A missing marker can be
@@ -47,7 +51,10 @@ this read and both network checks, including name resolution.
 
 Linux checks the linked libfuse3 runtime, worker override, executable
 `fusermount3`, helper privileges and access to the FUSE device. When saved `allow_other` is
-enabled, Doctor uses the same permission check as mount. It reads Linux settings
+enabled, Doctor reports unknown if permission to read `/etc/fuse.conf` is
+denied and the actual mount would defer to the helper. When relying on the
+setuid-root helper, Doctor also checks that `NoNewPrivs` is clear and the
+capability bounding set includes `CAP_SYS_ADMIN`. It reads Linux settings
 from absolute `XDG_CONFIG_HOME` or `$HOME/.config` without creating them. The dynamic
 loader must first start StudioFS. See [Linux archive selection](releases.md)
 for ABI requirements. Windows checks the architecture-specific WinFsp runtime

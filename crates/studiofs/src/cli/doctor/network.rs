@@ -3,7 +3,7 @@ use super::{Finding, Status};
 use crate::cli::utils;
 use studiofs_meta::{
     FormatInfo, MetadataBackend, RedbMetaEngine,
-    shared_metadata::doctor::{self, Failure},
+    doctor::{self, Failure},
 };
 use tokio::sync::OnceCell;
 
@@ -159,6 +159,14 @@ fn failure(error: Failure) -> Finding {
             "The Redis-compatible server failed admission checks.",
             "Check standalone mode, supported version, AOF durability and noeviction policy.",
         ),
+        DurabilityUnknown => {
+            return Finding::new(
+                Status::Unknown,
+                "metadata_durability_unknown",
+                "Metadata is readable, but AOF durability settings could not be verified.",
+                "Check INFO persistence and CONFIG GET permissions for appendfsync and no-appendfsync-on-rewrite.",
+            );
+        }
         ReadOnly => {
             return Finding::new(
                 Status::Unknown,
