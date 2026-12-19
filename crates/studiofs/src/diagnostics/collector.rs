@@ -72,6 +72,7 @@ pub(crate) struct Observation {
     pub delta: Counters,
 }
 
+#[cfg(all(test, unix))]
 pub(crate) struct Details {
     pub observation: Observation,
     pub events: Vec<Timed<EventHeader>>,
@@ -118,6 +119,7 @@ impl LocalEvidenceReader {
         }
     }
 
+    #[cfg(all(test, unix))]
     pub(crate) async fn health(&mut self) -> SyncHealth {
         self.poll().await.health
     }
@@ -142,6 +144,7 @@ impl LocalEvidenceReader {
         (health.source == Source::Live).then_some((health, gauges))
     }
 
+    #[cfg(all(test, unix))]
     pub(crate) async fn poll(&mut self) -> Observation {
         if let Some((d, reply)) = self.request(None).await {
             return self.observe(&d, reply, now_unix_millis());
@@ -168,6 +171,7 @@ impl LocalEvidenceReader {
         }
     }
 
+    #[cfg(all(test, unix))]
     pub(crate) async fn details(&mut self, limit: usize) -> Option<Details> {
         let limit = limit.min(EVENT_LIMIT);
         let (d, mut reply) = self.request(Some(limit)).await?;

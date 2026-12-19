@@ -65,15 +65,19 @@ authorityKeyIdentifier = keyid
 CERT_SCRIPT = """\
 set -e
 cd /certs
-openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=studiofs-local-ca -addext keyUsage=critical,keyCertSign,cRLSign -keyout ca.key -out ca.crt
+# RustFS can start with a clock just behind the signing container on Docker Desktop.
+start=$(date -u -d '5 minutes ago' +%Y%m%d%H%M%SZ)
+openssl req -x509 -newkey rsa:2048 -nodes -not_before "$start" -days 3650 -subj /CN=studiofs-local-ca -addext keyUsage=critical,keyCertSign,cRLSign -keyout ca.key -out ca.crt
 openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout server.key -out server.csr
-openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 -extfile server.ext -out server.crt
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -not_before "$start" -days 825 -extfile server.ext -out server.crt
 mkdir rustfs
 cp server.crt rustfs/rustfs_cert.pem
 cp server.key rustfs/rustfs_key.pem
 # The CA key is never needed again (each `up` makes a new CA); keeping it in the
 # mounted directory would let any service mint certificates the clients trust.
 rm server.csr ca.srl ca.key
+# Check the whole chain from the perspective of a slightly slower service clock.
+openssl verify -attime "$(date -u -d '1 minute ago' +%s)" -CAfile ca.crt server.crt
 # Throwaway local server keys; every service image runs as a different uid.
 chmod 644 server.key rustfs/rustfs_key.pem
 """
