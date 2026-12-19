@@ -2784,6 +2784,38 @@ fn resolve_mount_meta_session(
 
 // ─── Daemon spawn ────────────────────────────────────────────────────────────
 
+#[cfg(windows)]
+fn configure_windows_daemon(cmd: &mut std::process::Command) -> anyhow::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::Foundation::{
+        HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+    };
+    use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+
+    // Stdio::null replaces the daemon's standard streams, but CreateProcess
+    // also inherits other inheritable handles. A duplicate launcher pipe
+    // keeps a caller waiting for EOF until the daemon itself unmounts.
+    for raw in [
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        let handle = HANDLE(raw);
+        // SAFETY: these are borrowed process streams. Only the inheritance
+        // flag changes, and the launcher retains ownership until exit.
+        unsafe {
+            if !handle.is_invalid() && GetFileType(handle) == FILE_TYPE_PIPE {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
+            }
+        }
+    }
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    Ok(())
+}
+
 /// Re-execute the current process without `-d`/`--detach`, detached from the
 /// terminal. The child enables daily-rotated tracing logs under the client root.
 fn spawn_daemon(
@@ -2824,12 +2856,7 @@ fn spawn_daemon(
         .stderr(std::process::Stdio::null());
 
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
+    configure_windows_daemon(&mut cmd)?;
 
     #[cfg(unix)]
     {
@@ -4159,6 +4186,43 @@ mod tests {
         assert_eq!(backend.name(), "unsupported-unix");
         #[cfg(windows)]
         assert_eq!(backend.name(), "WinFSP");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detached_daemon_does_not_keep_launcher_pipes_open() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+
+        const PROBE: &str = "STUDIOFS_TEST_DAEMON_PIPE_PROBE";
+        let exe = std::env::current_exe().unwrap();
+        if std::env::var_os(PROBE).is_none() {
+            let output = std::process::Command::new(exe)
+                .args([
+                    "detached_daemon_does_not_keep_launcher_pipes_open",
+                    "--nocapture",
+                ])
+                .env(PROBE, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        configure_windows_daemon(&mut std::process::Command::new(exe)).unwrap();
+        for raw in [io::stdout().as_raw_handle(), io::stderr().as_raw_handle()] {
+            let mut flags = 0;
+            // SAFETY: the test process owns these redirected standard streams.
+            unsafe { GetHandleInformation(HANDLE(raw), &mut flags) }.unwrap();
+            assert_eq!(
+                flags & HANDLE_FLAG_INHERIT.0,
+                0,
+                "launcher pipe is inheritable"
+            );
+        }
     }
 
     #[test]

@@ -79,6 +79,9 @@ const CLIENT_COLD_BASELINE: &str = "client-cold-baseline";
 const CLIENT_COLD_SUCCESSOR: &str = "client-cold-successor";
 const CLIENT_BASELINE_PROBE: &str = "client-baseline-probe";
 
+// Both fresh clients and remounted peers can fetch and hash the full
+// multi-chunk file from RustFS during a single two-tree snapshot.
+const PAIR_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 const CONVERGENCE_TIMEOUT: Duration = Duration::from_secs(90);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -1816,8 +1819,7 @@ fn run_baseline_successor_pair(
                     context.scenario_dir.join("cell02-cold-bootstrap"),
                     CONVERGENCE_TIMEOUT,
                     POLL_INTERVAL,
-                    // Cold clients fetch and hash the full multi-chunk file from RustFS.
-                    Duration::from_secs(60),
+                    PAIR_SNAPSHOT_TIMEOUT,
                     &Default::default(),
                 )?;
                 controller.unmount(CLIENT_COLD_BASELINE)?;
@@ -3085,11 +3087,13 @@ fn wait_pair_converged(
         ClientMount::new(CLIENT_SUCCESSOR, mount_a.to_path_buf()),
         ClientMount::new(CLIENT_BASELINE, mount_b.to_path_buf()),
     ];
-    wait_for_convergence(
+    wait_for_convergence_with_options(
         &mounts,
         context.scenario_dir.join(label),
         CONVERGENCE_TIMEOUT,
         POLL_INTERVAL,
+        PAIR_SNAPSHOT_TIMEOUT,
+        &Default::default(),
     )?;
     Ok(())
 }
@@ -4026,6 +4030,14 @@ pub(crate) fn validate_matrix_report(report: &ForwardCompatMatrixReport) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_snapshot_budget_covers_cold_remount_read() {
+        // WinFSP cell 05 completed its two-tree probe 2984 ms past the old 15 s limit.
+        let observed = Duration::from_millis(17_984);
+        assert!(PAIR_SNAPSHOT_TIMEOUT > observed);
+        assert!(PAIR_SNAPSHOT_TIMEOUT < CONVERGENCE_TIMEOUT);
+    }
 
     #[test]
     fn rustcrypto_file_checksum() {
