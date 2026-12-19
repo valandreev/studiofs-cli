@@ -2170,7 +2170,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn claim_or_follow_does_not_wait_forever_after_owned_retry() {
         let (volume, catalog, claim, source_descriptor, captured_at) = test_snapshot_state();
         let source_dir = tempfile::tempdir().expect("source tempdir");
@@ -2195,6 +2195,8 @@ mod tests {
             .expect("worker"),
         );
 
+        // Pause time so the blocking redb scan cannot consume the follow deadline.
+        // A worker that parks after recording the retry still times out.
         let result = tokio::time::timeout(
             Duration::from_secs(1),
             worker.claim_or_follow(snapshot_id, CancellationToken::new()),
