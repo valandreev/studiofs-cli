@@ -20,6 +20,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import hmac
+import json
 import os
 import shutil
 import socket
@@ -101,11 +102,24 @@ user default off
 # holds local-test credentials is docker-compose.yml.
 
 
-def compose_yaml() -> str:
+def is_rootless(options: list[str]) -> bool:
+    return sys.platform.startswith("linux") and "name=rootless" in options
+
+
+def bind_user(options: list[str]) -> str | None:
+    # Rootless Docker maps container root to the host user and other IDs to subordinate IDs.
+    if is_rootless(options):
+        return "0:0"
+    if hasattr(os, "getuid"):
+        return f"{os.getuid()}:{os.getgid()}"
+    return None
+
+
+def compose_yaml(identity: str | None) -> str:
     # Linux: run as the invoking user so bind-mounted data stays deletable by `up`.
     # Docker Desktop (Windows/macOS) maps ownership itself, so the image default user is kept.
     linux = sys.platform.startswith("linux")
-    user = f'\n    user: "{os.getuid()}:{os.getgid()}"' if linux else ""
+    user = f'\n    user: "{identity}"' if linux else ""
     # Docker Desktop shares host folders over 9p/virtiofs: case-insensitive, and RustFS's
     # renames fail there (it logs "Unsupported filesystem"). So RustFS keeps its objects in
     # Compose volumes on the VM's ext4; `up` deletes them, `down` keeps them.
@@ -192,12 +206,15 @@ def compose(*args: str, capture: bool = False) -> str:
     return run("docker", "compose", "-f", str(COMPOSE), *args, capture=capture)
 
 
-def check_tools() -> None:
+def check_tools() -> list[str]:
     if shutil.which("docker") is None:
         sys.exit("docker not found on PATH")
     try:
         subprocess.run(["docker", "compose", "version"], check=True, capture_output=True)
-        subprocess.run(["docker", "info"], check=True, capture_output=True)
+        info = subprocess.run(
+            ["docker", "info", "--format", "{{json .SecurityOptions}}"], check=True, capture_output=True
+        )
+        return json.loads(info.stdout) or []
     except subprocess.CalledProcessError:
         sys.exit("docker compose is missing or the Docker daemon is not running")
 
@@ -208,8 +225,15 @@ def stop(delete_volumes: bool = False) -> None:
         compose("down", "--remove-orphans", *(["--volumes"] if delete_volumes else []))
 
 
-def wipe() -> None:
+def wipe(rootless: bool) -> None:
     """Deletes old data and certificates under .backend."""
+    # PostgreSQL and Valkey drop privileges and leave private directories owned by
+    # subordinate IDs. Only container root can traverse them on the next startup.
+    if rootless and DATA.exists():
+        run(
+            "docker", "run", "--rm", "--user", "0:0", "-v", f"{DATA}:/wipe",
+            "--entrypoint", "rm", PG_IMAGE, "-rf", *(f"/wipe/{name}" for name in SERVICES),
+        )
     for name in SERVICES:
         if (DATA / name).exists():
             shutil.rmtree(DATA / name)
@@ -219,9 +243,9 @@ def wipe() -> None:
     CERTS.mkdir(parents=True)
 
 
-def make_certs() -> None:
+def make_certs(identity: str | None) -> None:
     (CERTS / "server.ext").write_text(SERVER_EXT)
-    user = ["--user", f"{os.getuid()}:{os.getgid()}"] if hasattr(os, "getuid") else []
+    user = ["--user", identity] if identity else []
     run("docker", "run", "--rm", *user, "-v", f"{CERTS}:/certs", "--entrypoint", "sh", PG_IMAGE, "-c", CERT_SCRIPT)
 
 
@@ -337,13 +361,14 @@ def write_env(values: dict[str, str], env_file: Path = ENV_FILE) -> bool:
 
 
 def up() -> None:
-    check_tools()
+    options = check_tools()
+    identity = bind_user(options)
     stop(delete_volumes=True)
-    wipe()
-    COMPOSE.write_text(compose_yaml())
+    wipe(is_rootless(options))
+    COMPOSE.write_text(compose_yaml(identity))
     (BACKEND / "valkey.conf").write_text(VALKEY_CONF)
     compose("pull")
-    make_certs()
+    make_certs(identity)
     compose("up", "-d", "--wait", "--wait-timeout", "180")
     check_versions()
     ca = CERTS / "ca.crt"
@@ -357,6 +382,14 @@ def up() -> None:
 
 
 def self_test() -> None:
+    if sys.platform.startswith("linux"):
+        assert bind_user(["name=seccomp"]) == f"{os.getuid()}:{os.getgid()}"
+        identity = bind_user(["name=seccomp,profile=builtin", "name=rootless"])
+        assert identity == "0:0", identity
+        assert compose_yaml(identity).count('user: "0:0"') == len(SERVICES)
+    else:
+        assert "    user:" not in compose_yaml(bind_user([]))
+
     values = {"A": "1", "B": "2"}
     once = render_env("X=0\nA=old\n# A=comment\n", values)
     assert once == f'X=0\n{DISABLED}A=old\n# A=comment\n\n{BEGIN}\nA="1"\nB="2"\n{END}\n', once
