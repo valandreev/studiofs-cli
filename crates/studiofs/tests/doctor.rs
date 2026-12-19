@@ -1,3 +1,5 @@
+//! Integration tests for `studiofs doctor` diagnostics, exit codes, and redacted support reports.
+
 use std::{
     fs,
     path::Path,
