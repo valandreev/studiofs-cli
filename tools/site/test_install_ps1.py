@@ -66,6 +66,7 @@ class InstallPs1(unittest.TestCase):
                 else:
                     winreg.SetValueEx(key, "Path", 0, saved[1], saved[0])
         self.addCleanup(restore)
+        self.restore_user_path = restore
 
     def user_path(self):
         import winreg
@@ -121,6 +122,8 @@ class InstallPs1(unittest.TestCase):
                     self.skipTest(f"{shell} is not installed")
                 if self.installed.exists():
                     self.installed.unlink()
+                # Each shell must add Path itself, so its broadcast and cleanup really run.
+                self.restore_user_path()
                 self.release()
                 signals_before = self.signal_variables()
                 result = self.run_installer(shell, hide_winfsp=True)
