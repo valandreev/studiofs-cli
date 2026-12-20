@@ -122,6 +122,7 @@ class InstallPs1(unittest.TestCase):
                 if self.installed.exists():
                     self.installed.unlink()
                 self.release()
+                signals_before = self.signal_variables()
                 result = self.run_installer(shell, hide_winfsp=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.installed.read_bytes(), self.program)
@@ -130,7 +131,8 @@ class InstallPs1(unittest.TestCase):
                 self.assertIn(str(self.installed.parent), value.split(";"))
                 import winreg
                 self.assertEqual(kind, winreg.REG_EXPAND_SZ)
-                self.assertEqual(self.signal_variables(), [])
+                # Compare with the state before, so leftovers from older runs do not matter.
+                self.assertEqual(self.signal_variables(), signals_before)
 
                 self.server.requests.clear()
                 again = self.run_installer(shell)
