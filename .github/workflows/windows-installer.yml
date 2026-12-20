@@ -4,10 +4,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/windows-installer.yml'
-      - 'tools/install.ps1'
-      - 'tools/release/*install*.py'
-      - 'tools/release/linux_runtime.py'
-      - 'tools/release/linux-packages.json'
+      - 'site/install.ps1'
+      - 'tools/site/test_install_*.py'
   workflow_dispatch:
 
 permissions:
@@ -23,5 +21,5 @@ jobs:
           persist-credentials: false
       - name: Prepare WinFsp on the disposable runner
         run: choco install winfsp -y
-      - name: Verify installer decisions and the native PowerShell entry point
-        run: python -B -m unittest -v tools.release.test_install_cli tools.release.test_windows_installer
+      - name: Verify install.ps1 in Windows PowerShell 5.1 and PowerShell 7
+        run: python -B -m unittest -v tools.site.test_install_ps1

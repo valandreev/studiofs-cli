@@ -251,10 +251,22 @@ nc -vz 100.101.102.103 5432
 | System | Driver | Details |
 | -- | -- | -- |
 | Windows x64 | [WinFSP 2026+](https://github.com/winfsp/winfsp/releases) | [chapter 10](10-install-studiofs-on-windows.md) |
-| macOS | [macFUSE 5.4.0+](https://macfuse.github.io/) (requires allowing the system extension and a restart) | [chapter 11](11-install-studiofs-on-macos.md) |
+| macOS | [macFUSE 5.5+](https://macfuse.github.io/) (requires allowing the system extension and a restart) | [chapter 11](11-install-studiofs-on-macos.md) |
 | Linux | `fuse3` from your distribution's repository | [chapter 12](12-install-studiofs-on-linux.md) |
 
-Download the build for your system from the [releases page](https://github.com/valandreev/studiofs-cli/releases), put `studiofs` on your `PATH`, and check:
+Install the driver, then StudioFS itself. On macOS and Linux:
+
+```bash
+curl -fsSL https://studiofs.app/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://studiofs.app/install.ps1 | iex
+```
+
+The installer lists anything still missing. Open a new terminal and check:
 
 ```bash
 studiofs --version

@@ -1,0 +1,174 @@
+# StudioFS installer for Windows.
+#
+#   irm https://studiofs.app/install.ps1 | iex
+#
+# Installs the latest stable StudioFS release into %LOCALAPPDATA%\Programs\StudioFS,
+# adds that folder to the user PATH and lists missing system components. If StudioFS
+# is already installed, it changes nothing and points to `studiofs upgrade`.
+#
+# Works in Windows PowerShell 5.1 and PowerShell 7. Errors use throw, never exit,
+# so running through iex never closes the PowerShell window. Everything runs inside
+# Install-StudioFS, so a partially downloaded script does nothing.
+
+function Install-StudioFS {
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    if ($env:OS -ne 'Windows_NT') { throw 'StudioFS installer: use install.sh on macOS and Linux.' }
+    $releases = 'https://github.com/valandreev/studiofs-cli/releases'
+    if ($env:STUDIOFS_INSTALL_RELEASES) { $releases = $env:STUDIOFS_INSTALL_RELEASES }
+    $dir = Join-Path $env:LOCALAPPDATA 'Programs\StudioFS'
+    $exe = Join-Path $dir 'studiofs.exe'
+
+    # 1. Already installed: never replace it here.
+    $existing = $null
+    if (Test-Path -LiteralPath $exe) {
+        $existing = $exe
+    } else {
+        $found = Get-Command 'studiofs.exe' -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($found) { $existing = $found.Path }
+    }
+    if ($existing) {
+        Write-Host "StudioFS is already installed: $existing"
+        Write-Host 'To update it, run: studiofs upgrade'
+        return
+    }
+
+    # 2. Which package fits this computer. The machine-wide value stays native
+    #    even when this PowerShell runs under x64 emulation on ARM64.
+    $environmentKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+    $arch = (Get-ItemProperty -LiteralPath $environmentKey).PROCESSOR_ARCHITECTURE
+    if ($arch -eq 'AMD64') {
+        $target = 'x86_64-pc-windows'; $winfspDll = 'winfsp-x64.dll'; $vcArch = 'x64'
+    } elseif ($arch -eq 'ARM64') {
+        $target = 'aarch64-pc-windows'; $winfspDll = 'winfsp-a64.dll'; $vcArch = 'arm64'
+    } else {
+        throw "StudioFS installer: unsupported processor '$arch'. StudioFS supports x64 and ARM64 Windows."
+    }
+
+    $missing = @()
+    $vcKey = "HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\$vcArch"
+    $vc = Get-ItemProperty -LiteralPath $vcKey -ErrorAction SilentlyContinue
+    $vcDll = Join-Path $env:SystemRoot 'System32\vcruntime140.dll'
+    if (-not (($vc -and $vc.Installed -eq 1) -or ($vcArch -eq 'x64' -and (Test-Path -LiteralPath $vcDll)))) {
+        $missing += "Microsoft Visual C++ Redistributable ($vcArch): https://aka.ms/vs/17/release/vc_redist.$vcArch.exe"
+    }
+    # The same rule as `studiofs doctor`: the WinFsp DLL must report version 2.1 or later.
+    $winfsp = $null
+    foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        if ($root -and -not $winfsp) {
+            $candidate = Join-Path $root "WinFsp\bin\$winfspDll"
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $winfsp = $candidate }
+        }
+    }
+    $winfspFound = ''
+    $winfspOk = $false
+    if ($winfsp) {
+        $info = (Get-Item -LiteralPath $winfsp).VersionInfo
+        $winfspFound = " (found $($info.FileMajorPart).$($info.FileMinorPart))"
+        $winfspOk = $info.FileMajorPart -gt 2 -or ($info.FileMajorPart -eq 2 -and $info.FileMinorPart -ge 1)
+    }
+    if (-not $winfspOk) {
+        $missing += "WinFsp 2026 or later$winfspFound from https://winfsp.dev/rel/ (needs administrator rights; restart if asked)"
+    }
+
+    # 3. Latest stable release: GitHub redirects /latest to /tag/vX.Y.Z.
+    [Net.ServicePointManager]::SecurityProtocol =
+        [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    try {
+        $response = Invoke-WebRequest -UseBasicParsing -Uri "$releases/latest"
+    } catch {
+        throw "StudioFS installer: cannot reach GitHub Releases. Check the network connection and try again. $_"
+    }
+    $base = $response.BaseResponse
+    if ($base.PSObject.Properties['ResponseUri']) {
+        $final = $base.ResponseUri.AbsoluteUri                  # Windows PowerShell 5.1
+    } else {
+        $final = $base.RequestMessage.RequestUri.AbsoluteUri    # PowerShell 7
+    }
+    $tag = ($final.TrimEnd('/') -split '/')[-1]
+    if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+        throw "StudioFS installer: cannot find the latest stable StudioFS release (got '$tag')."
+    }
+    $version = $tag.Substring(1)
+    $name = "studiofs-$version-$target"
+    Write-Host "Installing StudioFS $version ($target)..."
+
+    # 4. Download, verify and put the program in place.
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('studiofs-install-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        $zip = Join-Path $tmp "$name.zip"
+        foreach ($file in @("$name.zip", "$name.zip.sha256")) {
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri "$releases/download/$tag/$file" -OutFile (Join-Path $tmp $file)
+            } catch {
+                throw "StudioFS installer: download failed: $releases/download/$tag/$file. $_"
+            }
+        }
+        $expected = (Get-Content -Raw -LiteralPath "$zip.sha256").TrimEnd()
+        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+        if ($expected -cne "$actual  $name.zip") {
+            throw 'StudioFS installer: the downloaded package failed the checksum test. Try again later.'
+        }
+        $unpacked = Join-Path $tmp 'unpacked'
+        Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
+        $source = Join-Path $unpacked "$name\studiofs.exe"
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            throw 'StudioFS installer: the downloaded package is damaged.'
+        }
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $staged = Join-Path $dir '.studiofs-install.exe'
+        Copy-Item -LiteralPath $source -Destination $staged -Force
+        Unblock-File -LiteralPath $staged
+        Move-Item -LiteralPath $staged -Destination $exe -Force
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host "Installed $exe"
+
+    # 5. PATH: keep the user Path expandable (REG_EXPAND_SZ) and tell Windows it changed.
+    $environment = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    try {
+        $raw = [string]$environment.GetValue('Path', '',
+            [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $entries = @($raw -split ';' | Where-Object { $_ })
+        $present = $entries | Where-Object {
+            [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ieq $dir.TrimEnd('\')
+        }
+        if (-not $present) {
+            $environment.SetValue('Path', ((@($entries) + $dir) -join ';'),
+                [Microsoft.Win32.RegistryValueKind]::ExpandString)
+        }
+    } finally {
+        $environment.Close()
+    }
+    if (-not $present) {
+        # Setting a user variable broadcasts WM_SETTINGCHANGE, so new terminals see the new Path.
+        [Environment]::SetEnvironmentVariable('STUDIOFS_INSTALLER', '1', 'User')
+        [Environment]::SetEnvironmentVariable('STUDIOFS_INSTALLER', $null, 'User')
+        Write-Host "Added $dir to your user PATH."
+    }
+    if (-not (($env:Path -split ';') -contains $dir)) { $env:Path = "$env:Path;$dir" }
+
+    # 6. What is still needed before mounting. Starting studiofs.exe without its DLLs
+    #    would show a Windows error dialog, so only run it when nothing is missing.
+    if ($missing.Count -gt 0) {
+        Write-Host ''
+        Write-Host 'Missing components. Install them before using StudioFS:'
+        foreach ($item in $missing) { Write-Host "  - $item" }
+        Write-Host ''
+        Write-Host 'Then open a new terminal and run: studiofs --help'
+        return
+    }
+    $started = ''
+    try { $started = (& $exe --version 2>$null | Select-Object -First 1) } catch { $started = '' }
+    Write-Host ''
+    if ($started) {
+        Write-Host "$started is ready. Open a new terminal and run: studiofs --help"
+    } else {
+        Write-Host 'StudioFS was installed but did not start. Check the Visual C++ Redistributable and WinFsp, then run: studiofs --help'
+    }
+}
+
+Install-StudioFS

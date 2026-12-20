@@ -7,52 +7,47 @@ In this chapter, we will prepare the system, download StudioFS, and check that i
 
 ## Install from the terminal
 
-Install the distribution's FUSE3 and binutils packages first (see below). The tray and
-its desktop integration are optional. **Before replacing a working copy, read both
-Linux warnings below**, including the Ubuntu 24.04 worker limit change.
-
-From the [official repository](https://github.com/valandreev/studiofs-cli), download and unpack
-the source for a stable release containing the installer. Open its root folder in a terminal.
-Keep the entire `tools` folder together. Use native Python 3.9+ and your regular account.
-The installer downloads the newest stable GitHub package and checks both hashes and
-the executable version. The files are unsigned. Stop if system policy blocks execution.
+Install FUSE 3 from your distribution first: `sudo apt install fuse3` on Ubuntu,
+`sudo dnf install fuse3 fuse3-libs` on Rocky. The installer picks the StudioFS package that
+matches the installed FUSE library, so without FUSE 3 it stops and tells you what to install.
+**Before replacing a working copy, read both Linux warnings below**, including the Ubuntu 24.04
+worker limit change. Then run, with your regular account:
 
 ```sh
-sh tools/install.sh
-export PATH="$HOME/.local/bin:$PATH"
-"$HOME/.local/bin/studiofs" --version
+curl -fsSL https://studiofs.app/install.sh | sh
 ```
 
-Add the export line to your shell profile to keep the PATH change. Rerunning checks the latest stable release.
-If a newer release is available, the installer refuses to overwrite a different executable by default.
-If PATH selects another copy, use the full path above or put the intended folder first in PATH.
-Install any missing prerequisites listed above before retrying. Unmount before updating or uninstalling. To uninstall, delete only `~/.local/bin/studiofs`. Keep shared PATH entries,
-drivers, configuration and caches. Manual download is an alternative.
-
-On macOS and Linux the installer keeps an empty `.studiofs-install.lock` file beside
-the executable to coordinate updates. You can delete it after uninstalling if no
-installer is running.
-
-**One-time Ubuntu 26.04 transition.** For a trusted source build of 0.3.0 only, skip
-`studiofs upgrade` this time. Unmount first. Set `bin` to the actual installation folder,
-confirm version 0.3.0 and `libfuse3.so.4`, then authorize replacement by hash. Wait for a
-stable release with a matching ABI 4 package. Compare the final hash with the installer output.
-
-The old updater selects ABI 3 even on ABI 4-only systems. This includes 0.3.0-dev builds.
-Replace the placeholder with the SHA-256 previously verified for your trusted build.
-Compare it with the current hash before running the executable. If it differs, stop.
-If the build cannot run or its ABI is incompatible, keep it and use a separate empty
-folder with `--dir` for a fresh install. Never switch a working installation’s ABI.
+The installer downloads the latest stable release for your processor (x86_64 or ARM64) and FUSE
+library (the `-fuse4` package on Ubuntu 26.04), checks its SHA-256 checksum and puts `studiofs`
+into `~/.local/bin`. It adds that folder to `PATH` in your shell profile (`~/.bashrc` for bash),
+so a new terminal finds `studiofs`. It needs neither Python nor administrator rights. It also
+reports an outdated FUSE 3 and missing `binutils`, which `studiofs upgrade` uses. Open a new
+terminal and check:
 
 ```sh
-bin="$HOME/.local/bin"
-verified_sha256=PREVIOUSLY_VERIFIED_SHA256
-sha256sum "$bin/studiofs"
-"$bin/studiofs" --version
-readelf -dW "$bin/studiofs" | grep libfuse
-sh tools/install.sh --dir "$bin" --replace-sha256 "$verified_sha256"
-sha256sum "$bin/studiofs"
-"$bin/studiofs" --version
+command -v studiofs
+studiofs --version
+```
+
+If StudioFS is already installed, the installer changes nothing and tells you to run
+`studiofs upgrade`. Unmount volumes before updating. To uninstall, unmount and delete
+`~/.local/bin/studiofs`. You can also remove the PATH line that the installer marked with
+`# Added by the StudioFS installer`. Drivers, configuration and caches stay in place.
+
+The release files are not signed: the checksum protects only against a damaged download. Manual
+download is an alternative.
+
+**One-time Ubuntu 26.04 transition.** If you run a source build of 0.3.0 (including 0.3.0-dev),
+skip `studiofs upgrade` this time: that updater selects the ABI 3 package even on ABI 4-only
+systems. Unmount first. Rename the old executable so that `studiofs` no longer finds it, then
+run the installer, which chooses the ABI 4 (`-fuse4`) package. Delete the renamed copy once the
+new one works.
+
+```sh
+old="$(command -v studiofs)"
+mv "$old" "$old-0.3.0"
+curl -fsSL https://studiofs.app/install.sh | sh
+"$HOME/.local/bin/studiofs" --version
 ```
 
 ## Which Linux distribution should I use?

@@ -251,10 +251,22 @@ nc -vz 100.101.102.103 5432
 | Система | Драйвер | Докладніше |
 | -- | -- | -- |
 | Windows x64 | [WinFSP 2026+](https://github.com/winfsp/winfsp/releases) | [глава 10](10-install-studiofs-on-windows.md) |
-| macOS | [macFUSE 5.4.0+](https://macfuse.github.io/) (потрібен дозвіл системного розширення й перезапуск) | [глава 11](11-install-studiofs-on-macos.md) |
+| macOS | [macFUSE 5.5+](https://macfuse.github.io/) (потрібен дозвіл системного розширення й перезапуск) | [глава 11](11-install-studiofs-on-macos.md) |
 | Linux | `fuse3` з репозиторію дистрибутива | [глава 12](12-install-studiofs-on-linux.md) |
 
-Завантажте збірку для своєї системи зі [сторінки випусків](https://github.com/valandreev/studiofs-cli/releases), додайте `studiofs` до `PATH` і перевірте встановлення:
+Встановіть драйвер, а потім сам StudioFS. У macOS і Linux:
+
+```bash
+curl -fsSL https://studiofs.app/install.sh | sh
+```
+
+У Windows, у PowerShell:
+
+```powershell
+irm https://studiofs.app/install.ps1 | iex
+```
+
+Інсталятор перелічить, чого ще бракує. Відкрийте новий термінал і перевірте:
 
 ```bash
 studiofs --version

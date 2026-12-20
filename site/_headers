@@ -1,0 +1,6 @@
+# Serve the installers as text, so `irm ... | iex` receives a string and browsers show the script.
+/install.sh
+  Content-Type: text/plain; charset=utf-8
+
+/install.ps1
+  Content-Type: text/plain; charset=utf-8
