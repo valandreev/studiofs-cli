@@ -191,6 +191,21 @@ See the [platform distribution policy](docs/legal/platform-distribution.md)
 before redistributing a build; release binaries exclude the experimental
 FSKit/MFMount backend.
 
+Then install StudioFS with one command, without Python or administrator rights:
+
+```sh
+curl -fsSL https://studiofs.app/install.sh | sh      # macOS (Apple silicon) and Linux
+```
+
+```powershell
+irm https://studiofs.app/install.ps1 | iex           # Windows x64 and ARM64
+```
+
+The installer picks the latest stable release for your platform, checks its
+SHA-256 checksum, puts `studiofs` on `PATH` and lists missing prerequisites.
+Open a new terminal and run `studiofs --version`. See
+[standalone installer](docs/releases.md#standalone-installer) for details.
+
 Initialize a new volume (Bash example, with local S3-compatible storage and
 PostgreSQL already running; replace these development credentials as needed):
 
