@@ -56,6 +56,11 @@ that is removed.
 - `studiofs doctor` accepts a WinFsp DLL file version of 2.1 or later
   (`crates/studiofs/src/cli/doctor/platform.rs`), while user guides say "WinFsp 2026 or later".
   The installer checks the same DLL version rule as doctor and names the release "2026 or later".
+- CI (windows-2025, first run on PR #1246) failed 3/3: Windows PowerShell 5.1 started from
+  PowerShell 7 inherits PSModulePath and cannot find `Get-FileHash` (a script-module function).
+  A user who types `powershell` inside a pwsh terminal hits the same thing. The script now uses
+  .NET for SHA-256 and `System.IO.Compression.ZipFile` for extraction (only the program entry),
+  so it no longer depends on script-module commands such as `Get-FileHash` or `Expand-Archive`.
 
 
 ## Decision Log

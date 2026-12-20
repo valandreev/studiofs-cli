@@ -97,6 +97,7 @@ function Install-StudioFS {
     # 4. Download, verify and put the program in place.
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ('studiofs-install-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
+    $staged = $null
     try {
         $zip = Join-Path $tmp "$name.zip"
         foreach ($file in @("$name.zip", "$name.zip.sha256")) {
@@ -106,23 +107,34 @@ function Install-StudioFS {
                 throw "StudioFS installer: download failed: $releases/download/$tag/$file. $_"
             }
         }
-        $expected = (Get-Content -Raw -LiteralPath "$zip.sha256").TrimEnd()
-        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+        # Use .NET, not Get-FileHash or Expand-Archive: Windows PowerShell 5.1 started from
+        # PowerShell 7 inherits its module path and cannot load those script-module commands.
+        $expected = [IO.File]::ReadAllText("$zip.sha256").TrimEnd()
+        $stream = [IO.File]::OpenRead($zip)
+        try {
+            $sha256 = [Security.Cryptography.SHA256]::Create()
+            $actual = ([BitConverter]::ToString($sha256.ComputeHash($stream)) -replace '-', '').ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+        }
         if ($expected -cne "$actual  $name.zip") {
             throw 'StudioFS installer: the downloaded package failed the checksum test. Try again later.'
         }
-        $unpacked = Join-Path $tmp 'unpacked'
-        Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
-        $source = Join-Path $unpacked "$name\studiofs.exe"
-        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-            throw 'StudioFS installer: the downloaded package is damaged.'
-        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $staged = Join-Path $dir '.studiofs-install.exe'
-        Copy-Item -LiteralPath $source -Destination $staged -Force
-        Unblock-File -LiteralPath $staged
+        $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            # Extract only the program, never other archive paths.
+            $entry = $archive.GetEntry("$name/studiofs.exe")
+            if (-not $entry) { throw 'StudioFS installer: the downloaded package is damaged.' }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $staged, $true)
+        } finally {
+            $archive.Dispose()
+        }
         Move-Item -LiteralPath $staged -Destination $exe -Force
     } finally {
+        if ($staged) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
     Write-Host "Installed $exe"
