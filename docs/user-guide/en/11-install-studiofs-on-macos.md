@@ -5,30 +5,32 @@ On a Mac, StudioFS starts in the terminal too. Once mounted, you will work with 
 
 ## Install from the terminal
 
-Install and approve macFUSE first as described below. Use an Apple Silicon Mac.
-
-From the [official repository](https://github.com/valandreev/studiofs-cli), download and unpack
-the source for a stable release containing the installer. Open its root folder in a terminal.
-Keep the entire `tools` folder together. Use native Python 3.9+ and your regular account.
-The installer downloads the newest stable GitHub package and checks both hashes and
-the executable version. The files are unsigned. Stop if system policy blocks execution.
+Use a Mac with Apple silicon. In Terminal, run:
 
 ```sh
-sh tools/install.sh
-export PATH="$HOME/.local/bin:$PATH"
-"$HOME/.local/bin/studiofs" --version
+curl -fsSL https://studiofs.app/install.sh | sh
 ```
 
-Add the export line to your shell profile to keep the PATH change. Rerunning checks the latest stable release.
-If a newer release is available, the installer refuses to overwrite a different executable by default.
-If PATH selects another copy, use the full path above or put the intended folder first in PATH.
-Install any missing prerequisites listed above before retrying. Unmount before updating or uninstalling. For ordinary updates use
-`studiofs upgrade`. To uninstall, delete only `~/.local/bin/studiofs`. Keep shared PATH entries,
-drivers, configuration and caches. Manual download is an alternative.
+The installer downloads the latest stable StudioFS release, checks its SHA-256 checksum and puts
+`studiofs` into `~/.local/bin`. It adds that folder to `PATH` in your shell profile (`~/.zshrc`
+for the default zsh), so a new terminal window finds `studiofs`. It needs neither Python nor
+administrator rights.
 
-On macOS and Linux the installer keeps an empty `.studiofs-install.lock` file beside
-the executable to coordinate updates. You can delete it after uninstalling if no
-installer is running.
+At the end it reports whether macFUSE 5.5 or later is missing. Install and approve macFUSE as
+described below, then open a new terminal window and check:
+
+```sh
+command -v studiofs
+studiofs --version
+```
+
+If StudioFS is already installed, the installer does not replace it. It only adds a missing PATH entry and tells you to run
+`studiofs upgrade`. Unmount volumes before updating. To uninstall, unmount and delete
+`~/.local/bin/studiofs`. You can also remove the PATH line that the installer marked with
+`# Added by the StudioFS installer`. macFUSE, configuration and caches stay in place.
+
+The release files are not signed: the checksum protects only against a damaged download. Manual
+download is an alternative.
 
 ## macFUSE first
 
@@ -44,7 +46,7 @@ brew install --cask macfuse
 
 Installing the package and allowing its system component to run are separate steps. macOS may ask you to approve loading the extension in **System Settings → Privacy & Security**, then restart your Mac. Names and locations vary between macOS versions; follow the installer messages and the [macFUSE instructions](https://github.com/macfuse/macfuse/wiki/Getting-Started).
 
-Regular macFUSE 5.4 was tested on macOS 27 Golden Gate and macOS 26 Tahoe. On a Mac with Apple silicon, regular macFUSE may require permission for third-party kernel extensions through the recovery environment: **Startup Security Utility → Reduced Security → Allow user management of kernel extensions from identified developers**. This changes the computer's security policy. Follow the current macFUSE instructions for your particular system, and coordinate with your system administrator on a studio Mac. If company policy prohibits this step, do not try to bypass it with commands from a random forum.
+Regular macFUSE 5.4 was tested on macOS 27 Golden Gate and macOS 26 Tahoe; the StudioFS test Mac now runs 5.5, the minimum the installer checks for. On a Mac with Apple silicon, regular macFUSE may require permission for third-party kernel extensions through the recovery environment: **Startup Security Utility → Reduced Security → Allow user management of kernel extensions from identified developers**. This changes the computer's security policy. Follow the current macFUSE instructions for your particular system, and coordinate with your system administrator on a studio Mac. If company policy prohibits this step, do not try to bypass it with commands from a random forum.
 
 ## Downloading StudioFS
 

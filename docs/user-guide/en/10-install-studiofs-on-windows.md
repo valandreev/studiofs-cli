@@ -7,30 +7,33 @@ The steps below use **PowerShell on Windows itself**, not inside WSL. The exampl
 
 ## Install with PowerShell
 
-First install WinFsp 2026+ as described below and Microsoft's Visual C++ Redistributable
-for your CPU (x64 or experimental ARM64).
-
-From the [official repository](https://github.com/valandreev/studiofs-cli), download and unpack
-the source for a stable release containing the installer. Open its root folder in a terminal.
-Keep the entire `tools` folder together. Use native Python 3.9+ and your regular account.
-The installer downloads the newest stable GitHub package and checks both hashes and
-the executable version. The files are unsigned. If PowerShell policy blocks scripts, keep that policy in place.
-Use the manual download below or ask your administrator for an approved installation method.
+Open a regular PowerShell window (not "Run as administrator") and run:
 
 ```powershell
-.\tools\install.ps1
-$studiofsBin = Join-Path $env:LOCALAPPDATA 'Programs\StudioFS'
-& (Join-Path $studiofsBin 'studiofs.exe') --version
+irm https://studiofs.app/install.ps1 | iex
 ```
 
-Add `$studiofsBin` to your user Path as described below. Rerunning checks the latest stable release.
-If a newer release is available, the installer refuses to overwrite a different executable by default.
-If PATH selects another copy, use the full path above or put the intended folder first in PATH.
-Install any missing prerequisites listed above before retrying. The installer checks whether the native WinFsp DLL loads.
-Check the installed version yourself (2026 or later). Close StudioFS after unmounting before replacement.
-For later updates unmount first and use `studiofs upgrade`. To uninstall,
-unmount, delete only `studiofs.exe` from that folder and remove the Path entry you added.
-WinFsp, volumes, settings and cache stay in place. The manual download below is optional.
+The installer downloads the latest stable StudioFS release for your processor (x64 or ARM64),
+checks its SHA-256 checksum and puts `studiofs.exe` into `%LOCALAPPDATA%\Programs\StudioFS`.
+It adds that folder to your user Path, so a new PowerShell window finds `studiofs`. It needs
+neither Python nor administrator rights.
+
+At the end it lists anything that is still missing, such as WinFsp 2026 or later or the
+Microsoft Visual C++ Redistributable, with download links. Install those components (WinFsp is
+described below), then open a new PowerShell window and check:
+
+```powershell
+Get-Command studiofs
+studiofs --version
+```
+
+If StudioFS is already installed, the installer does not replace it. It only adds a missing PATH entry and tells you to run
+`studiofs upgrade`. Unmount volumes before updating. To uninstall, unmount, delete
+`studiofs.exe` from `%LOCALAPPDATA%\Programs\StudioFS` and remove that folder from your user
+Path. WinFsp, volumes, settings and cache stay in place.
+
+The release files are not signed: the checksum protects only against a damaged download. If your
+studio does not allow running scripts from the internet, use the manual download below.
 
 ## Install WinFSP first
 

@@ -8,9 +8,11 @@ The target in BUILD-INFO remains `{arch}-unknown-linux-gnu` for both.
 The complete `linux` object must match the selected entry.
 
 1. For a working installation, select the ABI from the ELF NEEDED entry of
-   that executable, even when both libraries are present. For a fresh install
-   use the distribution's stock ABI (3 for Rocky 9.4+ and Ubuntu 24.04, 4 for
-   Ubuntu 26.04). Fail if the selected variant is missing. Never alias libraries.
+   that executable, even when both libraries are present (`studiofs upgrade`).
+   For a fresh install, `site/install.sh` selects ABI 4 when `libfuse3.so.4`
+   is installed and ABI 3 when `libfuse3.so.3` is. That matches the stock
+   libraries of Ubuntu 26.04 (4), Rocky 9.4+ and Ubuntu 24.04 (3). Fail if the
+   selected variant is missing. Never alias libraries.
 2. Verify the exact filename and SHA-256 from the official release sidecar.
    Read only regular, unique `{root}/BUILD-INFO.json` and `{root}/studiofs`
    entries. Verify the version, target, Linux object and binary SHA-256.
@@ -20,12 +22,10 @@ The complete `linux` object must match the selected entry.
    A matching SONAME alone is insufficient. Run the staged executable with
    `LD_BIND_NOW=1` and verify its exact `--version` before atomic replacement.
    Preserve the working executable on every failure.
-4. On Ubuntu 26.04 start the installer test from a fresh copy of the source-built
-   tagged binary, separate from the tagged updater and manual test copies in
-   [linux_transition.sh](linux_transition.sh). Check the installed hash and
-   version after install and rerun. Repeat with the wrong ABI, insufficient
-   symbol versions, wrong machine, missing library and corrupted archive.
-   Check the original hash and launch after each rejection.
+4. On Ubuntu 26.04 start the updater test from a fresh copy of the source-built
+   tagged binary, separate from the manual test copy in
+   [linux_transition.sh](linux_transition.sh). The standalone installer never
+   replaces an existing executable; check it on a clean system instead.
 
 The release workflow records startup and upgrade logs separately. For mounted
 acceptance, use the extracted binary and record the same SHA-256 with a native
