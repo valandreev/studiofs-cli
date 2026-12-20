@@ -14,8 +14,9 @@ On macOS or Linux the command is `curl -fsSL https://studiofs.app/install.sh | s
 in PowerShell, it is `irm https://studiofs.app/install.ps1 | iex`. After it finishes, a new
 terminal finds `studiofs`. The installer also lists any missing system components (FUSE,
 macFUSE, WinFsp, Visual C++ runtime) and says how to install them. Running it again on a
-machine that already has StudioFS changes nothing. It prints where StudioFS is and tells the
-user to run `studiofs upgrade`, the built-in self-updater (`crates/studiofs/src/cli/upgrade.rs`).
+machine that already has StudioFS never replaces the program; it only adds a missing PATH
+entry for the standard folder. It prints where StudioFS is and tells the user to run
+`studiofs upgrade`, the built-in self-updater (`crates/studiofs/src/cli/upgrade.rs`).
 
 The previous installer (`tools/install.sh`, `tools/install.ps1`, `tools/release/install_cli.py`,
 added in 0.3.1) required Python 3.9+, ran only from a source checkout, and also replaced
@@ -73,7 +74,7 @@ that is removed.
 ## Decision Log
 
 - Decision: The installer only installs on a clean machine; an existing `studiofs` (standard
-  path or anywhere on PATH) stops it with advice to run `studiofs upgrade`. It never runs the
+  path or anywhere on PATH) is never replaced, and the run ends with advice to run `studiofs upgrade`. It never runs the
   upgrade. Rationale: the maintainer asked for "simple and reliable"; upgrade logic already
   exists in Rust. Date: 2026-12-20.
 - Decision: Scripts live in `site/` and are served by the existing Cloudflare Worker at
@@ -94,6 +95,9 @@ that is removed.
   user's login shell (zsh `~/.zshrc`, bash `~/.bashrc` on Linux or `~/.bash_profile` on macOS,
   fish `~/.config/fish/conf.d/studiofs.fish`, otherwise `~/.profile`). Windows appends to the
   user `Path` in `HKCU:\Environment`, keeping its expandable type, and broadcasts the change.
+- Decision (review): sh activation has no fallback for folders without hard links; it fails
+  with a clear message instead of risking a replace. Both scripts also finish PATH when
+  another run won activation.
 - Decision (review): an existing install is still never replaced, but a rerun adds a missing
   PATH entry for the standard folder, so an interrupted install can be finished by rerunning.
 - Decision: macFUSE minimum for the report is 5.5 (the version on the maintainer's test stand).

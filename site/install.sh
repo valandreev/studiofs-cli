@@ -119,11 +119,12 @@ main() {
     # A hard link never replaces an existing file, so a concurrent install keeps its copy.
     if ! ln "$staged" "$bin_dir/studiofs" 2>/dev/null; then
         if [ -e "$bin_dir/studiofs" ]; then
+            add_to_path # The winning run may have stopped before PATH.
             say "StudioFS is already installed: $bin_dir/studiofs (installed by another run)"
             say "To update it, run: studiofs upgrade"
             return 0
         fi
-        mv "$staged" "$bin_dir/studiofs" # File systems without hard links.
+        fail "Cannot install into $bin_dir: the folder must be writable and support hard links."
     fi
     rm -f "$staged"
     say "Installed $bin_dir/studiofs"

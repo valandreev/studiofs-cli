@@ -223,6 +223,18 @@ class InstallSh(unittest.TestCase):
         self.assertEqual(self.studiofs.read_text(), "other")
         self.assertIn("already installed", result.stdout + result.stderr)
         self.assertFalse(list(self.bin.glob(".studiofs*")))
+        # The winning run may have stopped before PATH; this run finishes it.
+        self.assertIn(".local/bin", (self.home / ".bashrc").read_text())
+
+    def test_folder_without_hard_links_fails_instead_of_replacing(self):
+        self.linux()
+        self.release("x86_64-linux-gnu")
+        stub(self.stubs, "ln", "exit 1")
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("hard links", result.stderr)
+        self.assertFalse(self.studiofs.exists())
+        self.assertFalse(list(self.bin.glob(".studiofs*")))
 
     def test_rerun_after_partial_install_finishes_path(self):
         # The binary is in place, but the profile update never happened.

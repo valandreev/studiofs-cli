@@ -161,6 +161,7 @@ function Install-StudioFS {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
     if ($installedByOtherRun) {
+        Add-StudioFSToPath $dir # The winning run may have stopped before PATH.
         Write-Host "StudioFS is already installed: $exe (installed by another run)"
         Write-Host 'To update it, run: studiofs upgrade'
         return
