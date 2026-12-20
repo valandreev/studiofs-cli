@@ -108,15 +108,15 @@ class InstallSh(unittest.TestCase):
         (folder / f"{name}.tar.gz.sha256").write_text(f"{digest}  {name}.tar.gz\n")
         return f"/releases/download/v{VERSION}/{name}.tar.gz"
 
-    def run_installer(self, shell="/bin/bash", path_extra=()):
+    def run_installer(self, shell="/bin/bash", path_extra=(), system_path=("/usr/bin", "/bin")):
         env = {
             "HOME": str(self.home),
             "SHELL": shell,
-            "PATH": os.pathsep.join([str(self.stubs), *map(str, path_extra), "/usr/bin", "/bin"]),
+            "PATH": os.pathsep.join([str(self.stubs), *map(str, path_extra), *system_path]),
             "STUDIOFS_INSTALL_RELEASES": f"http://127.0.0.1:{self.server.server_port}/releases",
             "LC_ALL": "C",
         }
-        return subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=60)
+        return subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=60)
 
     def downloads(self):
         return [p for p in self.server.requests if "/download/" in p]
@@ -236,6 +236,16 @@ class InstallSh(unittest.TestCase):
         self.assertIn("already installed", result.stdout)
         self.assertIn(".local/bin", (self.home / ".bashrc").read_text())
         self.assertEqual(self.downloads(), [])
+
+    def test_rerun_reports_existing_install_without_curl_or_tar(self):
+        self.linux()
+        self.bin.mkdir(parents=True)
+        self.studiofs.write_text(f'#!/bin/sh\necho "studiofs {VERSION}"\n')
+        self.studiofs.chmod(0o755)
+        result = self.run_installer(path_extra=[self.bin], system_path=())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("already installed", result.stdout)
+        self.assertIn("studiofs upgrade", result.stdout)
 
     def test_zsh_profile(self):
         self.linux()

@@ -16,9 +16,6 @@ main() {
     bin_dir="$HOME/.local/bin"
     missing=""
 
-    need curl
-    need tar
-
     # 1. Already installed: never replace it here.
     existing=""
     if [ -e "$bin_dir/studiofs" ]; then
@@ -34,6 +31,9 @@ main() {
         say "To update it, run: studiofs upgrade"
         return 0
     fi
+
+    need curl
+    need tar
 
     # 2. Which package fits this computer.
     os="$(uname -s)"
