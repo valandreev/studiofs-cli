@@ -27,7 +27,7 @@ Get-Command studiofs
 studiofs --version
 ```
 
-If StudioFS is already installed, the installer changes nothing and tells you to run
+If StudioFS is already installed, the installer does not replace it. It only adds a missing PATH entry and tells you to run
 `studiofs upgrade`. Unmount volumes before updating. To uninstall, unmount, delete
 `studiofs.exe` from `%LOCALAPPDATA%\Programs\StudioFS` and remove that folder from your user
 Path. WinFsp, volumes, settings and cache stay in place.

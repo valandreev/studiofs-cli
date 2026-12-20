@@ -266,7 +266,7 @@ curl -fsSL https://studiofs.app/install.sh | sh
 irm https://studiofs.app/install.ps1 | iex
 ```
 
-Інсталятор перелічить, чого ще бракує. Відкрийте новий термінал і перевірте:
+Встановіть усе, що інсталятор позначить як відсутнє (наприклад, WinFsp або macFUSE), потім відкрийте новий термінал і перевірте:
 
 ```bash
 studiofs --version

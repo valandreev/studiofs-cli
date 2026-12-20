@@ -24,7 +24,7 @@ command -v studiofs
 studiofs --version
 ```
 
-If StudioFS is already installed, the installer changes nothing and tells you to run
+If StudioFS is already installed, the installer does not replace it. It only adds a missing PATH entry and tells you to run
 `studiofs upgrade`. Unmount volumes before updating. To uninstall, unmount and delete
 `~/.local/bin/studiofs`. You can also remove the PATH line that the installer marked with
 `# Added by the StudioFS installer`. macFUSE, configuration and caches stay in place.

@@ -69,7 +69,7 @@ The scripts live in `site/install.sh` and `site/install.ps1` and are deployed wi
 the latest stable release, resolved through the GitHub `releases/latest` redirect, so a newly
 published release is picked up without changing the scripts. Each script:
 
-1. stops without changes if `studiofs` already exists in the standard folder or on `PATH`, and
+1. never replaces an existing `studiofs` (standard folder or `PATH`): it only adds a missing PATH entry for the standard folder and
    tells the user to run `studiofs upgrade`;
 2. selects the package for the OS and native architecture (Apple silicon is detected under
    Rosetta, ARM64 Windows under x64 emulation). On Linux, `libfuse3.so.4` selects the `-fuse4`

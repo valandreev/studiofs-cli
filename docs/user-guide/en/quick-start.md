@@ -266,7 +266,7 @@ On Windows, in PowerShell:
 irm https://studiofs.app/install.ps1 | iex
 ```
 
-The installer lists anything still missing. Open a new terminal and check:
+Install anything the installer lists as missing (for example WinFsp or macFUSE), then open a new terminal and check:
 
 ```bash
 studiofs --version

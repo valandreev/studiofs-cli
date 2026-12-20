@@ -5,7 +5,7 @@
 #
 # Installs the latest stable StudioFS release into ~/.local/bin, adds that folder
 # to PATH and lists missing system components. If StudioFS is already installed,
-# it changes nothing and points to `studiofs upgrade`.
+# it does not replace it, only finishes a missing PATH entry, and points to `studiofs upgrade`.
 #
 # Everything runs inside main(), so a partially downloaded script does nothing.
 
@@ -28,6 +28,8 @@ main() {
     fi
     if [ -n "$existing" ]; then
         current="$("$existing" --version 2>/dev/null || true)"
+        # Finish an earlier install that stopped before PATH was updated.
+        if [ "$existing" = "$bin_dir/studiofs" ]; then add_to_path; fi
         say "StudioFS is already installed: $existing${current:+ ($current)}"
         say "To update it, run: studiofs upgrade"
         return 0
@@ -96,7 +98,8 @@ main() {
 
     # 4. Download, verify and put the program in place.
     tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
+    staged="$bin_dir/.studiofs.$$"
+    trap 'rm -rf "$tmp" "$staged"' EXIT
     trap 'exit 1' HUP INT TERM
     download "$releases/download/$tag/$name.tar.gz" "$tmp/$name.tar.gz"
     download "$releases/download/$tag/$name.tar.gz.sha256" "$tmp/$name.tar.gz.sha256"
@@ -111,9 +114,18 @@ main() {
         fail "The downloaded package is damaged."
     fi
     mkdir -p "$bin_dir"
-    cp "$tmp/$name/studiofs" "$bin_dir/.studiofs.$$"
-    chmod 755 "$bin_dir/.studiofs.$$"
-    mv -f "$bin_dir/.studiofs.$$" "$bin_dir/studiofs"
+    cp "$tmp/$name/studiofs" "$staged"
+    chmod 755 "$staged"
+    # A hard link never replaces an existing file, so a concurrent install keeps its copy.
+    if ! ln "$staged" "$bin_dir/studiofs" 2>/dev/null; then
+        if [ -e "$bin_dir/studiofs" ]; then
+            say "StudioFS is already installed: $bin_dir/studiofs (installed by another run)"
+            say "To update it, run: studiofs upgrade"
+            return 0
+        fi
+        mv "$staged" "$bin_dir/studiofs" # File systems without hard links.
+    fi
+    rm -f "$staged"
     say "Installed $bin_dir/studiofs"
 
     # 5. PATH for new terminals.
@@ -164,8 +176,11 @@ version_at_least() {
 
 linux_install_hint() {
     packages="${1:-fuse3}"
-    # shellcheck disable=SC1091 # Read at run time on the user's system.
-    family="$(. /etc/os-release 2>/dev/null && printf '%s %s' "${ID:-}" "${ID_LIKE:-}" || true)"
+    family=""
+    if [ -r /etc/os-release ]; then
+        # shellcheck disable=SC1091 # Read at run time on the user's system.
+        family="$(. /etc/os-release; printf '%s %s' "${ID:-}" "${ID_LIKE:-}")"
+    fi
     case " $family " in
         *" debian "* | *" ubuntu "*) printf 'sudo apt install %s' "$packages" ;;
         *" rhel "* | *" fedora "* | *" centos "* | *" rocky "*)

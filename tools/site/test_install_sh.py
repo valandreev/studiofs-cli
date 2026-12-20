@@ -212,6 +212,31 @@ class InstallSh(unittest.TestCase):
         self.assertInstalled(self.run_installer(path_extra=[self.bin]))
         self.assertEqual(list(self.home.glob(".*rc")), [])
 
+    def test_binary_that_appears_during_install_is_never_overwritten(self):
+        # Another installer finishes while this one downloads: real tar, then a new file.
+        self.linux()
+        self.release("x86_64-linux-gnu")
+        real_tar = shutil.which("tar")
+        stub(self.stubs, "tar", f'"{real_tar}" "$@" && mkdir -p "$HOME/.local/bin" && '
+                                f'printf other > "$HOME/.local/bin/studiofs"')
+        result = self.run_installer()
+        self.assertEqual(self.studiofs.read_text(), "other")
+        self.assertIn("already installed", result.stdout + result.stderr)
+        self.assertFalse(list(self.bin.glob(".studiofs*")))
+
+    def test_rerun_after_partial_install_finishes_path(self):
+        # The binary is in place, but the profile update never happened.
+        self.linux()
+        self.release("x86_64-linux-gnu")
+        self.bin.mkdir(parents=True)
+        self.studiofs.write_text(f'#!/bin/sh\necho "studiofs {VERSION}"\n')
+        self.studiofs.chmod(0o755)
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("already installed", result.stdout)
+        self.assertIn(".local/bin", (self.home / ".bashrc").read_text())
+        self.assertEqual(self.downloads(), [])
+
     def test_zsh_profile(self):
         self.linux()
         self.release("x86_64-linux-gnu")

@@ -59,7 +59,10 @@ class InstallPs1(unittest.TestCase):
         def restore():
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as key:
                 if saved is None:
-                    winreg.DeleteValue(key, "Path")
+                    try:
+                        winreg.DeleteValue(key, "Path")
+                    except FileNotFoundError:
+                        pass
                 else:
                     winreg.SetValueEx(key, "Path", 0, saved[1], saved[0])
         self.addCleanup(restore)
@@ -130,6 +133,17 @@ class InstallPs1(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("Missing components", result.stdout)
         self.assertIn(f"studiofs {VERSION} is ready", result.stdout)
+
+    def test_rerun_after_partial_install_finishes_path(self):
+        # The program is in place, but the Path update never happened.
+        self.release()
+        self.installed.parent.mkdir(parents=True)
+        self.installed.write_bytes(self.program)
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("already installed", result.stdout)
+        self.assertIn(str(self.installed.parent), self.user_path()[0].split(";"))
+        self.assertEqual(self.downloads(), [])
 
     def test_checksum_mismatch_installs_nothing(self):
         self.release(corrupt=True)

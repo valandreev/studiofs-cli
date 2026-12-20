@@ -45,6 +45,13 @@ that is removed.
   amd64), Ubuntu 26.04 (selected `-fuse4`), Rocky 9, macOS host. Each installed, a second run
   said "already installed" and pointed to `studiofs upgrade`, and a new shell found `studiofs`.
   Ubuntu without fuse3 stopped before downloading with `sudo apt install fuse3`.
+- [x] (2026-12-20 20:30Z) Review round on PR #1246. Shell tests for two new cases were red
+  first, then green (15/15 on macOS, dash, Rocky): a binary that appears mid-install is never
+  overwritten (hard-link activation), and a rerun after a partial install finishes PATH.
+  PowerShell: unique staging name and no-overwrite `File.Move`, PATH repair on rerun,
+  native-view VC++ detection from 32-bit PowerShell, a unique variable name for the PATH
+  change broadcast, and test cleanup when the user Path value is absent. CI's newer shellcheck
+  flagged SC2015 (`A && B || C`), now rewritten as an `if`.
 - [ ] Windows: CI on `windows-2025` and a live check by the maintainer (follow-up; failures
   become a separate issue).
 
@@ -87,6 +94,8 @@ that is removed.
   user's login shell (zsh `~/.zshrc`, bash `~/.bashrc` on Linux or `~/.bash_profile` on macOS,
   fish `~/.config/fish/conf.d/studiofs.fish`, otherwise `~/.profile`). Windows appends to the
   user `Path` in `HKCU:\Environment`, keeping its expandable type, and broadcasts the change.
+- Decision (review): an existing install is still never replaced, but a rerun adds a missing
+  PATH entry for the standard folder, so an interrupted install can be finished by rerunning.
 - Decision: macFUSE minimum for the report is 5.5 (the version on the maintainer's test stand).
 - Decision: One environment variable exists only for tests: `STUDIOFS_INSTALL_RELEASES`, a base
   URL replacing the GitHub releases URL. Install location follows `HOME` / `LOCALAPPDATA`, so
