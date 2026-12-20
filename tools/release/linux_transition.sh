@@ -5,8 +5,10 @@ export PATH="/toolchain/bin:$PATH"
 export CARGO_TARGET_DIR=/tmp/transition-build CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 export TRANSITION_ABI=$1 TRANSITION_VERSION=$2 TRANSITION_ASSETS=/assets
 export TRANSITION_ORIGINAL=/tmp/original TRANSITION_CANDIDATE=/tmp/manual
-export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/src
-export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_1=safe.directory GIT_CONFIG_VALUE_1=/src/.git
+# Git before 2.46 (Ubuntu 24.04 ships 2.43) ignores safe.directory from
+# GIT_CONFIG_* variables, so write it to the container's global config.
+git config --global --add safe.directory /src
+git config --global --add safe.directory /src/.git
 git clone --quiet --shared --branch v0.3.0 /src /tmp/tag
 git clone --quiet --shared /src /tmp/current
 git -C /tmp/current checkout --quiet "$3"
