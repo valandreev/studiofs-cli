@@ -73,6 +73,21 @@ class InstallPs1(unittest.TestCase):
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ) as key:
             return winreg.QueryValueEx(key, "Path")
 
+    def signal_variables(self):
+        import winreg
+
+        names = []
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ) as key:
+            index = 0
+            while True:
+                try:
+                    name = winreg.EnumValue(key, index)[0]
+                except OSError:
+                    return names
+                if name.upper().startswith("STUDIOFS_INSTALLER"):
+                    names.append(name)
+                index += 1
+
     def release(self, corrupt=False):
         name = f"studiofs-{VERSION}-{TARGET}"
         buffer = io.BytesIO()
@@ -115,6 +130,7 @@ class InstallPs1(unittest.TestCase):
                 self.assertIn(str(self.installed.parent), value.split(";"))
                 import winreg
                 self.assertEqual(kind, winreg.REG_EXPAND_SZ)
+                self.assertEqual(self.signal_variables(), [])
 
                 self.server.requests.clear()
                 again = self.run_installer(shell)

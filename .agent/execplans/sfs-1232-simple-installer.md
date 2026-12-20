@@ -53,6 +53,14 @@ that is removed.
   native-view VC++ detection from 32-bit PowerShell, a unique variable name for the PATH
   change broadcast, and test cleanup when the user Path value is absent. CI's newer shellcheck
   flagged SC2015 (`A && B || C`), now rewritten as an `if`.
+- [x] (2026-12-20 21:10Z) Live test on the maintainer's Windows workstation (Windows 26H2
+  build 26300, AMD64, PowerShell 5.1.26100 and 7.6.11, WinFsp 2.2 "2026 Beta5", VC++ x64).
+  A rerun over the real install said "already installed" and left the executable unchanged.
+  Fresh isolated installs worked in both shells: version 0.3.1, the binary hash matched the
+  release, Path kind stayed REG_EXPAND_SZ with exactly one entry, and the rerun was idempotent.
+  Defect: in PowerShell 7, `SetEnvironmentVariable(name, $null, 'User')` left an empty
+  `STUDIOFS_INSTALLER_<guid>` value, because PowerShell passes "" for $null. Fixed with
+  `[NullString]::Value`; the Windows test now asserts that no such value remains.
 - [ ] Windows: CI on `windows-2025` and a live check by the maintainer (follow-up; failures
   become a separate issue).
 

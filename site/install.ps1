@@ -216,7 +216,8 @@ function Add-StudioFSToPath([string]$dir) {
         # The variable name is unique, so no existing user variable is touched.
         $signal = 'STUDIOFS_INSTALLER_' + [Guid]::NewGuid().ToString('N')
         [Environment]::SetEnvironmentVariable($signal, '1', 'User')
-        [Environment]::SetEnvironmentVariable($signal, $null, 'User')
+        # [NullString]::Value deletes it; PowerShell 7 would turn $null into an empty value.
+        [Environment]::SetEnvironmentVariable($signal, [NullString]::Value, 'User')
         Write-Host "Added $dir to your user PATH. Open a new terminal to use it."
     }
     if (-not (($env:Path -split ';') -contains $dir)) { $env:Path = "$env:Path;$dir" }
