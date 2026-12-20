@@ -1006,7 +1006,7 @@
           </div>
           <div class="card">
             <h3><span>02</span>Run the installer</h3>
-            <p>One command picks the latest release for your machine, checks its <code>.sha256</code> and puts <code>studiofs</code> on your <code>PATH</code>. No admin rights needed.</p>
+            <p>One command picks the latest release for your machine, checks its <code>.sha256</code> and puts <code>studiofs</code> on your <code>PATH</code>. No admin rights needed. Install anything it reports missing, then open a new terminal.</p>
           </div>
           <div class="card">
             <h3><span>03</span>Create a volume and mount it</h3>
@@ -1025,7 +1025,8 @@
           </div>
 <pre data-panel="windows"><span class="c"># 1. install WinFsp: https://github.com/winfsp/winfsp/releases</span>
 
-<span class="c"># 2. install StudioFS, then open a new PowerShell window</span>
+<span class="c"># 2. install StudioFS and anything it reports missing,</span>
+<span class="c">#    then open a new PowerShell window</span>
 <span class="p">&gt; </span>irm https://studiofs.app/install.ps1 | iex
 <span class="p">&gt; </span>studiofs --version
 
@@ -1037,7 +1038,8 @@
 <span class="p">&gt; </span>studiofs mount myvolume Z:</pre>
 <pre data-panel="macos" hidden><span class="c"># 1. install macFUSE yourself: https://macfuse.github.io</span>
 
-<span class="c"># 2. install StudioFS, then open a new terminal</span>
+<span class="c"># 2. install StudioFS and anything it reports missing,</span>
+<span class="c">#    then open a new terminal</span>
 <span class="p">$ </span>curl -fsSL https://studiofs.app/install.sh | sh
 <span class="p">$ </span>studiofs --version
 
@@ -1050,7 +1052,8 @@
 <pre data-panel="linux" hidden><span class="c"># 1. bridge + runtime libraries (Ubuntu 24.04)</span>
 <span class="p">$ </span>sudo apt-get install fuse3 libgtk-3-0t64 libxdo3 libayatana-appindicator3-1
 
-<span class="c"># 2. install StudioFS, then open a new terminal</span>
+<span class="c"># 2. install StudioFS and anything it reports missing,</span>
+<span class="c">#    then open a new terminal</span>
 <span class="p">$ </span>curl -fsSL https://studiofs.app/install.sh | sh
 <span class="p">$ </span>studiofs --version
 

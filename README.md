@@ -202,8 +202,9 @@ irm https://studiofs.app/install.ps1 | iex           # Windows x64 and ARM64
 ```
 
 The installer picks the latest stable release for your platform, checks its
-SHA-256 checksum, puts `studiofs` on `PATH` and lists missing prerequisites.
-Open a new terminal and run `studiofs --version`. See
+SHA-256 checksum, puts `studiofs` on `PATH` and lists missing prerequisites,
+such as the Visual C++ Redistributable on Windows. Install anything it reports
+as missing, then open a new terminal and run `studiofs --version`. See
 [standalone installer](docs/releases.md#standalone-installer) for details.
 
 Initialize a new volume (Bash example, with local S3-compatible storage and
