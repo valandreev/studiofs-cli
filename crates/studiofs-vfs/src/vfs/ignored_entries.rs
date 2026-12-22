@@ -187,6 +187,19 @@ impl StudioVfs {
                 .is_some_and(|ignored| matches!(ignored.view, Some(TrashViewBacking::Bytes { .. })))
     }
 
+    /// Whether `ino` is the synthesized macOS `.Trashes/<uid>` directory itself, not an entry in it.
+    pub fn is_macos_user_trash_dir_ino(&self, ino: Ino) -> bool {
+        ino >= super::FIRST_IGNORED_INO
+            && self
+                .state
+                .metrics
+                .ignored_entries
+                .lock()
+                .by_ino
+                .get(&ino)
+                .is_some_and(|ignored| matches!(ignored.view, Some(TrashViewBacking::MacOsUserDir)))
+    }
+
     pub(super) fn write_ignored_entry(
         &self,
         ino: Ino,

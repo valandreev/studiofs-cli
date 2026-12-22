@@ -61,6 +61,7 @@ const MACFUSE_ASYNC_READ_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(500
 const MACFUSE_READ_INTERRUPTED_ERRNO: i32 = libc::EINTR;
 const MACFUSE_SYMLINK_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 const MACOS_PROVENANCE_XATTR: &[u8] = b"com.apple.provenance";
+const MACOS_FINDER_INFO_XATTR: &[u8] = b"com.apple.FinderInfo";
 const MACOS_DS_STORE_NAME: &[u8] = b".DS_Store";
 const MACOS_UF_HIDDEN: u32 = 0x0000_8000;
 #[cfg(test)]
@@ -2535,6 +2536,24 @@ impl StudioVfsAdapter {
             .map_err(|error| xattr_mutation_err_to_errno(&error))
     }
 
+    /// Log level for a rejected `setxattr`. The errno reaches the caller either way.
+    fn set_xattr_error_log_level(
+        &self,
+        ino: u64,
+        name: &[u8],
+        errno: i32,
+    ) -> Option<CallbackErrorLogLevel> {
+        // Finder tags the user trash directory at every mount. That directory is
+        // synthesized and cannot store the attribute, so the rejection is expected.
+        if errno == libc::EOPNOTSUPP
+            && name == MACOS_FINDER_INFO_XATTR
+            && self.vfs.is_macos_user_trash_dir_ino(ino)
+        {
+            return None;
+        }
+        callback_error_log_level("setxattr", errno)
+    }
+
     /// Remove a native extended attribute value.
     pub(crate) fn remove_xattr(&self, ino: u64, name: &[u8]) -> Result<(), i32> {
         if self.read_only {
@@ -4944,7 +4963,16 @@ macfuse_callback! {
         };
         match state.adapter.set_xattr(ino, name, value, flags) {
             Ok(()) => reply_error(pending, 0),
-            Err(errno) => reply_callback_error(pending, "setxattr", errno),
+            Err(errno) => {
+                if state
+                    .adapter
+                    .set_xattr_error_log_level(ino, name, errno)
+                    .is_some()
+                {
+                    log_callback_error("setxattr", errno);
+                }
+                reply_error(pending, errno);
+            }
         }
     }
 }
@@ -6598,5 +6626,88 @@ mod tests {
             .rename(ROOT_INO, b"clip.mov", user_dir.ino, b"clip.mov")
             .unwrap();
         assert!(adapter.lookup(user_dir.ino, b"clip.mov").is_ok());
+    }
+
+    #[test]
+    fn finder_info_probe_on_user_trash_dir_is_rejected_without_warning() {
+        let fixture = ContractVfsFixture::new("macfuse-trash-finder-info").expect("VFS fixture");
+        fixture
+            .meta()
+            .compare_and_set_trash_days(0, 7)
+            .unwrap()
+            .unwrap();
+        let adapter = StudioVfsAdapter::new(fixture.vfs(), fixture.runtime().handle().clone());
+        let caller = adapter.mount_caller();
+        let finder_info = [0x40_u8; 32];
+        let trashes = adapter.lookup(ROOT_INO, b".Trashes").unwrap().ino;
+        let user_dir = adapter
+            .lookup(trashes, caller.uid.to_string().as_bytes())
+            .unwrap()
+            .ino;
+
+        // Finder's mount probe stays rejected and stores nothing.
+        let errno = adapter
+            .set_xattr(user_dir, MACOS_FINDER_INFO_XATTR, &finder_info, 0)
+            .unwrap_err();
+        assert_eq!(errno, libc::EOPNOTSUPP);
+        assert_eq!(
+            adapter.get_xattr(user_dir, MACOS_FINDER_INFO_XATTR),
+            Ok(None)
+        );
+        assert_eq!(
+            adapter.set_xattr_error_log_level(user_dir, MACOS_FINDER_INFO_XATTR, errno),
+            None
+        );
+
+        // Another attribute, error or target still warns, including a retained entry.
+        adapter
+            .vfs
+            .create(ROOT_INO, b"clip.mov", caller.uid, caller.gid, 0o644)
+            .unwrap();
+        adapter
+            .rename(ROOT_INO, b"clip.mov", user_dir, b"clip.mov")
+            .unwrap();
+        let retained = adapter.lookup(user_dir, b"clip.mov").unwrap().ino;
+        assert_eq!(
+            adapter.set_xattr(retained, MACOS_FINDER_INFO_XATTR, &finder_info, 0),
+            Err(libc::EOPNOTSUPP)
+        );
+        for (ino, name, errno) in [
+            (user_dir, b"user.note".as_slice(), libc::EOPNOTSUPP),
+            (user_dir, MACOS_FINDER_INFO_XATTR, libc::EIO),
+            (retained, MACOS_FINDER_INFO_XATTR, libc::EOPNOTSUPP),
+            (ROOT_INO, MACOS_FINDER_INFO_XATTR, libc::EOPNOTSUPP),
+        ] {
+            assert_eq!(
+                adapter.set_xattr_error_log_level(ino, name, errno),
+                Some(CallbackErrorLogLevel::Warn),
+                "ino {ino} errno {errno}"
+            );
+        }
+    }
+
+    #[test]
+    fn finder_info_probe_is_quiet_when_trash_was_never_enabled_but_trashes_is_stored() {
+        let fixture = ContractVfsFixture::new("macfuse-stored-trashes").expect("VFS fixture");
+        let adapter = StudioVfsAdapter::new(fixture.vfs(), fixture.runtime().handle().clone());
+        let caller = adapter.mount_caller();
+        let trashes = adapter
+            .vfs
+            .mkdir(ROOT_INO, b".Trashes", caller.uid, caller.gid, 0o755)
+            .unwrap()
+            .ino;
+        let user_dir = adapter
+            .lookup(trashes, caller.uid.to_string().as_bytes())
+            .unwrap()
+            .ino;
+
+        let errno = adapter
+            .set_xattr(user_dir, MACOS_FINDER_INFO_XATTR, &[0x40; 32], 0)
+            .unwrap_err();
+        assert_eq!(errno, libc::EOPNOTSUPP);
+        assert_eq!(
+            adapter.set_xattr_error_log_level(user_dir, MACOS_FINDER_INFO_XATTR, errno),
+            None
+        );
     }
 }
