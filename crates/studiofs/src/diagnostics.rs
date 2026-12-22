@@ -188,4 +188,4 @@ pub(crate) fn test_endpoint(mounts: &Path, point: &str, pid: u32) -> LocalDiagno
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::sample_discovery;
+pub(crate) use tests::{sample_discovery, serve_live_mount};

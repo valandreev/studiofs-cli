@@ -134,6 +134,8 @@ A red pulse means that changes accepted by this mount still need synchronization
 
 An animated blue-and-yellow flag appears when a fresh check confirms remote completion of the data and metadata accepted by this mount. Ordinary reads and prefetching do not themselves mean that you have outgoing changes. During startup, or when diagnostics are lost or become stale, the indicator cannot confirm completion; hover over it and read the tooltip.
 
+The tooltip also names the reason when there is one. `offline` means the metadata service is unreachable: check the network or VPN. `retrying uploads` means uploads are being repeated: check the network and S3 access. `catching up` means this computer is still applying other people's changes, so just wait. For `sync blocked`, `sync failed`, or `sync error`, keep the cache and run `studiofs status`. For `status stale` or `status unavailable`, check that the drive responds and the computer's clock is correct.
+
 Even `safe to shut down` describes the moment of the check. An open application may immediately write something else. Before powering off, close applications that use the volume and perform a normal [unmount](17-unplug-safely-studiofs-umount.md). The flag does not replace that procedure or prove that another computer has already applied the changes to its local state.
 
 ## When to intervene

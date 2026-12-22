@@ -109,7 +109,7 @@ pub(crate) struct SyncHealth {
     pub actions: Vec<Action>,
 }
 
-pub(super) const MAX_AGE_MS: u64 = 2_000;
+pub(crate) const MAX_AGE_MS: u64 = 2_000;
 
 impl Phases {
     fn from_health(h: &DiagnosticsHealthSnapshot) -> Self {

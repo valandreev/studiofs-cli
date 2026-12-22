@@ -10,7 +10,7 @@ pub(crate) use transport::is_snapshot;
 #[cfg(test)]
 use transport::{exchange, frame};
 
-pub(super) const DEADLINE: Duration = Duration::from_secs(1);
+pub(crate) const DEADLINE: Duration = Duration::from_secs(1);
 pub(super) const FRAME_LIMIT: usize = 256 * 1024;
 pub(super) const EVENT_LIMIT: usize = 16;
 pub(crate) const RECORD_LIMIT: u64 = 64 * 1024;
@@ -57,10 +57,12 @@ impl Counters {
 /// Optional gauges from the same authenticated Health frame. Read before
 /// serde defaults can turn an absent field into a measured zero.
 pub(crate) struct HealthGauges {
+    pub pid: u32,
     pub cache_path: PathBuf,
     pub pending_uploads: Option<u64>,
     pub pending_bytes: Option<u64>,
     pub complete: Option<bool>,
+    pub retrying: bool,
     pub dirty_bytes: Option<u64>,
     backend_matches: bool,
     pub degraded_or_offline: bool,
@@ -75,18 +77,21 @@ impl HealthGauges {
         validity == Validity::Fresh || (validity == Validity::Conflict && self.backend_matches)
     }
 
-    fn read(
+    pub(crate) fn read(
         d: &LocalDiagnosticsDiscovery,
         value: &Value,
         selected: Option<MetadataBackend>,
     ) -> Self {
         let upload = &value["upload"];
         let pg = &value["synchronization"]["state"]["pg_sync"];
+        let retries = |stats: &Value| stats["pending_retry_count"].as_u64().unwrap_or(0) > 0;
         Self {
+            pid: d.pid,
             cache_path: PathBuf::from(&d.cache_path),
             pending_uploads: upload["pending_uploads"].as_u64(),
             pending_bytes: upload["pending_upload_bytes"].as_u64(),
             complete: upload["pending_upload_bytes_complete"].as_bool(),
+            retrying: retries(upload) || retries(&value["write_path"]["upload"]),
             dirty_bytes: value["write_path"]["dirty_pressure"]["total_dirty_bytes"].as_u64(),
             backend_matches: selected.is_none_or(|selected| {
                 pg["backend"].is_null() || pg["backend"] == serde_json::json!(selected)
@@ -170,10 +175,28 @@ impl LocalEvidenceReader {
     }
 
     pub(crate) async fn health_with_gauges(&mut self) -> Option<(SyncHealth, HealthGauges)> {
-        let (d, value) = self.request(None).await?;
+        self.read_health(None).await
+    }
+
+    pub(crate) async fn tray_health(&mut self, pid: u32) -> Option<(SyncHealth, HealthGauges)> {
+        self.read_health(Some(pid)).await
+    }
+
+    async fn read_health(&mut self, tray_pid: Option<u32>) -> Option<(SyncHealth, HealthGauges)> {
+        let (d, value) = self.request_for(None, tray_pid).await?;
         let gauges = HealthGauges::read(&d, &value, self.backend);
         let health = self.observe(&d, value, now_unix_millis()).health;
-        (health.source == Source::Live).then_some((health, gauges))
+        if health.source != Source::Live
+            && !(tray_pid.is_some() && health.source == Source::Retained)
+        {
+            return None;
+        }
+        // Pin only after successful authentication. A partial startup record
+        // leaves discovery retryable on the next bounded poll.
+        if self.uuid.is_empty() {
+            self.uuid = d.volume_uuid;
+        }
+        Some((health, gauges))
     }
 
     /// The bounded summary, or plain Health from a mount that predates it.

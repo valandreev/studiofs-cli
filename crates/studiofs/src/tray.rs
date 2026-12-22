@@ -8,8 +8,8 @@ mod supported {
     #[cfg(not(target_os = "linux"))]
     use super::MountArgs;
     use crate::diagnostics::{
-        DiagnosticsHealthSnapshot, LocalDiagnosticsClient, LocalDiagnosticsDiscovery,
-        discover_local_sessions,
+        collector::{HealthGauges, LocalEvidenceReader},
+        model::{self, Action, Inbound, Outbound, SyncHealth, Validity},
     };
     use image::imageops::FilterType;
     use image::{GrayImage, ImageFormat};
@@ -73,9 +73,10 @@ mod supported {
     const ANIMATION_TICK: Duration = Duration::from_millis(100);
     const DIAGNOSTICS_POLL_INTERVAL: Duration = Duration::from_millis(300);
     const DIAGNOSTICS_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(750);
-    const DIAGNOSTICS_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
     const DIAGNOSTICS_STARTUP_GRACE: Duration = Duration::from_secs(5);
-    const DIAGNOSTICS_MAX_AGE: Duration = Duration::from_secs(2);
+    const DIAGNOSTICS_MAX_AGE: Duration = Duration::from_millis(model::MAX_AGE_MS);
+    /// Windows stores 128 UTF-16 units including the terminator.
+    const TOOLTIP_MAX_UTF16: usize = 127;
     const IDLE_CYCLE: Duration = Duration::from_millis(4400);
     const ACTIVE_CYCLE: Duration = Duration::from_millis(1200);
 
@@ -91,6 +92,17 @@ mod supported {
     struct TrayActivity {
         mode: TrayPulseMode,
         pending_upload_bytes: Option<u64>,
+        reason: Option<&'static str>,
+    }
+
+    impl TrayActivity {
+        const fn new(mode: TrayPulseMode) -> Self {
+            Self {
+                mode,
+                pending_upload_bytes: None,
+                reason: None,
+            }
+        }
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -196,10 +208,9 @@ mod supported {
         icon_mask: IconMask,
         tray_icon: Option<TrayIcon>,
         volume_name: String,
-        mode: TrayPulseMode,
+        activity: TrayActivity,
         mode_started_at: Instant,
         last_colors: Option<[[u8; 3]; 2]>,
-        pending_upload_bytes: Option<u64>,
         last_activity_at: Instant,
         #[cfg(target_os = "macos")]
         tooltip: MacTrayTooltip,
@@ -215,10 +226,9 @@ mod supported {
                 icon_mask,
                 tray_icon: None,
                 volume_name,
-                mode: TrayPulseMode::Booting,
+                activity: TrayActivity::new(TrayPulseMode::Booting),
                 mode_started_at: Instant::now(),
                 last_colors: None,
-                pending_upload_bytes: None,
                 last_activity_at: Instant::now(),
                 #[cfg(target_os = "macos")]
                 tooltip: MacTrayTooltip::new(),
@@ -234,7 +244,7 @@ mod supported {
             self.tray_icon = Some(
                 TrayIconBuilder::new()
                     .with_icon(icon)
-                    .with_tooltip(self.tooltip_for(self.mode, None))
+                    .with_tooltip(self.tooltip_text())
                     .build()?,
             );
             self.last_colors = Some([COLOR_BLACK; 2]);
@@ -243,10 +253,7 @@ mod supported {
 
         fn observe_activity(&mut self, activity: TrayActivity, observed_at: Instant) {
             let activity = if observed_at.elapsed() > DIAGNOSTICS_MAX_AGE {
-                TrayActivity {
-                    mode: TrayPulseMode::Unavailable,
-                    pending_upload_bytes: None,
-                }
+                TrayActivity::new(TrayPulseMode::Unavailable)
             } else {
                 activity
             };
@@ -255,66 +262,63 @@ mod supported {
             self.render_frame();
         }
 
-        fn tooltip_for(&self, mode: TrayPulseMode, pending_upload_bytes: Option<u64>) -> String {
-            if mode == TrayPulseMode::Active
-                && let Some(pending_upload_bytes) = pending_upload_bytes
-            {
-                return format!(
-                    "StudioFS {}: uploads pending/retrying; {} remaining",
-                    self.volume_name,
-                    format_upload_pipeline_pending_uploads(pending_upload_bytes),
-                );
-            }
-
-            match mode {
-                TrayPulseMode::Booting => {
-                    format!("StudioFS {}: starting mount", self.volume_name)
-                }
-                TrayPulseMode::Unavailable => {
-                    format!(
-                        "StudioFS {}: sync completion unverified; status unavailable",
-                        self.volume_name
-                    )
-                }
+        fn tooltip_text(&self) -> String {
+            let TrayActivity {
+                mode,
+                pending_upload_bytes,
+                reason,
+            } = self.activity;
+            let status = match mode {
+                TrayPulseMode::Booting => "starting mount".to_string(),
+                TrayPulseMode::Unavailable => format!(
+                    "sync unconfirmed; {}",
+                    reason.unwrap_or("status unavailable, check mount")
+                ),
                 TrayPulseMode::Idle => {
+                    let note = reason.map(|reason| format!("; {reason}"));
                     format!(
-                        "StudioFS {}: changes synchronized; safe to shut down",
-                        self.volume_name
+                        "changes synchronized; safe to shut down{}",
+                        note.unwrap_or_default()
                     )
                 }
                 TrayPulseMode::Active => {
+                    let left = pending_upload_bytes.map(|bytes| {
+                        format!(" ({} left)", format_upload_pipeline_pending_uploads(bytes))
+                    });
                     format!(
-                        "StudioFS {}: syncing data / publishing metadata; retrying if offline",
-                        self.volume_name
+                        "changes pending{}; {}",
+                        left.unwrap_or_default(),
+                        reason.unwrap_or("keep this computer on")
                     )
                 }
+            };
+            // Shorten the name, never the status, when Windows would cut the text.
+            let room = TOOLTIP_MAX_UTF16.saturating_sub("StudioFS : ".len() + status.len());
+            let mut name = self.volume_name.clone();
+            if name.encode_utf16().count() > room {
+                while name.encode_utf16().count() >= room && name.pop().is_some() {}
+                name.push('\u{2026}');
             }
+            format!("StudioFS {name}: {status}")
         }
 
         fn set_activity(&mut self, activity: TrayActivity) {
-            let mode_changed = self.mode != activity.mode;
-            let active_uploads_changed = activity.mode == TrayPulseMode::Active
-                && self.pending_upload_bytes != activity.pending_upload_bytes;
-            if !mode_changed && !active_uploads_changed {
+            if self.activity == activity {
                 return;
             }
-
-            if mode_changed {
-                self.mode = activity.mode;
+            if self.activity.mode != activity.mode {
                 self.mode_started_at = Instant::now();
                 self.last_colors = None;
             }
-            self.pending_upload_bytes = activity.pending_upload_bytes;
-            if let Some(tray_icon) = self.tray_icon.as_ref() {
-                let tooltip = self.tooltip_for(activity.mode, activity.pending_upload_bytes);
-                if let Err(error) = tray_icon.set_tooltip(Some(&tooltip)) {
-                    tracing::debug!(error = %error, "failed to update tray tooltip");
-                }
+            self.activity = activity;
+            if let Some(tray_icon) = self.tray_icon.as_ref()
+                && let Err(error) = tray_icon.set_tooltip(Some(self.tooltip_text()))
+            {
+                tracing::debug!(error = %error, "failed to update tray tooltip");
             }
             #[cfg(target_os = "macos")]
             if self.is_hovered {
-                self.tooltip
-                    .set_text(&self.tooltip_for(self.mode, self.pending_upload_bytes));
+                self.tooltip.set_text(&self.tooltip_text());
                 self.tooltip.resize_to_text();
                 if let Some(tray_rect) = self.last_tray_rect {
                     self.tooltip.reposition(tray_rect);
@@ -323,19 +327,16 @@ mod supported {
         }
 
         fn render_frame(&mut self) {
-            if matches!(self.mode, TrayPulseMode::Idle | TrayPulseMode::Active)
+            if self.activity.mode != TrayPulseMode::Booting
                 && self.last_activity_at.elapsed() > DIAGNOSTICS_MAX_AGE
             {
-                self.set_activity(TrayActivity {
-                    mode: TrayPulseMode::Unavailable,
-                    pending_upload_bytes: None,
-                });
+                self.set_activity(TrayActivity::new(TrayPulseMode::Unavailable));
             }
             let Some(tray_icon) = self.tray_icon.as_ref() else {
                 return;
             };
 
-            let colors = pulse_colors(self.mode, self.mode_started_at.elapsed());
+            let colors = pulse_colors(self.activity.mode, self.mode_started_at.elapsed());
             if self.last_colors == Some(colors) {
                 return;
             }
@@ -374,10 +375,8 @@ mod supported {
             }
 
             if let Some(tray_rect) = tray_rect {
-                self.tooltip.show(
-                    tray_rect,
-                    &self.tooltip_for(self.mode, self.pending_upload_bytes),
-                );
+                let text = self.tooltip_text();
+                self.tooltip.show(tray_rect, &text);
             }
         }
     }
@@ -760,17 +759,19 @@ mod supported {
         std::thread::Builder::new()
             .name("studiofs-tray-monitor".to_string())
             .spawn(move || {
-                let mut discovery: Option<LocalDiagnosticsDiscovery> = None;
+                let mut reader: Option<LocalEvidenceReader> = None;
                 let monitor_started_at = Instant::now();
 
                 while !stop.load(Ordering::Acquire) {
-                    if discovery.is_none() {
-                        discovery = find_local_mount_session(process_id, &volume_name);
+                    if reader.is_none() {
+                        reader = crate::cli::utils::get_client_root()
+                            .ok()
+                            .map(|root| LocalEvidenceReader::new(&root, &volume_name, "", None));
                     }
 
-                    let next_activity = discovery
-                        .as_ref()
-                        .and_then(current_activity_status)
+                    let next_activity = reader
+                        .as_mut()
+                        .and_then(|reader| current_activity_status(reader, process_id))
                         .unwrap_or_else(|| fallback_activity(monitor_started_at));
 
                     // Send a heartbeat even when unchanged so the UI can expire a stuck monitor.
@@ -856,90 +857,74 @@ mod supported {
         }
     }
 
-    fn find_local_mount_session(
+    fn current_activity_status(
+        reader: &mut LocalEvidenceReader,
         process_id: u32,
-        volume_name: &str,
-    ) -> Option<LocalDiagnosticsDiscovery> {
-        discover_local_sessions().ok().and_then(|sessions| {
-            sessions
-                .into_iter()
-                .find(|session| session.pid == process_id && session.volume == volume_name)
+    ) -> Option<TrayActivity> {
+        let (health, gauges) = crate::runtime_bridge::block_on(async {
+            Ok::<_, std::io::Error>(reader.tray_health(process_id).await)
         })
+        .ok()??;
+        (gauges.pid == process_id).then(|| activity_status(&health, &gauges))
     }
 
-    fn current_activity_status(discovery: &LocalDiagnosticsDiscovery) -> Option<TrayActivity> {
-        let client = LocalDiagnosticsClient::new(discovery.clone());
-        let snapshot = crate::runtime_bridge::block_on(async move {
-            tokio::time::timeout(DIAGNOSTICS_REQUEST_TIMEOUT, client.health())
-                .await
-                .map_err(|error| anyhow::anyhow!(error))
-                .and_then(|result| result)
-        })
-        .ok()?;
-        Some(activity_status(&snapshot))
+    /// Present the shared verdict. Synchronization rules belong to the classifier.
+    fn activity_status(health: &SyncHealth, gauges: &HealthGauges) -> TrayActivity {
+        let mode = match health.outbound {
+            Outbound::Failed | Outbound::Pending => TrayPulseMode::Active,
+            Outbound::Synchronized => TrayPulseMode::Idle,
+            Outbound::Unknown => TrayPulseMode::Unavailable,
+        };
+        TrayActivity {
+            mode,
+            // Partial counts and older producers' estimates are not exact.
+            pending_upload_bytes: gauges.pending_bytes.filter(|_| {
+                mode == TrayPulseMode::Active
+                    && gauges.pending_uploads.is_some_and(|count| count > 0)
+                    && gauges.complete == Some(true)
+            }),
+            reason: activity_reason(health, gauges),
+        }
     }
 
-    fn activity_status(snapshot: &DiagnosticsHealthSnapshot) -> TrayActivity {
-        activity_status_at(
-            snapshot,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_millis() as u64),
-        )
-    }
-
-    fn activity_status_at(snapshot: &DiagnosticsHealthSnapshot, now_unix_ms: u64) -> TrayActivity {
-        let pending_metadata_ops = snapshot
-            .synchronization
-            .state
-            .pending_metadata_ops
-            .saturating_add(snapshot.synchronization.state.inflight_metadata_ops);
-        let pending_uploads = snapshot.upload.pending_uploads;
-        if pending_uploads > 0
-            || pending_metadata_ops > 0
-            || snapshot.sync_safety.state == studiofs_vfs::VfsSyncSafetyState::Syncing
-            || snapshot
-                .sync_safety
-                .reasons
-                .iter()
-                .any(|reason| *reason != studiofs_vfs::VfsSyncSafetyReason::StatusUnavailable)
-        {
-            let pending_upload_bytes =
-                (pending_uploads > 0).then_some(snapshot.upload.pending_upload_bytes);
-            TrayActivity {
-                mode: TrayPulseMode::Active,
-                pending_upload_bytes,
+    fn activity_reason(health: &SyncHealth, gauges: &HealthGauges) -> Option<&'static str> {
+        let investigate = health.actions.contains(&Action::InvestigateFailure);
+        if health.outbound == Outbound::Failed {
+            return Some("sync failed, check studiofs status");
+        }
+        match health.validity {
+            Validity::Stale | Validity::Future | Validity::Retained => {
+                return Some("status stale, check mount and clock");
             }
-        } else if snapshot.sync_safety.state == studiofs_vfs::VfsSyncSafetyState::Safe
-            && snapshot.generated_unix_ms != 0
-            && now_unix_ms
-                .checked_sub(snapshot.generated_unix_ms)
-                .is_some_and(|age| age <= DIAGNOSTICS_MAX_AGE.as_millis() as u64)
-        {
-            TrayActivity {
-                mode: TrayPulseMode::Idle,
-                pending_upload_bytes: None,
+            Validity::Missing | Validity::Incompatible | Validity::Restarted | Validity::Reset => {
+                return Some("status unavailable, check mount");
             }
+            Validity::Conflict | Validity::Fresh => {}
+        }
+        // As in Doctor, incomplete gauges can still prove a failure.
+        if gauges.rebootstrap || gauges.blocked {
+            Some("sync blocked, check studiofs status")
+        } else if health.actions.contains(&Action::CheckConnection) {
+            Some("offline, check metadata connection")
+        } else if health.outbound == Outbound::Pending && gauges.retrying {
+            Some("retrying uploads, check network")
+        } else if investigate {
+            Some("sync error, check studiofs status")
+        } else if health.inbound == Inbound::CatchingUp {
+            Some("catching up with shared changes")
         } else {
-            TrayActivity {
-                mode: TrayPulseMode::Unavailable,
-                pending_upload_bytes: None,
-            }
+            None
         }
     }
 
     fn fallback_activity(monitor_started_at: Instant) -> TrayActivity {
-        if monitor_started_at.elapsed() < DIAGNOSTICS_STARTUP_GRACE {
-            TrayActivity {
-                mode: TrayPulseMode::Booting,
-                pending_upload_bytes: None,
-            }
-        } else {
-            TrayActivity {
-                mode: TrayPulseMode::Unavailable,
-                pending_upload_bytes: None,
-            }
-        }
+        TrayActivity::new(
+            if monitor_started_at.elapsed() < DIAGNOSTICS_STARTUP_GRACE {
+                TrayPulseMode::Booting
+            } else {
+                TrayPulseMode::Unavailable
+            },
+        )
     }
 
     fn format_upload_pipeline_pending_uploads(pending_upload_bytes: u64) -> String {
@@ -1029,6 +1014,45 @@ mod supported {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::cli::utils::MountRecordStatus;
+        use crate::diagnostics::DiagnosticsHealthSnapshot;
+
+        /// Classify as the reader does and keep its raw gauges.
+        fn activity_status_at(snapshot: &DiagnosticsHealthSnapshot, now: u64) -> TrayActivity {
+            let health = model::classify(
+                model::Sample {
+                    health: Some(snapshot),
+                    source: model::Source::Live,
+                    selected_backend: None,
+                    compatible: true,
+                    restarted: false,
+                    counters_reset: false,
+                    previous_generation: None,
+                },
+                now,
+            );
+            let gauges = HealthGauges::read(
+                &crate::diagnostics::sample_discovery(1),
+                &serde_json::to_value(snapshot).unwrap(),
+                None,
+            );
+            super::activity_status(&health, &gauges)
+        }
+
+        fn activity_status(snapshot: &DiagnosticsHealthSnapshot) -> TrayActivity {
+            activity_status_at(snapshot, 10_001)
+        }
+
+        fn tooltip(volume: &str, activity: TrayActivity) -> String {
+            let mask = IconMask {
+                width: 1,
+                height: 1,
+                alpha: Arc::new(vec![255]),
+            };
+            let mut app = TrayApp::new(mask, volume.to_string());
+            app.set_activity(activity);
+            app.tooltip_text()
+        }
 
         #[cfg(target_os = "linux")]
         #[test]
@@ -1162,7 +1186,7 @@ mod supported {
                     diagnostics_poll_interval(TrayPulseMode::Active)
                 );
             }
-            assert!(idle + DIAGNOSTICS_REQUEST_TIMEOUT < DIAGNOSTICS_MAX_AGE);
+            assert!(idle + crate::diagnostics::collector::DEADLINE < DIAGNOSTICS_MAX_AGE);
         }
 
         #[test]
@@ -1222,9 +1246,7 @@ mod supported {
 
         #[test]
         fn activity_mode_is_idle_when_synchronized() {
-            let mut snapshot = DiagnosticsHealthSnapshot::default();
-            snapshot.sync_safety.state = studiofs_vfs::VfsSyncSafetyState::Safe;
-            snapshot.generated_unix_ms = 10_000;
+            let snapshot = safe_snapshot();
             assert_eq!(
                 activity_status_at(&snapshot, 10_001).mode,
                 TrayPulseMode::Idle
@@ -1238,7 +1260,7 @@ mod supported {
                 activity_status_at(&snapshot, 10_000).mode,
                 TrayPulseMode::Unavailable
             );
-            snapshot.sync_safety.state = studiofs_vfs::VfsSyncSafetyState::Safe;
+            snapshot = safe_snapshot();
             for timestamp in [0, 7_999, 10_001] {
                 snapshot.generated_unix_ms = timestamp;
                 assert_eq!(
@@ -1263,6 +1285,369 @@ mod supported {
             assert_eq!(activity_status(&snapshot).mode, TrayPulseMode::Active);
         }
 
+        fn safe_snapshot() -> DiagnosticsHealthSnapshot {
+            let mut snapshot = DiagnosticsHealthSnapshot {
+                generated_unix_ms: 10_000,
+                ..Default::default()
+            };
+            snapshot.sync_safety.state = studiofs_vfs::VfsSyncSafetyState::Safe;
+            snapshot.sync_safety.generation = Some(0);
+            let pg = &mut snapshot.synchronization.state.pg_sync;
+            pg.backend = Some(studiofs_meta::schema::MetadataBackend::Postgres);
+            pg.lifecycle = studiofs_meta::PgSyncLifecycle::Live;
+            pg.source_connected = true;
+            pg.local_applied_version = Some(7);
+            pg.remote_head_version = Some(7);
+            snapshot
+        }
+
+        #[test]
+        fn activity_mode_follows_the_shared_classifier() {
+            use studiofs_meta::schema::MetadataBackend;
+            type Edit = fn(&mut DiagnosticsHealthSnapshot);
+            let cases: [(Edit, TrayPulseMode); 5] = [
+                (|_| {}, TrayPulseMode::Idle),
+                (
+                    |h| h.sync_safety.generation = None,
+                    TrayPulseMode::Unavailable,
+                ),
+                (
+                    |h| {
+                        h.synchronization.state.pg_sync.backend = Some(MetadataBackend::RedbLocal);
+                    },
+                    TrayPulseMode::Unavailable,
+                ),
+                (
+                    |h| h.write_path.dirty_pressure.total_dirty_bytes = 1,
+                    TrayPulseMode::Active,
+                ),
+                (
+                    |h| h.upload.pending_upload_bytes_complete = Some(false),
+                    TrayPulseMode::Unavailable,
+                ),
+            ];
+            for (index, (edit, expected)) in cases.into_iter().enumerate() {
+                let mut snapshot = safe_snapshot();
+                edit(&mut snapshot);
+                assert_eq!(
+                    activity_status_at(&snapshot, 10_001).mode,
+                    expected,
+                    "case {index}"
+                );
+            }
+        }
+
+        #[test]
+        fn tooltip_names_the_most_useful_reason() {
+            use studiofs_meta::PgSyncLifecycle;
+            use studiofs_vfs::{VfsSyncSafetyReason as Reason, VfsSyncSafetyState as State};
+            type Edit = fn(&mut DiagnosticsHealthSnapshot);
+            let cases: [(Edit, u64, &str); 13] = [
+                (|_| {}, 10_001, "changes synchronized; safe to shut down"),
+                (
+                    |h| h.synchronization.state.pg_sync.remote_head_version = Some(9),
+                    10_001,
+                    "changes synchronized; safe to shut down; catching up with shared changes",
+                ),
+                (
+                    |_| {},
+                    12_001,
+                    "sync unconfirmed; status stale, check mount and clock",
+                ),
+                (
+                    |h| h.sync_safety.state = State::Unknown,
+                    10_001,
+                    "sync unconfirmed; status unavailable, check mount",
+                ),
+                (
+                    |h| h.sync_safety.state = State::Syncing,
+                    10_001,
+                    "changes pending; keep this computer on",
+                ),
+                (
+                    |h| h.sync_safety.state = State::Syncing,
+                    12_001,
+                    "changes pending; status stale, check mount and clock",
+                ),
+                (
+                    |h| {
+                        h.upload.pending_uploads = 1;
+                        h.upload.pending_upload_bytes = 42;
+                        h.upload.pending_upload_bytes_complete = Some(true);
+                        h.upload.pending_retry_count = 1;
+                        h.sync_safety.state = State::Syncing;
+                    },
+                    10_001,
+                    "changes pending (42B left); retrying uploads, check network",
+                ),
+                (
+                    |h| {
+                        h.upload.pending_uploads = 1;
+                        h.upload.pending_upload_bytes = 42;
+                        h.upload.pending_upload_bytes_complete = Some(false);
+                        h.sync_safety.state = State::Syncing;
+                    },
+                    10_001,
+                    "changes pending; keep this computer on",
+                ),
+                (
+                    |h| {
+                        h.sync_safety.state = State::Syncing;
+                        let pg = &mut h.synchronization.state.pg_sync;
+                        pg.lifecycle = PgSyncLifecycle::Degraded;
+                        pg.source_connected = false;
+                    },
+                    10_001,
+                    "changes pending; offline, check metadata connection",
+                ),
+                (
+                    |h| {
+                        h.sync_safety.state = State::Unknown;
+                        let pg = &mut h.synchronization.state.pg_sync;
+                        pg.lifecycle = PgSyncLifecycle::Fatal;
+                        pg.source_connected = false;
+                    },
+                    10_001,
+                    "sync unconfirmed; sync blocked, check studiofs status",
+                ),
+                (
+                    // An unknown upload length must not hide a fatal state.
+                    |h| {
+                        h.upload.pending_upload_bytes_complete = Some(false);
+                        h.sync_safety.state = State::Syncing;
+                        h.synchronization.state.pg_sync.lifecycle = PgSyncLifecycle::Fatal;
+                    },
+                    10_001,
+                    "changes pending; sync blocked, check studiofs status",
+                ),
+                (
+                    |h| {
+                        h.upload.pending_upload_bytes_complete = Some(false);
+                        h.sync_safety.state = State::Unknown;
+                        h.synchronization.state.pg_sync.rebootstrap_required = true;
+                    },
+                    10_001,
+                    "sync unconfirmed; sync blocked, check studiofs status",
+                ),
+                (
+                    |h| {
+                        h.sync_safety.state = State::Unknown;
+                        h.sync_safety.reasons = vec![Reason::SyncFailed];
+                    },
+                    10_001,
+                    "changes pending; sync failed, check studiofs status",
+                ),
+            ];
+            for (edit, now, expected) in cases {
+                let mut snapshot = safe_snapshot();
+                edit(&mut snapshot);
+                assert_eq!(
+                    tooltip("demo", activity_status_at(&snapshot, now)),
+                    format!("StudioFS demo: {expected}")
+                );
+            }
+        }
+
+        #[test]
+        fn long_volume_name_cannot_hide_the_tooltip_reason() {
+            let activity = TrayActivity {
+                mode: TrayPulseMode::Active,
+                pending_upload_bytes: Some(u64::MAX),
+                reason: Some("status stale, check mount and clock"),
+            };
+            // Two UTF-16 units per character.
+            let text = tooltip(&"\u{1F408}".repeat(60), activity);
+            assert!(text.encode_utf16().count() <= TOOLTIP_MAX_UTF16);
+            assert!(text.ends_with("status stale, check mount and clock"));
+            assert!(text.contains("\u{2026}: "));
+        }
+
+        fn current_snapshot() -> DiagnosticsHealthSnapshot {
+            let mut snapshot = safe_snapshot();
+            snapshot.generated_unix_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            snapshot
+        }
+
+        #[test]
+        fn activity_fatal_requires_owned_live_mount() {
+            use studiofs_vfs::VfsSyncSafetyState as State;
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let pid = std::process::id();
+            for pending in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let mut snapshot = current_snapshot();
+                snapshot.sync_safety.state = if pending {
+                    State::Syncing
+                } else {
+                    State::Unknown
+                };
+                snapshot.upload.pending_uploads = usize::from(pending);
+                let pg = &mut snapshot.synchronization.state.pg_sync;
+                pg.lifecycle = studiofs_meta::PgSyncLifecycle::Fatal;
+                pg.source_connected = false;
+                let (lock, host) = crate::diagnostics::serve_live_mount(
+                    runtime.handle(),
+                    root.path(),
+                    snapshot,
+                    MountRecordStatus::Failed,
+                    Some("fatal"),
+                );
+                let mut doctor = LocalEvidenceReader::new(root.path(), "demo", "uuid", None);
+                assert!(runtime.block_on(doctor.health_with_gauges()).is_none());
+                let mut reader = LocalEvidenceReader::new(root.path(), "demo", "", None);
+                assert!(
+                    runtime
+                        .block_on(LocalEvidenceReader::status_sample(
+                            root.path(),
+                            "demo",
+                            None
+                        ))
+                        .is_none()
+                );
+                assert_eq!(
+                    current_activity_status(&mut reader, pid.wrapping_add(1)),
+                    None
+                );
+                let activity =
+                    current_activity_status(&mut reader, pid).expect("owned fatal health");
+                assert_eq!(
+                    activity.mode,
+                    if pending {
+                        TrayPulseMode::Active
+                    } else {
+                        TrayPulseMode::Unavailable
+                    }
+                );
+                assert_eq!(activity.reason, Some("sync blocked, check studiofs status"));
+                drop(lock);
+                assert_eq!(current_activity_status(&mut reader, pid), None);
+                runtime.block_on(host.stop());
+            }
+        }
+
+        #[test]
+        fn activity_failed_record_cannot_certify_sync_from_live_health() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let (_lock, host) = crate::diagnostics::serve_live_mount(
+                runtime.handle(),
+                root.path(),
+                current_snapshot(),
+                MountRecordStatus::Failed,
+                Some("fatal"),
+            );
+            let mut reader = LocalEvidenceReader::new(root.path(), "demo", "", None);
+            assert_eq!(
+                current_activity_status(&mut reader, std::process::id()),
+                None
+            );
+            runtime.block_on(host.stop());
+        }
+
+        #[test]
+        fn activity_clock_rollback_preserves_pending_without_confirming_sync() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let pid = std::process::id();
+            let mut reader = LocalEvidenceReader::new(root.path(), "demo", "uuid", None);
+            let mut doctor = LocalEvidenceReader::new(root.path(), "demo", "uuid", None);
+            let now = current_snapshot().generated_unix_ms;
+            for (offset, mode) in [
+                (0, TrayPulseMode::Idle),
+                (1, TrayPulseMode::Active),
+                (2, TrayPulseMode::Unavailable),
+            ] {
+                let mut snapshot = safe_snapshot();
+                snapshot.generated_unix_ms = now - offset;
+                if offset == 1 {
+                    snapshot.sync_safety.state = studiofs_vfs::VfsSyncSafetyState::Syncing;
+                    snapshot.upload.pending_uploads = 1;
+                }
+                let (_lock, host) = crate::diagnostics::serve_live_mount(
+                    runtime.handle(),
+                    root.path(),
+                    snapshot,
+                    MountRecordStatus::Mounted,
+                    None,
+                );
+                assert_eq!(
+                    runtime.block_on(doctor.health_with_gauges()).is_some(),
+                    offset == 0
+                );
+                let activity =
+                    current_activity_status(&mut reader, pid).expect("authenticated health");
+                assert_eq!(activity.mode, mode);
+                if offset > 0 {
+                    assert_eq!(activity.reason, Some("status stale, check mount and clock"));
+                }
+                runtime.block_on(host.stop());
+            }
+        }
+
+        #[test]
+        fn activity_retries_discovery_after_blank_identity() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let pid = std::process::id();
+            let (_lock, host) = crate::diagnostics::serve_live_mount(
+                runtime.handle(),
+                root.path(),
+                current_snapshot(),
+                MountRecordStatus::Mounted,
+                None,
+            );
+            let path = crate::cli::utils::mount_record_path_in_mounts_dir(
+                &root.path().join("mounts"),
+                &root.path().file_name().unwrap().to_string_lossy(),
+                "json",
+            );
+            let original = std::fs::read(&path).unwrap();
+            let mut record: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            record["diagnostics"]["volume_uuid"] = " ".into();
+            std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+            let mut reader = LocalEvidenceReader::new(root.path(), "demo", "", None);
+            assert_eq!(current_activity_status(&mut reader, pid), None);
+            std::fs::write(&path, original).unwrap();
+            assert!(current_activity_status(&mut reader, pid).is_some());
+            runtime.block_on(host.stop());
+        }
+
+        #[test]
+        fn activity_comes_from_the_authenticated_reader_of_this_process() {
+            let runtime = tokio::runtime::Runtime::new().expect("diagnostics runtime");
+            let root = tempfile::tempdir().expect("client root");
+            let mut snapshot = current_snapshot();
+            snapshot.sync_safety.state = studiofs_vfs::VfsSyncSafetyState::Syncing;
+            snapshot.upload.pending_uploads = 1;
+            snapshot.upload.pending_upload_bytes = 42;
+            snapshot.upload.pending_upload_bytes_complete = Some(true);
+            snapshot.upload.pending_retry_count = 1;
+            let (_lock, host) = crate::diagnostics::serve_live_mount(
+                runtime.handle(),
+                root.path(),
+                snapshot,
+                MountRecordStatus::Mounted,
+                None,
+            );
+            let mut reader = LocalEvidenceReader::new(root.path(), "demo", "uuid", None);
+            let process_id = std::process::id();
+            let activity = current_activity_status(&mut reader, process_id)
+                .expect("read this mount's live health");
+            assert_eq!(
+                tooltip("demo", activity),
+                "StudioFS demo: changes pending (42B left); retrying uploads, check network"
+            );
+            assert_eq!(
+                current_activity_status(&mut reader, process_id.wrapping_add(1)),
+                None
+            );
+            runtime.block_on(host.stop());
+            assert_eq!(current_activity_status(&mut reader, process_id), None);
+        }
+
         #[cfg(not(target_os = "macos"))]
         #[test]
         fn activity_flag_expires_when_monitor_stops_delivering_heartbeats() {
@@ -1272,13 +1657,16 @@ mod supported {
                 alpha: Arc::new(vec![255]),
             };
             for activity in [
+                TrayActivity::new(TrayPulseMode::Idle),
                 TrayActivity {
-                    mode: TrayPulseMode::Idle,
+                    mode: TrayPulseMode::Unavailable,
                     pending_upload_bytes: None,
+                    reason: Some("sync blocked, check studiofs status"),
                 },
                 TrayActivity {
                     mode: TrayPulseMode::Active,
                     pending_upload_bytes: Some(42),
+                    reason: None,
                 },
             ] {
                 let mut app = TrayApp::new(mask.clone(), "test".to_string());
@@ -1292,26 +1680,25 @@ mod supported {
                     "rendering must not invent a diagnostics heartbeat"
                 );
 
-                assert_eq!(app.mode, TrayPulseMode::Unavailable);
-                assert_eq!(app.pending_upload_bytes, None);
-                let tooltip = app.tooltip_for(app.mode, app.pending_upload_bytes);
+                assert_eq!(app.activity.mode, TrayPulseMode::Unavailable);
+                assert_eq!(app.activity.pending_upload_bytes, None);
+                assert_eq!(app.activity.reason, None);
+                let tooltip = app.tooltip_text();
                 assert!(!tooltip.contains("safe to shut down"));
-                assert!(!tooltip.contains("uploads pending/retrying"));
+                assert!(!tooltip.contains("changes pending"));
             }
 
             let mut app = TrayApp::new(mask, "test".to_string());
             app.set_activity(TrayActivity {
                 mode: TrayPulseMode::Active,
                 pending_upload_bytes: Some(42),
+                reason: None,
             });
             app.render_frame();
 
-            assert_eq!(app.mode, TrayPulseMode::Active);
-            assert_eq!(app.pending_upload_bytes, Some(42));
-            assert!(
-                app.tooltip_for(app.mode, app.pending_upload_bytes)
-                    .contains("uploads pending/retrying; 42B remaining")
-            );
+            assert_eq!(app.activity.mode, TrayPulseMode::Active);
+            assert_eq!(app.activity.pending_upload_bytes, Some(42));
+            assert!(app.tooltip_text().contains("changes pending (42B left)"));
         }
 
         #[test]
@@ -1336,16 +1723,30 @@ mod supported {
             let mut snapshot = DiagnosticsHealthSnapshot::default();
             snapshot.upload.pending_uploads = 2;
             snapshot.upload.pending_upload_bytes = 7 * 1024 * 1024 * 1024;
+            snapshot.upload.pending_upload_bytes_complete = Some(true);
             let activity = activity_status(&snapshot);
             assert_eq!(activity.mode, TrayPulseMode::Active);
             assert_eq!(activity.pending_upload_bytes, Some(7 * 1024 * 1024 * 1024));
         }
 
         #[test]
+        fn activity_pending_bytes_require_explicit_complete_coverage() {
+            for (complete, expected) in [(None, None), (Some(false), None), (Some(true), Some(42))]
+            {
+                let mut snapshot = safe_snapshot();
+                snapshot.sync_safety.state = studiofs_vfs::VfsSyncSafetyState::Syncing;
+                snapshot.upload.pending_uploads = 1;
+                snapshot.upload.pending_upload_bytes = 42;
+                snapshot.upload.pending_upload_bytes_complete = complete;
+                let activity = activity_status(&snapshot);
+                assert_eq!(activity.mode, TrayPulseMode::Active, "{complete:?}");
+                assert_eq!(activity.pending_upload_bytes, expected, "{complete:?}");
+            }
+        }
+
+        #[test]
         fn activity_status_shows_no_pending_bytes_when_idle() {
-            let mut snapshot = DiagnosticsHealthSnapshot::default();
-            snapshot.sync_safety.state = studiofs_vfs::VfsSyncSafetyState::Safe;
-            snapshot.generated_unix_ms = 10_000;
+            let snapshot = safe_snapshot();
             let activity = activity_status_at(&snapshot, 10_001);
             assert_eq!(activity.mode, TrayPulseMode::Idle);
             assert_eq!(activity.pending_upload_bytes, None);
