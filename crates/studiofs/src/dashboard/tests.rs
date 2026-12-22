@@ -38,6 +38,7 @@ fn known_volume(root: &Path, name: &str) {
 struct Response {
     status: u16,
     head: String,
+    text: String,
     body: Value,
 }
 
@@ -54,6 +55,7 @@ async fn send(address: SocketAddr, request: String) -> Response {
     Response {
         status: head.split(' ').nth(1).unwrap().parse().unwrap(),
         head: head.to_ascii_lowercase(),
+        text: body.to_owned(),
         body: serde_json::from_str(body).unwrap_or_default(),
     }
 }
@@ -282,7 +284,11 @@ async fn dashboard_is_loopback_read_only_and_same_origin() {
         assert!(r.head.contains("allow: get, head"));
         assert!(!r.head.contains("access-control-"));
     }
-    assert_eq!(request(address, "GET", "/", "").await.status, 404);
+    let other = request(address, "GET", "/other", "").await;
+    assert_eq!(
+        (other.status, &other.body["error"]),
+        (404, &json!("not_found"))
+    );
     for bad in [
         "Origin: http://evil.example\r\n",
         "Origin: null\r\n",
@@ -317,6 +323,76 @@ async fn dashboard_is_loopback_read_only_and_same_origin() {
     }
     server.stop().await;
     assert!(tokio::net::TcpStream::connect(address).await.is_err());
+}
+
+#[tokio::test]
+async fn dashboard_page_is_served_locally_without_collecting() {
+    let root = tempfile::tempdir().unwrap();
+    // Discovery fails here, so a page that collected a report could not load.
+    fs::write(root.path().join("meta"), b"not a directory").unwrap();
+    let server = LocalStatusServer::start(root.path().into(), 0)
+        .await
+        .unwrap();
+    let address = server.address();
+    for (path, content_type, marker) in [
+        ("/", "text/html; charset=utf-8", "<!doctype html>"),
+        ("/dashboard.css", "text/css; charset=utf-8", ":root"),
+        (
+            "/dashboard.mjs",
+            "text/javascript; charset=utf-8",
+            "/api/v1/status",
+        ),
+    ] {
+        let page = request(address, "GET", path, "Sec-Fetch-Site: none\r\n").await;
+        assert_eq!(page.status, 200, "{path}");
+        assert!(page.text.contains(marker), "{path}");
+        for header in [
+            &format!("content-type: {content_type}"),
+            "cache-control: no-store",
+            "x-content-type-options: nosniff",
+            "content-security-policy: default-src 'none'; script-src 'self'; style-src 'self'; \
+             connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; \
+             frame-ancestors 'none'",
+        ] {
+            assert!(page.head.contains(header), "{path}: {header}");
+        }
+        assert!(!page.head.contains("access-control-"));
+        // Everything the page loads comes from this listener.
+        assert!(
+            !page.text.contains("http://") && !page.text.contains("https://"),
+            "{path}"
+        );
+        let head = request(address, "HEAD", path, "").await;
+        assert_eq!((head.status, head.text.as_str()), (200, ""));
+        let post = request(address, "POST", path, "Content-Length: 0\r\n").await;
+        assert_eq!(post.status, 405, "{path}");
+        let foreign = request(address, "GET", path, "Origin: http://evil.example\r\n").await;
+        assert_eq!(foreign.status, 403, "{path}");
+        let rebound = send(
+            address,
+            format!("GET {path} HTTP/1.1\r\nHost: evil.example\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(rebound.status, 403, "{path}");
+    }
+    server.stop().await;
+}
+
+/// The UI checks render this file, so its shape must match a real report.
+#[cfg(unix)]
+fn assert_same_keys(path: &str, fixture: &Value, actual: &Value) {
+    let (Some(fixture), Some(actual)) = (fixture.as_object(), actual.as_object()) else {
+        return;
+    };
+    let keys = |map: &serde_json::Map<String, Value>| {
+        map.keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(keys(fixture), keys(actual), "{path}");
+    for (key, value) in fixture {
+        assert_same_keys(&format!("{path}.{key}"), value, &actual[key]);
+    }
 }
 
 #[cfg(unix)]
@@ -550,7 +626,13 @@ async fn dashboard_degraded_evidence_and_older_hosts() {
                 assert_eq!(v["reason"], "sample_not_fresh");
                 assert_eq!(v["sync"]["validity"], "conflict");
             }
-            "healthy" => assert_eq!(v["sync"]["outbound"], "synchronized"),
+            "healthy" => {
+                assert_eq!(v["sync"]["outbound"], "synchronized");
+                let fixture: Value =
+                    serde_json::from_str(include_str!("web/report.fixture.json")).unwrap();
+                assert_same_keys("report", &fixture, &body);
+                assert_same_keys("volume", &fixture["volumes"][0], v);
+            }
             "no_safety" => assert_eq!(v["sync"]["outbound"], "unknown"),
             "stale" => {
                 assert_eq!(v["reason"], "sample_not_fresh");

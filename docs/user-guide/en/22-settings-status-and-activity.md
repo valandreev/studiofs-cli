@@ -100,6 +100,32 @@ Use `studiofs status projectfs` to check the age of the sample, local durability
 
 Use `studiofs doctor projectfs --local-only` to skip service probes and DNS. Read the suggested action for each check. A skipped check gives no evidence, and an unknown result leaves a question open. Neither command repairs the volume. Doctor saves a file only with `--report`. See [how to review a support report](29-logs-diagnostics-and-asking-for-help.md).
 
+## The dashboard: every volume on one page
+
+The dashboard planned for StudioFS 0.3.2 is a page in your browser that shows every volume known to this computer, including those that are not mounted. It is served by StudioFS on this computer and cannot be opened from another one. There is no login. Other people signed in to the same computer can also open it and see volume names and mount points.
+
+The page only shows status. It cannot mount, unmount or repair anything. It updates about every two seconds while its tab is visible.
+
+Each volume has one of these states:
+
+| Status | Meaning |
+|---|---|
+| Mounted | The mount answered the last check. Its work may still be waiting for publication. |
+| Starting | The mount process is running, but the drive is not ready yet. |
+| Degraded | The mount works, but the check found a problem. Follow “Next action”. |
+| Mount failed | The mount process reported a failure. |
+| Disconnected | The volume is known here but not mounted. The page cannot tell whether all its work is published. |
+| Unknown | There is no current, consistent answer. This is not a sign that everything is fine. |
+
+Read these two lines separately:
+
+* **Local data** describes writes accepted on this computer and their sync to the local disk. An accepted write can still be in memory.
+* **Published** describes the work of this mount in shared storage. Only `Synchronized at last check` confirms that everything was published, and only at that moment. Other computers can still be behind.
+
+Below them are the time of the last successful check and the next action. For a mounted volume you also see unfinished local data, free space on the cache disk, and uploads and downloads. The page warns when less than 10% of the cache disk is free. `Unknown` means that the mount did not report a value. It never means zero. The page does not show how much space the cache uses yet. Use `studiofs status` for that.
+
+`(last known)` marks older evidence. If the page loses contact with StudioFS, every volume becomes `Unknown` until a new report arrives. Do not delete the local cache because of an unknown status.
+
 ## Activity: what is changing right now
 
 `perf` takes a **mount point**, rather than a volume name. On Windows:

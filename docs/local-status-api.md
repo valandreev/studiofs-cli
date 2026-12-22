@@ -25,8 +25,8 @@ and `address()` returns the result. A port in use is an ordinary bind error.
 The server runs inside the process that starts it, for one client root, whether
 or not a volume is mounted. It is not a daemon and does not belong to a mount.
 No command starts it yet: port choice, reuse of a running instance and the
-browser launch belong to SFS-997. SFS-995 adds its page to the same listener,
-because the bridge rejects requests from any other origin.
+browser launch belong to SFS-997. The [dashboard page](#dashboard-page) is on
+the same listener, because the bridge rejects requests from any other origin.
 
 ## Requests
 
@@ -162,6 +162,44 @@ same `mount.started_unix_ms` and drop the interval if a counter decreased.
 Cache used, evictable and pinned bytes are absent. The mount computes them only
 in the expert snapshot, which walks local state and is unsuitable for periodic
 refresh. SFS-996 needs a cheap reading from the mount first.
+
+## Dashboard page
+
+`GET /` serves one page for all volumes, with `/dashboard.css` and
+`/dashboard.mjs`. The three files are embedded in the binary from
+[dashboard/web](../crates/studiofs/src/dashboard/web). They follow the request
+rules above, and loading them collects nothing. The content security policy
+allows only this listener. There are no controls, external files or packages.
+The address must be opened directly or by a launcher: browsers mark a link on
+another site as `cross-site`, which gets 403.
+
+The page requests the report two seconds after the previous reply, one request
+at a time with an eight-second limit. A hidden tab makes no requests.
+
+| Situation | Display |
+| --- | --- |
+| Empty list, `discovery_complete` true | No volumes found |
+| `discovery_complete` false | Volumes may be missing. An empty list is unknown. |
+| 503, failed request or unsupported report | Every volume becomes unknown, with its last reported state |
+| Last report older than ten seconds, or the clock moved back | The same |
+| `sync.validity` other than `fresh` | Pending or failed work is marked as last known. Publication is never confirmed. |
+| Null measurement | Unknown. A measured zero is shown as 0. |
+
+“Local data” comes from `phases.accepted_writes` and `phases.local_durability`,
+and “Published” only from `sync.outbound`. The low-space warning uses the same
+10 percent limit as Doctor. The last successful check is the newest fresh sample
+that this page received. Reloading the page forgets it.
+
+The UI checks run the page code against a small DOM stand-in with a fixed clock
+and fixed replies. They need Node.js and no packages:
+
+```bash
+node --test crates/studiofs/src/dashboard/web/dashboard.test.mjs
+cargo test -p studiofs --bin studiofs dashboard::
+```
+
+A Rust test compares the keys of `report.fixture.json` with a real report. Update
+the fixture when a field is added. These checks do not cover layout.
 
 ## Privacy
 

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>StudioFS Dashboard</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/dashboard.css">
+<script type="module" src="/dashboard.mjs"></script>
+</head>
+<body>
+<header>
+<h1>StudioFS</h1>
+<p id="summary">Checking local volumes…</p>
+<p id="updated"></p>
+</header>
+<main>
+<noscript><p class="notice">This page needs JavaScript. You can use <code>studiofs status</code> instead.</p></noscript>
+<p id="notice" class="notice" role="status" hidden></p>
+<p id="empty" class="empty" hidden></p>
+<div id="volumes"></div>
+</main>
+<footer>
+<p>This page only reads status from this computer. It cannot change a volume.</p>
+<p>An accepted write can still be in memory. An observed disk sync does not cover every file. Only “Synchronized” confirms that this mount had published all its work, and only at the time of the check. Other computers can still be behind.</p>
+</footer>
+</body>
+</html>
