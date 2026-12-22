@@ -15,8 +15,8 @@ StudioFS can already do the essentials: connect shared storage as a regular driv
 
 | System | Requirement |
 | -- | -- |
-| **Windows** | Windows 10 or later; WinFSP 2026 (DLL version 2.2) or a later 2.x release, Microsoft Visual C++ Redistributable |
-| **macOS** | macOS 12 or later, Apple silicon; macFUSE 5.5 or a later 5.x release |
+| **Windows** | Windows 11; WinFSP 2026 (DLL version 2.2) or a later 2.x release, Microsoft Visual C++ Redistributable |
+| **macOS** | macOS 15 or later, Apple silicon; macFUSE 5.5 or a later 5.x release |
 | **Linux** | Rocky Linux 9.4+ (9.x), Ubuntu 24.04 or 26.04; FUSE 3 |
 
 Exact minimums are in the [platform requirements](https://github.com/valandreev/studiofs-cli/blob/main/docs/releases.md#install-the-platform-requirements).
