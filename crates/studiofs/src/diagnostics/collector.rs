@@ -4,6 +4,7 @@ use model::{Sample, Source, SyncHealth, Validity};
 use serde_json::Value;
 use studiofs_meta::schema::MetadataBackend;
 use studiofs_vfs::RuntimeStatsSnapshot;
+pub(crate) mod records;
 mod transport;
 pub(crate) use transport::is_snapshot;
 #[cfg(test)]
@@ -55,7 +56,6 @@ impl Counters {
 
 /// Optional gauges from the same authenticated Health frame. Read before
 /// serde defaults can turn an absent field into a measured zero.
-#[cfg_attr(test, derive(Default))]
 pub(crate) struct HealthGauges {
     pub pid: u32,
     pub cache_path: PathBuf,
@@ -64,9 +64,56 @@ pub(crate) struct HealthGauges {
     pub complete: Option<bool>,
     pub retrying: bool,
     pub dirty_bytes: Option<u64>,
-    pub backend_matches: bool,
+    backend_matches: bool,
+    pub degraded_or_offline: bool,
     pub rebootstrap: bool,
     pub blocked: bool,
+}
+
+impl HealthGauges {
+    // Age, identity and protocol checks precede Conflict in the classifier.
+    // Partial measurements can establish failures, never a healthy mount.
+    pub(crate) fn can_report_failure(&self, validity: Validity) -> bool {
+        validity == Validity::Fresh || (validity == Validity::Conflict && self.backend_matches)
+    }
+
+    pub(crate) fn read(
+        d: &LocalDiagnosticsDiscovery,
+        value: &Value,
+        selected: Option<MetadataBackend>,
+    ) -> Self {
+        let upload = &value["upload"];
+        let pg = &value["synchronization"]["state"]["pg_sync"];
+        let retries = |stats: &Value| stats["pending_retry_count"].as_u64().unwrap_or(0) > 0;
+        Self {
+            pid: d.pid,
+            cache_path: PathBuf::from(&d.cache_path),
+            pending_uploads: upload["pending_uploads"].as_u64(),
+            pending_bytes: upload["pending_upload_bytes"].as_u64(),
+            complete: upload["pending_upload_bytes_complete"].as_bool(),
+            retrying: retries(upload) || retries(&value["write_path"]["upload"]),
+            dirty_bytes: value["write_path"]["dirty_pressure"]["total_dirty_bytes"].as_u64(),
+            backend_matches: selected.is_none_or(|selected| {
+                pg["backend"].is_null() || pg["backend"] == serde_json::json!(selected)
+            }),
+            rebootstrap: pg["rebootstrap_required"] == true,
+            degraded_or_offline: pg["lifecycle"] == "degraded"
+                || pg["source_connected"] == false
+                || !pg["last_sync_error"].is_null(),
+            blocked: pg["lifecycle"] == "fatal",
+        }
+    }
+}
+
+/// One verified sample for local consumers that also need raw measurements.
+/// `value` is the bounded wire snapshot; publish only selected fields from it.
+pub(crate) struct LiveSample {
+    pub session: LocalDiagnosticsDiscovery,
+    pub health: SyncHealth,
+    pub gauges: HealthGauges,
+    pub value: Value,
+    /// None when the mount predates bounded event headers.
+    pub events: Option<Vec<EventHeader>>,
 }
 
 pub(crate) struct Observation {
@@ -137,23 +184,7 @@ impl LocalEvidenceReader {
 
     async fn read_health(&mut self, tray_pid: Option<u32>) -> Option<(SyncHealth, HealthGauges)> {
         let (d, value) = self.request_for(None, tray_pid).await?;
-        let upload = &value["upload"];
-        let pg = &value["synchronization"]["state"]["pg_sync"];
-        let retries = |stats: &Value| stats["pending_retry_count"].as_u64().unwrap_or(0) > 0;
-        let gauges = HealthGauges {
-            pid: d.pid,
-            cache_path: PathBuf::from(&d.cache_path),
-            pending_uploads: upload["pending_uploads"].as_u64(),
-            pending_bytes: upload["pending_upload_bytes"].as_u64(),
-            complete: upload["pending_upload_bytes_complete"].as_bool(),
-            retrying: retries(upload) || retries(&value["write_path"]["upload"]),
-            dirty_bytes: value["write_path"]["dirty_pressure"]["total_dirty_bytes"].as_u64(),
-            backend_matches: self.backend.is_none_or(|selected| {
-                pg["backend"].is_null() || pg["backend"] == serde_json::json!(selected)
-            }),
-            rebootstrap: pg["rebootstrap_required"] == true,
-            blocked: pg["lifecycle"] == "fatal",
-        };
+        let gauges = HealthGauges::read(&d, &value, self.backend);
         let health = self.observe(&d, value, now_unix_millis()).health;
         if health.source != Source::Live
             && !(tray_pid.is_some() && health.source == Source::Retained)
@@ -166,6 +197,37 @@ impl LocalEvidenceReader {
             self.uuid = d.volume_uuid;
         }
         Some((health, gauges))
+    }
+
+    /// The bounded summary, or plain Health from a mount that predates it.
+    /// Both attempts share one deadline.
+    pub(crate) async fn live_sample(&mut self) -> Option<LiveSample> {
+        tokio::time::timeout(DEADLINE, async {
+            let (session, value, events) = match self.summary(EVENT_LIMIT).await {
+                Some((d, value, events, _)) => {
+                    let events = events.into_iter().map(|event| event.value).collect();
+                    (d, value, Some(events))
+                }
+                None => {
+                    let (d, value) = self.request(None).await?;
+                    (d, value, None)
+                }
+            };
+            let gauges = HealthGauges::read(&session, &value, self.backend);
+            let health = self
+                .observe(&session, value.clone(), now_unix_millis())
+                .health;
+            (health.source == Source::Live).then_some(LiveSample {
+                session,
+                health,
+                gauges,
+                value,
+                events,
+            })
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     #[cfg(all(test, unix))]
@@ -197,6 +259,26 @@ impl LocalEvidenceReader {
 
     #[cfg(all(test, unix))]
     pub(crate) async fn details(&mut self, limit: usize) -> Option<Details> {
+        let (d, snapshot, events, now) = self.summary(limit).await?;
+        let observation = self.observe(&d, snapshot, now);
+        if observation.health.validity == Validity::Missing {
+            return None;
+        }
+        Some(Details {
+            observation,
+            events,
+        })
+    }
+
+    async fn summary(
+        &self,
+        limit: usize,
+    ) -> Option<(
+        LocalDiagnosticsDiscovery,
+        Value,
+        Vec<Timed<EventHeader>>,
+        u64,
+    )> {
         let limit = limit.min(EVENT_LIMIT);
         let (d, mut reply) = self.request(Some(limit)).await?;
         let now = now_unix_millis();
@@ -220,14 +302,7 @@ impl LocalEvidenceReader {
             Source::Live,
             now,
         )?;
-        let observation = self.observe(&d, snapshot, now);
-        if observation.health.validity == Validity::Missing {
-            return None;
-        }
-        Some(Details {
-            observation,
-            events,
-        })
+        Some((d, snapshot, events, now))
     }
 
     fn observe(&mut self, d: &LocalDiagnosticsDiscovery, value: Value, now: u64) -> Observation {

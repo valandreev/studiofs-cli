@@ -78,8 +78,8 @@ published release is picked up without changing the scripts. Each script:
 3. downloads the archive and its `.sha256` sidecar, compares them and moves the binary into
    `~/.local/bin` or `%LOCALAPPDATA%\Programs\StudioFS`;
 4. adds that folder to `PATH` (the shell profile, or the user `Path` in `HKCU\Environment`);
-5. lists missing components without blocking: macFUSE 5.5+, FUSE 3 version and `binutils` on
-   Linux, WinFsp (DLL version 2.1+) and the Visual C++ Redistributable on Windows.
+5. lists missing components without blocking, using the
+   [platform requirements](#install-the-platform-requirements) below.
 
 The checksum detects a damaged download, not a compromised release. Releases are unsigned.
 
@@ -87,6 +87,7 @@ The checksum detects a damaged download, not a compromised release. Releases are
 
 ```sh
 python3 -B -m unittest tools.site.test_install_sh -v    # hermetic, macOS or Linux
+python3 -B -m unittest tools.site.test_platform_requirements  # same minimums in installers, docs and Doctor
 shellcheck -s sh site/install.sh
 python -B -m unittest tools.site.test_install_ps1 -v     # Windows only; changes and restores HKCU Path
 ```
@@ -173,9 +174,44 @@ and later, before contacting GitHub or opening the volume.
 
 ## Install the platform requirements
 
+This table is the reference for the installers, `studiofs doctor` and the user guides.
+The last column names the file that owns each value.
+
+| Requirement | Minimum | Installer | `studiofs doctor` | Owner |
+| --- | --- | --- | --- | --- |
+| Windows | Windows 11, x64 or ARM64 (experimental package) | checks the processor only | not checked | this table |
+| macOS | macOS 15, Apple silicon | checks the processor only | not checked | this table |
+| Linux | Rocky Linux 9.4+ (9.x), Ubuntu 24.04 or 26.04, x86_64 or ARM64 | checks the processor, FUSE and glibc, not the distribution | not checked | this table |
+| WinFsp | WinFsp 2026 (DLL version 2.2) or a later 2.x release | reports | 2.1 warns, older fails | `tools/release/platform-requirements.json` |
+| macFUSE | macFUSE 5.5 or a later 5.x release | reports | older warns (legacy backend only) | `tools/release/platform-requirements.json` |
+| FUSE 3 | 3.10.2 with `libfuse3.so.3`, 3.18.2 with `libfuse3.so.4` | reports, from `fusermount3` | older warns, from the loaded library; below 3.2 fails | `tools/release/linux-packages.json` |
+| glibc | 2.34 for the regular package, 2.43 for `-fuse4` | stops | cannot check: StudioFS does not start without it | `tools/release/linux-packages.json` |
+| Visual C++ runtime | Microsoft Visual C++ v14 Redistributable for the same architecture, current version | reports if absent, does not check its version | cannot check: `studiofs.exe` does not start without it | this table |
+| binutils | any version that provides `/usr/bin/readelf` | reports | not checked; only `studiofs upgrade` needs it | `crates/studiofs/src/cli/upgrade/package/linux.rs` |
+
+The installers report unverified major versions (WinFsp 3.x, macFUSE 6.x, FUSE 4.x).
+`studiofs doctor` returns `unknown` when it encounters one. On macOS the installer
+checks the default legacy macFUSE requirements. Doctor skips the macFUSE version
+check for the experimental FSKit backend.
+
+The FUSE and macFUSE checks compare numeric versions. They can treat a prerelease
+such as `3.10.2-rc1` the same as `3.10.2`, just as they accept distribution revisions
+such as `3.10.2-1`. WinFsp 2026 betas also report DLL version 2.2. Use final releases.
+
+The Windows installer reads the first WinFsp DLL candidate on disk, checking beside
+`studiofs.exe` before the standard installation directories. This does not establish
+which DLL will load. Doctor checks the file version of the DLL StudioFS actually loaded.
+
+These are version checks. They do not prove that the kernel driver is approved or that a
+volume mounts. Mounted results per system are in [tests.md](tests.md). Mounts have been
+verified on Windows 11, Ubuntu 24.04 and 26.04, and macOS 26 and 27. ARM64 Windows and Linux
+packages are built and started in release checks, but mounts were not verified on ARM64
+computers. Source builds accept libfuse 3.2 or later; that is a build limit, not a supported
+minimum.
+
 Windows users install [WinFsp](https://github.com/winfsp/winfsp/releases)
-separately, matching their machine architecture. The MSVC runtime must also be
-available; use Microsoft's supported Visual C++ Redistributable if needed.
+separately; one package covers x64 and ARM64. Install Microsoft's Visual C++
+Redistributable too if the installer reports it.
 
 On Ubuntu 24.04 and 26.04, install the distribution's FUSE runtime and
 binutils. The `fuse3` package pulls in the matching libfuse3 ABI.

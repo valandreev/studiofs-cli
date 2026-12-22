@@ -182,7 +182,8 @@ durability and recovery rules.
 ## Quick Start
 
 Install the platform mount prerequisites first: libfuse3 on Linux, macFUSE on
-macOS, or WinFSP on Windows. See [development setup](docs/development.md).
+macOS, or WinFSP on Windows. Minimum versions are in the
+[platform requirements](docs/releases.md#install-the-platform-requirements). See [development setup](docs/development.md).
 
 Install these components separately; StudioFS release archives must not bundle
 their drivers or shared libraries. In particular, macFUSE must be installed by

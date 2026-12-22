@@ -5,7 +5,8 @@ Use **outbound** to answer “Has this mount published my work?” Only
 change the answer immediately. This observation is neither a barrier nor a
 promise that any other client has applied your changes.
 
-See [doctor](doctor.md) for how the CLI reports missing sync evidence.
+See [doctor](doctor.md) for how the CLI reports missing sync evidence and the
+[local status API](local-status-api.md) for the read-only dashboard contract.
 
 The shared [classifier](../crates/studiofs/src/diagnostics/model.rs) consumes
 a Health observation and a caller-supplied clock. It reads no files and makes
@@ -130,6 +131,11 @@ per-inode bridge state and look up missing lengths in the payload index.
 If a lookup fails, the full runtime count uses the block size as an estimate.
 When `pending_upload_bytes_complete` is false, that count can exceed the
 actual pending bytes.
+
+Call `live_sample().await` when a local consumer also needs measurements. It
+tries the bounded summary below, falls back to Health for older v5 producers
+and keeps both attempts within one second. It returns the classified sample
+with the wire snapshot, so an absent field stays distinguishable from zero.
 
 ### Explicit detail
 

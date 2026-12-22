@@ -1,5 +1,25 @@
 # Rust dependency license audit for v0.2.0
 
+## Local status API HTTP server (SFS-994), 2026-12-22
+
+The loopback status API enables the `server` feature of the already locked
+`hyper 1.13.0`, which adds `httpdate 1.0.4` to format the HTTP `Date` header.
+`http-body-util` and `hyper-util` become direct dependencies at their locked
+versions. No package was removed or updated.
+
+The `httpdate` manifest declares `MIT OR Apache-2.0`; select MIT. The archive
+matches the Cargo.lock checksum and ships `LICENSE-MIT` (Copyright (c) 2016
+Pyfisch) and `LICENSE-APACHE`. It has no NOTICE file, build script, native code
+or normal dependencies, and its sources carry no third-party attribution. No
+policy exception or supplemental text is needed.
+
+The inventory covers 681 lock entries: 669 registry and 12 workspace packages.
+The product dependency scopes contain 352 Windows, 389 Linux and 391 macOS
+packages. The LF-normalized lockfile SHA-256 is
+`643aa287bb70f6b03a7b971288204f24bd2e3c7101693a066fa07d57ef66e314`.
+Regenerate from locked `--all-features` metadata with
+`generate-rust-dependency-inventory.py --metadata <file>`.
+
 ## Daily snapshot timezone data (SFS-1227), 2026-12-18
 
 The direct metadata dependency moves to the already locked `jiff-tzdb 1.0.0`

@@ -1030,19 +1030,12 @@ mod supported {
                 },
                 now,
             );
-            let pg = &snapshot.synchronization.state.pg_sync;
-            super::activity_status(
-                &health,
-                &HealthGauges {
-                    pending_uploads: Some(snapshot.upload.pending_uploads as u64),
-                    pending_bytes: Some(snapshot.upload.pending_upload_bytes),
-                    complete: snapshot.upload.pending_upload_bytes_complete,
-                    retrying: snapshot.upload.pending_retry_count > 0,
-                    rebootstrap: pg.rebootstrap_required,
-                    blocked: pg.lifecycle == studiofs_meta::PgSyncLifecycle::Fatal,
-                    ..Default::default()
-                },
-            )
+            let gauges = HealthGauges::read(
+                &crate::diagnostics::sample_discovery(1),
+                &serde_json::to_value(snapshot).unwrap(),
+                None,
+            );
+            super::activity_status(&health, &gauges)
         }
 
         fn activity_status(snapshot: &DiagnosticsHealthSnapshot) -> TrayActivity {

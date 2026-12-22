@@ -180,6 +180,11 @@ use lease::*;
 use protocol::*;
 use workflow::*;
 
+#[cfg(all(test, unix))]
+pub(crate) fn test_endpoint(mounts: &Path, point: &str, pid: u32) -> LocalDiagnosticsEndpoint {
+    endpoint_for(mounts, &utils::sanitize_mount_point(point), pid)
+}
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

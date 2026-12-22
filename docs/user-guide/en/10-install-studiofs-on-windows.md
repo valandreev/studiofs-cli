@@ -18,7 +18,7 @@ checks its SHA-256 checksum and puts `studiofs.exe` into `%LOCALAPPDATA%\Program
 It adds that folder to your user Path, so a new PowerShell window finds `studiofs`. It needs
 neither Python nor administrator rights.
 
-At the end it lists anything that is still missing, such as WinFsp 2026 or later or the
+At the end it lists anything that is still missing, such as WinFsp or the
 Microsoft Visual C++ Redistributable, with download links. Install those components (WinFsp is
 described below), then open a new PowerShell window and check:
 
@@ -37,7 +37,7 @@ studio does not allow running scripts from the internet, use the manual download
 
 ## Install WinFSP first
 
-Download and install **WinFSP 2026 or later** from the [official WinFSP repository’s releases page](https://github.com/winfsp/winfsp/releases). StudioFS uses several newer WinFSP features, so earlier versions are not supported. Windows may ask for administrator privileges because this installs a file system driver. If the installer asks you to restart, do so before checking StudioFS. On a workstation with restricted permissions, ask an administrator to handle this step.
+Download and install **WinFSP 2026 (DLL version 2.2) or a later 2.x release** from the [official WinFSP repository’s releases page](https://github.com/winfsp/winfsp/releases). Earlier versions are not supported: WinFSP 2026 fixes deadlocks during cached writes and change notifications, and several security vulnerabilities. Install the final release, not a beta. Windows may ask for administrator privileges because this installs a file system driver. If the installer asks you to restart, do so before checking StudioFS. On a workstation with restricted permissions, ask an administrator to handle this step.
 
 ## Download StudioFS
 
