@@ -877,11 +877,11 @@ mod supported {
         };
         TrayActivity {
             mode,
-            // A partial byte count would understate the remaining work.
+            // Partial counts and older producers' estimates are not exact.
             pending_upload_bytes: gauges.pending_bytes.filter(|_| {
                 mode == TrayPulseMode::Active
                     && gauges.pending_uploads.is_some_and(|count| count > 0)
-                    && gauges.complete != Some(false)
+                    && gauges.complete == Some(true)
             }),
             reason: activity_reason(health, gauges),
         }
@@ -1373,6 +1373,7 @@ mod supported {
                     |h| {
                         h.upload.pending_uploads = 1;
                         h.upload.pending_upload_bytes = 42;
+                        h.upload.pending_upload_bytes_complete = Some(true);
                         h.upload.pending_retry_count = 1;
                         h.sync_safety.state = State::Syncing;
                     },
@@ -1622,6 +1623,7 @@ mod supported {
             snapshot.sync_safety.state = studiofs_vfs::VfsSyncSafetyState::Syncing;
             snapshot.upload.pending_uploads = 1;
             snapshot.upload.pending_upload_bytes = 42;
+            snapshot.upload.pending_upload_bytes_complete = Some(true);
             snapshot.upload.pending_retry_count = 1;
             let (_lock, host) = crate::diagnostics::serve_live_mount(
                 runtime.handle(),
@@ -1721,9 +1723,25 @@ mod supported {
             let mut snapshot = DiagnosticsHealthSnapshot::default();
             snapshot.upload.pending_uploads = 2;
             snapshot.upload.pending_upload_bytes = 7 * 1024 * 1024 * 1024;
+            snapshot.upload.pending_upload_bytes_complete = Some(true);
             let activity = activity_status(&snapshot);
             assert_eq!(activity.mode, TrayPulseMode::Active);
             assert_eq!(activity.pending_upload_bytes, Some(7 * 1024 * 1024 * 1024));
+        }
+
+        #[test]
+        fn activity_pending_bytes_require_explicit_complete_coverage() {
+            for (complete, expected) in [(None, None), (Some(false), None), (Some(true), Some(42))]
+            {
+                let mut snapshot = safe_snapshot();
+                snapshot.sync_safety.state = studiofs_vfs::VfsSyncSafetyState::Syncing;
+                snapshot.upload.pending_uploads = 1;
+                snapshot.upload.pending_upload_bytes = 42;
+                snapshot.upload.pending_upload_bytes_complete = complete;
+                let activity = activity_status(&snapshot);
+                assert_eq!(activity.mode, TrayPulseMode::Active, "{complete:?}");
+                assert_eq!(activity.pending_upload_bytes, expected, "{complete:?}");
+            }
         }
 
         #[test]
