@@ -162,6 +162,7 @@ real mounted I/O behavior.
 ### Linux Platform Release Gate
 
 This is the Linux libfuse3 release gate after mounted correctness exists.
+Version minimums are in the [platform requirements](releases.md#install-the-platform-requirements).
 Validate Ubuntu 24.04+ first, then Rocky Linux 9.4+. Rocky Linux 8.6+ is
 best-effort only and must not change the Ubuntu 24.04+ or Rocky Linux 9.4+
 release decision.

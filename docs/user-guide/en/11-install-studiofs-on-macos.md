@@ -16,7 +16,7 @@ The installer downloads the latest stable StudioFS release, checks its SHA-256 c
 for the default zsh), so a new terminal window finds `studiofs`. It needs neither Python nor
 administrator rights.
 
-At the end it reports whether macFUSE 5.5 or later is missing. Install and approve macFUSE as
+At the end it reports whether the required macFUSE version is missing. Install and approve macFUSE as
 described below, then open a new terminal window and check:
 
 ```sh
@@ -46,7 +46,7 @@ brew install --cask macfuse
 
 Installing the package and allowing its system component to run are separate steps. macOS may ask you to approve loading the extension in **System Settings → Privacy & Security**, then restart your Mac. Names and locations vary between macOS versions; follow the installer messages and the [macFUSE instructions](https://github.com/macfuse/macfuse/wiki/Getting-Started).
 
-Regular macFUSE 5.4 was tested on macOS 27 Golden Gate and macOS 26 Tahoe; the StudioFS test Mac now runs 5.5, the minimum the installer checks for. On a Mac with Apple silicon, regular macFUSE may require permission for third-party kernel extensions through the recovery environment: **Startup Security Utility → Reduced Security → Allow user management of kernel extensions from identified developers**. This changes the computer's security policy. Follow the current macFUSE instructions for your particular system, and coordinate with your system administrator on a studio Mac. If company policy prohibits this step, do not try to bypass it with commands from a random forum.
+StudioFS requires macFUSE 5.5 or a later 5.x release and macOS 15 or later. Mounts were tested on macOS 27 Golden Gate and macOS 26 Tahoe. On a Mac with Apple silicon, regular macFUSE may require permission for third-party kernel extensions through the recovery environment: **Startup Security Utility → Reduced Security → Allow user management of kernel extensions from identified developers**. This changes the computer's security policy. Follow the current macFUSE instructions for your particular system, and coordinate with your system administrator on a studio Mac. If company policy prohibits this step, do not try to bypass it with commands from a random forum.
 
 ## Downloading StudioFS
 

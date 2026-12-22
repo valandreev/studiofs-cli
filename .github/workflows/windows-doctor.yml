@@ -8,6 +8,7 @@ on:
       - 'crates/studiofs/src/cli/doctor.rs'
       - 'crates/studiofs/src/cli/doctor/**'
       - 'crates/studiofs/tests/doctor.rs'
+      - 'tools/release/*.json'
   workflow_dispatch:
 
 permissions:
@@ -35,10 +36,10 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
       - name: Install WinFsp on the runner
         run: choco install winfsp -y
-      - name: Check directory changes and report publication
+      - name: Check directory changes, report publication and platform minimums
         shell: pwsh
         run: |
-          cargo test --locked -p studiofs --bin studiofs --test doctor support_report -- --test-threads=1 2>&1 | Tee-Object -Variable results
+          cargo test --locked -p studiofs --bin studiofs --test doctor -- --test-threads=1 support_report platform_requirement 2>&1 | Tee-Object -Variable results
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!($results -match 'support_report_windows_directory_swapped_before_staging \.\.\. ok')) {
             throw 'The Windows directory replacement regression did not pass'

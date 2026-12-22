@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/windows-installer.yml'
       - 'site/install.ps1'
+      - 'tools/release/platform-requirements.json'
       - 'tools/site/test_install_*.py'
   workflow_dispatch:
 

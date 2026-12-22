@@ -15,9 +15,11 @@ StudioFS уже вміє головне: підключати спільне с�
 
 | Система | Що потрібно |
 | -- | -- |
-| **Windows** | WinFSP |
-| **macOS** | macFUSE |
-| **Linux** | libfuse3 |
+| **Windows** | Windows 11; WinFSP 2026 (версія DLL 2.2) або новіший випуск 2.x, Microsoft Visual C++ Redistributable |
+| **macOS** | macOS 15 або новіша, Apple silicon; macFUSE 5.5 або новіший випуск 5.x |
+| **Linux** | Rocky Linux 9.4+ (9.x), Ubuntu 24.04 або 26.04; FUSE 3 |
+
+Точні мінімальні версії наведено в [таблиці вимог до платформ](https://github.com/valandreev/studiofs-cli/blob/main/docs/releases.md#install-the-platform-requirements).
 
 На macOS зараз основний варіант — macFUSE.
 
