@@ -62,6 +62,7 @@ const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'sel
 
 pub(crate) struct LocalStatusServer {
     address: SocketAddr,
+    last_used: Arc<parking_lot::Mutex<Instant>>,
     task: JoinHandle<()>,
 }
 
@@ -75,14 +76,21 @@ impl LocalStatusServer {
             collector: status::Collector::new(client_root),
             latest: Mutex::new(None),
         });
+        let last_used = Arc::new(parking_lot::Mutex::new(Instant::now()));
         Ok(Self {
             address,
-            task: tokio::spawn(accept(listener, bridge)),
+            task: tokio::spawn(accept(listener, bridge, last_used.clone())),
+            last_used,
         })
     }
 
     pub(crate) fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Time since the last connection or, without one, since the start.
+    pub(crate) fn idle_for(&self) -> Duration {
+        self.last_used.lock().elapsed()
     }
 
     pub(crate) async fn stop(mut self) {
@@ -103,7 +111,11 @@ struct Bridge {
     latest: Mutex<Option<(Instant, Bytes)>>,
 }
 
-async fn accept(listener: TcpListener, bridge: Arc<Bridge>) {
+async fn accept(
+    listener: TcpListener,
+    bridge: Arc<Bridge>,
+    last_used: Arc<parking_lot::Mutex<Instant>>,
+) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     // Aborting this task drops the set and with it every connection.
     let mut connections = JoinSet::new();
@@ -120,6 +132,7 @@ async fn accept(listener: TcpListener, bridge: Arc<Bridge>) {
                 continue;
             }
         };
+        *last_used.lock() = Instant::now();
         let bridge = bridge.clone();
         connections.spawn(async move {
             let _permit = permit;

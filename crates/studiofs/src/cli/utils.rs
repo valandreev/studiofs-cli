@@ -303,13 +303,47 @@ fn try_acquire_mount_lock_file(lock_file: File) -> Result<Option<File>> {
     }
 }
 
+/// Status readers (dashboard, tray, Doctor) hold the lifecycle lock for an
+/// instant to learn whether a mount owns it. A mount holds it until it exits,
+/// so only contention that outlasts this wait means another owner.
+const LOCK_PROBE_GRACE: Duration = Duration::from_millis(500);
+const LOCK_PROBE_RETRY: Duration = Duration::from_millis(5);
+
+pub(super) fn acquire_lock_file_after_probes(
+    lock_file: &File,
+    mut pause: impl FnMut(Duration),
+) -> Result<bool> {
+    let deadline = std::time::Instant::now() + LOCK_PROBE_GRACE;
+    loop {
+        match lock_file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                pause(LOCK_PROBE_RETRY);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+}
+
+fn mount_lock_guard(lock_file: File) -> MountLockGuard {
+    MountLockGuard {
+        lock_file,
+        instance_id: Uuid::new_v4().to_string(),
+    }
+}
+
 pub(crate) fn try_acquire_mount_lock(mount_point: &str) -> Result<Option<MountLockGuard>> {
     let lock_file = open_mount_lock_file(mount_point)?;
+    Ok(try_acquire_mount_lock_file(lock_file)?.map(mount_lock_guard))
+}
+
+/// For mount startup: `None` means a real owner, not a passing status probe.
+pub(crate) fn acquire_mount_lock_after_probes(mount_point: &str) -> Result<Option<MountLockGuard>> {
+    let lock_file = open_mount_lock_file(mount_point)?;
     Ok(
-        try_acquire_mount_lock_file(lock_file)?.map(|lock_file| MountLockGuard {
-            lock_file,
-            instance_id: Uuid::new_v4().to_string(),
-        }),
+        acquire_lock_file_after_probes(&lock_file, std::thread::sleep)?
+            .then(|| mount_lock_guard(lock_file)),
     )
 }
 
@@ -645,8 +679,9 @@ pub(crate) fn remove_inactive_pid_file(mount_point: &str) -> Result<()> {
 }
 
 fn remove_pid_file_if_unlocked(path: &Path, lock_file: File) -> Result<()> {
-    let _guard = try_acquire_mount_lock_file(lock_file)?
-        .ok_or_else(|| anyhow!("mount lifecycle lock is held; leaving mount record intact"))?;
+    if !acquire_lock_file_after_probes(&lock_file, std::thread::sleep)? {
+        anyhow::bail!("mount lifecycle lock is held; leaving mount record intact");
+    }
     // Hold the lock through deletion so a new mount cannot publish its record here.
     remove_pid_file_path(path)
 }
@@ -1370,6 +1405,32 @@ mod tests {
         drop(new_mount);
         remove_pid_file_if_unlocked(&path, open_lock()).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn mount_lock_waits_only_for_probes() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let path = tmp.path().join("mount.lock");
+        std::fs::write(&path, b"").unwrap();
+        let open = || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap()
+        };
+        let reader = open();
+        reader.lock_shared().unwrap();
+        let mut reader = Some(reader);
+        let startup = open();
+        assert!(acquire_lock_file_after_probes(&startup, |_| drop(reader.take())).unwrap());
+        assert!(reader.is_none(), "the first attempt met the probe");
+
+        assert!(!acquire_lock_file_after_probes(&open(), std::thread::sleep).unwrap());
+        drop(startup);
+        assert!(
+            acquire_lock_file_after_probes(&open(), |_| panic!("uncontended lock waited")).unwrap()
+        );
     }
 
     #[test]

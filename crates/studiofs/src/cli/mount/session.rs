@@ -2305,7 +2305,7 @@ fn guard_mount_pid_file(actual_mount_path: &str) -> anyhow::Result<()> {
         std::process::id(),
         utils::read_pid_file,
         utils::remove_pid_file,
-        utils::mount_is_active,
+        |mount_point| Ok(utils::acquire_mount_lock_after_probes(mount_point)?.is_none()),
     )
 }
 
@@ -2412,7 +2412,7 @@ fn pluralize(unit: &str, count: usize) -> String {
 fn acquire_mount_lock(actual_mount_path: &str) -> anyhow::Result<utils::MountLockGuard> {
     guard_mount_pid_file(actual_mount_path)?;
 
-    let Some(mount_lock) = utils::try_acquire_mount_lock(actual_mount_path)? else {
+    let Some(mount_lock) = utils::acquire_mount_lock_after_probes(actual_mount_path)? else {
         match utils::read_pid_file(actual_mount_path) {
             Ok((pid, _, _)) => anyhow::bail!(
                 "Already mounted at '{}' (PID {}). Run `studiofs umount \"{}\"` first.",
@@ -2791,11 +2791,12 @@ fn configure_windows_daemon(cmd: &mut std::process::Command) -> anyhow::Result<(
     use windows::Win32::Foundation::{
         HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
     };
-    use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+    use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
 
     // Stdio::null replaces the daemon's standard streams, but CreateProcess
     // also inherits other inheritable handles. A duplicate launcher pipe
-    // keeps a caller waiting for EOF until the daemon itself unmounts.
+    // keeps a caller waiting for EOF until the daemon itself unmounts, and a
+    // duplicate of a redirected output file keeps that file open as long.
     for raw in [
         std::io::stdout().as_raw_handle(),
         std::io::stderr().as_raw_handle(),
@@ -2804,7 +2805,9 @@ fn configure_windows_daemon(cmd: &mut std::process::Command) -> anyhow::Result<(
         // SAFETY: these are borrowed process streams. Only the inheritance
         // flag changes, and the launcher retains ownership until exit.
         unsafe {
-            if !handle.is_invalid() && GetFileType(handle) == FILE_TYPE_PIPE {
+            if !handle.is_invalid()
+                && [FILE_TYPE_DISK, FILE_TYPE_PIPE].contains(&GetFileType(handle))
+            {
                 SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
             }
         }
@@ -2813,6 +2816,29 @@ fn configure_windows_daemon(cmd: &mut std::process::Command) -> anyhow::Result<(
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    Ok(())
+}
+
+/// Let a background StudioFS process outlive this one and its terminal.
+pub(crate) fn detach_process(cmd: &mut std::process::Command) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    configure_windows_daemon(cmd)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Create a new session so the child is fully detached from the terminal.
+        unsafe {
+            // SAFETY: `setsid` is run in the pre-exec hook before `exec`; no Rust
+            // state is touched after this point in the parent process.
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     Ok(())
 }
 
@@ -2855,24 +2881,7 @@ fn spawn_daemon(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
-    #[cfg(windows)]
-    configure_windows_daemon(&mut cmd)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // Create a new session so the child is fully detached from the terminal.
-        unsafe {
-            // SAFETY: `setsid` is run in the pre-exec hook before `exec`; no Rust
-            // state is touched after this point in the parent process.
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
+    detach_process(&mut cmd)?;
 
     let mut child = cmd
         .spawn()
@@ -4190,39 +4199,56 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn detached_daemon_does_not_keep_launcher_pipes_open() {
+    fn detached_daemon_does_not_keep_launcher_output_open() {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
 
-        const PROBE: &str = "STUDIOFS_TEST_DAEMON_PIPE_PROBE";
+        const PROBE: &str = "STUDIOFS_TEST_DAEMON_OUTPUT_PROBE";
         let exe = std::env::current_exe().unwrap();
         if std::env::var_os(PROBE).is_none() {
-            let output = std::process::Command::new(exe)
-                .args([
-                    "detached_daemon_does_not_keep_launcher_pipes_open",
-                    "--nocapture",
-                ])
-                .env(PROBE, "1")
-                .output()
+            let probe = || {
+                let mut command = std::process::Command::new(&exe);
+                command
+                    .args([
+                        "detached_daemon_does_not_keep_launcher_output_open",
+                        "--nocapture",
+                    ])
+                    .env(PROBE, "1");
+                command
+            };
+            let piped = probe().output().unwrap();
+            assert!(
+                piped.status.success(),
+                "pipes: {}",
+                String::from_utf8_lossy(&piped.stderr)
+            );
+
+            // As in `studiofs dashboard > out.txt 2> err.txt`.
+            let temp = studiofs_test_support::workspace_target_tempdir("test-");
+            let [out, err] = ["out.txt", "err.txt"].map(|name| temp.path().join(name));
+            let status = probe()
+                .stdout(std::fs::File::create(out).unwrap())
+                .stderr(std::fs::File::create(&err).unwrap())
+                .status()
                 .unwrap();
             assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
+                status.success(),
+                "files: {}",
+                String::from_utf8_lossy(&std::fs::read(err).unwrap())
             );
             return;
         }
+        let inheritable = || {
+            [io::stdout().as_raw_handle(), io::stderr().as_raw_handle()].map(|raw| {
+                let mut flags = 0;
+                // SAFETY: the test process owns these redirected standard streams.
+                unsafe { GetHandleInformation(HANDLE(raw), &mut flags) }.unwrap();
+                flags & HANDLE_FLAG_INHERIT.0 != 0
+            })
+        };
+        assert_eq!(inheritable(), [true; 2], "launcher output starts shared");
         configure_windows_daemon(&mut std::process::Command::new(exe)).unwrap();
-        for raw in [io::stdout().as_raw_handle(), io::stderr().as_raw_handle()] {
-            let mut flags = 0;
-            // SAFETY: the test process owns these redirected standard streams.
-            unsafe { GetHandleInformation(HANDLE(raw), &mut flags) }.unwrap();
-            assert_eq!(
-                flags & HANDLE_FLAG_INHERIT.0,
-                0,
-                "launcher pipe is inheritable"
-            );
-        }
+        assert_eq!(inheritable(), [false; 2], "launcher output is inheritable");
     }
 
     #[test]
@@ -4589,6 +4615,42 @@ mod tests {
         .expect_err("failed child state should fail readiness wait");
 
         assert!(err.to_string().contains("reported failed mount state"));
+    }
+
+    #[test]
+    fn mount_startup_survives_a_diagnostic_lock_probe() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let claim = startup_mount_point(&temp);
+        let point = claim.to_string();
+        // A leftover record also sends startup through the stale-record check.
+        utils::try_acquire_mount_lock(&point)
+            .unwrap()
+            .unwrap()
+            .persist_record_state(
+                &point,
+                "demo",
+                4242,
+                None,
+                utils::MountRecordStatus::Mounted,
+                None,
+            )
+            .unwrap();
+        let probe = std::fs::File::open(utils::mount_lock_file_path(&point).unwrap()).unwrap();
+        probe.lock_shared().unwrap();
+        std::thread::scope(|scope| {
+            let (done, finished) = std::sync::mpsc::channel();
+            let point = &point;
+            scope.spawn(move || done.send(acquire_mount_lock(point).map(drop)));
+            let early = finished.recv_timeout(Duration::from_millis(20)).ok();
+            drop(probe);
+            early
+                .unwrap_or_else(|| finished.recv_timeout(Duration::from_secs(5)).unwrap())
+                .expect("a probe is not a mount");
+        });
+
+        let _owner = utils::try_acquire_mount_lock(&point).unwrap().unwrap();
+        let error = acquire_mount_lock(&point).err().expect("a real owner");
+        assert!(error.to_string().contains("Already mounted"), "{error}");
     }
 
     #[test]

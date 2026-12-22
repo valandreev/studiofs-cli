@@ -29,6 +29,7 @@ impl InternalArgs {
                 }
                 Ok(())
             }
+            InternalAction::DashboardService => super::dashboard::serve(),
             InternalAction::WinfspBootstrapMountmgr => {
                 #[cfg(windows)]
                 {
@@ -108,6 +109,9 @@ enum InternalAction {
         process_id: u32,
         volume_name: String,
     },
+    /// Serve the dashboard of this client root until it is replaced or unused.
+    #[command(name = "dashboard-service", hide = true)]
+    DashboardService,
     #[command(name = "winfsp-bootstrap-mountmgr", hide = true)]
     WinfspBootstrapMountmgr,
     /// Print version identities and declared test-successor changes as JSON.

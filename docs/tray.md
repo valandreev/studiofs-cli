@@ -6,6 +6,12 @@ background mount process owns its tray; it remains after the launching command
 returns and closes when that mount exits.
 The indicator describes work accepted by that mount.
 
+The icon menu has one action, **Open Dashboard**. It opens the same local
+dashboard as `studiofs dashboard`, for all volumes known to this client, however
+many mounts show an icon. The dashboard runs in its own process and remains
+after the mount exits. See [launching](local-status-api.md#launching). The action
+does not depend on the synchronization state or change it.
+
 On Linux, StudioFS 0.2.1 uses the GTK-free KSNI/StatusNotifierItem backend over
 the user's session D-Bus. A desktop host such as KDE Plasma is needed to display
 the icon. GNOME needs a compatible AppIndicator/KStatusNotifierItem extension;

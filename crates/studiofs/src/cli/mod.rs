@@ -9,6 +9,7 @@ pub(crate) mod benchmark_engine;
 pub mod cache_layout;
 pub mod compatibility;
 pub mod compression;
+pub(crate) mod dashboard;
 pub mod destroy;
 pub mod discovery;
 mod doctor;
@@ -110,6 +111,9 @@ EXAMPLES:
   Check volume status:
     studiofs status myvolume
 
+  Open the local dashboard for all volumes:
+    studiofs dashboard
+
   Check what this client can do with a volume (read-only):
     studiofs compatibility myvolume
 
@@ -169,6 +173,7 @@ impl Cli {
     pub(crate) fn read_only_exit(&self) -> anyhow::Result<Option<i32>> {
         match &self.command {
             Commands::Status(args) => args.dispatch().map(|()| Some(0)),
+            Commands::Dashboard(args) => args.dispatch().map(|()| Some(0)),
             Commands::Doctor(args) => Ok(Some(args.execute())),
             Commands::Fsck(args) if args.check_only => args.check().map(Some),
             _ => Ok(None),
@@ -233,6 +238,7 @@ enum Commands {
     Umount(umount::UmountArgs),
     Perf(perf::PerfArgs),
     Scratch(scratch::ScratchArgs),
+    Dashboard(dashboard::DashboardArgs),
     /// Diagnose a volume without mounting or repairing it
     Doctor(doctor::DoctorArgs),
     Status(status::StatusArgs),
@@ -266,6 +272,7 @@ impl Commands {
             Self::Umount(args) => args.dispatch(),
             Self::Perf(args) => args.dispatch(),
             Self::Scratch(args) => args.dispatch(),
+            Self::Dashboard(args) => args.dispatch(),
             Self::Doctor(_) => anyhow::bail!("doctor requires read-only startup"),
             Self::Status(args) => args.dispatch(),
             Self::Settings(args) => args.dispatch(),
