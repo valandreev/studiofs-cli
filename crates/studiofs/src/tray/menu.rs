@@ -1,4 +1,4 @@
-//! Tray actions that do not depend on the state of the mount.
+//! Tray actions that do not depend on the state of any mount.
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 
 const OPEN_DASHBOARD: &str = "open-dashboard";
@@ -14,14 +14,19 @@ pub(super) fn build() -> anyhow::Result<Menu> {
     ))?;
     MenuEvent::set_event_handler(Some(|event: MenuEvent| {
         if event.id() == OPEN_DASHBOARD {
-            // Starting the service can take seconds; the UI thread must not wait.
-            let opened = std::thread::Builder::new()
-                .name("studiofs-tray-dashboard".into())
-                .spawn(crate::cli::dashboard::open_from_tray);
-            if let Err(error) = opened {
-                tracing::warn!(%error, "could not open the dashboard");
-            }
+            open_dashboard();
         }
     }));
     Ok(menu)
+}
+
+/// The only action of the icon. Never called by a mount.
+pub(super) fn open_dashboard() {
+    // Starting the service can take seconds; the UI thread must not wait.
+    let opened = std::thread::Builder::new()
+        .name("studiofs-tray-dashboard".into())
+        .spawn(crate::cli::dashboard::open_from_tray);
+    if let Err(error) = opened {
+        tracing::warn!(%error, "could not open the dashboard");
+    }
 }

@@ -53,7 +53,7 @@ studiofs status myvolume --verbose
 
 This displays status; it is not an “upload everything immediately” command. A successful `status` command or a zero in one counter does not confirm that all changes have been published. Missing or stale metrics cannot establish that either.
 
-If your graphical environment shows the StudioFS indicator in the system tray or menu bar, a red pulse means local changes still need synchronization. An animated blue and yellow flag appears after confirmation that the data and metadata accepted by this mount have finished transferring. An absent indicator does not confirm completion.
+If your graphical environment shows the StudioFS indicator in the system tray or menu bar, a red pulse means local changes still need synchronization. An animated blue and yellow flag appears after confirmation that the data and metadata accepted by all volumes mounted on this computer have finished transferring. An absent indicator does not confirm completion.
 
 An application can write again after that confirmation. Before shutting down your computer, close applications that use the volume and unmount it normally; we will cover that step separately in chapter 17. If synchronization does not finish, keep the computer running and check access to S3 and PostgreSQL, including the VPN if your database requires it.
 

@@ -29,7 +29,7 @@ Do not treat an empty queue or missing metrics as proof that synchronization has
 
 Keep the full error message. The difference between “no local volume,” “driver failed to load,” and “server unavailable” matters more than it might seem at three in the morning.
 
-* **Unknown command or option.** Check `studiofs mount --help` in the version you have installed. The current command has no `--tray` option: on Windows and macOS, StudioFS automatically tries to show an indicator when a graphical environment is available. Failure to start the indicator does not, by itself, stop the mount.
+* **Unknown command or option.** Check `studiofs mount --help` in the version you have installed. The current command has no `--tray` option: StudioFS automatically tries to show an indicator when a graphical environment is available. Failure to start the indicator does not, by itself, stop the mount.
 * **Volume not found.** Check the spelling of its name, your OS user account, and `STUDIOFS_CLIENT_ROOT`. On another computer, use `discover` to connect to an existing shared volume, as described in [chapter 16](16-connect-a-second-computer-studiofs-discover.md). The `status` message may suggest `init`, but that does not prove you need to create a new volume.
 * **Drive letter or mount point already in use.** On Windows, choose an available letter, such as `Z:`. On macOS and Linux, check the directory and your user's permissions. If StudioFS is already running there, first close applications and unmount normally, following [chapter 17](17-unplug-safely-studiofs-umount.md). Do not delete lock files to get around an active mount.
 * **The terminal does not return to the prompt.** This is normal: a regular `mount` runs in the foreground. Do not close it as though it were frozen. Use `--detach` for background operation.
@@ -99,7 +99,7 @@ In StudioFS, saving on one computer and publishing for others are separate stage
 
 Start with **the computer where the changes were made**: is it on, is the mount running, and are S3 and PostgreSQL reachable? Check `status --verbose` and the logs for upload or publication retries. Then check connectivity on your colleague's computer.
 
-If the indicator is available, a red pulse means local changes still need synchronization. The animated blue-and-yellow flag appears once remote completion has been confirmed for the data and metadata accepted by that mount. Missing, stale, or unknown status confirms no such thing. The author's indicator does not certify that a particular application on a colleague's computer has reread the file.
+If the indicator is available, a red pulse means local changes still need synchronization. The animated blue-and-yellow flag appears once remote completion has been confirmed for the data and metadata accepted by every mounted volume. Missing, stale, or unknown status confirms no such thing. The author's indicator does not certify that a particular application on a colleague's computer has reread the file.
 
 Keep the author's computer running and restore connectivity. Once synchronization is confirmed, ask your colleague to refresh the file list or reopen the file in their application. Save their own edits first. Do not overwrite the shared file with an old local copy to “push the update through.”
 

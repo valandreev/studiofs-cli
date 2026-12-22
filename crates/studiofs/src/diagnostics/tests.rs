@@ -340,6 +340,16 @@ pub(crate) fn serve_live_mount(
         Arc::new(source),
     )
     .expect("start diagnostics host");
+    // The host binds its socket in a task, and the reader does not retry.
+    #[cfg(unix)]
+    {
+        let LocalDiagnosticsEndpoint::UnixSocket { path } = &discovery.endpoint;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::os::unix::net::UnixStream::connect(path).is_err() {
+            assert!(std::time::Instant::now() < deadline, "bind {path}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
     let record = utils::MountRecordInfo {
         pid: discovery.pid,
         volume: discovery.volume.clone(),

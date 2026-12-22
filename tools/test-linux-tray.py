@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Exercise real Linux mount/tray cleanup against private, nonresponsive buses."""
+"""Run the real shared tray helper on a private D-Bus with synthetic mounts.
 
-import os
+Start it under dbus-run-session. A synthetic mount is a locked file and a record
+in a temporary client root; no volume, database or object storage is used.
+"""
+
+import fcntl
 import json
+import os
 from pathlib import Path
-import selectors
+import signal
 import socket
 import subprocess
 import sys
@@ -12,8 +17,8 @@ import tempfile
 import time
 import unittest
 
-if len(sys.argv) < 3:
-    sys.exit("usage: test-linux-tray.py <binary> <artifacts.json> [unittest options]")
+if len(sys.argv) < 2:
+    sys.exit("usage: test-linux-tray.py <binary> [unittest options]")
 
 import dbus
 import dbus.service
@@ -22,30 +27,66 @@ from gi.repository import GLib
 
 
 BINARY = Path(sys.argv.pop(1)).resolve()
-ARTIFACTS = map(json.loads, Path(sys.argv.pop(1)).read_text().splitlines())
-TEST_BINARY = next(row["executable"] for row in ARTIFACTS
-                   if row.get("reason") == "compiler-artifact"
-                   and row["profile"]["test"] and row["target"]["name"] == "studiofs")
 TARGET = Path(__file__).resolve().parents[1] / "target"
+WATCHER = "org.kde.StatusNotifierWatcher"
+ITEM = "org.kde.StatusNotifierItem"
+MENU = "com.canonical.dbusmenu"
+
+DBusGMainLoop(set_as_default=True)
 
 
-class TrayProcessTests(unittest.TestCase):
+class Watcher(dbus.service.Object):
+    """The desktop side that receives new icons."""
+
+    def __init__(self, bus, answers):
+        super().__init__(bus, "/StatusNotifierWatcher")
+        self.answers = answers
+        self.items = []
+        # The name is released with this object.
+        self.name = dbus.service.BusName(WATCHER, bus=bus, do_not_queue=True)
+
+    @dbus.service.method(WATCHER, in_signature="s", out_signature="",
+                         async_callbacks=("reply", "error"))
+    def RegisterStatusNotifierItem(self, name, reply, error):
+        self.items.append(str(name))
+        if self.answers:
+            reply()
+
+
+class TrayTests(unittest.TestCase):
     def setUp(self):
-        self.root = tempfile.TemporaryDirectory(prefix="tray-stalled-", dir=TARGET)
-        self.addCleanup(self.root.cleanup)
+        root = tempfile.TemporaryDirectory(prefix="tray-", dir=TARGET)
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        (self.root / "mounts").mkdir()
+        self.bus = dbus.SessionBus(private=True)
+        self.addCleanup(self.bus.close)
 
-    def mount(self, address, **overrides):
-        env = dict(os.environ, STUDIOFS_CLIENT_ROOT=self.root.name,
-                   DBUS_SESSION_BUS_ADDRESS=address)
-        env.pop("STUDIOFS_DAEMON_MOUNT_POINT", None)
-        env.update(overrides)
+    def watch(self, answers=True):
+        watcher = Watcher(self.bus, answers)
+        self.addCleanup(watcher.remove_from_connection)
+        return watcher
+
+    def mount(self, volume):
+        """Hold the lifecycle lock as a mount process does."""
+        path = self.root / "mounts" / volume
+        path.with_suffix(".json").write_text(json.dumps(
+            {"pid": 1, "volume": volume, "mount_point": volume, "status": "live"}))
+        lock = path.with_suffix(".lock").open("w")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return lock
+
+    def helper(self, address=None, **overrides):
+        env = dict(os.environ, STUDIOFS_CLIENT_ROOT=str(self.root), HOME=str(self.root))
         for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
             env.pop(name, None)
-        child = subprocess.Popen(
-            [str(BINARY), "mount", "tray-uninitialized",
-             str(Path(self.root.name) / "mnt"), "--foreground"],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
+        if address:
+            env["DBUS_SESSION_BUS_ADDRESS"] = address
+        env.update(overrides)
+        child = subprocess.Popen([str(BINARY), "internal", "tray"], env=env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True)
         self.addCleanup(self.reap, child)
         return child
 
@@ -55,149 +96,161 @@ class TrayProcessTests(unittest.TestCase):
             child.kill()
         child.communicate(timeout=5)
 
-    def assert_mount_error(self, child):
-        _stdout, stderr = child.communicate(timeout=6)
-        self.assertEqual(child.returncode, 1, stderr)
-        self.assertIn("format info not found", stderr)
-        self.assertNotIn("panicked", stderr)
+    def wait(self, what, done, seconds=10):
+        """Serve D-Bus until the condition is true."""
+        context = GLib.MainContext.default()
+        deadline = time.monotonic() + seconds
+        while not (result := done()):
+            self.assertLess(time.monotonic(), deadline, what)
+            while context.iteration(False):
+                pass
+            time.sleep(0.01)
+        return result
 
-    def test_ignored_fixtures_exit_without_a_controller(self):
-        env = dict(os.environ)
-        env.pop("STUDIOFS_TRAY_TEST_FIXTURE", None)
-        for fixture in ("backend_drop_fixture", "owned_backend_fixture"):
-            with self.subTest(fixture=fixture):
-                child = subprocess.Popen(
-                    [TEST_BINARY, "--exact", f"tray::linux::tests::{fixture}",
-                     "--ignored", "--nocapture", "--test-threads=1"],
-                    env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                self.addCleanup(self.reap, child)
-                # Keep stdin open: communicate() would hide the wait by sending EOF.
-                child.wait(timeout=5)
-                stdout, stderr = child.communicate(timeout=1)
-                self.assertEqual(child.returncode, 0, (stdout, stderr))
-                self.assertIn(b"1 passed", stdout)
-                self.assertNotIn(b"backend-ready", stdout)
-                self.assertNotIn(b"owner-ready", stdout)
+    def tray_lock_is_free(self):
+        with (self.root / "tray" / "icon.lock").open("r") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+        return True
 
-    def assert_mount_survives_stalled_bus_authentication(self, **overrides):
-        address = str(Path(self.root.name) / "bus")
+    def tooltip(self, item):
+        properties = dbus.Interface(self.bus.get_object(item, "/StatusNotifierItem"),
+                                    dbus.PROPERTIES_IFACE)
+        return str(properties.Get(ITEM, "ToolTip")[3])
+
+    def test_simultaneous_mounts_share_an_icon_until_the_last_unmount(self):
+        watcher = self.watch()
+        first, second, third = map(self.mount, ("first", "second", "third"))
+        helpers = [self.helper() for _ in range(4)]
+        self.wait("an icon appears", lambda: watcher.items)
+        self.wait("the other helpers exit",
+                  lambda: sum(child.poll() is None for child in helpers) == 1)
+        self.assertEqual(sorted(child.poll() or 0 for child in helpers), [0] * 4)
+        self.assertEqual(len(watcher.items), 1, watcher.items)
+        item = watcher.items[0]
+        owner = next(child for child in helpers if child.poll() is None)
+
+        def lines():
+            return self.tooltip(item).splitlines()
+
+        unknown = "sync unconfirmed; status unavailable, check mount"
+        self.wait("every mount is listed", lambda: lines() == [
+            "StudioFS: sync unconfirmed",
+            *(f"{name}: {unknown}" for name in ("first", "second", "third"))])
+
+        first.close()
+        self.wait("the first mount leaves the list", lambda: lines() == [
+            "StudioFS: sync unconfirmed",
+            *(f"{name}: {unknown}" for name in ("second", "third"))])
+        self.assertIsNone(owner.poll())
+        third.close()
+        self.wait("the third mount leaves the list", lambda: len(lines()) == 2)
+        self.assertEqual(len(watcher.items), 1, "the icon must not be replaced")
+
+        second.close()
+        self.assertEqual(owner.wait(timeout=5), 0)
+        self.assertFalse(self.bus.name_has_owner(item))
+        self.assertTrue(self.tray_lock_is_free())
+
+    def test_menu_opens_the_running_dashboard_and_nothing_opens_before(self):
+        watcher = self.watch()
+        opened = self.root / "opened"
+        tools = self.root / "bin"
+        tools.mkdir()
+        browser = tools / "xdg-open"
+        browser.write_text(f'#!/bin/sh\necho "$1" >> "{opened}"\n')
+        browser.chmod(0o755)
+        self.addCleanup(self.stop_dashboard)
+        mounted = self.mount("projects")
+        helper = self.helper(BROWSER="unused", PATH=f"{tools}:{os.environ['PATH']}")
+        self.wait("an icon appears", lambda: watcher.items)
+        item = self.bus.get_object(watcher.items[0], "/MenuBar")
+        menu = dbus.Interface(item, MENU)
+        _revision, layout = menu.GetLayout(0, -1, dbus.Array([], signature="s"))
+        entries = {str(child[1].get("label", "")).replace("_", ""): child[0]
+                   for child in layout[2]}
+        self.assertEqual(list(entries), ["Open Dashboard"])
+        self.assertFalse(opened.exists())
+        self.assertFalse((self.root / "dashboard").exists())
+
+        addresses = []
+        for clicks in (1, 2):
+            menu.Event(entries["Open Dashboard"], "clicked", dbus.String(""), dbus.UInt32(0))
+            addresses = self.wait("the browser gets an address", lambda: (
+                opened.exists() and len(text := opened.read_text().split()) == clicks and text),
+                seconds=20)
+        port = json.loads((self.root / "dashboard" / "service.json").read_text())["port"]
+        self.assertEqual(addresses, [f"http://127.0.0.1:{port}/"] * 2)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as page:
+            page.sendall(f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                         "Connection: close\r\n\r\n".encode())
+            self.assertIn(b"200", page.recv(64))
+        mounted.close()
+        self.assertEqual(helper.wait(timeout=5), 0)
+
+    def stop_dashboard(self):
+        """The service exits without its record and then releases its lock."""
+        directory = self.root / "dashboard"
+        (directory / "service.json").unlink(missing_ok=True)
+        if (path := directory / "service.lock").exists():
+            with path.open("r") as lock:
+                signal.alarm(10)
+                fcntl.flock(lock, fcntl.LOCK_SH)
+                signal.alarm(0)
+
+    def test_without_a_session_bus_the_helper_gives_up(self):
+        self.mount("projects")
+        helper = self.helper(address="unix:path=" + str(self.root / "missing"))
+        self.assertEqual(helper.wait(timeout=10), 1)
+        self.assertTrue(self.tray_lock_is_free())
+
+    def test_without_a_mount_no_icon_stays(self):
+        self.watch()
+        helper = self.helper()
+        self.wait("the helper exits", lambda: helper.poll() is not None)
+        self.assertEqual(helper.returncode, 0)
+        self.assertTrue(self.tray_lock_is_free())
+
+    def test_stalled_bus_ends_with_the_last_mount(self):
+        address = str(self.root / "bus")
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(address)
             listener.listen(1)
             listener.settimeout(5)
-            child = self.mount("unix:path=" + address, **overrides)
+            mounted = self.mount("projects")
+            helper = self.helper(address="unix:path=" + address)
             connection, _ = listener.accept()
             with connection:
-                connection.settimeout(5)
-                self.assertTrue(connection.recv(256), "observe authentication request")
-                # Never answer authentication; cleanup must close the real backend socket.
-                self.assert_mount_error(child)
-                while connection.recv(256):
-                    pass
+                connection.settimeout(10)
+                self.assertTrue(connection.recv(256), "observe authentication")
+                # Never answer. The helper must not keep the lock for good.
+                self.assertIsNone(helper.poll())
+                mounted.close()
+                helper.wait(timeout=6)
+                self.assertTrue(self.tray_lock_is_free())
 
-    def test_mount_result_survives_stalled_bus_authentication(self):
-        self.assert_mount_survives_stalled_bus_authentication()
+    def test_stalled_watcher_ends_with_the_last_mount(self):
+        watcher = self.watch(answers=False)
+        mounted = self.mount("projects")
+        helper = self.helper()
+        self.wait("a registration that gets no answer", lambda: watcher.items)
+        mounted.close()
+        helper.wait(timeout=6)
+        self.assertTrue(self.tray_lock_is_free())
 
-    def test_reexecuted_detached_mount_still_starts_tray(self):
-        self.assert_mount_survives_stalled_bus_authentication(
-            STUDIOFS_DAEMON_MOUNT_POINT=str(Path(self.root.name) / "mnt"))
-
-    def test_mount_result_survives_stalled_watcher_registration(self):
-        DBusGMainLoop(set_as_default=True)
-        bus = dbus.SessionBus(private=True)
-        self.addCleanup(bus.close)
-        loop = GLib.MainLoop()
-        registrations = []
-
-        class Watcher(dbus.service.Object):
-            @dbus.service.method("org.kde.StatusNotifierWatcher", in_signature="s",
-                                 out_signature="", async_callbacks=("reply", "error"))
-            def RegisterStatusNotifierItem(self, name, reply, error):
-                registrations.append(str(name))
-                loop.quit()  # Deliberately retain the call without replying.
-
-        watcher = Watcher(bus, "/StatusNotifierWatcher")
-        self.addCleanup(watcher.remove_from_connection)
-        name = dbus.service.BusName("org.kde.StatusNotifierWatcher", bus=bus, do_not_queue=True)
-        self.addCleanup(bus.release_name, name.get_name())
-        child = self.mount(os.environ["DBUS_SESSION_BUS_ADDRESS"])
-        timer = GLib.timeout_add(5000, lambda: (loop.quit(), False)[1])
-        loop.run()
-        if registrations:
-            GLib.source_remove(timer)
-        self.assertTrue(registrations, "observe blocked backend registration")
-        helper_pid = int(registrations[0].split("-")[1])
-        self.assert_mount_error(child)
-        with self.assertRaises(ProcessLookupError, msg="helper must be killed and reaped"):
-            os.kill(helper_pid, 0)
-
-    def test_helper_dies_with_mount_parent(self):
-        address = str(Path(self.root.name) / "bus")
-        with socket.socket(socket.AF_UNIX) as listener:
-            listener.bind(address)
-            listener.listen(1)
-            listener.settimeout(5)
-            child = self.mount("unix:path=" + address)
-            connection, _ = listener.accept()
-            with connection:
-                connection.settimeout(5)
-                self.assertTrue(connection.recv(256), "observe blocked authentication")
-                child.kill()
-                child.wait(timeout=5)
-                while connection.recv(256):
-                    pass
-                child.communicate(timeout=5)
-
-    def test_owner_reaps_backend_when_late_watcher_blocks_drop(self):
-        DBusGMainLoop(set_as_default=True)
-        bus = dbus.SessionBus(private=True)
-        self.addCleanup(bus.close)
-        self.assertFalse(bus.name_has_owner("org.kde.StatusNotifierWatcher"))
-        loop = GLib.MainLoop()
-        registrations = []
-
-        class Watcher(dbus.service.Object):
-            @dbus.service.method("org.kde.StatusNotifierWatcher", in_signature="s",
-                                 out_signature="", async_callbacks=("reply", "error"))
-            def RegisterStatusNotifierItem(self, name, reply, error):
-                registrations.append(str(name))
-                loop.quit()
-
-        owner = subprocess.Popen(
-            [TEST_BINARY, "--exact", "tray::linux::tests::owned_backend_fixture",
-             "--ignored", "--nocapture"],
-            env=dict(os.environ, STUDIOFS_TRAY_TEST_FIXTURE="1"),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        self.addCleanup(self.reap, owner)
-        with selectors.DefaultSelector() as ready:
-            ready.register(owner.stdout, selectors.EVENT_READ)
-            output = b""
-            deadline = time.monotonic() + 5
-            while b"owner-ready " not in output or not output.endswith(b"\n"):
-                self.assertTrue(ready.select(max(0, deadline - time.monotonic())),
-                                "backend initialization must finish without a watcher")
-                chunk = os.read(owner.stdout.fileno(), 4096)
-                self.assertTrue(chunk, output)
-                output += chunk
-        watcher = Watcher(bus, "/StatusNotifierWatcher")
-        self.addCleanup(watcher.remove_from_connection)
-        name = dbus.service.BusName("org.kde.StatusNotifierWatcher", bus=bus, do_not_queue=True)
-        self.addCleanup(bus.release_name, name.get_name())
-        timer = GLib.timeout_add(5000, lambda: (loop.quit(), False)[1])
-        loop.run()
-        if registrations:
-            GLib.source_remove(timer)
-        self.assertTrue(registrations, "observe late registration in the running service")
-        helper_pid = int(registrations[0].split("-")[1])
-        self.assertIn(f"owner-ready {helper_pid}".encode(), output)
-        stdout, stderr = owner.communicate(input=b"x", timeout=6)
-        self.assertEqual(owner.returncode, 0, (stdout, stderr))
-        self.assertIn(b"1 passed", stdout)
-        with self.assertRaises(ProcessLookupError, msg="stuck backend must be reaped"):
-            os.kill(helper_pid, 0)
+    def test_failed_mount_starts_no_helper(self):
+        watcher = self.watch()
+        env = dict(os.environ, STUDIOFS_CLIENT_ROOT=str(self.root), HOME=str(self.root))
+        env.pop("STUDIOFS_DAEMON_MOUNT_POINT", None)
+        result = subprocess.run(
+            [str(BINARY), "mount", "uninitialized", str(self.root / "mnt"), "--foreground"],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("format info not found", result.stderr)
+        self.assertFalse((self.root / "tray").exists())
+        self.assertEqual(watcher.items, [])
 
 
 if __name__ == "__main__":

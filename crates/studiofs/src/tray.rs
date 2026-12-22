@@ -1,14 +1,20 @@
-use crate::cli::mount::MountArgs;
+//! One tray icon for all mounted volumes, shown by a process of its own.
 
-#[cfg(target_os = "linux")]
-mod linux;
+#[cfg(windows)]
+mod hover;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod menu;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod overview;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod service;
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod supported {
-    #[cfg(not(target_os = "linux"))]
-    use super::MountArgs;
+    #[cfg(windows)]
+    use super::hover::{self, HoverWindow};
+    use super::overview::{self, MountStatus, TrayActivity, TrayPulseMode, combined_mode};
+    use super::service::{ActiveMount, Ownership, active_mounts};
     use crate::diagnostics::{
         collector::{HealthGauges, LocalEvidenceReader},
         model::{self, Action, Inbound, Outbound, SyncHealth, Validity},
@@ -27,15 +33,16 @@ mod supported {
     };
     #[cfg(target_os = "macos")]
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use std::collections::HashMap;
     use std::f32::consts::PI;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
-    #[cfg(not(target_os = "macos"))]
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-    #[cfg(target_os = "macos")]
-    use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    #[cfg(any(not(target_os = "linux"), test))]
+    use tray_icon::{MouseButton, Rect, TrayIconEvent};
     #[cfg(not(target_os = "linux"))]
     use winit::application::ApplicationHandler;
     #[cfg(not(target_os = "linux"))]
@@ -50,11 +57,11 @@ mod supported {
     #[cfg(target_os = "macos")]
     const TOOLTIP_MIN_WIDTH: f64 = 180.0;
     #[cfg(target_os = "macos")]
-    const TOOLTIP_MAX_WIDTH: f64 = 520.0;
+    const TOOLTIP_MAX_WIDTH: f64 = 640.0;
     #[cfg(target_os = "macos")]
     const TOOLTIP_INITIAL_WIDTH: f64 = TOOLTIP_MIN_WIDTH;
     #[cfg(target_os = "macos")]
-    const TOOLTIP_HEIGHT: f64 = 34.0;
+    const TOOLTIP_MIN_HEIGHT: f64 = 34.0;
     #[cfg(target_os = "macos")]
     const TOOLTIP_PADDING_X: f64 = 10.0;
     #[cfg(target_os = "macos")]
@@ -77,43 +84,20 @@ mod supported {
     const DIAGNOSTICS_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(750);
     const DIAGNOSTICS_STARTUP_GRACE: Duration = Duration::from_secs(5);
     const DIAGNOSTICS_MAX_AGE: Duration = Duration::from_millis(model::MAX_AGE_MS);
-    /// Windows stores 128 UTF-16 units including the terminator.
-    const TOOLTIP_MAX_UTF16: usize = 127;
+    /// The icon must be gone this long after the last mount, even if the desktop
+    /// does not answer.
+    const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
     const IDLE_CYCLE: Duration = Duration::from_millis(4400);
     const ACTIVE_CYCLE: Duration = Duration::from_millis(1200);
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum TrayPulseMode {
-        Booting,
-        Unavailable,
-        Idle,
-        Active,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct TrayActivity {
-        mode: TrayPulseMode,
-        pending_upload_bytes: Option<u64>,
-        reason: Option<&'static str>,
-    }
-
-    impl TrayActivity {
-        const fn new(mode: TrayPulseMode) -> Self {
-            Self {
-                mode,
-                pending_upload_bytes: None,
-                reason: None,
-            }
-        }
-    }
-
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone)]
     enum TrayUserEvent {
+        #[cfg(not(target_os = "linux"))]
         Tick,
-        Activity(TrayActivity, Instant),
-        MountFinished,
-        #[cfg(target_os = "macos")]
-        HoverChanged(Option<tray_icon::Rect>),
+        /// Every active mount. Empty once the last one ended.
+        Mounts(Vec<MountStatus>, Instant),
+        #[cfg(not(target_os = "linux"))]
+        HoverChanged(Option<Rect>),
     }
 
     #[derive(Debug, Clone)]
@@ -209,137 +193,158 @@ mod supported {
     struct TrayApp {
         icon_mask: IconMask,
         tray_icon: Option<TrayIcon>,
-        volume_name: String,
-        activity: TrayActivity,
+        ownership: Ownership,
+        /// `None` until the first observation.
+        mounts: Option<Vec<MountStatus>>,
         mode_started_at: Instant,
         last_colors: Option<[[u8; 3]; 2]>,
         last_activity_at: Instant,
+        #[cfg(windows)]
+        hover: Option<HoverWindow>,
         #[cfg(target_os = "macos")]
-        tooltip: MacTrayTooltip,
-        #[cfg(target_os = "macos")]
-        last_tray_rect: Option<tray_icon::Rect>,
-        #[cfg(target_os = "macos")]
-        is_hovered: bool,
+        hover: MacTrayTooltip,
+        #[cfg(not(target_os = "linux"))]
+        hovered: Option<Rect>,
+        /// Why the event loop ended early.
+        #[cfg(not(target_os = "linux"))]
+        failure: Option<anyhow::Error>,
     }
 
     impl TrayApp {
-        fn new(icon_mask: IconMask, volume_name: String) -> Self {
+        fn new(icon_mask: IconMask, ownership: Ownership) -> Self {
             Self {
                 icon_mask,
                 tray_icon: None,
-                volume_name,
-                activity: TrayActivity::new(TrayPulseMode::Booting),
+                ownership,
+                mounts: None,
                 mode_started_at: Instant::now(),
                 last_colors: None,
                 last_activity_at: Instant::now(),
+                #[cfg(windows)]
+                hover: None,
                 #[cfg(target_os = "macos")]
-                tooltip: MacTrayTooltip::new(),
-                #[cfg(target_os = "macos")]
-                last_tray_rect: None,
-                #[cfg(target_os = "macos")]
-                is_hovered: false,
+                hover: MacTrayTooltip::new(),
+                #[cfg(not(target_os = "linux"))]
+                hovered: None,
+                #[cfg(not(target_os = "linux"))]
+                failure: None,
             }
         }
 
         fn initialize_tray(&mut self) -> anyhow::Result<()> {
-            let icon = self.icon_mask.tinted_icon([COLOR_BLACK; 2])?;
-            self.tray_icon = Some(
-                TrayIconBuilder::new()
-                    .with_icon(icon)
-                    .with_tooltip(self.tooltip_text())
-                    .with_menu(Box::new(super::menu::build()?))
-                    .build()?,
-            );
-            self.last_colors = Some([COLOR_BLACK; 2]);
+            #[cfg(windows)]
+            if self.hover.is_none() {
+                self.hover = HoverWindow::new()
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "no hover window; using the short native tooltip");
+                    })
+                    .ok();
+            }
+            let colors = [COLOR_BLACK; 2];
+            let mut builder = TrayIconBuilder::new()
+                .with_icon(self.icon_mask.tinted_icon(colors)?)
+                .with_menu(Box::new(super::menu::build()?))
+                // On Windows the menu would swallow a double-click. It stays on
+                // the right button, as usual there.
+                .with_menu_on_left_click(!cfg!(windows));
+            if let Some(tooltip) = self.native_tooltip() {
+                builder = builder.with_tooltip(tooltip);
+            }
+            self.tray_icon = Some(builder.build()?);
+            self.last_colors = Some(colors);
             Ok(())
         }
 
-        fn observe_activity(&mut self, activity: TrayActivity, observed_at: Instant) {
-            let activity = if observed_at.elapsed() > DIAGNOSTICS_MAX_AGE {
-                TrayActivity::new(TrayPulseMode::Unavailable)
-            } else {
-                activity
-            };
-            self.set_activity(activity);
-            self.last_activity_at = observed_at;
-            self.render_frame();
+        fn mode(&self) -> TrayPulseMode {
+            self.mounts
+                .as_deref()
+                .map_or(TrayPulseMode::Booting, combined_mode)
         }
 
         fn tooltip_text(&self) -> String {
-            let TrayActivity {
-                mode,
-                pending_upload_bytes,
-                reason,
-            } = self.activity;
-            let status = match mode {
-                TrayPulseMode::Booting => "starting mount".to_string(),
-                TrayPulseMode::Unavailable => format!(
-                    "sync unconfirmed; {}",
-                    reason.unwrap_or("status unavailable, check mount")
-                ),
-                TrayPulseMode::Idle => {
-                    let note = reason.map(|reason| format!("; {reason}"));
-                    format!(
-                        "changes synchronized; safe to shut down{}",
-                        note.unwrap_or_default()
-                    )
-                }
-                TrayPulseMode::Active => {
-                    let left = pending_upload_bytes.map(|bytes| {
-                        format!(" ({} left)", format_upload_pipeline_pending_uploads(bytes))
-                    });
-                    format!(
-                        "changes pending{}; {}",
-                        left.unwrap_or_default(),
-                        reason.unwrap_or("keep this computer on")
-                    )
-                }
-            };
-            // Shorten the name, never the status, when Windows would cut the text.
-            let room = TOOLTIP_MAX_UTF16.saturating_sub("StudioFS : ".len() + status.len());
-            let mut name = self.volume_name.clone();
-            if name.encode_utf16().count() > room {
-                while name.encode_utf16().count() >= room && name.pop().is_some() {}
-                name.push('\u{2026}');
-            }
-            format!("StudioFS {name}: {status}")
+            self.mounts
+                .as_deref()
+                .map_or_else(|| "StudioFS: starting".to_owned(), overview::tooltip)
         }
 
-        fn set_activity(&mut self, activity: TrayActivity) {
-            if self.activity == activity {
+        /// The text that the desktop itself shows.
+        fn native_tooltip(&self) -> Option<String> {
+            #[cfg(windows)]
+            {
+                // Both would appear on top of each other.
+                self.hover.is_none().then(|| {
+                    self.mounts
+                        .as_deref()
+                        .map_or_else(|| self.tooltip_text(), overview::native_tooltip)
+                })
+            }
+            #[cfg(not(windows))]
+            Some(self.tooltip_text())
+        }
+
+        /// False once no mount needs the icon.
+        fn observe_mounts(
+            &mut self,
+            mounts: Vec<MountStatus>,
+            observed_at: Instant,
+        ) -> anyhow::Result<bool> {
+            if mounts.is_empty() {
+                #[cfg(not(target_os = "linux"))]
+                self.set_hovered(None);
+                drop(self.tray_icon.take());
+                self.mounts = None;
+                if !self.ownership.retain()? {
+                    return Ok(false);
+                }
+                self.initialize_tray()?;
+                return Ok(true);
+            }
+            self.set_mounts(mounts);
+            self.last_activity_at = observed_at;
+            self.render_frame();
+            Ok(true)
+        }
+
+        fn set_mounts(&mut self, mounts: Vec<MountStatus>) {
+            if self.mounts.as_ref() == Some(&mounts) {
                 return;
             }
-            if self.activity.mode != activity.mode {
+            let previous = self.mode();
+            self.mounts = Some(mounts);
+            if self.mode() != previous {
                 self.mode_started_at = Instant::now();
                 self.last_colors = None;
             }
-            self.activity = activity;
             if let Some(tray_icon) = self.tray_icon.as_ref()
-                && let Err(error) = tray_icon.set_tooltip(Some(self.tooltip_text()))
+                && let Some(tooltip) = self.native_tooltip()
+                && let Err(error) = tray_icon.set_tooltip(Some(tooltip))
             {
                 tracing::debug!(error = %error, "failed to update tray tooltip");
             }
-            #[cfg(target_os = "macos")]
-            if self.is_hovered {
-                self.tooltip.set_text(&self.tooltip_text());
-                self.tooltip.resize_to_text();
-                if let Some(tray_rect) = self.last_tray_rect {
-                    self.tooltip.reposition(tray_rect);
+            #[cfg(not(target_os = "linux"))]
+            self.show_hover();
+        }
+
+        /// Without a recent observation nothing is known about any mount.
+        fn expire_mounts(&mut self) {
+            if self.last_activity_at.elapsed() <= DIAGNOSTICS_MAX_AGE {
+                return;
+            }
+            if let Some(mut mounts) = self.mounts.clone() {
+                for mount in &mut mounts {
+                    mount.activity = TrayActivity::new(TrayPulseMode::Unavailable);
                 }
+                self.set_mounts(mounts);
             }
         }
 
         fn render_frame(&mut self) {
-            if self.activity.mode != TrayPulseMode::Booting
-                && self.last_activity_at.elapsed() > DIAGNOSTICS_MAX_AGE
-            {
-                self.set_activity(TrayActivity::new(TrayPulseMode::Unavailable));
-            }
+            self.expire_mounts();
             let Some(tray_icon) = self.tray_icon.as_ref() else {
                 return;
             };
 
-            let colors = pulse_colors(self.activity.mode, self.mode_started_at.elapsed());
+            let colors = pulse_colors(self.mode(), self.mode_started_at.elapsed());
             if self.last_colors == Some(colors) {
                 return;
             }
@@ -360,26 +365,35 @@ mod supported {
             self.last_colors = Some(colors);
         }
 
-        #[cfg(target_os = "macos")]
-        fn set_hovered(&mut self, tray_rect: Option<tray_icon::Rect>) {
-            self.last_tray_rect = tray_rect;
-            let hovered = tray_rect.is_some();
-            if self.is_hovered == hovered {
-                if let Some(tray_rect) = tray_rect {
-                    self.tooltip.reposition(tray_rect);
-                }
-                return;
-            }
-            self.is_hovered = hovered;
-            if !hovered {
-                self.tooltip.hide();
-                self.render_frame();
-                return;
-            }
+        #[cfg(not(target_os = "linux"))]
+        fn set_hovered(&mut self, icon: Option<Rect>) {
+            self.hovered = icon;
+            self.show_hover();
+        }
 
-            if let Some(tray_rect) = tray_rect {
-                let text = self.tooltip_text();
-                self.tooltip.show(tray_rect, &text);
+        #[cfg(target_os = "macos")]
+        fn show_hover(&mut self) {
+            match self.hovered {
+                Some(icon) => {
+                    let text = self.tooltip_text();
+                    self.hover.show(icon, &text);
+                }
+                None => self.hover.hide(),
+            }
+        }
+
+        #[cfg(windows)]
+        fn show_hover(&mut self) {
+            let Some(window) = &self.hover else {
+                return;
+            };
+            match self.hovered {
+                Some(icon) => {
+                    if let Err(error) = window.show(icon, &self.tooltip_text()) {
+                        tracing::debug!(%error, "failed to show the tray hover text");
+                    }
+                }
+                None => window.hide(),
             }
         }
     }
@@ -399,7 +413,7 @@ mod supported {
             }
         }
 
-        fn show(&mut self, tray_rect: tray_icon::Rect, text: &str) {
+        fn show(&mut self, tray_rect: Rect, text: &str) {
             self.ensure_panel();
             self.set_text(text);
             self.resize_to_text();
@@ -426,25 +440,25 @@ mod supported {
                 return;
             };
             label.sizeToFit();
-            let panel_width = (label.frame().size.width + TOOLTIP_PADDING_X * 2.0)
-                .clamp(TOOLTIP_MIN_WIDTH, TOOLTIP_MAX_WIDTH);
+            let text = label.frame().size;
+            let panel_width =
+                (text.width + TOOLTIP_PADDING_X * 2.0).clamp(TOOLTIP_MIN_WIDTH, TOOLTIP_MAX_WIDTH);
+            // One line for each volume.
+            let panel_height = (text.height + TOOLTIP_PADDING_Y * 2.0).max(TOOLTIP_MIN_HEIGHT);
             label.setFrame(NSRect::new(
                 NSPoint::new(TOOLTIP_PADDING_X, TOOLTIP_PADDING_Y),
                 NSSize::new(
                     panel_width - TOOLTIP_PADDING_X * 2.0,
-                    TOOLTIP_HEIGHT - TOOLTIP_PADDING_Y * 2.0,
+                    panel_height - TOOLTIP_PADDING_Y * 2.0,
                 ),
             ));
             panel.setFrame_display(
-                NSRect::new(
-                    panel.frame().origin,
-                    NSSize::new(panel_width, TOOLTIP_HEIGHT),
-                ),
+                NSRect::new(panel.frame().origin, NSSize::new(panel_width, panel_height)),
                 true,
             );
         }
 
-        fn reposition(&self, tray_rect: tray_icon::Rect) {
+        fn reposition(&self, tray_rect: Rect) {
             let Some(panel) = self.panel.as_ref() else {
                 return;
             };
@@ -486,13 +500,15 @@ mod supported {
             let tray_y_top = tray_rect.position.y / scale_factor;
             let tray_width = f64::from(tray_rect.size.width) / scale_factor;
             let tray_height = f64::from(tray_rect.size.height) / scale_factor;
-            let panel_width = panel.frame().size.width;
-            let x = tray_x + (tray_width - panel_width) / 2.0;
-            let y = primary_height - tray_y_top - tray_height - TOOLTIP_HEIGHT - TOOLTIP_GAP;
-            panel.setFrame_display(
-                NSRect::new(NSPoint::new(x, y), NSSize::new(panel_width, TOOLTIP_HEIGHT)),
-                true,
-            );
+            let panel_size = panel.frame().size;
+            // Stay on the screen of the icon, also next to its right edge.
+            let left = screen.frame().origin.x;
+            let right = left + screen.frame().size.width - panel_size.width;
+            let x = (tray_x + (tray_width - panel_size.width) / 2.0)
+                .min(right)
+                .max(left);
+            let y = primary_height - tray_y_top - tray_height - panel_size.height - TOOLTIP_GAP;
+            panel.setFrame_display(NSRect::new(NSPoint::new(x, y), panel_size), true);
         }
 
         fn ensure_panel(&mut self) {
@@ -506,7 +522,7 @@ mod supported {
                 mtm.alloc(),
                 NSRect::new(
                     NSPoint::new(0.0, 0.0),
-                    NSSize::new(TOOLTIP_INITIAL_WIDTH, TOOLTIP_HEIGHT),
+                    NSSize::new(TOOLTIP_INITIAL_WIDTH, TOOLTIP_MIN_HEIGHT),
                 ),
                 NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
                 NSBackingStoreType::Buffered,
@@ -531,7 +547,7 @@ mod supported {
                 NSPoint::new(TOOLTIP_PADDING_X, TOOLTIP_PADDING_Y),
                 NSSize::new(
                     TOOLTIP_INITIAL_WIDTH - TOOLTIP_PADDING_X * 2.0,
-                    TOOLTIP_HEIGHT - TOOLTIP_PADDING_Y * 2.0,
+                    TOOLTIP_MIN_HEIGHT - TOOLTIP_PADDING_Y * 2.0,
                 ),
             ));
             label.setFont(Some(&NSFont::systemFontOfSize(12.0)));
@@ -540,12 +556,14 @@ mod supported {
             label.setBezeled(false);
             label.setEditable(false);
             label.setSelectable(false);
+            label.setUsesSingleLineMode(false);
+            label.setMaximumNumberOfLines(0);
 
             let content_view = NSView::initWithFrame(
                 mtm.alloc(),
                 NSRect::new(
                     NSPoint::new(0.0, 0.0),
-                    NSSize::new(TOOLTIP_INITIAL_WIDTH, TOOLTIP_HEIGHT),
+                    NSSize::new(TOOLTIP_INITIAL_WIDTH, TOOLTIP_MIN_HEIGHT),
                 ),
             );
             content_view.addSubview(&label);
@@ -564,20 +582,34 @@ mod supported {
             if matches!(cause, StartCause::Init)
                 && let Err(error) = self.initialize_tray()
             {
-                tracing::warn!(error = %error, "tray initialization failed; continuing without tray");
+                self.failure = Some(error);
                 event_loop.exit();
             }
         }
 
         fn user_event(&mut self, event_loop: &ActiveEventLoop, event: TrayUserEvent) {
             match event {
-                TrayUserEvent::Tick => self.render_frame(),
-                TrayUserEvent::Activity(activity, observed_at) => {
-                    self.observe_activity(activity, observed_at);
+                TrayUserEvent::Tick => {
+                    #[cfg(windows)]
+                    if self
+                        .hovered
+                        .is_some_and(|icon| !hover::pointer_is_over(icon))
+                    {
+                        self.set_hovered(None);
+                    }
+                    self.render_frame();
                 }
-                #[cfg(target_os = "macos")]
-                TrayUserEvent::HoverChanged(tray_rect) => self.set_hovered(tray_rect),
-                TrayUserEvent::MountFinished => event_loop.exit(),
+                TrayUserEvent::Mounts(mounts, observed_at) => {
+                    match self.observe_mounts(mounts, observed_at) {
+                        Ok(true) => {}
+                        Ok(false) => event_loop.exit(),
+                        Err(error) => {
+                            self.failure = Some(error);
+                            event_loop.exit();
+                        }
+                    }
+                }
+                TrayUserEvent::HoverChanged(icon) => self.set_hovered(icon),
             }
         }
 
@@ -613,108 +645,80 @@ mod supported {
             .with_activate_ignoring_other_apps(config.activate_ignoring_other_apps);
     }
 
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn dispatch_mount_with_auto_tray(args: MountArgs) -> anyhow::Result<()> {
-        if args.should_detach() {
-            return args.dispatch();
-        }
-
-        let icon_mask = match IconMask::load() {
-            Ok(icon_mask) => icon_mask,
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    "failed to load tray icon asset; continuing without tray"
-                );
-                return args.dispatch();
-            }
+    /// `studiofs internal tray`: show the icon until the last mount ends. Exits at
+    /// once while another helper shows it, and with an error without a desktop.
+    pub(crate) fn run_helper() -> anyhow::Result<()> {
+        let root = crate::cli::utils::get_client_root()?;
+        let Some(ownership) = Ownership::acquire(&root)? else {
+            return Ok(());
         };
+        show_icon(TrayApp::new(IconMask::load()?, ownership), &root)
+    }
 
+    #[cfg(not(target_os = "linux"))]
+    fn show_icon(mut app: TrayApp, root: &Path) -> anyhow::Result<()> {
         let mut event_loop_builder = EventLoop::<TrayUserEvent>::with_user_event();
         #[cfg(target_os = "macos")]
         configure_macos_tray_event_loop_builder(&mut event_loop_builder);
-
-        let event_loop = match event_loop_builder.build() {
-            Ok(event_loop) => event_loop,
-            Err(error) => {
-                tracing::debug!(
-                    error = %error,
-                    "failed to create tray event loop; continuing without tray"
-                );
-                return args.dispatch();
-            }
-        };
-
+        let event_loop = event_loop_builder.build()?;
         #[cfg(target_os = "macos")]
         configure_macos_accessory_activation_policy();
 
         let proxy = event_loop.create_proxy();
         let stop = Arc::new(AtomicBool::new(false));
-        let process_id = std::process::id();
-        let volume_name = args.volume_name().to_string();
-        let mount_args = args.clone();
-        let mount_handle = std::thread::Builder::new()
-            .name("studiofs-mount".to_string())
-            .spawn({
-                let proxy = proxy.clone();
-                let stop = stop.clone();
-                move || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        mount_args.dispatch()
-                    }));
-                    stop.store(true, Ordering::Release);
-                    let _ = proxy.send_event(TrayUserEvent::MountFinished);
-                    match result {
-                        Ok(result) => result,
-                        Err(payload) => std::panic::resume_unwind(payload),
-                    }
-                }
-            })
-            .map_err(|error| anyhow::anyhow!("failed to spawn mount thread: {error}"))?;
-
         let ticker = spawn_ticker_thread(stop.clone(), proxy.clone());
-        let activity_proxy = proxy.clone();
-        let monitor = spawn_activity_monitor(
+        let monitor = spawn_monitor(
             stop.clone(),
-            move |event| activity_proxy.send_event(event).is_ok(),
-            process_id,
-            volume_name,
-        );
-        let mut app = TrayApp::new(icon_mask, args.volume_name().to_string());
-        #[cfg(target_os = "macos")]
-        TrayIconEvent::set_event_handler(Some(Box::new({
-            let proxy = proxy.clone();
-            move |event| {
-                let Some(event) = (match event {
-                    TrayIconEvent::Enter { rect, .. } | TrayIconEvent::Move { rect, .. } => {
-                        Some(TrayUserEvent::HoverChanged(Some(rect)))
-                    }
-                    TrayIconEvent::Leave { .. } => Some(TrayUserEvent::HoverChanged(None)),
-                    _ => None,
-                }) else {
-                    return;
-                };
-                let _ = proxy.send_event(event);
+            {
+                let proxy = proxy.clone();
+                move |event| proxy.send_event(event).is_ok()
+            },
+            root,
+        )?;
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if opens_dashboard(&event) {
+                super::menu::open_dashboard();
             }
-        })));
+            if let Some(icon) = hover_change(&event) {
+                let _ = proxy.send_event(TrayUserEvent::HoverChanged(icon));
+            }
+        }));
 
-        if let Err(error) = event_loop.run_app(&mut app) {
-            tracing::warn!(
-                error = %error,
-                "tray event loop failed; continuing without tray"
-            );
-        }
-        #[cfg(target_os = "macos")]
+        let result = event_loop.run_app(&mut app);
         TrayIconEvent::set_event_handler::<fn(TrayIconEvent)>(None);
-
         stop.store(true, Ordering::Release);
         join_optional_thread("tray ticker", ticker);
-        join_optional_thread("tray monitor", monitor);
-        drop(app.tray_icon.take());
+        join_optional_thread("tray monitor", Some(monitor));
+        result?;
+        app.failure.map_or(Ok(()), Err)
+    }
 
-        match mount_handle.join() {
-            Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!("mount thread panicked")),
+    /// The library reports double-clicks only on Windows. Elsewhere the menu has the
+    /// same action.
+    #[cfg(any(not(target_os = "linux"), test))]
+    fn opens_dashboard(event: &TrayIconEvent) -> bool {
+        matches!(
+            event,
+            TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            }
+        )
+    }
+
+    /// The icon under the pointer, or `Some(None)` once the pointer left it.
+    #[cfg(not(target_os = "linux"))]
+    fn hover_change(event: &TrayIconEvent) -> Option<Option<Rect>> {
+        match event {
+            // After a single move Windows reports no `Leave`.
+            #[cfg(target_os = "macos")]
+            TrayIconEvent::Enter { rect, .. } => Some(Some(*rect)),
+            TrayIconEvent::Move { rect, .. } => Some(Some(*rect)),
+            // The text must not cover the menu.
+            #[cfg(windows)]
+            TrayIconEvent::Click { .. } => Some(None),
+            TrayIconEvent::Leave { .. } => Some(None),
+            _ => None,
         }
     }
 
@@ -727,7 +731,7 @@ mod supported {
 
         let app = NSApplication::sharedApplication(mtm);
         if !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory) {
-            tracing::warn!("failed to hide StudioFS mount process from the macOS Dock");
+            tracing::warn!("failed to hide the StudioFS tray process from the macOS Dock");
         }
     }
 
@@ -753,32 +757,33 @@ mod supported {
             })
     }
 
-    fn spawn_activity_monitor(
+    /// Reads all mounts and reports them to the icon.
+    fn spawn_monitor(
         stop: Arc<AtomicBool>,
         send_event: impl Fn(TrayUserEvent) -> bool + Send + 'static,
-        process_id: u32,
-        volume_name: String,
-    ) -> Option<JoinHandle<()>> {
+        root: &Path,
+    ) -> std::io::Result<JoinHandle<()>> {
+        let mut monitor = MountMonitor::new(root);
         std::thread::Builder::new()
             .name("studiofs-tray-monitor".to_string())
             .spawn(move || {
-                let mut reader: Option<LocalEvidenceReader> = None;
-                let monitor_started_at = Instant::now();
-
+                let mut unused_since: Option<Instant> = None;
                 while !stop.load(Ordering::Acquire) {
-                    if reader.is_none() {
-                        reader = crate::cli::utils::get_client_root()
-                            .ok()
-                            .map(|root| LocalEvidenceReader::new(&root, &volume_name, "", None));
+                    let mounts = monitor.poll();
+                    let mode = combined_mode(&mounts);
+                    if !mounts.is_empty() {
+                        unused_since = None;
+                    } else if unused_since.get_or_insert_with(Instant::now).elapsed()
+                        >= SHUTDOWN_GRACE
+                    {
+                        // D-Bus can block the icon thread for good. The next
+                        // mount needs the lock of this process.
+                        tracing::warn!("the desktop does not release the tray icon; stopping");
+                        std::process::exit(1);
                     }
 
-                    let next_activity = reader
-                        .as_mut()
-                        .and_then(|reader| current_activity_status(reader, process_id))
-                        .unwrap_or_else(|| fallback_activity(monitor_started_at));
-
                     // Send a heartbeat even when unchanged so the UI can expire a stuck monitor.
-                    if !send_event(TrayUserEvent::Activity(next_activity, Instant::now())) {
+                    if !send_event(TrayUserEvent::Mounts(mounts, Instant::now())) {
                         break;
                     }
 
@@ -786,60 +791,115 @@ mod supported {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    std::thread::park_timeout(diagnostics_poll_interval(next_activity.mode));
+                    std::thread::park_timeout(diagnostics_poll_interval(mode));
                 }
-            })
-            .map(Some)
-            .unwrap_or_else(|error| {
-                tracing::warn!(error = %error, "failed to spawn tray monitor thread");
-                None
             })
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn run_linux_tray_helper(
+    struct MountReader {
+        reader: LocalEvidenceReader,
         process_id: u32,
-        volume_name: String,
-    ) -> anyhow::Result<()> {
-        use std::io::Read;
+        since: Instant,
+    }
+
+    /// Keeps one health reader per mount, because a reader compares samples.
+    struct MountMonitor {
+        root: PathBuf,
+        readers: HashMap<ActiveMount, MountReader>,
+    }
+
+    impl MountMonitor {
+        fn new(root: &Path) -> Self {
+            Self {
+                root: root.into(),
+                readers: HashMap::new(),
+            }
+        }
+
+        fn poll(&mut self) -> Vec<MountStatus> {
+            let mounts = active_mounts(&self.root.join("mounts"));
+            let mut previous = std::mem::take(&mut self.readers);
+            let mut readers = Vec::new();
+            for mount in &mounts {
+                if let Some((volume, process_id)) = mount.owner.as_ref().filter(|_| !mount.starting)
+                {
+                    let reader = previous.remove(mount).unwrap_or_else(|| MountReader {
+                        reader: LocalEvidenceReader::new(&self.root, volume, "", None),
+                        process_id: *process_id,
+                        since: Instant::now(),
+                    });
+                    readers.push((mount.clone(), reader));
+                }
+            }
+            // At the same time, so that one mount that does not answer costs one
+            // deadline and the others stay fresh.
+            let read = crate::runtime_bridge::block_on(async {
+                let mut reads = tokio::task::JoinSet::new();
+                for (mount, mut reader) in readers {
+                    reads.spawn(async move {
+                        let activity = read_activity(&mut reader.reader, reader.process_id).await;
+                        (mount, reader, activity)
+                    });
+                }
+                let mut read = Vec::new();
+                while let Some(result) = reads.join_next().await {
+                    read.extend(result);
+                }
+                Ok::<_, std::io::Error>(read)
+            })
+            .unwrap_or_default();
+            let mut activities = HashMap::new();
+            for (mount, reader, activity) in read {
+                activities.insert(
+                    mount.clone(),
+                    activity.unwrap_or_else(|| fallback_activity(reader.since)),
+                );
+                self.readers.insert(mount, reader);
+            }
+            mounts
+                .into_iter()
+                .map(|mount| MountStatus {
+                    activity: activities.remove(&mount).unwrap_or_else(|| {
+                        TrayActivity::new(if mount.starting {
+                            TrayPulseMode::Booting
+                        } else {
+                            TrayPulseMode::Unavailable
+                        })
+                    }),
+                    volume: mount
+                        .owner
+                        .map_or_else(|| "unidentified volume".to_owned(), |(volume, _)| volume),
+                })
+                .collect()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn show_icon(mut app: TrayApp, root: &Path) -> anyhow::Result<()> {
         use std::sync::mpsc::{RecvTimeoutError, TrySendError, sync_channel};
 
-        super::linux::terminate_with_parent(process_id)?;
-        let mut app = TrayApp::new(IconMask::load()?, volume_name.clone());
-        app.initialize_tray()?;
         let stop = Arc::new(AtomicBool::new(false));
         let (events, receiver) = sync_channel(1);
-        let shutdown_events = events.clone();
-        let parent = std::thread::Builder::new()
-            .name("studiofs-tray-parent".into())
-            .spawn(move || {
-                let _ = std::io::stdin().read_exact(&mut [0u8; 1]);
-                let _ = shutdown_events.send(TrayUserEvent::MountFinished);
-            })?;
-        let monitor = spawn_activity_monitor(
+        // Before the icon, because its creation can already block on D-Bus.
+        let monitor = spawn_monitor(
             stop.clone(),
             move |event| !matches!(events.try_send(event), Err(TrySendError::Disconnected(_))),
-            process_id,
-            volume_name,
-        );
+            root,
+        )?;
+        app.initialize_tray()?;
         loop {
-            let event = match receiver.recv_timeout(ANIMATION_TICK) {
-                Ok(event) => event,
-                Err(RecvTimeoutError::Timeout) => TrayUserEvent::Tick,
-                Err(RecvTimeoutError::Disconnected) => break,
-            };
-            match event {
-                TrayUserEvent::Tick => app.render_frame(),
-                TrayUserEvent::Activity(activity, observed_at) => {
-                    app.observe_activity(activity, observed_at)
+            match receiver.recv_timeout(ANIMATION_TICK) {
+                Ok(TrayUserEvent::Mounts(mounts, observed_at)) => {
+                    if !app.observe_mounts(mounts, observed_at)? {
+                        break;
+                    }
                 }
-                TrayUserEvent::MountFinished => break,
+                Err(RecvTimeoutError::Timeout) => app.render_frame(),
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
         stop.store(true, Ordering::Release);
-        join_optional_thread("tray monitor", monitor);
-        join_optional_thread("tray parent", Some(parent));
-        drop(app);
+        join_optional_thread("tray monitor", Some(monitor));
         Ok(())
     }
 
@@ -860,14 +920,11 @@ mod supported {
         }
     }
 
-    fn current_activity_status(
+    async fn read_activity(
         reader: &mut LocalEvidenceReader,
         process_id: u32,
     ) -> Option<TrayActivity> {
-        let (health, gauges) = crate::runtime_bridge::block_on(async {
-            Ok::<_, std::io::Error>(reader.tray_health(process_id).await)
-        })
-        .ok()??;
+        let (health, gauges) = reader.tray_health(process_id).await?;
         (gauges.pid == process_id).then(|| activity_status(&health, &gauges))
     }
 
@@ -928,24 +985,6 @@ mod supported {
                 TrayPulseMode::Unavailable
             },
         )
-    }
-
-    fn format_upload_pipeline_pending_uploads(pending_upload_bytes: u64) -> String {
-        const KB: u64 = 1024;
-        const MB: u64 = 1024 * KB;
-        const GB: u64 = 1024 * MB;
-
-        if pending_upload_bytes == 0 {
-            "0".to_string()
-        } else if pending_upload_bytes >= GB {
-            format!("{:.1}GB", pending_upload_bytes as f64 / GB as f64)
-        } else if pending_upload_bytes >= MB {
-            format!("{}MB", pending_upload_bytes / MB)
-        } else if pending_upload_bytes >= KB {
-            format!("{}KB", pending_upload_bytes / KB)
-        } else {
-            format!("{pending_upload_bytes}B")
-        }
     }
 
     fn alpha_bounds(width: u32, height: u32, alpha: &[u8]) -> Option<(u32, u32, u32, u32)> {
@@ -1046,15 +1085,38 @@ mod supported {
             activity_status_at(snapshot, 10_001)
         }
 
-        fn tooltip(volume: &str, activity: TrayActivity) -> String {
+        fn demo(activity: TrayActivity) -> Vec<MountStatus> {
+            vec![MountStatus {
+                volume: "demo".into(),
+                activity,
+            }]
+        }
+
+        /// The line of one volume.
+        fn tooltip_line(activity: TrayActivity) -> String {
+            let text = overview::tooltip(&demo(activity));
+            text.lines().nth(1).expect("volume line").to_owned()
+        }
+
+        fn current_activity_status(
+            reader: &mut LocalEvidenceReader,
+            process_id: u32,
+        ) -> Option<TrayActivity> {
+            crate::runtime_bridge::block_on(async {
+                Ok::<_, std::io::Error>(read_activity(reader, process_id).await)
+            })
+            .unwrap()
+        }
+
+        /// An application without an icon of the desktop.
+        #[cfg(not(target_os = "macos"))]
+        fn app(root: &Path) -> TrayApp {
             let mask = IconMask {
                 width: 1,
                 height: 1,
                 alpha: Arc::new(vec![255]),
             };
-            let mut app = TrayApp::new(mask, volume.to_string());
-            app.set_activity(activity);
-            app.tooltip_text()
+            TrayApp::new(mask, Ownership::acquire(root).unwrap().unwrap())
         }
 
         #[cfg(target_os = "linux")]
@@ -1347,11 +1409,11 @@ mod supported {
             use studiofs_vfs::{VfsSyncSafetyReason as Reason, VfsSyncSafetyState as State};
             type Edit = fn(&mut DiagnosticsHealthSnapshot);
             let cases: [(Edit, u64, &str); 13] = [
-                (|_| {}, 10_001, "changes synchronized; safe to shut down"),
+                (|_| {}, 10_001, "synchronized"),
                 (
                     |h| h.synchronization.state.pg_sync.remote_head_version = Some(9),
                     10_001,
-                    "changes synchronized; safe to shut down; catching up with shared changes",
+                    "synchronized; catching up with shared changes",
                 ),
                 (
                     |_| {},
@@ -1366,7 +1428,7 @@ mod supported {
                 (
                     |h| h.sync_safety.state = State::Syncing,
                     10_001,
-                    "changes pending; keep this computer on",
+                    "changes pending",
                 ),
                 (
                     |h| h.sync_safety.state = State::Syncing,
@@ -1392,7 +1454,7 @@ mod supported {
                         h.sync_safety.state = State::Syncing;
                     },
                     10_001,
-                    "changes pending; keep this computer on",
+                    "changes pending",
                 ),
                 (
                     |h| {
@@ -1446,24 +1508,10 @@ mod supported {
                 let mut snapshot = safe_snapshot();
                 edit(&mut snapshot);
                 assert_eq!(
-                    tooltip("demo", activity_status_at(&snapshot, now)),
-                    format!("StudioFS demo: {expected}")
+                    tooltip_line(activity_status_at(&snapshot, now)),
+                    format!("demo: {expected}")
                 );
             }
-        }
-
-        #[test]
-        fn long_volume_name_cannot_hide_the_tooltip_reason() {
-            let activity = TrayActivity {
-                mode: TrayPulseMode::Active,
-                pending_upload_bytes: Some(u64::MAX),
-                reason: Some("status stale, check mount and clock"),
-            };
-            // Two UTF-16 units per character.
-            let text = tooltip(&"\u{1F408}".repeat(60), activity);
-            assert!(text.encode_utf16().count() <= TOOLTIP_MAX_UTF16);
-            assert!(text.ends_with("status stale, check mount and clock"));
-            assert!(text.contains("\u{2026}: "));
         }
 
         fn current_snapshot() -> DiagnosticsHealthSnapshot {
@@ -1526,7 +1574,8 @@ mod supported {
                     }
                 );
                 assert_eq!(activity.reason, Some("sync blocked, check studiofs status"));
-                drop(lock);
+                // Not only closed: another test can start a child with a copy.
+                lock.unlock().unwrap();
                 assert_eq!(current_activity_status(&mut reader, pid), None);
                 runtime.block_on(host.stop());
             }
@@ -1641,8 +1690,8 @@ mod supported {
             let activity = current_activity_status(&mut reader, process_id)
                 .expect("read this mount's live health");
             assert_eq!(
-                tooltip("demo", activity),
-                "StudioFS demo: changes pending (42B left); retrying uploads, check network"
+                tooltip_line(activity),
+                "demo: changes pending (42B left); retrying uploads, check network"
             );
             assert_eq!(
                 current_activity_status(&mut reader, process_id.wrapping_add(1)),
@@ -1655,11 +1704,9 @@ mod supported {
         #[cfg(not(target_os = "macos"))]
         #[test]
         fn activity_flag_expires_when_monitor_stops_delivering_heartbeats() {
-            let mask = IconMask {
-                width: 1,
-                height: 1,
-                alpha: Arc::new(vec![255]),
-            };
+            let root = studiofs_test_support::workspace_target_tempdir("tray-");
+            let mut app = app(root.path());
+            assert_eq!(app.mode(), TrayPulseMode::Booting);
             for activity in [
                 TrayActivity::new(TrayPulseMode::Idle),
                 TrayActivity {
@@ -1673,36 +1720,147 @@ mod supported {
                     reason: None,
                 },
             ] {
-                let mut app = TrayApp::new(mask.clone(), "test".to_string());
-                app.set_activity(activity);
-                app.last_activity_at =
-                    Instant::now() - DIAGNOSTICS_MAX_AGE - Duration::from_millis(1);
-                let last_observation = app.last_activity_at;
-                app.render_frame();
-                assert_eq!(
-                    app.last_activity_at, last_observation,
-                    "rendering must not invent a diagnostics heartbeat"
-                );
+                assert!(app.observe_mounts(demo(activity), Instant::now()).unwrap());
+                assert_eq!(app.mode(), activity.mode, "a recent observation is shown");
 
-                assert_eq!(app.activity.mode, TrayPulseMode::Unavailable);
-                assert_eq!(app.activity.pending_upload_bytes, None);
-                assert_eq!(app.activity.reason, None);
+                let late = Instant::now() - DIAGNOSTICS_MAX_AGE - Duration::from_millis(1);
+                assert!(app.observe_mounts(demo(activity), late).unwrap());
+                assert_eq!(
+                    app.last_activity_at, late,
+                    "rendering is not an observation"
+                );
+                assert_eq!(
+                    app.mounts,
+                    Some(demo(TrayActivity::new(TrayPulseMode::Unavailable)))
+                );
                 let tooltip = app.tooltip_text();
                 assert!(!tooltip.contains("safe to shut down"));
                 assert!(!tooltip.contains("changes pending"));
             }
+        }
 
-            let mut app = TrayApp::new(mask, "test".to_string());
-            app.set_activity(TrayActivity {
-                mode: TrayPulseMode::Active,
-                pending_upload_bytes: Some(42),
-                reason: None,
-            });
-            app.render_frame();
+        #[cfg(not(target_os = "macos"))]
+        #[test]
+        fn icon_ends_with_the_last_mount() {
+            let root = studiofs_test_support::workspace_target_tempdir("tray-");
+            let mut app = app(root.path());
+            let idle = demo(TrayActivity::new(TrayPulseMode::Idle));
+            assert!(app.observe_mounts(idle, Instant::now()).unwrap());
+            assert!(!app.observe_mounts(Vec::new(), Instant::now()).unwrap());
+            assert!(Ownership::acquire(root.path()).unwrap().is_some());
+        }
 
-            assert_eq!(app.activity.mode, TrayPulseMode::Active);
-            assert_eq!(app.activity.pending_upload_bytes, Some(42));
-            assert!(app.tooltip_text().contains("changes pending (42B left)"));
+        /// One mount answers, one is starting, one has a record of a dead process.
+        #[test]
+        fn monitor_reports_every_mount_and_drops_the_ended_one() {
+            use crate::cli::utils::{MountRecordInfo, mount_record_path_in_mounts_dir};
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let root = studiofs_test_support::workspace_target_tempdir("tray-");
+            let (live, host) = crate::diagnostics::serve_live_mount(
+                runtime.handle(),
+                root.path(),
+                current_snapshot(),
+                MountRecordStatus::Mounted,
+                None,
+            );
+            let mounts = root.path().join("mounts");
+            let mut monitor = MountMonitor::new(root.path());
+            assert_eq!(
+                monitor.poll(),
+                demo(TrayActivity::new(TrayPulseMode::Idle)),
+                "a single synchronized mount"
+            );
+
+            let other = |volume: &str, status| {
+                let point = format!("/mnt/{volume}");
+                let path = |ext| mount_record_path_in_mounts_dir(&mounts, &point, ext);
+                let lock = std::fs::File::create(path("lock")).unwrap();
+                lock.lock().unwrap();
+                let record = MountRecordInfo {
+                    pid: u32::MAX,
+                    volume: volume.into(),
+                    mount_point: point.clone(),
+                    status,
+                    ..Default::default()
+                };
+                std::fs::write(path("json"), serde_json::to_vec(&record).unwrap()).unwrap();
+                lock
+            };
+            let starting = other("backup", MountRecordStatus::Starting);
+            let silent = other("media", MountRecordStatus::Live);
+            let modes = |monitor: &mut MountMonitor| {
+                let mut modes: Vec<_> = monitor
+                    .poll()
+                    .into_iter()
+                    .map(|mount| (mount.volume, mount.activity.mode))
+                    .collect();
+                modes.sort_by(|left, right| left.0.cmp(&right.0));
+                modes
+            };
+            use TrayPulseMode::{Booting, Idle, Unavailable};
+            // No answer yet is not a problem during the first seconds.
+            assert_eq!(
+                modes(&mut monitor),
+                [
+                    ("backup".into(), Booting),
+                    ("demo".into(), Idle),
+                    ("media".into(), Booting)
+                ]
+            );
+            for reader in monitor.readers.values_mut() {
+                reader.since -= DIAGNOSTICS_STARTUP_GRACE;
+            }
+            assert_eq!(modes(&mut monitor)[2], ("media".into(), Unavailable));
+
+            // Not only closed: another test can start a child with a copy.
+            starting.unlock().unwrap();
+            silent.unlock().unwrap();
+            assert_eq!(modes(&mut monitor), [("demo".into(), Idle)]);
+            assert_eq!(monitor.readers.len(), 1);
+            runtime.block_on(host.stop());
+            live.unlock().unwrap();
+            assert!(monitor.poll().is_empty());
+            assert!(monitor.readers.is_empty());
+        }
+
+        #[test]
+        fn only_a_left_double_click_opens_the_dashboard() {
+            use tray_icon::{MouseButtonState, TrayIconId};
+            let double_click = |button| TrayIconEvent::DoubleClick {
+                id: TrayIconId::new("icon"),
+                position: Default::default(),
+                rect: Rect::default(),
+                button,
+            };
+            assert!(opens_dashboard(&double_click(MouseButton::Left)));
+            assert!(!opens_dashboard(&double_click(MouseButton::Right)));
+            assert!(!opens_dashboard(&TrayIconEvent::Click {
+                id: TrayIconId::new("icon"),
+                position: Default::default(),
+                rect: Rect::default(),
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+            }));
+        }
+
+        #[test]
+        fn hover_text_stays_next_to_the_icon_and_on_the_screen() {
+            let popup = crate::tray::popup_origin;
+            let work = (0, 0, 1920, 1040);
+            // Taskbar below, with the icon near the corner.
+            assert_eq!(
+                popup((1880, 1048, 1904, 1072), work, (300, 80), 8),
+                (1620, 960)
+            );
+            assert_eq!(
+                popup((900, 1048, 924, 1072), work, (300, 80), 8),
+                (762, 960)
+            );
+            // Taskbar above, on a second screen to the left.
+            let second = (-1280, 40, 0, 1024);
+            assert_eq!(popup((-40, 8, -16, 32), second, (300, 80), 8), (-300, 40));
+            // Larger than the screen: the first lines stay visible.
+            assert_eq!(popup((900, 1048, 924, 1072), work, (3000, 2000), 8), (0, 0));
         }
 
         #[test]
@@ -1766,25 +1924,6 @@ mod supported {
         }
 
         #[test]
-        fn format_upload_pipeline_pending_uploads_format_gigabytes() {
-            assert_eq!(
-                format_upload_pipeline_pending_uploads(7 * 1024 * 1024 * 1024),
-                "7.0GB"
-            );
-        }
-
-        #[test]
-        fn format_upload_pipeline_pending_uploads_handles_small_values() {
-            assert_eq!(format_upload_pipeline_pending_uploads(0), "0");
-            assert_eq!(format_upload_pipeline_pending_uploads(512), "512B");
-            assert_eq!(format_upload_pipeline_pending_uploads(1536), "1KB");
-            assert_eq!(
-                format_upload_pipeline_pending_uploads(3 * 1024 * 1024),
-                "3MB"
-            );
-        }
-
-        #[test]
         fn normalize_alpha_mask_expands_visible_bounds() {
             let mut image = image::RgbaImage::new(8, 8);
             for y in 3..=4 {
@@ -1831,16 +1970,29 @@ mod supported {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) use supported::dispatch_mount_with_auto_tray;
-
-#[cfg(target_os = "linux")]
-pub(crate) use linux::dispatch_mount_with_auto_tray;
-#[cfg(target_os = "linux")]
-pub(crate) use supported::run_linux_tray_helper;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub(crate) use service::keep_while_mounted;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub(crate) use supported::run_helper;
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-pub(crate) fn dispatch_mount_with_auto_tray(args: MountArgs) -> anyhow::Result<()> {
-    tracing::debug!("tray auto-init is unsupported on this platform; continuing without tray");
-    args.dispatch()
+pub(crate) fn keep_while_mounted(_mounted: std::sync::mpsc::Receiver<()>) {}
+
+/// Above the icon if there is room, otherwise below, and inside the work area.
+/// Rectangles are left, top, right and bottom.
+#[cfg(any(windows, test))]
+fn popup_origin(
+    icon: (i32, i32, i32, i32),
+    work: (i32, i32, i32, i32),
+    (width, height): (i32, i32),
+    gap: i32,
+) -> (i32, i32) {
+    // Not `clamp`, which panics if the popup is larger than the work area.
+    let within = |value: i32, low: i32, high: i32| value.min(high).max(low);
+    let above = icon.1 - gap - height;
+    let y = if above >= work.1 { above } else { icon.3 + gap };
+    (
+        within((icon.0 + icon.2 - width) / 2, work.0, work.2 - width),
+        within(y, work.1, work.3 - height),
+    )
 }

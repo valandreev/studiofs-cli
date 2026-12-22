@@ -143,7 +143,7 @@ jobs:
       - name: Linux tray backend lifecycle
         run: |
           set -euo pipefail
-          cargo test --locked -p studiofs --bin studiofs --no-run --message-format=json > target/tray-test-artifacts.json
+          cargo test --locked -p studiofs --bin studiofs --no-run
           timeout 20s dbus-run-session -- cargo test --locked -p studiofs --bin studiofs \
             tray::supported::tests::linux_backend_updates_and_stops_without_a_watcher \
             -- --exact --ignored --nocapture
@@ -152,7 +152,7 @@ jobs:
             tray::supported::tests::linux_backend_returns_error_without_a_session_bus \
             -- --exact --ignored --nocapture
           cargo build --locked -p studiofs
-          timeout 30s dbus-run-session -- /usr/bin/python3 tools/test-linux-tray.py target/debug/studiofs target/tray-test-artifacts.json
+          timeout 60s dbus-run-session -- /usr/bin/python3 tools/test-linux-tray.py target/debug/studiofs
       - name: Local-first offline VFS fast checks
         run: |
           set -euo pipefail

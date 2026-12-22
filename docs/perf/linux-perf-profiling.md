@@ -63,10 +63,10 @@ unit test to locate the wait.
 
 | Group | Thread names |
 |---|---|
-| `fuse` | libfuse request workers, which inherit the mount thread's name: `studiofs-mount` with the tray, the process name (`studiofs`) when the mount runs without a tray. The script detects which one applies. |
+| `fuse` | libfuse request workers, which inherit the mount thread's name: the process name (`studiofs`), or `studiofs-mount` in older builds that ran the tray in the mount process. The script detects which one applies. |
 | `tokio` | `tokio-rt-worker` |
 | `pg-meta-poll` | `pg-meta-poll` |
-| `other` | every other thread, such as `pg-meta-notify` and tray threads |
+| `other` | every other thread, such as `pg-meta-notify` and `studiofs-tray` |
 
 ## Run the profile
 

@@ -267,7 +267,7 @@ impl Commands {
             Self::Compression(args) => args.dispatch(),
             Self::Umeta(args) => args.dispatch(),
             Self::Discover(args) => args.dispatch(),
-            Self::Mount(args) => args.dispatch_with_auto_tray(),
+            Self::Mount(args) => args.dispatch(),
             Self::Smount(args) => args.dispatch(),
             Self::Umount(args) => args.dispatch(),
             Self::Perf(args) => args.dispatch(),

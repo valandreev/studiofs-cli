@@ -120,7 +120,7 @@ Starting with version 0.2.1, the StudioFS icon in the Linux tray uses the KSNI/S
 * **Where the icon appears.** In compatible desktop environments, such as KDE Plasma. On GNOME, enable an AppIndicator/KStatusNotifierItem extension; tooltips may not be displayed there.
 * If the tray service starts later or restarts, StudioFS registers the icon again.
 * Without a compatible desktop environment or session bus, the volume mounts and works without a tray icon.
-* If the tray helper gets stuck in D-Bus, it is forcibly stopped after two seconds; the mounted volume keeps working.
+* There is one icon for all mounted volumes. It runs in its own process, so a problem with the tray or D-Bus does not affect the volumes.
 * An absent icon does not mean that synchronization has finished. Older 0.2.0 builds still require GTK and AppIndicator.
 
 ## Checking FUSE3

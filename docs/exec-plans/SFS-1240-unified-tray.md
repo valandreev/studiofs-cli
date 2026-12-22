@@ -1,0 +1,141 @@
+# Show one tray icon for all mounted volumes
+
+This ExecPlan is a living document, maintained in accordance with `.agent/PLANS.md`.
+
+## Purpose / Big Picture
+
+Each mount process shows its own tray icon today, so three mounted volumes give
+three identical icons. After this change one icon stands for all volumes that are
+mounted from one client root (the directory with StudioFS local state,
+`~/.studiofs` by default). It pulses red while any of them has unsynchronized
+changes, shows the flag only when all are confirmed, and is white otherwise. Its
+tooltip has one line per volume. A double-click opens the dashboard where the
+desktop reports one; the menu action stays everywhere.
+
+## Progress
+
+- [x] (2026-12-22) Read the issue, tray, dashboard launcher and mount lifecycle.
+- [x] (2026-12-22) Combined state and tooltip text, with tests.
+- [x] (2026-12-22) Helper process and its lifecycle, with tests.
+- [x] (2026-12-22) Mounts start the helper instead of owning an icon.
+- [x] (2026-12-22) Windows hover window and double-click, macOS multiline panel. Checked
+  only by the compiler and Clippy.
+- [x] (2026-12-22) Real D-Bus and FUSE runs with disposable services.
+- [x] (2026-12-22) Documentation in English and Ukrainian, checks, local commit.
+- [ ] Native Windows and macOS checks, once the owner makes these machines available.
+
+## Surprises & Discoveries
+
+- `tray-icon` 0.26.1 reports success on Windows even when no taskbar exists. It
+  waits for one. A helper started by a background session would keep the lock
+  without ever showing an icon.
+- On Windows the first click of a double-click opens the menu unless
+  `with_menu_on_left_click(false)` is set. The library can miss the moment when the
+  pointer leaves a slowly crossed icon, and sends no such event after a single move.
+- Windows limits its own tooltip to 127 UTF-16 units, about two volumes.
+- The library reports double-clicks only on Windows. On macOS the first press opens
+  the menu. StatusNotifierItem on Linux has one "activate" call, which hosts send
+  after a single click or a double-click.
+- The FUSE run showed that a mount gave up after its helper was killed, because it took
+  every failed exit for a missing desktop. Now only exit code 1, the helper's own
+  error, means that.
+- The diagnostics fixture of the tests returned before its socket was bound. Under load
+  about 5% of the tray test runs failed, including older tests. The fixture now waits
+  for the socket. The product was not affected: its next poll succeeds.
+
+## Decision Log
+
+- Decision: a separate process shows the icon. Each mount starts it after its native
+  mount is attached and then checks once a minute that one exists.
+  Rationale: it survives the end of any mount, and no tray problem can reach a mount.
+  The dashboard service works in the same way.
+- Decision: the helper holds `<client-root>/tray/icon.lock` while it shows an icon.
+  Before it exits it removes the icon, releases the lock and looks for mounts once
+  more. Rationale: a mount locks its own file before it looks at this one. So either
+  the mount sees the free lock or the helper sees the mount.
+- Decision: on Windows the lock name contains the session number.
+  Rationale: a mount of a scheduled task must not take the icon from the desktop.
+- Decision: a mount is active while its `<client-root>/mounts/*.lock` is locked, as for
+  the dashboard. An unreadable owner counts as active and unknown. Read-only snapshot
+  mounts are left out. Rationale: they had no icon before and accept no changes.
+- Decision: the monitor thread ends the process if no volume is mounted for two
+  seconds and the icon thread still did not stop. Rationale: D-Bus can block forever,
+  and the lock must become free.
+- Decision: a mount does not try again after a helper reported that no tray exists.
+  Rationale: a server would otherwise start one process per mount and minute.
+- Decision: no double-click on macOS and Linux; the menu action remains.
+  Rationale: see the discoveries. The issue asks for the menu where the host does not
+  deliver double-clicks.
+- Decision: `STUDIOFS_E2E_DISABLE_DASHBOARD=1` also stops mounts from starting the
+  helper. Rationale: every test driver sets it for the same reason.
+
+## Outcomes & Retrospective
+
+One icon now stands for all mounted volumes of a client root. All checks below ran on
+Linux with private directories, a private D-Bus and disposable PostgreSQL and S3
+containers.
+
+- Before the change six of the seven tests in `tools/test-linux-tray.py` failed, because
+  no shared helper existed. The seventh checks that a failed mount starts none. All
+  seven pass now.
+- 50 tray unit tests pass. After the fixture fix 766 runs in parallel had no failure.
+- Three real FUSE mounts started at the same time gave one helper and one icon. With the
+  object storage paused, a 48 MiB file gave a red icon and "changes pending (48MB left)"
+  for its volume. The flag returned after the upload, and reads did not change it.
+  Killing the first mount kept the icon. The last unmount took 0.5 s and removed it. No
+  browser was opened.
+- A mount without a session bus worked and its helper exited. A later mount on the
+  desktop showed both volumes. A killed helper was replaced after 60 s.
+- Clippy accepts the Windows and macOS code including its tests. For this the native C
+  parts were replaced by stubs, so nothing was linked or run there.
+
+Not verified: any real desktop. On Windows this is the hover text at several screen
+scales, the double-click, the right-click menu and the icon after the first mount ends.
+On macOS it is the panel with several lines and the menu. The Windows session also has
+to run the three `dashboard_environment_*` tests and the quick start.
+
+## Context and Orientation
+
+`crates/studiofs/src/tray.rs` draws the icon and maps the shared health verdict to a
+colour. `crates/studiofs/src/diagnostics/collector.rs` reads the health of one mount
+over a local socket within one second and never contacts PostgreSQL or S3.
+`crates/studiofs/src/cli/dashboard.rs` starts a detached process and
+`crates/studiofs/src/cli/mount/session.rs` runs hooks once a mount is attached.
+`tools/test-linux-tray.py` tests the real binary against a private D-Bus.
+
+## Plan of Work
+
+`tray/overview.rs` gets the combined state and the text. `tray/service.rs` gets the
+list of active mounts, the lock and the thread of a mount that keeps the helper
+running. `tray.rs` runs the helper: one thread reads all mounts at the same time and
+the main thread draws. `tray/hover.rs` draws the Windows hover text.
+`tray/linux.rs`, the helper owned by one mount, is removed.
+
+## Concrete Steps
+
+Run from the repository root with `HOME` and `STUDIOFS_CLIENT_ROOT` set to
+directories under `target/`:
+
+    cargo test --locked -p studiofs --bin studiofs tray::
+    cargo test --locked -p studiofs --bin studiofs cli::mount::session
+    cargo build --locked -p studiofs
+    dbus-run-session -- /usr/bin/python3 tools/test-linux-tray.py target/debug/studiofs
+    cargo clippy --locked -p studiofs --all-targets -- -D warnings
+    cargo fmt --all --check && git diff --check
+
+## Validation and Acceptance
+
+Tests cover one and several mounts, red for any pending or failed one, the flag only
+for all confirmed ones, unknown and stale ones, removal of a mount, simultaneous
+starts, the end of the first mount, the end of the last mount, no session bus, a
+blocked D-Bus and the address that the menu action opens. Windows and macOS need a
+native check of the tooltip and clicks.
+
+## Idempotence and Recovery
+
+The change stores nothing except an empty lock file. All steps can be repeated.
+
+## Interfaces and Dependencies
+
+No new package, setting or persisted format. The `windows` crate gets features for
+drawing, scaling and the session number.

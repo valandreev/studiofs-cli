@@ -29,26 +29,26 @@ use windows::{
 
 /// The part of `std::process::Child` that the launcher needs. `Command` cannot
 /// turn inheritance off in stable Rust, and a `Child` cannot be built by hand.
-pub(super) struct Child {
+pub(crate) struct Child {
     process: OwnedHandle,
     id: u32,
 }
 
 impl Child {
-    pub(super) fn id(&self) -> u32 {
+    pub(crate) fn id(&self) -> u32 {
         self.id
     }
 
-    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.wait_for(0)
     }
 
-    pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
+    pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
         self.wait_for(INFINITE)?
             .ok_or_else(|| io::ErrorKind::TimedOut.into())
     }
 
-    pub(super) fn kill(&mut self) -> io::Result<()> {
+    pub(crate) fn kill(&mut self) -> io::Result<()> {
         // SAFETY: the owned process handle is open and has full access.
         Ok(unsafe { TerminateProcess(self.handle(), 1) }?)
     }

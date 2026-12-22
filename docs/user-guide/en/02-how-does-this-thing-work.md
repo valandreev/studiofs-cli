@@ -35,7 +35,7 @@ Under certain conditions, you can keep reading data that is already in the local
 
 And most importantly: **do not delete the working cache manually**. It may contain data that has not reached the cloud yet.
 
-StudioFS also shows synchronization status with an icon in the system tray. While your changes still need synchronization, it pulses red—so it is better not to turn off the computer at that moment. Once StudioFS confirms that they have been synchronized, the icon is blue and yellow. Because Ukraine will prevail. A white icon means that StudioFS cannot confirm the state right now.
+StudioFS also shows synchronization status with one icon in the system tray for all mounted volumes. While your changes still need synchronization, it pulses red—so it is better not to turn off the computer at that moment. Once StudioFS confirms that they have been synchronized, the icon is blue and yellow. Because Ukraine will prevail. A white icon means that StudioFS cannot confirm the state right now.
 
 ## What’s next?
 
