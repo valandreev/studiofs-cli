@@ -21,6 +21,8 @@ unmount the eight hours start. The usual address becomes
 - [x] (2026-12-22) Mount: start and keep the service from the attach callback.
 - [x] (2026-12-22) Isolation: inherited descriptors, test drivers.
 - [x] (2026-12-22) Documentation in English and Ukrainian, checks, local commit.
+- [x] (2026-12-22) Review follow-up: mounts keep a working service of another version,
+  remaining test drivers opt out, Windows guide explains how to stop the service.
 - [ ] Native runs on Windows and macOS.
 
 ## Surprises & Discoveries
@@ -50,6 +52,13 @@ unmount the eight hours start. The usual address becomes
   process group of the first mount, and with it the dashboard that others use. The
   thread reads one lock per minute and never replaces a running service, so
   mounts of different versions do not compete.
+- Decision: a mount reuses a responsive service of any version. The command and the
+  tray still replace another version. Rationale: review found that alternating
+  mounts of two versions would restart the page each time. After an update the old
+  page can stay until `studiofs dashboard`.
+- Decision: document removal of `service.json` for Windows, with no new command.
+  Rationale: the service already stops by itself when that file is gone, and a
+  running `studiofs.exe` cannot be replaced.
 - Decision: mark descriptors close-on-exec in the parent before each start.
   Rationale: it needs no code between fork and exec and no particular kernel.
 - Decision: `STUDIOFS_E2E_DISABLE_DASHBOARD=1` for test drivers only.

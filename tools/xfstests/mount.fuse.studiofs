@@ -75,8 +75,9 @@ def main():
     # umount detaches FUSE before StudioFS has released its client lock.
     wait_previous(pidfile, command)
     log = artifacts / (args.source + ".log")
-    # util-linux strips PATH before invoking a mount helper.
-    daemon_env = dict(os.environ, PATH="/usr/sbin:/usr/bin:/sbin:/bin")
+    # util-linux strips PATH before invoking a mount helper. A dashboard would outlive the run.
+    daemon_env = dict(os.environ, PATH="/usr/sbin:/usr/bin:/sbin:/bin",
+                      STUDIOFS_E2E_DISABLE_DASHBOARD="1")
     with log.open("ab", buffering=0) as output:
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
                                    stderr=output, start_new_session=True, env=daemon_env)

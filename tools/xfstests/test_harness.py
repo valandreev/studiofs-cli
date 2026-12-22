@@ -179,6 +179,7 @@ class MountReadinessTests(unittest.TestCase):
         self.assertEqual(result, 0)
         daemon_env = popen.call_args.kwargs["env"]
         self.assertEqual(daemon_env["PATH"], "/usr/sbin:/usr/bin:/sbin:/bin")
+        self.assertEqual(daemon_env["STUDIOFS_E2E_DISABLE_DASHBOARD"], "1")
         probe_args = run_command.call_args.args[0]
         self.assertEqual(probe_args[0], "/usr/bin/python3")
         self.assertEqual(run_command.call_args.kwargs["env"]["PATH"], daemon_env["PATH"])

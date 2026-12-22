@@ -1047,7 +1047,11 @@ fn run_cli_command(
     Ok(stdout)
 }
 
-fn cli_command<I, S>(config: &ClientControllerConfig, client: &ClientSpec, args: I) -> Command
+pub(in crate::scenario) fn cli_command<I, S>(
+    config: &ClientControllerConfig,
+    client: &ClientSpec,
+    args: I,
+) -> Command
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -1057,6 +1061,7 @@ where
     command.env("STUDIOFS_CLIENT_ROOT", &client.client_root);
     command.env("STUDIOFS_DAEMON_LOG_DIR", client.client_root.join("logs"));
     command.env("STUDIOFS_DAEMON_LOG_STEM", "studiofs-snapshot");
+    command.env(crate::client::E2E_DISABLE_DASHBOARD_ENV, "1");
     command.envs(config.tls_env());
     if let Some(overrides) = config.client_env_overrides.get(&client.name) {
         for (key, value) in overrides {

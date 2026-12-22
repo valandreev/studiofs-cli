@@ -39,7 +39,9 @@ fn required_env(key: &str) -> String {
 
 fn studiofs(client_root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_studiofs"));
-    command.env("STUDIOFS_CLIENT_ROOT", client_root);
+    command
+        .env("STUDIOFS_CLIENT_ROOT", client_root)
+        .env("STUDIOFS_E2E_DISABLE_DASHBOARD", "1");
     command
 }
 

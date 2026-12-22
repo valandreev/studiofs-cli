@@ -42,9 +42,24 @@ impl Root {
     }
 
     fn launch_with(&self, port: u16, version: &str, idle: Duration) -> Result<Dashboard> {
+        self.launcher(port, version, idle, false)
+    }
+
+    fn launch_for_mount(&self, version: &str) -> Result<Dashboard> {
+        self.launcher(0, version, LONG, true)
+    }
+
+    fn launcher(
+        &self,
+        port: u16,
+        version: &str,
+        idle: Duration,
+        any_version: bool,
+    ) -> Result<Dashboard> {
         Launcher {
             paths: self.paths(),
             version,
+            any_version,
             port,
             start: || {
                 let mut command = Command::new(std::env::current_exe()?);
@@ -228,6 +243,20 @@ fn dashboard_replaces_a_service_from_another_version() {
 }
 
 #[test]
+fn dashboard_mount_keeps_a_working_service_of_another_version() {
+    let root = Root::new();
+    root.launch();
+    let first = root.service();
+    for version in ["1.0.1", "0.9.0"] {
+        assert_eq!(root.launch_for_mount(version).unwrap().port, first.port);
+        assert_eq!(root.service().instance, first.instance);
+    }
+    // A command or tray action still brings its own version.
+    root.launch_with(0, "1.0.1", LONG).unwrap();
+    assert_eq!(root.service().version, "1.0.1");
+}
+
+#[test]
 fn dashboard_replaces_an_unresponsive_service() {
     let root = Root::new();
     fs::create_dir_all(root.paths().dir).unwrap();
@@ -334,7 +363,7 @@ fn dashboard_concurrent_mounts_share_and_restore_one_service() {
             mounts.push(mounted);
             scope.spawn(move || {
                 keep(&unmounted, &root.paths(), check, || {
-                    let dashboard = root.launch_with(0, "1.0.0", LONG);
+                    let dashboard = root.launch_for_mount("1.0.0");
                     launches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     dashboard
                 });
@@ -408,6 +437,7 @@ fn dashboard_reports_a_service_that_cannot_start() {
     let error = Launcher {
         paths: root.paths(),
         version: "1.0.0",
+        any_version: false,
         port: 0,
         // Rejected by the test harness, so this child exits with an error.
         start: || {

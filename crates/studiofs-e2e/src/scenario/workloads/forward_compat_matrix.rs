@@ -3814,6 +3814,7 @@ fn spawn_snapshot_mount(
 }
 
 fn spawn_tracked_mount(cmd: &mut Command) -> Result<SnapshotProc, ScenarioError> {
+    cmd.env(crate::client::E2E_DISABLE_DASHBOARD_ENV, "1");
     ChildJob::prepare_command(cmd)?;
     let mut child = cmd.spawn()?;
     let job = match ChildJob::assign_to_child(&child) {

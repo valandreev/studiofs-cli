@@ -51,8 +51,10 @@ launches find the actual port in the service record.
 | `launch.lock` | Lets one launcher at a time decide whether to start a service. |
 
 The service exits when `service.json` no longer names it. A launcher removes that
-file to replace a service of another StudioFS version, or one that has not
-answered for five seconds. There is no HTTP route for this. A process that still
+file to replace a service that has not answered for five seconds. The command and
+the tray also replace a service of another StudioFS version. There is no HTTP
+route for this. The user guide tells Windows users to remove the file themselves
+before they replace or delete `studiofs.exe`, which Windows locks while it runs. A process that still
 does not stop is reported with its PID and is never killed. A launcher checks a
 service with `OPTIONS /api/v1/status`: the 405 reply needs no report, so a slow
 mount cannot make the service look unresponsive.
@@ -67,7 +69,9 @@ in the logs directory.
 
 Once the native mount is attached, the mount process starts or reuses the service
 in the background. This applies to foreground, detached and snapshot mounts on
-every platform. The mount does not wait for it. A failure is a warning in the log
+every platform. It reuses a responsive service of any version, so mounts of
+different versions do not take it from each other. After an update,
+`studiofs dashboard` brings the new page. The mount does not wait for the service. A failure is a warning in the log
 of the mount and changes nothing else.
 
 A mount is active while its process holds `<client-root>/mounts/<name>.lock`,

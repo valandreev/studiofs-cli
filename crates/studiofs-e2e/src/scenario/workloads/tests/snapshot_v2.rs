@@ -57,6 +57,22 @@ fn snapshot_v2_uses_exact_recovery_cli_forms() {
 }
 
 #[test]
+fn snapshot_mount_child_starts_no_dashboard() {
+    let temp = studiofs_test_support::workspace_target_tempdir("test-");
+    let config = _test_config(temp.path());
+    let client = crate::client::client_spec_for(
+        temp.path(),
+        "projectfs",
+        "client-a",
+        temp.path().join("mount"),
+    );
+    let command = super::super::snapshot_v2::cli_command(&config, &client, ["smount"]);
+    assert!(command.get_envs().any(|(key, value)| {
+        key == crate::client::E2E_DISABLE_DASHBOARD_ENV && value.is_some_and(|value| value == "1")
+    }));
+}
+
+#[test]
 fn snapshot_id_parser_requires_the_recorded_create_marker() {
     assert_eq!(
         parse_snapshot_id("Creating manual snapshot projectfs.2026-08-15T12-00-00.000Z...\n"),

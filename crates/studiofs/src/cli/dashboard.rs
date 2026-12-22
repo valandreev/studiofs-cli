@@ -7,7 +7,8 @@
 //! - `service.lock` is held while a process serves. The OS releases it after a crash.
 //! - `service.json` names the serving process and its port. The process exits
 //!   once the file no longer names it, which is how a launcher replaces an
-//!   unresponsive service or one from another version.
+//!   unresponsive service. A command or tray action also replaces one from
+//!   another version; a mount does not.
 //! - `launch.lock` serializes launchers with each other and with an idle exit.
 use super::utils;
 use crate::{
@@ -60,14 +61,14 @@ pub(crate) struct DashboardArgs {}
 
 impl DashboardArgs {
     pub(crate) fn dispatch(&self) -> Result<()> {
-        let dashboard = launch()?;
+        let dashboard = launch(false)?;
         present(&dashboard, browser::open, &mut io::stdout().lock())
     }
 }
 
 /// The tray has no terminal, so its problems go to the log of the mount.
 pub(crate) fn open_from_tray() {
-    match launch() {
+    match launch(false) {
         Ok(dashboard) => {
             if let Err(error) = browser::open(&dashboard.url()) {
                 tracing::warn!(url = %dashboard.url(), error = %error, "could not open a browser for the dashboard");
@@ -94,7 +95,8 @@ pub(crate) fn keep_while_mounted(mounted: mpsc::Receiver<()>) {
     // nothing of the mount.
     let keeper = thread::Builder::new()
         .name("studiofs-dashboard".into())
-        .spawn(move || keep(&mounted, &Paths::new(&root), MOUNT_CHECK, launch));
+        // Mounts of different versions must not take the service from each other.
+        .spawn(move || keep(&mounted, &Paths::new(&root), MOUNT_CHECK, || launch(true)));
     if let Err(error) = keeper {
         tracing::warn!(%error, "could not start the dashboard");
     }
@@ -178,11 +180,12 @@ struct Service {
     version: String,
 }
 
-fn launch() -> Result<Dashboard> {
+fn launch(any_version: bool) -> Result<Dashboard> {
     let root = utils::get_client_root()?;
     Launcher {
         paths: Paths::new(&root),
         version: VERSION,
+        any_version,
         port: DEFAULT_PORT,
         start: || start_service(&root),
     }
@@ -231,6 +234,8 @@ impl Paths {
 struct Launcher<'a, Start> {
     paths: Paths,
     version: &'a str,
+    /// Keep a service of another version if it answers.
+    any_version: bool,
     port: u16,
     start: Start,
 }
@@ -313,7 +318,7 @@ impl<Start: FnOnce() -> Result<Child>> Launcher<'_, Start> {
             let service = paths.service();
             pid = service.as_ref().map(|service| service.pid).or(pid);
             let other_version = match service {
-                Some(service) if service.version != self.version => true,
+                Some(service) if !self.any_version && service.version != self.version => true,
                 Some(service) if answers(service.port) => return Ok(Some(service)),
                 _ => false,
             };

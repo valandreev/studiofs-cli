@@ -2321,6 +2321,10 @@ fn force_kill_process_and_wait(
     })
 }
 
+/// Set to `1` for every mount. Otherwise one background process per client root
+/// outlives the scenario.
+pub(crate) const E2E_DISABLE_DASHBOARD_ENV: &str = "STUDIOFS_E2E_DISABLE_DASHBOARD";
+
 fn client_env(client: &ClientSpec) -> Vec<(String, String)> {
     vec![
         (
@@ -2344,11 +2348,7 @@ fn client_env(client: &ClientSpec) -> Vec<(String, String)> {
             "STUDIOFS_METADATA_INVALIDATION_SYNC_INTERVAL_MS".to_string(),
             "250".to_string(),
         ),
-        // Otherwise one background process per client root outlives the scenario.
-        (
-            "STUDIOFS_E2E_DISABLE_DASHBOARD".to_string(),
-            "1".to_string(),
-        ),
+        (E2E_DISABLE_DASHBOARD_ENV.to_string(), "1".to_string()),
         // Keep native WinFSP kernel metadata cache expiration (TTL) within the
         // bounded 5-second convergence window used by mounted E2E scenarios,
         // matching the Linux and macOS bridge defaults.
