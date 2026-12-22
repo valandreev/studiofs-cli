@@ -53,6 +53,21 @@ fn collector_counter_continuity() {
 }
 
 #[test]
+fn collector_retained_failure_cannot_establish_current_health() {
+    let mut r = reader(Path::new("."));
+    let d = sample_discovery(5);
+    r.observe(&d, sample(510, 5, 8), 510);
+    let mut older = sample(500, 5, 8);
+    older["synchronization"]["state"]["pg_sync"]["lifecycle"] = "fatal".into();
+    let gauges = HealthGauges::read(&d, &older, r.backend);
+    let health = r.observe(&d, older, 510).health;
+    assert_eq!(health.validity, Validity::Retained);
+    assert_eq!(health.outbound, Outbound::Unknown);
+    assert!(gauges.blocked);
+    assert!(!gauges.can_report_failure(health.validity));
+}
+
+#[test]
 fn collector_older_missing_malformed_and_stale() {
     let mut r = reader(Path::new("."));
     let d = sample_discovery(5);

@@ -1,24 +1,26 @@
 use super::*;
-use crate::{
-    cli::utils::{MountRecordInfo, MountRecordStatus, mount_record_path_in_mounts_dir},
-    diagnostics::{
-        DiagnosticsHealthSnapshot, LocalDiagnosticsDiscovery, LocalDiagnosticsEndpoint,
-        sample_discovery,
-    },
-};
+use crate::cli::utils::{MountRecordInfo, MountRecordStatus, mount_record_path_in_mounts_dir};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+use std::{fs, path::Path, time::Duration};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[cfg(unix)]
+use crate::diagnostics::{
+    DiagnosticsHealthSnapshot, LocalDiagnosticsDiscovery, LocalDiagnosticsEndpoint,
+    sample_discovery,
 };
+#[cfg(unix)]
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
 use studiofs_vfs::VfsSyncSafetyState;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 const STATUS: &str = "/api/v1/status";
 #[cfg(unix)]
 const UUID: &str = "6f0c0f0e-5c0e-4a53-9d53-2f6d3c0f9a11";
 
+#[cfg(unix)]
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -198,6 +200,40 @@ async fn dashboard_unattributed_active_record_prevents_disconnected_claims() {
     let body = status(root.path()).await;
     assert_eq!(body["discovery_complete"], true);
     assert_eq!(volume(&body, "alpha")["state"], "disconnected");
+}
+
+#[tokio::test]
+async fn dashboard_rejects_invalid_mount_identity() {
+    for (point, state) in [
+        ("", MountRecordStatus::Starting),
+        ("B:", MountRecordStatus::Failed),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        known_volume(root.path(), "alpha");
+        let _lock = record(root.path(), "alpha", "A:", state);
+        let path = root.path().join("mounts/a.json");
+        let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        raw["mount_point"] = point.into();
+        fs::write(path, raw.to_string()).unwrap();
+        let body = status(root.path()).await;
+        assert_eq!(body["discovery_complete"], false);
+        assert_eq!(volume(&body, "alpha")["reason"], "discovery_incomplete");
+    }
+}
+
+#[tokio::test]
+async fn dashboard_indeterminate_lock_is_incomplete() {
+    let root = tempfile::tempdir().unwrap();
+    known_volume(root.path(), "alpha");
+    known_volume(root.path(), "other");
+    drop(record(root.path(), "alpha", "A:", MountRecordStatus::Live));
+    let lock = root.path().join("mounts/a.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(lock).unwrap();
+    let body = status(root.path()).await;
+    assert_eq!(body["discovery_complete"], false);
+    assert_eq!(volume(&body, "alpha")["reason"], "discovery_incomplete");
+    assert_eq!(volume(&body, "other")["state"], "disconnected");
 }
 
 #[tokio::test]
@@ -414,7 +450,9 @@ async fn dashboard_reports_live_mount_without_secrets_and_coalesces_polls() {
     server.stop().await;
 
     let v = volume(&body, "demo");
-    assert_eq!(v["state"], "mounted");
+    assert_eq!(v["state"], "unknown");
+    assert_eq!(v["reason"], "sample_not_fresh");
+    assert_eq!(v["sync"]["validity"], "conflict");
     assert_eq!(v["uuid"], UUID);
     assert_eq!(v["mount"]["mount_point"], "live");
     assert_eq!(v["mount"]["read_only"], false);
@@ -450,35 +488,44 @@ async fn dashboard_degraded_evidence_and_older_hosts() {
     for (case, state) in [
         ("healthy", "mounted"),
         ("record", "degraded"),
+        ("record_conflict", "degraded"),
         ("offline", "degraded"),
+        ("incomplete", "unknown"),
+        ("offline_conflict", "degraded"),
+        ("degraded_conflict", "degraded"),
         ("fatal_conflict", "degraded"),
         ("no_safety", "mounted"),
         ("foreign_pid", "unknown"),
         ("stale", "unknown"),
     ] {
         let root = tempfile::tempdir().unwrap();
-        let recorded = if case == "record" {
+        let recorded = if matches!(case, "record" | "record_conflict") {
             MountRecordStatus::Degraded
         } else {
             MountRecordStatus::Live
         };
         let mount = mount(root.path(), "demo", "live", recorded);
         let mut sample = health();
+        if case.ends_with("_conflict") || case == "incomplete" {
+            sample["upload"]["pending_upload_bytes_complete"] = false.into();
+        }
         let pg = &mut sample["synchronization"]["state"]["pg_sync"];
         match case {
             "offline" => {
                 pg["source_connected"] = false.into();
                 pg["last_sync_error"] = "remote_unavailable".into();
             }
-            "fatal_conflict" => {
-                pg["lifecycle"] = "fatal".into();
-                sample["upload"]["pending_upload_bytes_complete"] = false.into();
-            }
+            "offline_conflict" => pg["source_connected"] = false.into(),
+            "degraded_conflict" => pg["lifecycle"] = "degraded".into(),
+            "fatal_conflict" => pg["lifecycle"] = "fatal".into(),
             "no_safety" => {
                 sample.as_object_mut().unwrap().remove("sync_safety");
             }
             // The fixture host answers with this sample age.
-            "stale" => sample["age"] = 5_000.into(),
+            "stale" => {
+                pg["lifecycle"] = "fatal".into();
+                sample["age"] = 5_000.into();
+            }
             "foreign_pid" => {
                 sample["write_path"]["publisher_pid"] = 1.into();
             }
@@ -499,6 +546,10 @@ async fn dashboard_degraded_evidence_and_older_hosts() {
         );
         match case {
             "offline" => assert_eq!(v["metadata"]["last_error"], "remote_unavailable"),
+            "incomplete" => {
+                assert_eq!(v["reason"], "sample_not_fresh");
+                assert_eq!(v["sync"]["validity"], "conflict");
+            }
             "healthy" => assert_eq!(v["sync"]["outbound"], "synchronized"),
             "no_safety" => assert_eq!(v["sync"]["outbound"], "unknown"),
             "stale" => {

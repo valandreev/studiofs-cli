@@ -62,12 +62,19 @@ pub(crate) struct HealthGauges {
     pub pending_bytes: Option<u64>,
     pub complete: Option<bool>,
     pub dirty_bytes: Option<u64>,
-    pub backend_matches: bool,
+    backend_matches: bool,
+    pub degraded_or_offline: bool,
     pub rebootstrap: bool,
     pub blocked: bool,
 }
 
 impl HealthGauges {
+    // Age, identity and protocol checks precede Conflict in the classifier.
+    // Partial measurements can establish failures, never a healthy mount.
+    pub(crate) fn can_report_failure(&self, validity: Validity) -> bool {
+        validity == Validity::Fresh || (validity == Validity::Conflict && self.backend_matches)
+    }
+
     fn read(
         d: &LocalDiagnosticsDiscovery,
         value: &Value,
@@ -85,6 +92,9 @@ impl HealthGauges {
                 pg["backend"].is_null() || pg["backend"] == serde_json::json!(selected)
             }),
             rebootstrap: pg["rebootstrap_required"] == true,
+            degraded_or_offline: pg["lifecycle"] == "degraded"
+                || pg["source_connected"] == false
+                || !pg["last_sync_error"].is_null(),
             blocked: pg["lifecycle"] == "fatal",
         }
     }

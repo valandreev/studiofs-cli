@@ -166,24 +166,28 @@ impl Volume {
             value,
             events,
         } = sample;
-        // Doctor uses the same rule: an incomplete queue measurement does not
-        // hide explicit failures, and any other invalid sample proves nothing.
-        let current = health.validity == Validity::Fresh
-            || health.validity == Validity::Conflict && gauges.backend_matches;
+        let can_report_failure = gauges.can_report_failure(health.validity);
         let attention = gauges.rebootstrap
             || gauges.blocked
+            || (health.validity == Validity::Conflict
+                && health
+                    .backend
+                    .is_some_and(|backend| backend.is_shared_remote())
+                && gauges.degraded_or_offline)
             || health
                 .actions
                 .iter()
                 .any(|a| matches!(a, Action::InvestigateFailure | Action::CheckConnection));
-        let (state, reason) = if !current {
+        let (state, reason) = if !can_report_failure {
             (State::Unknown, Some(Reason::SampleNotFresh))
         } else if recorded == MountRecordStatus::Degraded {
             (State::Degraded, Some(Reason::ReportedDegraded))
         } else if attention {
             (State::Degraded, Some(Reason::AttentionRequired))
-        } else {
+        } else if health.validity == Validity::Fresh {
             (State::Mounted, None)
+        } else {
+            (State::Unknown, Some(Reason::SampleNotFresh))
         };
         Self {
             uuid: Some(session.volume_uuid),

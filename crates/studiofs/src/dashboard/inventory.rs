@@ -77,7 +77,7 @@ pub(super) fn scan(root: &Path) -> io::Result<Inventory> {
             }
         }
     }
-    if !mounts(&root.join("mounts"), &mut inventory.volumes) {
+    if !mounts(&root.join("mounts"), &mut inventory) {
         inventory.complete = false;
         // The unread owner could belong to any volume without a known mount.
         for presence in inventory.volumes.values_mut() {
@@ -98,7 +98,8 @@ fn entries(dir: &Path) -> io::Result<Option<fs::ReadDir>> {
 }
 
 /// Returns false when an active owner might be missing from the result.
-fn mounts(dir: &Path, volumes: &mut BTreeMap<String, Presence>) -> bool {
+fn mounts(dir: &Path, inventory: &mut Inventory) -> bool {
+    let volumes = &mut inventory.volumes;
     let Ok(entries) = entries(dir) else {
         return false;
     };
@@ -127,49 +128,48 @@ fn mounts(dir: &Path, volumes: &mut BTreeMap<String, Presence>) -> bool {
             continue;
         }
         let held = lock_held(&path);
-        let name = record
-            .as_ref()
-            .and_then(|raw| raw["volume"].as_str())
-            .filter(|name| utils::validate_volume_name(name).is_ok());
-        let (Some(raw), Some(name)) = (record.as_ref(), name) else {
+        let Some(record) = record
+            .and_then(|raw| serde_json::from_value::<utils::MountRecordInfo<Value>>(raw).ok())
+            .filter(|record| {
+                utils::validate_volume_name(&record.volume).is_ok()
+                    && !record.mount_point.is_empty()
+                    && path
+                        == utils::mount_record_path_in_mounts_dir(dir, &record.mount_point, "json")
+            })
+        else {
             // Without an owner an unreadable record is only a leftover.
             complete &= held == Some(false);
             continue;
         };
+        let name = record.volume;
         match held {
             Some(true) => {
-                let presence = volumes.entry(name.to_owned()).or_default();
+                let presence = volumes.entry(name).or_default();
                 *presence = match presence {
-                    Presence::Absent | Presence::Stale => Presence::Active(owner(raw)),
+                    Presence::Absent | Presence::Stale => Presence::Active(Owner {
+                        mount_point: record.mount_point,
+                        // Newer clients can add lifecycle states.
+                        status: serde_json::from_value(record.status).ok(),
+                        uuid: record
+                            .diagnostics
+                            .map(|d| d.volume_uuid)
+                            .filter(|id| !id.is_empty()),
+                    }),
                     Presence::Active(_) | Presence::Multiple => Presence::Multiple,
                     Presence::Uncertain => Presence::Uncertain,
                 };
             }
             // A record alone does not make a removed volume known again.
             Some(false) => {
-                if let Some(presence @ Presence::Absent) = volumes.get_mut(name) {
+                if let Some(presence @ Presence::Absent) = volumes.get_mut(&name) {
                     *presence = Presence::Stale;
                 }
             }
             None => {
-                volumes.insert(name.to_owned(), Presence::Uncertain);
+                inventory.complete = false;
+                volumes.insert(name, Presence::Uncertain);
             }
         }
     }
     complete
-}
-
-fn owner(raw: &Value) -> Owner {
-    let text = |value: &Value| {
-        value
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-    };
-    Owner {
-        mount_point: text(&raw["mount_point"]).unwrap_or_default(),
-        // Newer clients can add lifecycle states.
-        status: serde_json::from_value(raw["status"].clone()).ok(),
-        uuid: text(&raw["diagnostics"]["volume_uuid"]),
-    }
 }
