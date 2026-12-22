@@ -17,10 +17,11 @@ unmount the eight hours start. The usual address becomes
 ## Progress
 
 - [x] (2026-12-22) Read the issue, launcher, mount lifecycle and test drivers.
-- [ ] Service: port 11515 and no idle exit while a mount is active.
-- [ ] Mount: start and keep the service from the attach callback.
-- [ ] Isolation: inherited descriptors, test drivers.
-- [ ] Documentation in English and Ukrainian, checks, local commit.
+- [x] (2026-12-22) Service: port 11515 and no idle exit while a mount is active.
+- [x] (2026-12-22) Mount: start and keep the service from the attach callback.
+- [x] (2026-12-22) Isolation: inherited descriptors, test drivers.
+- [x] (2026-12-22) Documentation in English and Ukrainian, checks, local commit.
+- [ ] Native runs on Windows and macOS.
 
 ## Surprises & Discoveries
 
@@ -56,7 +57,27 @@ unmount the eight hours start. The usual address becomes
 
 ## Outcomes & Retrospective
 
-To be completed.
+Tested product commit: `cfba14050eef8daa6c49d157cb64a45a6177360d`, Linux x86-64,
+debug build.
+
+Before the change, the test for active mounts failed because the service had
+exited, the port test failed on the old number, and the descriptor test failed
+because the service kept the socket open. All pass now: 16 launcher and lifecycle
+tests, 63 mount session tests, 12 HTTP server tests, 15 collector tests, 18 E2E
+client tests and the source policy tests. Clippy for `studiofs` and `studiofs-e2e`
+reports nothing.
+
+Two runs used real FUSE mounts with disposable PostgreSQL and RustFS containers, a
+private home and client root, and an explicit cache per mount. A detached mount
+returned in about 0.2 s and the page answered at port 11515. A foreground mount
+used the same process. The page stayed after the first volume was unmounted. After
+the service was killed, the remaining mount started it again within 58 s. That
+mount was then killed and `fusermount3` detached it at once. No browser was opened
+until `studiofs dashboard`. With an unusable dashboard directory the mount still
+returned in about 0.2 s and logged one warning.
+
+Not verified: Windows and macOS builds and mounts, a snapshot mount with a real
+backend, a systemd unit, and the full eight hours, which tests shorten.
 
 ## Context and Orientation
 
