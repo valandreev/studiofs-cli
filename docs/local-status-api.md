@@ -35,7 +35,10 @@ to no mount and no terminal. The command always prints the URL. Without a usable
 browser it also says why and still succeeds. The tray writes such problems to
 the log of its mount.
 
-The service prefers port 17997. When it is taken, for example by the dashboard of
+Every mount uses the same launcher, but never opens a browser. See
+[mounts](#mounts).
+
+The service prefers port 11515. When it is taken, for example by the dashboard of
 another account, the service uses a free port and the command says so. Later
 launches find the actual port in the service record.
 
@@ -48,17 +51,46 @@ launches find the actual port in the service record.
 | `launch.lock` | Lets one launcher at a time decide whether to start a service. |
 
 The service exits when `service.json` no longer names it. A launcher removes that
-file to replace a service of another StudioFS version, or one that has not
-answered for five seconds. There is no HTTP route for this. A process that still
+file to replace a service that has not answered for five seconds. The command and
+the tray also replace a service of another StudioFS version. There is no HTTP
+route for this. The user guide tells Windows users to remove the file themselves
+before they replace or delete `studiofs.exe`, which Windows locks while it runs. A process that still
 does not stop is reported with its PID and is never killed. A launcher checks a
 service with `OPTIONS /api/v1/status`: the 405 reply needs no report, so a slow
 mount cannot make the service look unresponsive.
 
-The service also exits after eight hours without a connection. A visible page
-keeps it alive, but a hidden tab makes no requests. If the service has stopped,
+Without an active mount, the service also exits after eight hours without a
+connection. A visible page keeps it alive, but a hidden tab makes no requests. If the service has stopped,
 the page cannot start it, so launch the dashboard again. A tab left open recovers
 only when the new service gets the same port. Its log is `dashboard.log.<date>`
 in the logs directory.
+
+### Mounts
+
+Once the native mount is attached, the mount process starts or reuses the service
+in the background. This applies to foreground, detached and snapshot mounts on
+every platform. It reuses a responsive service of any version, so mounts of
+different versions do not take it from each other. After an update,
+`studiofs dashboard` brings the new page. The mount does not wait for the service. A failure is a warning in the log
+of the mount and changes nothing else.
+
+A mount is active while its process holds `<client-root>/mounts/<name>.lock`,
+whatever its record says. The service checks these locks once a minute and again
+before an idle exit. It does not contact the mounts for this. While one lock is
+held, or cannot be checked, the service stays. The eight hours start when the last
+mount ends, to within a minute.
+
+Each mount also checks once a minute that some process still serves. If none does,
+the mount starts one. This covers a crash and a service manager that stops the
+dashboard together with the mount that started it. A mount does not restart a
+service that is only unresponsive; the next launch replaces it.
+
+The service holds no open file or socket of the mount that started it. On Linux
+such a copy would keep `fusermount3` from detaching a killed mount. On Windows it
+would keep whoever captures the output of a script with a mount waiting.
+
+`STUDIOFS_E2E_DISABLE_DASHBOARD=1` turns the start by mounts off for test drivers.
+It is not a user setting and does not affect `studiofs dashboard` or the tray.
 
 ## Requests
 

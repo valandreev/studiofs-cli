@@ -6,6 +6,7 @@ const FIXTURE_ROOT: &str = "STUDIOFS_TEST_DASHBOARD_ROOT";
 const FIXTURE_PORT: &str = "STUDIOFS_TEST_DASHBOARD_PORT";
 const FIXTURE_VERSION: &str = "STUDIOFS_TEST_DASHBOARD_VERSION";
 const FIXTURE_IDLE_MS: &str = "STUDIOFS_TEST_DASHBOARD_IDLE_MS";
+const FIXTURE_CALLER: &str = "STUDIOFS_TEST_DASHBOARD_CALLER";
 const LONG: Duration = Duration::from_secs(120);
 
 /// Child process of the other tests. Does nothing in an ordinary test run.
@@ -22,6 +23,38 @@ fn dashboard_service_fixture() {
         Duration::from_millis(var(FIXTURE_IDLE_MS).parse().unwrap()),
     )
     .unwrap();
+}
+
+/// Starts or reuses a service that runs in a process of this test binary.
+fn launch_at(
+    root: &Path,
+    port: u16,
+    version: &str,
+    idle: Duration,
+    any_version: bool,
+) -> Result<Dashboard> {
+    Launcher {
+        paths: Paths::new(root),
+        version,
+        any_version,
+        port,
+        start: || {
+            let mut command = Command::new(std::env::current_exe()?);
+            command
+                .args([
+                    "--exact",
+                    "cli::dashboard::tests::dashboard_service_fixture",
+                ])
+                .env(FIXTURE_ROOT, root)
+                .env(FIXTURE_PORT, port.to_string())
+                .env(FIXTURE_VERSION, version)
+                .env(FIXTURE_IDLE_MS, idle.as_millis().to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null());
+            spawn_detached(&mut command)
+        },
+    }
+    .launch()
 }
 
 struct Root(tempfile::TempDir);
@@ -42,26 +75,21 @@ impl Root {
     }
 
     fn launch_with(&self, port: u16, version: &str, idle: Duration) -> Result<Dashboard> {
-        Launcher {
-            paths: self.paths(),
-            version,
-            port,
-            start: || {
-                Ok(Command::new(std::env::current_exe()?)
-                    .args([
-                        "--exact",
-                        "cli::dashboard::tests::dashboard_service_fixture",
-                    ])
-                    .env(FIXTURE_ROOT, self.path())
-                    .env(FIXTURE_PORT, port.to_string())
-                    .env(FIXTURE_VERSION, version)
-                    .env(FIXTURE_IDLE_MS, idle.as_millis().to_string())
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .spawn()?)
-            },
-        }
-        .launch()
+        self.launcher(port, version, idle, false)
+    }
+
+    fn launch_for_mount(&self, version: &str) -> Result<Dashboard> {
+        self.launcher(0, version, LONG, true)
+    }
+
+    fn launcher(
+        &self,
+        port: u16,
+        version: &str,
+        idle: Duration,
+        any_version: bool,
+    ) -> Result<Dashboard> {
+        launch_at(self.path(), port, version, idle, any_version)
     }
 
     fn launch(&self) -> Dashboard {
@@ -227,6 +255,20 @@ fn dashboard_replaces_a_service_from_another_version() {
 }
 
 #[test]
+fn dashboard_mount_keeps_a_working_service_of_another_version() {
+    let root = Root::new();
+    root.launch();
+    let first = root.service();
+    for version in ["1.0.1", "0.9.0"] {
+        assert_eq!(root.launch_for_mount(version).unwrap().port, first.port);
+        assert_eq!(root.service().instance, first.instance);
+    }
+    // A command or tray action still brings its own version.
+    root.launch_with(0, "1.0.1", LONG).unwrap();
+    assert_eq!(root.service().version, "1.0.1");
+}
+
+#[test]
 fn dashboard_replaces_an_unresponsive_service() {
     let root = Root::new();
     fs::create_dir_all(root.paths().dir).unwrap();
@@ -263,20 +305,212 @@ fn dashboard_unused_service_exits_and_can_start_again() {
     root.launch();
 }
 
+/// Holds the lifecycle lock of a mount, as its process does until it exits.
+fn active_mount(root: &Root, name: &str) -> File {
+    let mounts = root.path().join("mounts");
+    fs::create_dir_all(&mounts).unwrap();
+    let lock = File::create(mounts.join(format!("{name}.lock"))).unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+#[test]
+fn dashboard_stays_until_the_last_mount_ends() {
+    let root = Root::new();
+    let first = active_mount(&root, "projects");
+    let second = active_mount(&root, "media");
+    root.launch_with(0, "1.0.0", Duration::from_millis(200))
+        .unwrap();
+    let service = root.service();
+    // Longer than several idle periods, without any request.
+    let stays = || {
+        let until = Instant::now() + 4 * SERVICE_TICK;
+        while Instant::now() < until {
+            assert_eq!(lock_held(&root.paths().record), Some(true));
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(root.service().instance, service.instance);
+    };
+    stays();
+    drop(first);
+    stays();
+    drop(second);
+    // The lock files remain, but nobody holds them.
+    root.wait_stopped();
+    assert!(!root.paths().record.exists());
+}
+
+#[test]
+fn dashboard_counts_a_mount_it_cannot_check() {
+    let root = Root::new();
+    let mounts = root.path().join("mounts");
+    assert!(!any_mount_active(&mounts), "no volume was ever mounted");
+    let lock = active_mount(&root, "projects");
+    assert!(any_mount_active(&mounts));
+    drop(lock);
+    fs::write(mounts.join("projects.json"), "{}").unwrap();
+    assert!(!any_mount_active(&mounts), "a record is only a leftover");
+    // Not a file, so its owner cannot be determined.
+    fs::create_dir(mounts.join("media.lock")).unwrap();
+    assert!(any_mount_active(&mounts));
+}
+
+#[test]
+fn dashboard_concurrent_mounts_share_and_restore_one_service() {
+    let root = Root::new();
+    let (root, check) = (&root, Duration::from_millis(50));
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + LAUNCH_DEADLINE;
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let launches = std::sync::atomic::AtomicUsize::new(0);
+    let launches = &launches;
+    thread::scope(|scope| {
+        let mut mounts = Vec::new();
+        for _ in 0..3 {
+            let (mounted, unmounted) = mpsc::channel();
+            mounts.push(mounted);
+            scope.spawn(move || {
+                keep(&unmounted, &root.paths(), check, || {
+                    let dashboard = root.launch_for_mount("1.0.0");
+                    launches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    dashboard
+                });
+            });
+        }
+        wait("every mount has a dashboard", &|| {
+            launches.load(std::sync::atomic::Ordering::SeqCst) >= 3
+        });
+        let first = root.service();
+        assert!(answers(first.port));
+
+        // One mount ends and the service stops with it.
+        mounts.pop();
+        root.paths().retire().unwrap();
+        wait("another mount starts it again", &|| {
+            root.paths()
+                .service()
+                .is_some_and(|s| s.instance != first.instance && answers(s.port))
+        });
+        // The end of the last mounts leaves the service to its idle period.
+        mounts.clear();
+    });
+    assert!(answers(root.service().port));
+}
+
+#[test]
+fn dashboard_failure_ends_with_the_mount() {
+    let root = Root::new();
+    let (mounted, unmounted) = mpsc::channel();
+    let (failed, failures) = mpsc::channel();
+    let paths = root.paths();
+    let keeper = thread::spawn(move || {
+        keep(&unmounted, &paths, Duration::from_millis(10), || {
+            let _ = failed.send(());
+            anyhow::bail!("no free port")
+        });
+    });
+    // It is tried again, and only for as long as the volume is mounted.
+    for _ in 0..3 {
+        failures.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    drop(mounted);
+    keeper.join().unwrap();
+}
+
+/// libfuse leaves such a socket to its unmount helper, which acts once every
+/// copy is closed.
+#[cfg(unix)]
+#[test]
+fn dashboard_service_holds_no_descriptor_of_its_starter() {
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
+    let root = Root::new();
+    let (mut helper, mount) = UnixStream::pair().unwrap();
+    // SAFETY: clears a flag of a descriptor that this test owns.
+    assert_eq!(
+        unsafe { libc::fcntl(mount.as_raw_fd(), libc::F_SETFD, 0) },
+        0
+    );
+    root.launch();
+    drop(mount);
+    helper
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    assert_eq!(helper.read(&mut [0]).expect("the service keeps it open"), 0);
+    assert!(answers(root.service().port));
+}
+
+/// Child processes of the next test: a script that runs a mount, and the mount,
+/// which starts the service and ends. Does nothing in an ordinary test run.
+#[test]
+fn dashboard_caller_fixture() {
+    let root = || std::env::var_os(FIXTURE_ROOT).unwrap();
+    match std::env::var(FIXTURE_CALLER).as_deref() {
+        Ok("script") => assert!(
+            caller("mount", Path::new(&root()))
+                .status()
+                .unwrap()
+                .success()
+        ),
+        Ok("mount") => {
+            launch_at(Path::new(&root()), 0, "1.0.0", LONG, true).unwrap();
+        }
+        _ => {}
+    }
+}
+
+fn caller(role: &str, root: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "cli::dashboard::tests::dashboard_caller_fixture"])
+        .env(FIXTURE_CALLER, role)
+        .env(FIXTURE_ROOT, root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+/// Whoever captures the output of a script waits until every copy of the pipe
+/// is closed. The service outlives the mount and must not hold one.
+#[test]
+fn dashboard_does_not_hold_the_output_of_a_script_that_ran_a_mount() {
+    let root = Root::new();
+    let mut script = caller("script", root.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = script.stdout.take().unwrap();
+    let (ended, end) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = ended.send(output.read_to_end(&mut Vec::new()));
+    });
+    assert!(script.wait().unwrap().success());
+    let end = end.recv_timeout(Duration::from_secs(10));
+    assert!(answers(root.service().port), "the service stays");
+    end.expect("the service holds the output of the script")
+        .unwrap();
+}
+
 #[test]
 fn dashboard_reports_a_service_that_cannot_start() {
     let root = Root::new();
     let error = Launcher {
         paths: root.paths(),
         version: "1.0.0",
+        any_version: false,
         port: 0,
         // Rejected by the test harness, so this child exits with an error.
         start: || {
-            Ok(Command::new(std::env::current_exe()?)
-                .arg("--not-an-option")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?)
+            spawn_detached(
+                Command::new(std::env::current_exe()?)
+                    .arg("--not-an-option")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null()),
+            )
         },
     }
     .launch()
@@ -304,7 +538,7 @@ fn dashboard_prints_the_local_url_when_no_browser_opens() {
     let failed = output(false, Err(anyhow::anyhow!("no graphical session")));
     assert!(failed.starts_with(url), "{failed}");
     assert!(failed.contains("Could not open a browser: no graphical session"));
-    assert!(output(true, Ok(())).contains("Port 17997 is not available"));
+    assert!(output(true, Ok(())).contains("Port 11515 is not available"));
 }
 
 #[cfg(unix)]

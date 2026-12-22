@@ -67,7 +67,7 @@ pub(crate) fn default_meta_dir_in_client_root(
     Ok(client_root.join("meta").join(volume_name))
 }
 
-fn mounts_dir_in_client_root(client_root: &Path) -> PathBuf {
+pub(super) fn mounts_dir_in_client_root(client_root: &Path) -> PathBuf {
     client_root.join("mounts")
 }
 

@@ -37,7 +37,7 @@ remount() {
   sudo -u "$mount_user" "$studiofs" umount "$mount" >/dev/null 2>&1
   for _ in $(seq 1 60); do mountpoint -q "$mount" || break; sleep 1; done
   sudo -u "$mount_user" --preserve-env=STUDIOFS_LINUX_FUSE_CACHE_POLICY \
-    "$studiofs" mount "$volume" "$mount" -d --allow-other >/dev/null 2>&1
+    env STUDIOFS_E2E_DISABLE_DASHBOARD=1 "$studiofs" mount "$volume" "$mount" -d --allow-other >/dev/null 2>&1
   for _ in $(seq 1 60); do mountpoint -q "$mount" && break; sleep 1; done
   mkdir -p "$work"
   chmod 0777 "$work"

@@ -1,17 +1,19 @@
 //! `studiofs dashboard`: start or reuse the one dashboard of this client root.
 //!
 //! A detached process owns the HTTP bridge, so that it outlives the terminal
-//! or mount whose user opened it. `<client-root>/dashboard` coordinates:
+//! or mount that started it. Mounts start it without a browser and it stays
+//! while any of them is active. `<client-root>/dashboard` coordinates:
 //!
 //! - `service.lock` is held while a process serves. The OS releases it after a crash.
 //! - `service.json` names the serving process and its port. The process exits
 //!   once the file no longer names it, which is how a launcher replaces an
-//!   unresponsive service or one from another version.
+//!   unresponsive service. A command or tray action also replaces one from
+//!   another version; a mount does not.
 //! - `launch.lock` serializes launchers with each other and with an idle exit.
 use super::utils;
 use crate::{
     dashboard::{LocalStatusServer, STATUS_PATH},
-    diagnostics::collector::records::{lock_held, read_record},
+    diagnostics::collector::records::{any_mount_active, lock_held, read_record},
 };
 use anyhow::{Context, Result};
 use clap::Args;
@@ -21,22 +23,34 @@ use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
 mod browser;
+#[cfg(windows)]
+mod detached;
 #[cfg(test)]
 mod tests;
 
+#[cfg(windows)]
+use detached::Child;
+#[cfg(unix)]
+use std::process::Child;
+
 /// Outside the ephemeral ranges, so the address usually survives a restart.
-const DEFAULT_PORT: u16 = 17997;
+const DEFAULT_PORT: u16 = 11515;
 const VERSION: &str = env!("STUDIOFS_BUILD_VERSION");
 /// Only a visible page polls. A tab hidden for a working day must still find
 /// its service when it is shown again.
 const IDLE_EXIT: Duration = Duration::from_secs(8 * 60 * 60);
 const SERVICE_TICK: Duration = Duration::from_millis(500);
+/// How often the service looks for mounts, and a mount for the service.
+const MOUNT_CHECK: Duration = Duration::from_secs(60);
+/// Test drivers create many client roots and check them for open files.
+const E2E_DISABLE_ENV: &str = "STUDIOFS_E2E_DISABLE_DASHBOARD";
 const LAUNCH_POLL: Duration = Duration::from_millis(50);
 /// A running service that does not answer for this long is replaced.
 const ANSWER_GRACE: Duration = Duration::from_secs(5);
@@ -54,20 +68,78 @@ pub(crate) struct DashboardArgs {}
 
 impl DashboardArgs {
     pub(crate) fn dispatch(&self) -> Result<()> {
-        let dashboard = launch()?;
+        let dashboard = launch(false)?;
         present(&dashboard, browser::open, &mut io::stdout().lock())
     }
 }
 
 /// The tray has no terminal, so its problems go to the log of the mount.
 pub(crate) fn open_from_tray() {
-    match launch() {
+    match launch(false) {
         Ok(dashboard) => {
             if let Err(error) = browser::open(&dashboard.url()) {
                 tracing::warn!(url = %dashboard.url(), error = %error, "could not open a browser for the dashboard");
             }
         }
         Err(error) => tracing::warn!(error = %format!("{error:#}"), "could not open the dashboard"),
+    }
+}
+
+/// Called once a mount is attached. Returns at once and reports problems only
+/// in the log. `mounted` disconnects when the mount ends.
+pub(crate) fn keep_while_mounted(mounted: mpsc::Receiver<()>) {
+    if std::env::var(E2E_DISABLE_ENV).as_deref() == Ok("1") {
+        return;
+    }
+    let root = match utils::get_client_root() {
+        Ok(root) => root,
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "could not start the dashboard");
+            return;
+        }
+    };
+    // Not joined: a slow launch must not delay the unmount. The thread owns
+    // nothing of the mount.
+    let keeper = thread::Builder::new()
+        .name("studiofs-dashboard".into())
+        // Mounts of different versions must not take the service from each other.
+        .spawn(move || keep(&mounted, &Paths::new(&root), MOUNT_CHECK, || launch(true)));
+    if let Err(error) = keeper {
+        tracing::warn!(%error, "could not start the dashboard");
+    }
+}
+
+/// Starts or reuses the service, then starts it again whenever none is left.
+/// A service manager can stop it together with the mount that started it.
+fn keep(
+    mounted: &mpsc::Receiver<()>,
+    paths: &Paths,
+    check: Duration,
+    launch: impl Fn() -> Result<Dashboard>,
+) {
+    let mut warned = false;
+    loop {
+        match launch() {
+            Ok(dashboard) => {
+                tracing::info!(url = %dashboard.url(), "dashboard available");
+                warned = false;
+            }
+            // A lasting problem must not fill the log of the mount.
+            Err(error) if !warned => {
+                tracing::warn!(error = %format!("{error:#}"), "could not start the dashboard; the mount is not affected");
+                warned = true;
+            }
+            Err(_) => {}
+        }
+        loop {
+            match mounted.recv_timeout(check) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            if lock_held(&paths.record) == Some(false) {
+                break;
+            }
+        }
     }
 }
 
@@ -115,11 +187,12 @@ struct Service {
     version: String,
 }
 
-fn launch() -> Result<Dashboard> {
+fn launch(any_version: bool) -> Result<Dashboard> {
     let root = utils::get_client_root()?;
     Launcher {
         paths: Paths::new(&root),
         version: VERSION,
+        any_version,
         port: DEFAULT_PORT,
         start: || start_service(&root),
     }
@@ -168,6 +241,8 @@ impl Paths {
 struct Launcher<'a, Start> {
     paths: Paths,
     version: &'a str,
+    /// Keep a service of another version if it answers.
+    any_version: bool,
     port: u16,
     start: Start,
 }
@@ -191,8 +266,9 @@ impl<Start: FnOnce() -> Result<Child>> Launcher<'_, Start> {
                 && service.pid == child.id()
                 && answers(service.port)
             {
-                // A tray outlives the service and must not keep it as a zombie.
-                thread::spawn(move || child.wait());
+                // A tray or mount outlives the service and must not keep it as a
+                // zombie. Unlike `thread::spawn`, a failure here does not panic.
+                let _ = thread::Builder::new().spawn(move || child.wait());
                 return Ok(Dashboard {
                     port: service.port,
                     moved: service.port != self.port,
@@ -249,7 +325,7 @@ impl<Start: FnOnce() -> Result<Child>> Launcher<'_, Start> {
             let service = paths.service();
             pid = service.as_ref().map(|service| service.pid).or(pid);
             let other_version = match service {
-                Some(service) if service.version != self.version => true,
+                Some(service) if !self.any_version && service.version != self.version => true,
                 Some(service) if answers(service.port) => return Ok(Some(service)),
                 _ => false,
             };
@@ -299,8 +375,42 @@ fn start_service(root: &Path) -> Result<Child> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    super::mount::detach_process(&mut command)?;
-    Ok(command.spawn()?)
+    spawn_detached(&mut command)
+}
+
+fn spawn_detached(command: &mut Command) -> Result<Child> {
+    #[cfg(unix)]
+    {
+        close_descriptors_on_exec().context("keep open files out of the dashboard process")?;
+        super::mount::detach_process(command)?;
+        Ok(command.spawn()?)
+    }
+    #[cfg(windows)]
+    Ok(detached::spawn(command)?)
+}
+
+/// The service outlives its starter and must not keep anything of it open.
+/// libfuse leaves the socket of its unmount helper inheritable: while a copy is
+/// open, the volume of a killed mount stays attached.
+#[cfg(unix)]
+fn close_descriptors_on_exec() -> io::Result<()> {
+    let open = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    for entry in fs::read_dir(open)? {
+        let name = entry?.file_name();
+        let Some(fd) = name.to_str().and_then(|name| name.parse::<i32>().ok()) else {
+            continue;
+        };
+        if fd > libc::STDERR_FILENO {
+            // SAFETY: changes one flag. A descriptor closed since the listing
+            // only gives an error.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+    }
+    Ok(())
 }
 
 fn serve_root(root: &Path, port: u16, version: &str, idle_exit: Duration) -> Result<()> {
@@ -328,6 +438,9 @@ fn serve_root(root: &Path, port: u16, version: &str, idle_exit: Duration) -> Res
         };
         utils::write_json_file_atomically(&paths.record, &service)?;
         tracing::info!(address = %server.address(), "dashboard started");
+        let mounts = utils::mounts_dir_in_client_root(root);
+        let mount_check = MOUNT_CHECK.min(idle_exit);
+        let mut mounts_checked = Instant::now();
         // Held until the service lock is free, so that no launcher can pick up
         // a service that has just decided to exit.
         let _launch = loop {
@@ -339,9 +452,21 @@ fn serve_root(root: &Path, port: u16, version: &str, idle_exit: Duration) -> Res
                 tracing::info!("dashboard replaced");
                 break None;
             }
+            // The idle period starts when the last mount ends.
+            if mounts_checked.elapsed() >= mount_check {
+                mounts_checked = Instant::now();
+                if any_mount_active(&mounts) {
+                    server.keep_alive();
+                }
+            }
             if server.idle_for() >= idle_exit {
                 let launch = paths.open_lock("launch.lock")?;
-                if launch.try_lock().is_ok() && server.idle_for() >= idle_exit {
+                // A mount that attaches after this check waits for the launch
+                // lock and then starts a new service.
+                if launch.try_lock().is_ok()
+                    && server.idle_for() >= idle_exit
+                    && !any_mount_active(&mounts)
+                {
                     tracing::info!("dashboard not in use; stopping");
                     paths.retire()?;
                     break Some(launch);

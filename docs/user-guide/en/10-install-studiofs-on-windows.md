@@ -28,7 +28,8 @@ studiofs --version
 ```
 
 If StudioFS is already installed, the installer does not replace it. It only adds a missing PATH entry and tells you to run
-`studiofs upgrade`. Unmount volumes before updating. To uninstall, unmount, delete
+`studiofs upgrade`. Unmount volumes before updating. To uninstall, unmount,
+[stop the dashboard](#before-you-replace-or-delete-studiofsexe), delete
 `studiofs.exe` from `%LOCALAPPDATA%\Programs\StudioFS` and remove that folder from your user
 Path. WinFsp, volumes, settings and cache stay in place.
 
@@ -51,7 +52,20 @@ Copy-Item 'C:\path\to\extracted\release\*' -Destination $studiofsBin -Recurse
 & (Join-Path $studiofsBin 'studiofs.exe') --help
 ```
 
-In the `Copy-Item` command, replace `C:\path\to\extracted\release` with the path to the extracted release folder. If the release includes separate instructions, follow them.
+In the `Copy-Item` command, replace `C:\path\to\extracted\release` with the path to the extracted release folder. If the release includes separate instructions, follow them. If you are replacing an older copy, [stop the dashboard](#before-you-replace-or-delete-studiofsexe) before you copy.
+
+## Before you replace or delete studiofs.exe
+
+Windows does not let you overwrite or delete `studiofs.exe` while it runs. From StudioFS 0.3.2 the [dashboard](22-settings-status-and-activity.md#the-dashboard-every-volume-on-one-page) keeps running after you unmount the last volume. Unmount all volumes first, then ask the dashboard to stop:
+
+```powershell
+$clientRoot = if ($env:STUDIOFS_CLIENT_ROOT) { $env:STUDIOFS_CLIENT_ROOT } else { Join-Path $env:USERPROFILE '.studiofs' }
+Remove-Item -LiteralPath (Join-Path $clientRoot 'dashboard\service.json') -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 3
+Get-Process studiofs -ErrorAction SilentlyContinue
+```
+
+This removes only the small file that names the running dashboard. The dashboard notices and closes by itself. Do not delete anything else in the `.studiofs` folder: it holds your volumes' local state. If the last command shows nothing, you can replace or delete the program. If it still shows a process, check for a volume that is still mounted. The dashboard starts again with the next mount or `studiofs dashboard`.
 
 ## Avoid typing the full path every time
 

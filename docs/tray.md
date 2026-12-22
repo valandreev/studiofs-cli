@@ -8,8 +8,8 @@ The indicator describes work accepted by that mount.
 
 The icon menu has one action, **Open Dashboard**. It opens the same local
 dashboard as `studiofs dashboard`, for all volumes known to this client, however
-many mounts show an icon. The dashboard runs in its own process and remains
-after the mount exits. See [launching](local-status-api.md#launching). The action
+many mounts show an icon. The dashboard runs in its own process, normally already
+started by the mount, and remains after the mount exits. See [launching](local-status-api.md#launching). The action
 does not depend on the synchronization state or change it.
 
 On Linux, StudioFS 0.2.1 uses the GTK-free KSNI/StatusNotifierItem backend over
