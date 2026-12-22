@@ -340,6 +340,28 @@ test("transfer history restarts instead of inventing a rate", async () => {
   assert.equal(await speed(later(0, bytes(null)), later(2000, bytes(null))), "Upload speed Unknown");
 });
 
+test("a failed poll ends the speed baseline but keeps earlier intervals", async () => {
+  const at = (ms, kib) => later(ms, { completed_upload_bytes: kib * 1024 });
+  for (const failure of [
+    new Error("refused"),
+    { status: 503, body: { api_version: 1, error: "discovery_unavailable" } },
+    { body: { api_version: 2 } },
+  ]) {
+    const page = await open(at(0, 0), at(2000, 4), failure, at(6000, 900), at(8000, 906));
+    const speed = () => row(page.cards()[0], "upload-speed");
+    await page.advance(2000);
+    assert.match(speed(), /2\.0 KiB\/s now/);
+    await page.advance(2000);
+    assert.equal(speed(), "Upload speed Unknown");
+    await page.advance(2000);
+    assert.equal(speed(), "Upload speed Unknown now; 2.0 KiB/s average, 2.0 KiB/s peak over 2 s");
+    assert.equal(bars(page.cards()[0], "upload-speed"), 1, "the failed poll stays a gap");
+    await page.advance(2000);
+    assert.equal(speed(), "Upload speed 3.0 KiB/s now; 2.5 KiB/s average, 3.0 KiB/s peak over 4 s");
+    assert.equal(bars(page.cards()[0], "upload-speed"), 2);
+  }
+});
+
 test("transfer history is bounded and ends with the mount or the service", async () => {
   const page = await open(...Array.from({ length: 80 }, (_, i) => later(i * 2000, { completed_upload_bytes: i * 1024 })));
   await page.advance(100_000);

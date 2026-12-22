@@ -140,7 +140,7 @@ Below them are the time of the last successful check and the next action. For a 
 * **Activity in the last minute** shows upload and download speed while the page is open. An object counts when it is complete, so a large file can appear as a single peak. Reloading the page starts the history again.
 * **Metadata sync** shows how far this computer is behind the shared volume and when it last synchronized. It works the same way for PostgreSQL and for Valkey or Redis.
 
-`(last known)` marks older evidence. If the page loses contact with StudioFS, every volume becomes `Unknown` until a new report arrives. Do not delete the local cache because of an unknown status.
+`(last known)` marks older evidence. If the page loses contact with StudioFS, every volume becomes `Unknown` until a new report arrives. The current speed returns with the second new report. Do not delete the local cache because of an unknown status.
 
 ## Activity: what is changing right now
 
