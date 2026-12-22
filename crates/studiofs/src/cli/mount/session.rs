@@ -2791,11 +2791,12 @@ fn configure_windows_daemon(cmd: &mut std::process::Command) -> anyhow::Result<(
     use windows::Win32::Foundation::{
         HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
     };
-    use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+    use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
 
     // Stdio::null replaces the daemon's standard streams, but CreateProcess
     // also inherits other inheritable handles. A duplicate launcher pipe
-    // keeps a caller waiting for EOF until the daemon itself unmounts.
+    // keeps a caller waiting for EOF until the daemon itself unmounts, and a
+    // duplicate of a redirected output file keeps that file open as long.
     for raw in [
         std::io::stdout().as_raw_handle(),
         std::io::stderr().as_raw_handle(),
@@ -2804,7 +2805,9 @@ fn configure_windows_daemon(cmd: &mut std::process::Command) -> anyhow::Result<(
         // SAFETY: these are borrowed process streams. Only the inheritance
         // flag changes, and the launcher retains ownership until exit.
         unsafe {
-            if !handle.is_invalid() && GetFileType(handle) == FILE_TYPE_PIPE {
+            if !handle.is_invalid()
+                && [FILE_TYPE_DISK, FILE_TYPE_PIPE].contains(&GetFileType(handle))
+            {
                 SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
             }
         }
@@ -4196,39 +4199,56 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn detached_daemon_does_not_keep_launcher_pipes_open() {
+    fn detached_daemon_does_not_keep_launcher_output_open() {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
 
-        const PROBE: &str = "STUDIOFS_TEST_DAEMON_PIPE_PROBE";
+        const PROBE: &str = "STUDIOFS_TEST_DAEMON_OUTPUT_PROBE";
         let exe = std::env::current_exe().unwrap();
         if std::env::var_os(PROBE).is_none() {
-            let output = std::process::Command::new(exe)
-                .args([
-                    "detached_daemon_does_not_keep_launcher_pipes_open",
-                    "--nocapture",
-                ])
-                .env(PROBE, "1")
-                .output()
+            let probe = || {
+                let mut command = std::process::Command::new(&exe);
+                command
+                    .args([
+                        "detached_daemon_does_not_keep_launcher_output_open",
+                        "--nocapture",
+                    ])
+                    .env(PROBE, "1");
+                command
+            };
+            let piped = probe().output().unwrap();
+            assert!(
+                piped.status.success(),
+                "pipes: {}",
+                String::from_utf8_lossy(&piped.stderr)
+            );
+
+            // As in `studiofs dashboard > out.txt 2> err.txt`.
+            let temp = studiofs_test_support::workspace_target_tempdir("test-");
+            let [out, err] = ["out.txt", "err.txt"].map(|name| temp.path().join(name));
+            let status = probe()
+                .stdout(std::fs::File::create(out).unwrap())
+                .stderr(std::fs::File::create(&err).unwrap())
+                .status()
                 .unwrap();
             assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
+                status.success(),
+                "files: {}",
+                String::from_utf8_lossy(&std::fs::read(err).unwrap())
             );
             return;
         }
+        let inheritable = || {
+            [io::stdout().as_raw_handle(), io::stderr().as_raw_handle()].map(|raw| {
+                let mut flags = 0;
+                // SAFETY: the test process owns these redirected standard streams.
+                unsafe { GetHandleInformation(HANDLE(raw), &mut flags) }.unwrap();
+                flags & HANDLE_FLAG_INHERIT.0 != 0
+            })
+        };
+        assert_eq!(inheritable(), [true; 2], "launcher output starts shared");
         configure_windows_daemon(&mut std::process::Command::new(exe)).unwrap();
-        for raw in [io::stdout().as_raw_handle(), io::stderr().as_raw_handle()] {
-            let mut flags = 0;
-            // SAFETY: the test process owns these redirected standard streams.
-            unsafe { GetHandleInformation(HANDLE(raw), &mut flags) }.unwrap();
-            assert_eq!(
-                flags & HANDLE_FLAG_INHERIT.0,
-                0,
-                "launcher pipe is inheritable"
-            );
-        }
+        assert_eq!(inheritable(), [false; 2], "launcher output is inheritable");
     }
 
     #[test]
