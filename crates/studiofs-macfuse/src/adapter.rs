@@ -6685,4 +6685,29 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn finder_info_probe_is_quiet_when_trash_was_never_enabled_but_trashes_is_stored() {
+        let fixture = ContractVfsFixture::new("macfuse-stored-trashes").expect("VFS fixture");
+        let adapter = StudioVfsAdapter::new(fixture.vfs(), fixture.runtime().handle().clone());
+        let caller = adapter.mount_caller();
+        let trashes = adapter
+            .vfs
+            .mkdir(ROOT_INO, b".Trashes", caller.uid, caller.gid, 0o755)
+            .unwrap()
+            .ino;
+        let user_dir = adapter
+            .lookup(trashes, caller.uid.to_string().as_bytes())
+            .unwrap()
+            .ino;
+
+        let errno = adapter
+            .set_xattr(user_dir, MACOS_FINDER_INFO_XATTR, &[0x40; 32], 0)
+            .unwrap_err();
+        assert_eq!(errno, libc::EOPNOTSUPP);
+        assert_eq!(
+            adapter.set_xattr_error_log_level(user_dir, MACOS_FINDER_INFO_XATTR, errno),
+            None
+        );
+    }
 }
