@@ -179,7 +179,7 @@ The last column names the file that owns each value.
 
 | Requirement | Minimum | Installer | `studiofs doctor` | Owner |
 | --- | --- | --- | --- | --- |
-| Windows | Windows 11, x64 or ARM64 | checks the processor only | not checked | this table |
+| Windows | Windows 11, x64 or ARM64 (experimental package) | checks the processor only | not checked | this table |
 | macOS | macOS 15, Apple silicon | checks the processor only | not checked | this table |
 | Linux | Rocky Linux 9.4+ (9.x), Ubuntu 24.04 or 26.04, x86_64 or ARM64 | checks the processor, FUSE and glibc, not the distribution | not checked | this table |
 | WinFsp | WinFsp 2026 (DLL version 2.2) or a later 2.x release | reports | 2.1 warns, older fails | `tools/release/platform-requirements.json` |
