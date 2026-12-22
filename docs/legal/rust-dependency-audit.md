@@ -1,5 +1,16 @@
 # Rust dependency license audit for v0.2.0
 
+## redb patch update (SFS-1236), 2026-12-22
+
+`redb 5.0.1` replaces `redb 5.0.0` for `studiofs-meta`, `studiofs-cache`,
+`studiofs` and the test support crate. The development-only `redb 4.4.0`
+stays. The new version declares the same MIT OR Apache-2.0 terms and ships both
+license files, which the inventory verifies against the published archive. No
+other package changed. Regenerating the inventory also records the current
+`studiofs` manifest and its Windows feature list, which had changed without a
+refresh. It covers 681 lock entries, with 669 registry and 12 workspace
+packages.
+
 ## Local status API HTTP server (SFS-994), 2026-12-22
 
 The loopback status API enables the `server` feature of the already locked

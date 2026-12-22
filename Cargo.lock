@@ -4281,9 +4281,9 @@ dependencies = [
 
 [[package]]
 name = "redb"
-version = "5.0.0"
+version = "5.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11175cc688ba1b9d3cec4fe582fd82cb97e2a82e28ccc8101b7b8030a8003280"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
 dependencies = [
  "libc",
 ]
@@ -5045,7 +5045,7 @@ dependencies = [
  "proc-macro2",
  "prost",
  "pyroscope",
- "redb 5.0.0",
+ "redb 5.0.1",
  "redis",
  "reqwest",
  "rustls",
@@ -5103,7 +5103,7 @@ dependencies = [
  "libc",
  "lru 0.19.2",
  "parking_lot",
- "redb 5.0.0",
+ "redb 5.0.1",
  "studiofs-test-support",
  "tempfile",
  "thiserror 2.0.21",
@@ -5237,7 +5237,7 @@ dependencies = [
  "proc-macro2",
  "rand 0.10.4",
  "redb 4.4.0",
- "redb 5.0.0",
+ "redb 5.0.1",
  "redis",
  "rustls",
  "serde",
@@ -5274,7 +5274,7 @@ dependencies = [
 name = "studiofs-test-support"
 version = "0.3.1"
 dependencies = [
- "redb 5.0.0",
+ "redb 5.0.1",
  "tempfile",
  "tokio",
  "tokio-postgres",
