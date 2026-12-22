@@ -283,6 +283,53 @@ class TrayTests(unittest.TestCase):
         helper.wait(timeout=6)
         self.assertTrue(self.tray_lock_is_free())
 
+    def test_stalled_removal_ends_although_a_mount_starts(self):
+        """The mount must not reset the deadline of the removal."""
+        mounted = self.mount("projects")
+        # An unknown state never changes, so the icon needs no later update.
+        (self.root / "mounts" / "projects.json").unlink()
+        helper = self.helper()
+        self.wait("the icon is complete", lambda: self.white_icon_of(helper))
+        # The backend registers with this watcher and gets no answer.
+        watcher = self.watch(answers=False)
+        self.wait("a registration", lambda: watcher.items)
+
+        mounted.close()
+        self.wait("the removal starts", lambda: not self.has_menu_thread(helper))
+        self.mount("next")
+        self.assertIsNone(helper.poll())
+        self.assertEqual(helper.wait(timeout=6), 1)
+        self.assertTrue(self.tray_lock_is_free())
+
+    @staticmethod
+    def has_menu_thread(helper):
+        """The backend ends this thread first when it removes an icon."""
+        for name in Path(f"/proc/{helper.pid}/task").glob("*/comm"):
+            try:
+                if name.read_text().startswith("tray-icon-menu"):
+                    return True
+            except OSError:
+                pass
+        return False
+
+    def white_icon_of(self, helper):
+        if not self.has_menu_thread(helper):
+            return None
+        for name in self.bus.list_names():
+            try:
+                if not name.startswith(":") or self.bus.call_blocking(
+                        "org.freedesktop.DBus", "/", "org.freedesktop.DBus",
+                        "GetConnectionUnixProcessID", "s", (name,)) != helper.pid:
+                    continue
+                properties = dbus.Interface(self.bus.get_object(
+                    name, "/StatusNotifierItem", introspect=False), dbus.PROPERTIES_IFACE)
+                pixels = bytes(properties.Get(ITEM, "IconPixmap")[0][2])
+            except dbus.DBusException:
+                continue
+            if b"\xf7\xf7\xf3" in pixels:
+                return name
+        return None
+
     def test_failed_mount_starts_no_helper(self):
         watcher = self.watch()
         env = dict(os.environ, STUDIOFS_CLIENT_ROOT=str(self.root), HOME=str(self.root))

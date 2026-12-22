@@ -51,6 +51,10 @@ desktop reports one; the menu action stays everywhere.
   CPUs the backend shuts its socket down but never closes it. This was a defect of the
   helper: when a volume was mounted while the last one ended, the helper showed a new
   icon and then stopped itself. The helper now ignores the sockets that it closed.
+- A review found that a mount which starts during a blocked removal reset the only
+  deadline, so the helper could keep the lock for good. The removal now has its own
+  deadline of two seconds. After 16 connections that the backend left open, the helper
+  exits and a mount starts a new one within a minute.
 - Three tests were wrong outside Linux. The keeper tests ran a shell that the Windows
   launcher cannot start that way, so exit codes were lost and one test passed for the
   wrong reason. One test unlocked a file twice, which Windows refuses. One set a socket
@@ -100,8 +104,8 @@ containers.
 
 - Before the change six of the first seven tests in `tools/test-linux-tray.py` failed,
   because no shared helper existed. The seventh checks that a failed mount starts none.
-  The review added two, for a dead bus and a headless helper. Both failed on the first
-  version of this change. All nine pass now.
+  Reviews added three, for a dead bus, a headless helper and a blocked removal. Each
+  failed before its fix. All ten pass now.
 - 50 tray unit tests pass. After the fixture fix 766 runs in parallel had no failure.
 - Three real FUSE mounts started at the same time gave one helper and one icon. With the
   object storage paused, a 48 MiB file gave a red icon and "changes pending (48MB left)"

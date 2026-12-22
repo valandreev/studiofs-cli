@@ -88,6 +88,9 @@ mod supported {
     /// The icon must be gone this long after the last mount, even if the desktop
     /// does not answer.
     const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+    /// Far below the usual limit of 1024 open files.
+    #[cfg(target_os = "linux")]
+    const MAX_LEFT_CONNECTIONS: usize = 16;
     const IDLE_CYCLE: Duration = Duration::from_millis(4400);
     const ACTIVE_CYCLE: Duration = Duration::from_millis(1200);
 
@@ -299,7 +302,7 @@ mod supported {
                 #[cfg(not(target_os = "linux"))]
                 self.set_hovered(None);
                 #[cfg(target_os = "linux")]
-                remove_icon(self.tray_icon.take());
+                remove_icon(self.tray_icon.take())?;
                 #[cfg(not(target_os = "linux"))]
                 drop(self.tray_icon.take());
                 self.mounts = None;
@@ -799,10 +802,14 @@ mod supported {
                         tracing::warn!("the desktop does not release the tray icon; stopping");
                         std::process::exit(1);
                     }
-                    // The backend waits forever on a dead bus. Twice in a row,
-                    // because a socket that is not connected yet looks the same.
                     #[cfg(target_os = "linux")]
                     {
+                        if removal_is_stuck() {
+                            tracing::warn!("the desktop does not release the tray icon; stopping");
+                            std::process::exit(1);
+                        }
+                        // The backend waits forever on a dead bus. Twice in a row,
+                        // because a socket that is not connected yet looks the same.
                         let before = std::mem::replace(&mut disconnected, session_bus_lost());
                         if before && disconnected {
                             tracing::warn!("the session bus is gone; stopping the tray icon");
@@ -824,17 +831,49 @@ mod supported {
             })
     }
 
-    /// Sockets of removed icons. The backend shuts them down, but may never close
-    /// them. Then they look like a connection that the bus closed.
     #[cfg(target_os = "linux")]
-    static REMOVED: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
+    struct Removal {
+        /// Set while an icon is being removed.
+        started: Option<Instant>,
+        /// Sockets of removed icons. The backend shuts them down, but may never
+        /// close them. Then they look like a connection that the bus closed.
+        sockets: Vec<PathBuf>,
+    }
 
+    /// Never locked while the backend works, because D-Bus can block it for good.
     #[cfg(target_os = "linux")]
-    fn remove_icon(icon: Option<TrayIcon>) {
-        let mut removed = REMOVED.lock();
+    static REMOVAL: parking_lot::Mutex<Removal> = parking_lot::Mutex::new(Removal {
+        started: None,
+        sockets: Vec::new(),
+    });
+
+    /// Fails when too many old connections are left. A mount then starts a new
+    /// helper.
+    #[cfg(target_os = "linux")]
+    fn remove_icon(icon: Option<TrayIcon>) -> anyhow::Result<()> {
+        REMOVAL.lock().started = Some(Instant::now());
         // Returns after the shutdown of the connection.
         drop(icon);
-        *removed = hung_up_sockets();
+        let sockets = hung_up_sockets();
+        let left = sockets.len();
+        *REMOVAL.lock() = Removal {
+            started: None,
+            sockets,
+        };
+        anyhow::ensure!(
+            left < MAX_LEFT_CONNECTIONS,
+            "{left} old D-Bus connections are still open"
+        );
+        Ok(())
+    }
+
+    /// Mounts that start meanwhile do not extend this deadline.
+    #[cfg(target_os = "linux")]
+    fn removal_is_stuck() -> bool {
+        REMOVAL
+            .lock()
+            .started
+            .is_some_and(|started| started.elapsed() >= SHUTDOWN_GRACE)
     }
 
     /// Whether the other side closed the D-Bus connection of the icon, which the
@@ -842,12 +881,12 @@ mod supported {
     /// other connected Unix socket that can be closed from outside.
     #[cfg(target_os = "linux")]
     fn session_bus_lost() -> bool {
-        // An icon that is just being removed needs no bus. Never wait for it.
-        REMOVED.try_lock().is_some_and(|removed| {
-            hung_up_sockets()
+        let removal = REMOVAL.lock();
+        // An icon that is being removed closes its connection itself.
+        removal.started.is_none()
+            && hung_up_sockets()
                 .iter()
-                .any(|socket| !removed.contains(socket))
-        })
+                .any(|socket| !removal.sockets.contains(socket))
     }
 
     /// The identities of all Unix sockets of this process that are shut down.
@@ -1239,13 +1278,20 @@ mod supported {
             }
             assert!(!session_bus_lost());
             // The backend can leave its closed socket open for good.
-            remove_icon(Some(tray));
+            remove_icon(Some(tray)).unwrap();
             assert!(!session_bus_lost(), "a removed icon is not a lost bus");
             // It must not hide that the next connection is closed.
             let (_connection, bus) = std::os::unix::net::UnixStream::pair().unwrap();
             assert!(!session_bus_lost());
             drop(bus);
             assert!(session_bus_lost());
+            // One connection left by each removal must not add up.
+            let mut left = Vec::new();
+            while remove_icon(None).is_ok() {
+                assert!(left.len() < MAX_LEFT_CONNECTIONS, "no limit");
+                left.push(std::os::unix::net::UnixStream::pair().unwrap().0);
+            }
+            assert!(left.len() + 2 >= MAX_LEFT_CONNECTIONS, "{}", left.len());
         }
 
         #[cfg(target_os = "linux")]
