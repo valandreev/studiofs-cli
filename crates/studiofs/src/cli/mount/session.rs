@@ -2305,7 +2305,7 @@ fn guard_mount_pid_file(actual_mount_path: &str) -> anyhow::Result<()> {
         std::process::id(),
         utils::read_pid_file,
         utils::remove_pid_file,
-        utils::mount_is_active,
+        |mount_point| Ok(utils::acquire_mount_lock_after_probes(mount_point)?.is_none()),
     )
 }
 
@@ -2412,7 +2412,7 @@ fn pluralize(unit: &str, count: usize) -> String {
 fn acquire_mount_lock(actual_mount_path: &str) -> anyhow::Result<utils::MountLockGuard> {
     guard_mount_pid_file(actual_mount_path)?;
 
-    let Some(mount_lock) = utils::try_acquire_mount_lock(actual_mount_path)? else {
+    let Some(mount_lock) = utils::acquire_mount_lock_after_probes(actual_mount_path)? else {
         match utils::read_pid_file(actual_mount_path) {
             Ok((pid, _, _)) => anyhow::bail!(
                 "Already mounted at '{}' (PID {}). Run `studiofs umount \"{}\"` first.",
@@ -2816,6 +2816,29 @@ fn configure_windows_daemon(cmd: &mut std::process::Command) -> anyhow::Result<(
     Ok(())
 }
 
+/// Let a background StudioFS process outlive this one and its terminal.
+pub(crate) fn detach_process(cmd: &mut std::process::Command) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    configure_windows_daemon(cmd)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Create a new session so the child is fully detached from the terminal.
+        unsafe {
+            // SAFETY: `setsid` is run in the pre-exec hook before `exec`; no Rust
+            // state is touched after this point in the parent process.
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Re-execute the current process without `-d`/`--detach`, detached from the
 /// terminal. The child enables daily-rotated tracing logs under the client root.
 fn spawn_daemon(
@@ -2855,24 +2878,7 @@ fn spawn_daemon(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
-    #[cfg(windows)]
-    configure_windows_daemon(&mut cmd)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // Create a new session so the child is fully detached from the terminal.
-        unsafe {
-            // SAFETY: `setsid` is run in the pre-exec hook before `exec`; no Rust
-            // state is touched after this point in the parent process.
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
+    detach_process(&mut cmd)?;
 
     let mut child = cmd
         .spawn()
@@ -4589,6 +4595,42 @@ mod tests {
         .expect_err("failed child state should fail readiness wait");
 
         assert!(err.to_string().contains("reported failed mount state"));
+    }
+
+    #[test]
+    fn mount_startup_survives_a_diagnostic_lock_probe() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let claim = startup_mount_point(&temp);
+        let point = claim.to_string();
+        // A leftover record also sends startup through the stale-record check.
+        utils::try_acquire_mount_lock(&point)
+            .unwrap()
+            .unwrap()
+            .persist_record_state(
+                &point,
+                "demo",
+                4242,
+                None,
+                utils::MountRecordStatus::Mounted,
+                None,
+            )
+            .unwrap();
+        let probe = std::fs::File::open(utils::mount_lock_file_path(&point).unwrap()).unwrap();
+        probe.lock_shared().unwrap();
+        std::thread::scope(|scope| {
+            let (done, finished) = std::sync::mpsc::channel();
+            let point = &point;
+            scope.spawn(move || done.send(acquire_mount_lock(point).map(drop)));
+            let early = finished.recv_timeout(Duration::from_millis(20)).ok();
+            drop(probe);
+            early
+                .unwrap_or_else(|| finished.recv_timeout(Duration::from_secs(5)).unwrap())
+                .expect("a probe is not a mount");
+        });
+
+        let _owner = utils::try_acquire_mount_lock(&point).unwrap().unwrap();
+        let error = acquire_mount_lock(&point).err().expect("a real owner");
+        assert!(error.to_string().contains("Already mounted"), "{error}");
     }
 
     #[test]
