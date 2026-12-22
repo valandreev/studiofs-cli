@@ -1010,12 +1010,19 @@ parent is unchanged. Finder's `.DS_Store` inside `.Trashes/<uid>` stays a
 client-local ignored file that keeps its name after the last handle closes,
 like Linux `info/` drafts; other clients never see it.
 
+`.Trashes/<uid>` and the retained views in it are synthesized and store no
+xattrs: `setxattr` and `removexattr` fail with `EOPNOTSUPP`. Finder sets
+`com.apple.FinderInfo` on `.Trashes/<uid>` at each mount, so legacy macFUSE
+does not log a warning for that one rejection. Any other rejected `setxattr`
+still logs one.
+
 Focused bridge checks (not full crate suites):
 
 ```bash
 cargo test -p studiofs-linux-fuse --lib linux_fuse_session_configures_linux_profile_zero_ttl_direct_io_and_trash_containers
 cargo test -p studiofs-linux-fuse --lib low_level::tests::mounted_linux_gio_trash_retains_lists_restores_and_clears -- --ignored --exact --nocapture
 cargo test -p studiofs-macfuse --lib macfuse_adapter_configures_macos_profile_and_zero_ttl_for_trash_containers
+cargo test -p studiofs-macfuse --lib finder_info_probe_on_user_trash_dir_is_rejected_without_warning
 ```
 
 On WSL with sources on DrvFS, keep build output separate and run the rebuilt
