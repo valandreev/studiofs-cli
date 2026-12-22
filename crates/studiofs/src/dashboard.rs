@@ -1,4 +1,5 @@
-//! Read-only loopback status bridge over the shared diagnostics reader.
+//! Read-only loopback status bridge over the shared diagnostics reader,
+//! together with the page that displays it.
 //!
 //! The launcher owns one server for the whole client root. Dropping or
 //! stopping it ends every connection; nothing runs between requests.
@@ -36,6 +37,28 @@ const CONNECTION_DEADLINE: Duration = Duration::from_secs(10);
 /// Any number of open pages costs each mount at most one sample per second.
 const REPORT_TTL: Duration = Duration::from_secs(1);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Path, content type and body of the embedded page. It loads nothing else.
+const PAGE: [(&str, &str, &str); 3] = [
+    (
+        "/",
+        "text/html; charset=utf-8",
+        include_str!("dashboard/web/dashboard.html"),
+    ),
+    (
+        "/dashboard.css",
+        "text/css; charset=utf-8",
+        include_str!("dashboard/web/dashboard.css"),
+    ),
+    (
+        "/dashboard.mjs",
+        "text/javascript; charset=utf-8",
+        include_str!("dashboard/web/dashboard.mjs"),
+    ),
+];
+const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+    connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; \
+    frame-ancestors 'none'";
 
 pub(crate) struct LocalStatusServer {
     address: SocketAddr,
@@ -126,7 +149,9 @@ impl Bridge {
         if !same_origin(request.headers(), host) {
             return error(StatusCode::FORBIDDEN, "cross_origin");
         }
-        if request.uri().path() != STATUS_PATH {
+        let path = request.uri().path();
+        let asset = PAGE.iter().find(|asset| asset.0 == path);
+        if asset.is_none() && path != STATUS_PATH {
             return error(StatusCode::NOT_FOUND, "not_found");
         }
         if !matches!(*request.method(), Method::GET | Method::HEAD) {
@@ -135,6 +160,9 @@ impl Bridge {
                 .headers_mut()
                 .insert(header::ALLOW, header::HeaderValue::from_static("GET, HEAD"));
             return response;
+        }
+        if let Some((_, content_type, body)) = asset {
+            return page(content_type, body);
         }
         match self.report().await {
             Some(body) => reply(StatusCode::OK, body),
@@ -194,6 +222,19 @@ fn same_origin(headers: &HeaderMap, host: &str) -> bool {
 fn error(status: StatusCode, code: &'static str) -> Response<Full<Bytes>> {
     let body = serde_json::json!({"api_version": status::API_VERSION, "error": code});
     reply(status, Bytes::from(body.to_string()))
+}
+
+fn page(content_type: &'static str, body: &'static str) -> Response<Full<Bytes>> {
+    let mut response = reply(StatusCode::OK, Bytes::from_static(body.as_bytes()));
+    for (name, value) in [
+        (header::CONTENT_TYPE, content_type),
+        (header::CONTENT_SECURITY_POLICY, PAGE_POLICY),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, header::HeaderValue::from_static(value));
+    }
+    response
 }
 
 fn reply(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {

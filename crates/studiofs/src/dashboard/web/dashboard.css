@@ -1,0 +1,156 @@
+:root {
+  color-scheme: light dark;
+  --bg: #fbfaf6;
+  --card: #ffffff;
+  --text: #111317;
+  --muted: #565d68;
+  --line: #d9d5c9;
+  --accent: #234a78;
+  --ok: #1d6b3c;
+  --warn: #8a4a12;
+  --bad: #a32020;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111317;
+    --card: #171c23;
+    --text: #f4f1e8;
+    --muted: #a9b0bb;
+    --line: #2d333d;
+    --accent: #6f9fd6;
+    --ok: #6cc48c;
+    --warn: #e39a63;
+    --bad: #f08a8a;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0 auto;
+  max-width: 80rem;
+  padding: 1rem;
+  background: var(--bg);
+  color: var(--text);
+  font: 1rem/1.45 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+
+header,
+footer {
+  color: var(--muted);
+}
+
+header p,
+footer p {
+  margin: 0.25rem 0;
+}
+
+footer {
+  max-width: 50rem;
+  margin-top: 1.5rem;
+  font-size: 0.875rem;
+}
+
+h1 {
+  margin: 0;
+  color: var(--accent);
+  font-size: 1.5rem;
+}
+
+h2 {
+  margin: 0;
+  font-size: 1.125rem;
+}
+
+h3 {
+  margin: 1rem 0 0.25rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+#summary {
+  color: var(--text);
+}
+
+#volumes {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 23rem), 1fr));
+  align-items: start;
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+article,
+.notice,
+.empty {
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--card);
+}
+
+.notice {
+  border-color: var(--warn);
+}
+
+article p {
+  margin: 0.25rem 0;
+}
+
+.place {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+dl {
+  margin: 0;
+}
+
+dl > div {
+  display: grid;
+  grid-template-columns: 9rem 1fr;
+  gap: 0.75rem;
+  padding: 0.25rem 0;
+  border-top: 1px solid var(--line);
+}
+
+dt {
+  color: var(--muted);
+}
+
+dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-tone="ok"] {
+  color: var(--ok);
+}
+
+[data-tone="warn"] {
+  color: var(--warn);
+}
+
+[data-tone="bad"] {
+  color: var(--bad);
+}
+
+[data-row="state"] dd,
+[data-row="published"] dd {
+  font-weight: 600;
+}
+
+@media (max-width: 26rem) {
+  dl > div {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+}
