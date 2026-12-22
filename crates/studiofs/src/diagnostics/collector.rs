@@ -9,7 +9,7 @@ pub(crate) use transport::is_snapshot;
 #[cfg(test)]
 use transport::{exchange, frame};
 
-pub(super) const DEADLINE: Duration = Duration::from_secs(1);
+pub(crate) const DEADLINE: Duration = Duration::from_secs(1);
 pub(super) const FRAME_LIMIT: usize = 256 * 1024;
 pub(super) const EVENT_LIMIT: usize = 16;
 pub(crate) const RECORD_LIMIT: u64 = 64 * 1024;
@@ -55,11 +55,14 @@ impl Counters {
 
 /// Optional gauges from the same authenticated Health frame. Read before
 /// serde defaults can turn an absent field into a measured zero.
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct HealthGauges {
+    pub pid: u32,
     pub cache_path: PathBuf,
     pub pending_uploads: Option<u64>,
     pub pending_bytes: Option<u64>,
     pub complete: Option<bool>,
+    pub retrying: bool,
     pub dirty_bytes: Option<u64>,
     pub backend_matches: bool,
     pub rebootstrap: bool,
@@ -128,11 +131,14 @@ impl LocalEvidenceReader {
         let (d, value) = self.request(None).await?;
         let upload = &value["upload"];
         let pg = &value["synchronization"]["state"]["pg_sync"];
+        let retries = |stats: &Value| stats["pending_retry_count"].as_u64().unwrap_or(0) > 0;
         let gauges = HealthGauges {
+            pid: d.pid,
             cache_path: PathBuf::from(&d.cache_path),
             pending_uploads: upload["pending_uploads"].as_u64(),
             pending_bytes: upload["pending_upload_bytes"].as_u64(),
             complete: upload["pending_upload_bytes_complete"].as_bool(),
+            retrying: retries(upload) || retries(&value["write_path"]["upload"]),
             dirty_bytes: value["write_path"]["dirty_pressure"]["total_dirty_bytes"].as_u64(),
             backend_matches: self.backend.is_none_or(|selected| {
                 pg["backend"].is_null() || pg["backend"] == serde_json::json!(selected)

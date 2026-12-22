@@ -317,6 +317,44 @@ impl RuntimeProfilingBackend for BlockingProfilingBackend {
     }
 }
 
+/// Serve `health` over real local transport as this process's locked "demo" mount.
+pub(crate) fn serve_live_mount(
+    runtime: &Handle,
+    root: &Path,
+    health: DiagnosticsHealthSnapshot,
+) -> (fs::File, LocalDiagnosticsHost) {
+    let mounts = root.join("mounts");
+    let mut source = static_source();
+    source.session.pid = std::process::id();
+    source.health = health;
+    let mount_point = source.session.mount_point.clone();
+    let path = |extension| utils::mount_record_path_in_mounts_dir(&mounts, &mount_point, extension);
+    let (host, discovery) = LocalDiagnosticsHost::start_for_test(
+        runtime,
+        &mounts,
+        &utils::sanitize_mount_point(&mount_point),
+        Arc::new(source),
+    )
+    .expect("start diagnostics host");
+    let record = utils::MountRecordInfo {
+        pid: discovery.pid,
+        volume: discovery.volume.clone(),
+        mount_point: mount_point.clone(),
+        cache_path: Some(discovery.cache_path.clone()),
+        status: utils::MountRecordStatus::Mounted,
+        diagnostics: Some(discovery),
+        ..Default::default()
+    };
+    let lock = fs::File::create(path("lock")).expect("create mount lock");
+    lock.lock().expect("hold mount lock");
+    fs::write(
+        path("json"),
+        serde_json::to_vec(&record).expect("encode mount record"),
+    )
+    .expect("write mount record");
+    (lock, host)
+}
+
 pub(super) fn static_source() -> StaticDiagnosticsSource {
     StaticDiagnosticsSource {
         session: DiagnosticsSessionInfo {

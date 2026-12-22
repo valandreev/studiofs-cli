@@ -40,6 +40,26 @@ Ordinary reads, prefetch and unrelated peer writes do not themselves represent
 local outbound work. Startup, missing legacy telemetry, failed verification and
 stale or unavailable status cannot certify completion and do not show the flag.
 
+The colors present the outbound verdict of the shared
+[sync health classifier](diagnostics-sync-health.md), also used by `status` and
+Doctor. `pending` and `failed` pulse red, `synchronized` shows the flag, and
+`unknown` is white. The tray adds no synchronization rules of its own.
+
+After the state, the tooltip gives the first reason that applies:
+
+| Tooltip reason | What to do |
+| --- | --- |
+| `sync failed` | Keep the cache and check upload errors in `studiofs status`. |
+| `status stale` or `status unavailable` | Check that the mount responds and the clock is correct. |
+| `sync blocked` | Metadata needs a rebootstrap or hit a fatal error. Check `studiofs status`. |
+| `offline` | Restore access to the metadata service. |
+| `retrying uploads` | Check the network and S3 access. |
+| `sync error` | Metadata sync is degraded. Check `studiofs status`. |
+| `catching up with shared changes` | Wait for this mount to apply changes from other computers. |
+
+The remaining upload size appears only when every pending length is known.
+A long volume name is shortened so Windows cannot cut off the reason.
+
 The tooltip says “safe to shut down” only for a fresh confirmed observation.
 Applications can write again after that observation. Close applications and
 unmount normally before powering off; the tray observation does not replace the
@@ -47,9 +67,11 @@ filesystem's shutdown barriers. Local crash recovery from cache is a separate,
 weaker guarantee than this indicator's remote synchronization guarantee.
 
 The tray polls mount-local Health diagnostics every 300 ms while starting,
-active, or unavailable, and every 750 ms when idle, with a one-second request
-timeout. Health reads runtime counters and pending work without enumerating
-inode lifecycles; per-inode ZeroIO details are computed only for explicit
+active, or unavailable, and every 750 ms when idle. Each poll uses the
+[local evidence reader](diagnostics-sync-health.md#local-evidence-reader), which
+verifies the mount session and has a one-second deadline. The tray also rejects a
+reply from any process other than its own mount. Health reads runtime counters
+and pending work without enumerating inode lifecycles; per-inode ZeroIO details are computed only for explicit
 RuntimeSnapshot requests. Reported activity expires after two seconds without
 a fresh heartbeat, including active upload estimates. Startup remains in its
 starting state during the five-second diagnostics grace period. The icon animation

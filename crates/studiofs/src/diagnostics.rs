@@ -183,4 +183,4 @@ use workflow::*;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::sample_discovery;
+pub(crate) use tests::{sample_discovery, serve_live_mount};
