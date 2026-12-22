@@ -86,7 +86,8 @@ dashboard together with the mount that started it. A mount does not restart a
 service that is only unresponsive; the next launch replaces it.
 
 The service holds no open file or socket of the mount that started it. On Linux
-such a copy would keep `fusermount3` from detaching a killed mount.
+such a copy would keep `fusermount3` from detaching a killed mount. On Windows it
+would keep whoever captures the output of a script with a mount waiting.
 
 `STUDIOFS_E2E_DISABLE_DASHBOARD=1` turns the start by mounts off for test drivers.
 It is not a user setting and does not affect `studiofs dashboard` or the tray.

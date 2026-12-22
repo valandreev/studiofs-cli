@@ -23,15 +23,22 @@ use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
 mod browser;
+#[cfg(windows)]
+mod detached;
 #[cfg(test)]
 mod tests;
+
+#[cfg(windows)]
+use detached::Child;
+#[cfg(unix)]
+use std::process::Child;
 
 /// Outside the ephemeral ranges, so the address usually survives a restart.
 const DEFAULT_PORT: u16 = 11515;
@@ -373,9 +380,13 @@ fn start_service(root: &Path) -> Result<Child> {
 
 fn spawn_detached(command: &mut Command) -> Result<Child> {
     #[cfg(unix)]
-    close_descriptors_on_exec().context("keep open files out of the dashboard process")?;
-    super::mount::detach_process(command)?;
-    Ok(command.spawn()?)
+    {
+        close_descriptors_on_exec().context("keep open files out of the dashboard process")?;
+        super::mount::detach_process(command)?;
+        Ok(command.spawn()?)
+    }
+    #[cfg(windows)]
+    Ok(detached::spawn(command)?)
 }
 
 /// The service outlives its starter and must not keep anything of it open.

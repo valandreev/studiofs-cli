@@ -6,6 +6,7 @@ const FIXTURE_ROOT: &str = "STUDIOFS_TEST_DASHBOARD_ROOT";
 const FIXTURE_PORT: &str = "STUDIOFS_TEST_DASHBOARD_PORT";
 const FIXTURE_VERSION: &str = "STUDIOFS_TEST_DASHBOARD_VERSION";
 const FIXTURE_IDLE_MS: &str = "STUDIOFS_TEST_DASHBOARD_IDLE_MS";
+const FIXTURE_CALLER: &str = "STUDIOFS_TEST_DASHBOARD_CALLER";
 const LONG: Duration = Duration::from_secs(120);
 
 /// Child process of the other tests. Does nothing in an ordinary test run.
@@ -22,6 +23,38 @@ fn dashboard_service_fixture() {
         Duration::from_millis(var(FIXTURE_IDLE_MS).parse().unwrap()),
     )
     .unwrap();
+}
+
+/// Starts or reuses a service that runs in a process of this test binary.
+fn launch_at(
+    root: &Path,
+    port: u16,
+    version: &str,
+    idle: Duration,
+    any_version: bool,
+) -> Result<Dashboard> {
+    Launcher {
+        paths: Paths::new(root),
+        version,
+        any_version,
+        port,
+        start: || {
+            let mut command = Command::new(std::env::current_exe()?);
+            command
+                .args([
+                    "--exact",
+                    "cli::dashboard::tests::dashboard_service_fixture",
+                ])
+                .env(FIXTURE_ROOT, root)
+                .env(FIXTURE_PORT, port.to_string())
+                .env(FIXTURE_VERSION, version)
+                .env(FIXTURE_IDLE_MS, idle.as_millis().to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null());
+            spawn_detached(&mut command)
+        },
+    }
+    .launch()
 }
 
 struct Root(tempfile::TempDir);
@@ -56,28 +89,7 @@ impl Root {
         idle: Duration,
         any_version: bool,
     ) -> Result<Dashboard> {
-        Launcher {
-            paths: self.paths(),
-            version,
-            any_version,
-            port,
-            start: || {
-                let mut command = Command::new(std::env::current_exe()?);
-                command
-                    .args([
-                        "--exact",
-                        "cli::dashboard::tests::dashboard_service_fixture",
-                    ])
-                    .env(FIXTURE_ROOT, self.path())
-                    .env(FIXTURE_PORT, port.to_string())
-                    .env(FIXTURE_VERSION, version)
-                    .env(FIXTURE_IDLE_MS, idle.as_millis().to_string())
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null());
-                spawn_detached(&mut command)
-            },
-        }
-        .launch()
+        launch_at(self.path(), port, version, idle, any_version)
     }
 
     fn launch(&self) -> Dashboard {
@@ -431,6 +443,58 @@ fn dashboard_service_holds_no_descriptor_of_its_starter() {
     assert!(answers(root.service().port));
 }
 
+/// Child processes of the next test: a script that runs a mount, and the mount,
+/// which starts the service and ends. Does nothing in an ordinary test run.
+#[test]
+fn dashboard_caller_fixture() {
+    let root = || std::env::var_os(FIXTURE_ROOT).unwrap();
+    match std::env::var(FIXTURE_CALLER).as_deref() {
+        Ok("script") => assert!(
+            caller("mount", Path::new(&root()))
+                .status()
+                .unwrap()
+                .success()
+        ),
+        Ok("mount") => {
+            launch_at(Path::new(&root()), 0, "1.0.0", LONG, true).unwrap();
+        }
+        _ => {}
+    }
+}
+
+fn caller(role: &str, root: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "cli::dashboard::tests::dashboard_caller_fixture"])
+        .env(FIXTURE_CALLER, role)
+        .env(FIXTURE_ROOT, root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+/// Whoever captures the output of a script waits until every copy of the pipe
+/// is closed. The service outlives the mount and must not hold one.
+#[test]
+fn dashboard_does_not_hold_the_output_of_a_script_that_ran_a_mount() {
+    let root = Root::new();
+    let mut script = caller("script", root.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = script.stdout.take().unwrap();
+    let (ended, end) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = ended.send(output.read_to_end(&mut Vec::new()));
+    });
+    assert!(script.wait().unwrap().success());
+    let end = end.recv_timeout(Duration::from_secs(10));
+    assert!(answers(root.service().port), "the service stays");
+    end.expect("the service holds the output of the script")
+        .unwrap();
+}
+
 #[test]
 fn dashboard_reports_a_service_that_cannot_start() {
     let root = Root::new();
@@ -441,11 +505,12 @@ fn dashboard_reports_a_service_that_cannot_start() {
         port: 0,
         // Rejected by the test harness, so this child exits with an error.
         start: || {
-            Ok(Command::new(std::env::current_exe()?)
-                .arg("--not-an-option")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?)
+            spawn_detached(
+                Command::new(std::env::current_exe()?)
+                    .arg("--not-an-option")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null()),
+            )
         },
     }
     .launch()

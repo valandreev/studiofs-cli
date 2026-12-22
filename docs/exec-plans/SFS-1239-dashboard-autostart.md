@@ -23,7 +23,8 @@ unmount the eight hours start. The usual address becomes
 - [x] (2026-12-22) Documentation in English and Ukrainian, checks, local commit.
 - [x] (2026-12-22) Review follow-up: mounts keep a working service of another version,
   remaining test drivers opt out, Windows guide explains how to stop the service.
-- [ ] Native runs on Windows and macOS.
+- [x] (2026-12-22) Native Windows run, and a fix for the inherited output of a script.
+- [ ] Native run on macOS.
 
 ## Surprises & Discoveries
 
@@ -34,6 +35,10 @@ unmount the eight hours start. The usual address becomes
   tray on Linux starts before the mount, so this did not happen before.
 - `tools/release/windows_cache_upgrade.py` requires that no process holds a file
   in the client root after an unmount. The dashboard holds its lock and log there.
+
+- On Windows a child of `std::process::Command` inherits every inheritable handle,
+  also those that a surrounding script passed down. After an unmount the dashboard
+  kept the captured output of such a script open, so its reader waited for hours.
 
 ## Decision Log
 
@@ -61,6 +66,9 @@ unmount the eight hours start. The usual address becomes
   running `studiofs.exe` cannot be replaced.
 - Decision: mark descriptors close-on-exec in the parent before each start.
   Rationale: it needs no code between fork and exec and no particular kernel.
+- Decision: on Windows start the service with `CreateProcessW` and no handle
+  inheritance. Rationale: it covers handles that this process does not know, and
+  stable Rust has no such option. Mount daemons end with the mount and keep `Command`.
 - Decision: `STUDIOFS_E2E_DISABLE_DASHBOARD=1` for test drivers only.
   Rationale: drivers create many client roots and check for open files.
 
@@ -85,8 +93,13 @@ mount was then killed and `fusermount3` detached it at once. No browser was open
 until `studiofs dashboard`. With an unusable dashboard directory the mount still
 returned in about 0.2 s and logged one warning.
 
-Not verified: Windows and macOS builds and mounts, a snapshot mount with a real
-backend, a systemd unit, and the full eight hours, which tests shorten.
+On Windows 11 with WinFsp, two disposable volumes shared one page at port 11515, no
+browser opened, and the page stayed after the last unmount. A new test failed because
+the service held the output of a script that ran a mount; it passes with the fix. In
+the native run that output then ended within 0.1 s of the unmount.
+
+Not verified: macOS builds and mounts, a snapshot mount with a real backend, a
+systemd unit, and the full eight hours, which tests shorten.
 
 ## Context and Orientation
 

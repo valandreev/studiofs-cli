@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use super::runtime_tuning::PublicRuntimeTuningArgs;
 use studiofs_meta::snapshot::SnapshotId;
 
-pub(crate) use session::{MountSession, detach_process};
+pub(crate) use session::MountSession;
+#[cfg(unix)]
+pub(crate) use session::detach_process;
 pub(in crate::cli) use session::{resolve_cache_dir_for_mount, write_marker_verified_record};
 
 #[derive(Debug, Clone)]
