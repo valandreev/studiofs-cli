@@ -25,7 +25,7 @@ The new test covers all three failures. Before the change it failed with
 Each run used PostgreSQL 18 and RustFS from `docker/compose.e2e.yml` under a
 separate Compose project, FUSE mounts, and the actual `studiofs` commands. Every
 mount had an explicit `--cache-dir`. Client roots, caches and mount points were
-under `target/`, and the driver checked the reported cache path before it wrote
+under `target/`, and the test script checked the reported cache path before it wrote
 data. A small Node.js script ran the page code served by the dashboard with a
 stand-in DOM and its normal two-second refresh. No browser was used.
 
@@ -98,24 +98,26 @@ cargo test -p studiofs --bin studiofs tray::
 
 ## Windows and macOS
 
-The QA driver supplied these results. They were not repeated on Linux, and the
-driver records the exact commit of each native build.
+The QA driver supplied these results for the base commit
+`55cfbb5cba3d9fadf5abbf897527203533a225b0`, before the correction above. They
+were not repeated on Linux.
 Launcher and tray sources are identical to `3da4f6b`, so the native SFS-997
 results for launching and the tray still apply.
 
 | Platform | Automated | Mounted |
 | --- | --- | --- |
-| Windows, WinFsp | 217 focused Rust, 75 cache and VFS, 27 UI | Real PostgreSQL and RustFS with separate caches: 20 million bytes read back exactly on both clients; 16,777,216 pending bytes resumed after a remount and synchronized; disconnected after unmount |
-| macOS 27.3 arm64, macFUSE | 23 dashboard, 34 tray, 94 diagnostics, 13 lock and record, 27 UI, 222 cache, 238 adapter, 2 mount | Adapter fixture without object storage, dashboard open: three files exact after a remount; publication reported as failed, as expected; disconnected after unmount |
+| Windows, WinFsp | 217 focused Rust, 75 cache and VFS, 27 UI | One separately isolated run with disposable PostgreSQL and RustFS and an explicit cache for each client: 20 million bytes read back exactly on both clients; 16,777,216 pending bytes resumed after a remount and synchronized; disconnected after unmount |
+| macOS 27.3 arm64, macFUSE | 23 dashboard, 34 tray, 94 diagnostics, 13 lock and record, 27 UI, 222 cache, 238 adapter, 2 mount | Adapter fixture, not a full remote backend, with the dashboard open and no object storage: three files exact after a remount; publication reported as failed, as expected; disconnected after unmount |
 
-The 27 UI tests are the set before this correction. The changed page has not run
-on Windows or macOS; it has no platform-specific code.
+The corrected page has not run on Windows or macOS. The correction changes only
+the page script, which is the same on every platform.
 
 ## Not verified
 
-- The tray icon and menu on a graphical Linux desktop. They are assumed to work;
-  check them if a real report arrives.
-- A visual click on the tray action on macOS.
+- The tray icon and menu on a graphical Linux desktop. The owner does not require
+  this check; revisit it if a real report arrives.
+- A visual click on the tray action on macOS. No graphical tray result is claimed
+  here for any platform.
 - Layout in a browser on Linux.
 - Mounted publication to real object storage on macOS.
 - A live mount with Valkey or with low disk space.
