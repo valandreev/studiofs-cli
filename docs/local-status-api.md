@@ -1,0 +1,172 @@
+# Local status API v1
+
+One loopback HTTP endpoint describes every volume known to this client. It is
+the contract for the dashboard page (SFS-995, SFS-996) and its launchers
+(SFS-997). The implementation is
+[dashboard.rs](../crates/studiofs/src/dashboard.rs).
+
+```text
+GET http://127.0.0.1:<port>/api/v1/status
+```
+
+There is no login, remote mode or mutating route. The bridge reads the same
+mount records, authenticated diagnostics IPC and
+[sync classifier](diagnostics-sync-health.md) as `status` and `doctor`. It never
+contacts PostgreSQL, Valkey or object storage, never reads through a mount and
+never opens a volume database.
+
+## Service lifecycle
+
+`LocalStatusServer::start(client_root, port)` binds `127.0.0.1` and returns once
+the socket listens. The address is not configurable. Port 0 picks a free port,
+and `address()` returns the result. A port in use is an ordinary bind error.
+`stop()` (or dropping the value) closes the listener and all connections.
+
+The server runs inside the process that starts it, for one client root, whether
+or not a volume is mounted. It is not a daemon and does not belong to a mount.
+No command starts it yet: port choice, reuse of a running instance and the
+browser launch belong to SFS-997. SFS-995 adds its page to the same listener,
+because the bridge rejects requests from any other origin.
+
+## Requests
+
+`GET` and `HEAD` are the only methods. Query strings are ignored.
+
+| Status | `error` | Cause |
+| --- | --- | --- |
+| 200 | | Report. Check each volume, since one of them can be unknown. |
+| 403 | `forbidden_host` | `Host` is not `127.0.0.1:<port>` or `localhost:<port>` |
+| 403 | `cross_origin` | A foreign `Origin`, or `Sec-Fetch-Site` other than `same-origin` or `none` |
+| 404 | `not_found` | Any other path |
+| 405 | `method_not_allowed` | Any other method |
+| 503 | `discovery_unavailable` | The client root could not be read in time. This is not an empty list. |
+
+Errors have the body `{"api_version":1,"error":"<code>"}`. Responses never carry
+CORS headers and are marked `no-store`.
+
+Nothing is collected between requests. Simultaneous requests share one
+collection and its result is reused for one second, however many pages are
+open. A two-second refresh is a reasonable default. Discovery may take one
+second and all mounts together two more; one unresponsive mount becomes
+`unknown` without delaying the others further. The bridge serves 16 connections
+at once and closes each after its reply or after ten seconds.
+
+## Report
+
+```json
+{
+  "api_version": 1,
+  "generated_unix_ms": 1798000000000,
+  "discovery_complete": true,
+  "volumes": [
+    {
+      "name": "projects",
+      "uuid": "6f0c0f0e-5c0e-4a53-9d53-2f6d3c0f9a11",
+      "state": "mounted",
+      "reason": null,
+      "mount": {
+        "mount_point": "/mnt/projects",
+        "bridge": "fuse",
+        "read_only": false,
+        "started_unix_ms": 1797990000000
+      },
+      "sync": { "schema_version": 1, "validity": "fresh", "outbound": "pending" },
+      "metadata": { "lifecycle": "live", "local_applied_version": 91, "remote_head_version": 91 },
+      "cache": { "dirty_bytes": 4096, "disk_available_bytes": 800000000000 },
+      "transfer": { "pending_uploads": 2, "pending_upload_bytes": 4096 },
+      "recent_events": []
+    },
+    {
+      "name": "archive",
+      "uuid": null,
+      "state": "disconnected",
+      "reason": null,
+      "mount": null,
+      "sync": null,
+      "metadata": null,
+      "cache": null,
+      "transfer": null,
+      "recent_events": null
+    }
+  ]
+}
+```
+
+The nested objects above are abbreviated. Every key below is always present.
+Null means unknown or unavailable. Never display it as zero, idle or healthy.
+Within v1, fields and enum values can be added but not removed or redefined, so
+treat an unrecognized `state` as `unknown` and ignore unrecognized keys.
+
+`volumes` is sorted by name, which is the unique key. It holds every directory
+`meta/<name>` with a `<name>.db` file and every volume with an active mount
+record. Snapshot mounts (`smount`) are separate from the live volume and are not
+listed. `discovery_complete` is false when some entry could not be read or
+attributed, or when a directory exceeds 256 entries. Volumes can then be missing.
+
+### State
+
+| `state` | `reason` | Meaning |
+| --- | --- | --- |
+| `mounted` | null | A verified mount answered with current evidence |
+| `starting` | `mount_starting` | The mount process is running but not attached yet |
+| `degraded` | `reported_degraded` | The mount recorded degraded synchronization |
+| `degraded` | `attention_required` | The sample shows a failure, required rebootstrap or a lost metadata connection. See `sync.actions`. |
+| `failed` | `mount_failed` | The process still holds the mount after reporting a failure |
+| `disconnected` | null | Known locally, not mounted |
+| `disconnected` | `stale_record` | Not mounted. An earlier mount left its record, so unpublished work may remain. |
+| `unknown` | `diagnostics_unavailable` | A mount is active but did not give a verifiable answer in time |
+| `unknown` | `sample_not_fresh` | The answer is stale, future or otherwise invalid. See `sync.validity`. |
+| `unknown` | `multiple_mounts` | More than one active mount of this volume |
+| `unknown` | `unrecognized_status` | The record comes from a newer client |
+| `unknown` | `discovery_incomplete` | An unreadable local file or active record prevents a conclusion |
+
+`mounted` describes the mount only. It never means that work is published. For
+that use `sync.outbound`, where only `synchronized` confirms publication at the
+sample time. Startup catch-up after attach appears as `mounted` with
+`sync.inbound` `catching_up`.
+
+### Volume objects
+
+- `uuid` is set only after the mount session confirmed it.
+- `mount` is null without a single active mount. Before verification only
+  `mount_point` is set.
+- `sync` is the unchanged [sync health schema v1](diagnostics-sync-health.md),
+  including `age_ms`, `validity`, `phases` and `actions`. Ages are relative to
+  the collection, at most one second before the response.
+- `metadata`: `lifecycle`, `local_applied_version`, `remote_head_version`,
+  `remaining_version_distance`, `pending_ops`, `inflight_ops`,
+  `rebootstrap_required`, `sync_errors`, `last_error`,
+  `last_successful_sync_unix_ms`. It covers PostgreSQL and Redis-compatible
+  services. `last_error` is a code such as `remote_unavailable` or `timeout`,
+  never error text.
+- `cache`: `dirty_bytes`, `dirty_limit_bytes`, `hits`, `hit_bytes`,
+  `disk_available_bytes`, `disk_total_bytes`. Disk capacity is known only for the
+  default cache location.
+- `transfer`: `pending_uploads`, `pending_upload_bytes`,
+  `pending_upload_bytes_complete`, `oldest_pending_upload_age_ms`,
+  `active_uploads`, `pending_retries`, `completed_uploads`,
+  `completed_upload_bytes`, `downloads`, `downloaded_bytes`, `download_errors`,
+  `download_retries`. Unless `pending_upload_bytes_complete` is true, treat the
+  pending bytes as a lower bound.
+- `recent_events`: up to 16 objects with `sequence`, `generated_unix_ms`,
+  `subsystem` and `kind`. These are activity headers, not only errors; upload
+  publication failures have the kind `publish_failed`. Null means that the mount
+  predates event headers, and an empty list means no events.
+
+Completed counts, `hits`, `downloads` and errors are totals since the mount
+started or an operator reset them. To show a rate, compare two reports with the
+same `mount.started_unix_ms` and drop the interval if a counter decreased.
+
+### Not in v1
+
+Cache used, evictable and pinned bytes are absent. The mount computes them only
+in the expert snapshot, which walks local state and is unsuitable for periodic
+refresh. SFS-996 needs a cheap reading from the mount first.
+
+## Privacy
+
+The report contains volume names, UUIDs and mount points. It omits diagnostics
+tokens, IPC endpoints, cache paths, process and session identifiers, service
+addresses, event titles and error text. Loopback TCP is not restricted to one
+account: another user logged in to the same computer can read this report. Mount
+diagnostics IPC keeps its own token and owner-only access.

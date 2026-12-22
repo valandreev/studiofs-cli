@@ -46,6 +46,9 @@ libc.workspace = true
 bytes.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 hmac = "0.13"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 sha2.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true

@@ -2,11 +2,13 @@
 //! owner, endpoint, token, volume and session before accepting any Health data.
 use crate::{
     cli::utils,
-    diagnostics::collector::{ENTRY_LIMIT, RECORD_LIMIT, is_snapshot},
+    diagnostics::collector::{
+        ENTRY_LIMIT, is_snapshot,
+        records::{lock_held, read_record},
+    },
 };
 use std::{
     fs,
-    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -46,16 +48,7 @@ fn inspect(root: &Path, volume: &str, excluded: &mut Vec<PathBuf>) -> Option<Mou
         if !entry.file_type().ok()?.is_file() {
             return None;
         }
-        let mut bytes = Vec::new();
-        fs::File::open(&path)
-            .ok()?
-            .take(RECORD_LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() as u64 > RECORD_LIMIT {
-            return None;
-        }
-        let raw: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let raw = read_record(&path)?;
         // Names only. Never open paths supplied by a record. Even a different
         // volume or snapshot can be the destination of this report.
         for field in [&raw, &raw["diagnostics"]] {
@@ -108,19 +101,4 @@ fn inspect(root: &Path, volume: &str, excluded: &mut Vec<PathBuf>) -> Option<Mou
         });
     }
     Some(active.unwrap_or(if stale { Mount::Stale } else { Mount::Absent }))
-}
-
-fn lock_held(record: &Path) -> Option<bool> {
-    let lock = record.with_extension("lock");
-    match fs::symlink_metadata(&lock) {
-        Ok(meta) if meta.is_file() => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
-        _ => return None,
-    }
-    let file = fs::File::open(lock).ok()?;
-    match file.try_lock_shared() {
-        Ok(()) => Some(false),
-        Err(fs::TryLockError::WouldBlock) => Some(true),
-        Err(fs::TryLockError::Error(_)) => None,
-    }
 }

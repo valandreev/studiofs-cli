@@ -145,7 +145,7 @@ pub(super) fn unix_socket_path(mounts_dir: &Path, base_name: &str, pid: u32) -> 
     PathBuf::from("/tmp").join(user_scope).join(socket_name)
 }
 
-pub(super) fn now_unix_millis() -> u64 {
+pub(crate) fn now_unix_millis() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     SystemTime::now()

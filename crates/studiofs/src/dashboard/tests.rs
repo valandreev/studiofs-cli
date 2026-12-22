@@ -1,0 +1,578 @@
+use super::*;
+use crate::cli::utils::{MountRecordInfo, MountRecordStatus, mount_record_path_in_mounts_dir};
+use serde_json::{Value, json};
+use std::{fs, path::Path, time::Duration};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[cfg(unix)]
+use crate::diagnostics::{
+    DiagnosticsHealthSnapshot, LocalDiagnosticsDiscovery, LocalDiagnosticsEndpoint,
+    sample_discovery,
+};
+#[cfg(unix)]
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use studiofs_vfs::VfsSyncSafetyState;
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+const STATUS: &str = "/api/v1/status";
+#[cfg(unix)]
+const UUID: &str = "6f0c0f0e-5c0e-4a53-9d53-2f6d3c0f9a11";
+
+#[cfg(unix)]
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn known_volume(root: &Path, name: &str) {
+    let dir = root.join("meta").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    // Not a database. The bridge must never need to open it.
+    fs::write(dir.join(format!("{name}.db")), b"fixture").unwrap();
+}
+
+struct Response {
+    status: u16,
+    head: String,
+    body: Value,
+}
+
+async fn send(address: SocketAddr, request: String) -> Response {
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut bytes))
+        .await
+        .expect("bounded response")
+        .unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    Response {
+        status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+        head: head.to_ascii_lowercase(),
+        body: serde_json::from_str(body).unwrap_or_default(),
+    }
+}
+
+async fn request(address: SocketAddr, method: &str, path: &str, headers: &str) -> Response {
+    send(
+        address,
+        format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\n{headers}\r\n"),
+    )
+    .await
+}
+
+async fn status(root: &Path) -> Value {
+    let server = LocalStatusServer::start(root.to_owned(), 0).await.unwrap();
+    let response = request(server.address(), "GET", STATUS, "").await;
+    server.stop().await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    response.body
+}
+
+fn volume<'a>(body: &'a Value, name: &str) -> &'a Value {
+    body["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == name)
+        .unwrap_or_else(|| panic!("{name} missing from {body}"))
+}
+
+fn record(root: &Path, name: &str, point: &str, status: MountRecordStatus) -> fs::File {
+    let mounts = root.join("mounts");
+    fs::create_dir_all(&mounts).unwrap();
+    let lock = fs::File::create(mount_record_path_in_mounts_dir(&mounts, point, "lock")).unwrap();
+    lock.lock().unwrap();
+    let record = MountRecordInfo {
+        pid: std::process::id(),
+        volume: name.into(),
+        mount_point: point.into(),
+        cache_path: Some("cache".into()),
+        status,
+        ..Default::default()
+    };
+    fs::write(
+        mount_record_path_in_mounts_dir(&mounts, point, "json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    lock
+}
+
+#[tokio::test]
+async fn dashboard_lists_known_volumes_without_any_mount() {
+    let root = tempfile::tempdir().unwrap();
+    let empty = status(root.path()).await;
+    assert_eq!(empty["api_version"], 1);
+    assert_eq!(empty["discovery_complete"], true);
+    assert_eq!(empty["volumes"], json!([]));
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0, "read-only");
+
+    known_volume(root.path(), "beta");
+    known_volume(root.path(), "alpha");
+    fs::create_dir_all(root.path().join("meta/leftover")).unwrap();
+    let body = status(root.path()).await;
+    let names: Vec<_> = body["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["alpha", "beta"]);
+    let alpha = volume(&body, "alpha");
+    assert_eq!(alpha["state"], "disconnected");
+    for key in [
+        "mount",
+        "sync",
+        "metadata",
+        "cache",
+        "transfer",
+        "recent_events",
+    ] {
+        assert!(alpha.as_object().unwrap().contains_key(key), "{key}");
+        assert!(alpha[key].is_null(), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn dashboard_never_treats_unavailable_diagnostics_as_healthy() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["stale", "failed", "twice", "future"] {
+        known_volume(root.path(), name);
+    }
+    let _starting = record(root.path(), "starting", "A:", MountRecordStatus::Starting);
+    let _silent = record(root.path(), "silent", "B:", MountRecordStatus::Live);
+    let _degraded = record(root.path(), "degraded", "C:", MountRecordStatus::Degraded);
+    let _failed = record(root.path(), "failed", "D:", MountRecordStatus::Failed);
+    drop(record(root.path(), "stale", "E:", MountRecordStatus::Live));
+    let _one = record(root.path(), "twice", "F:", MountRecordStatus::Live);
+    let _two = record(root.path(), "twice", "G:", MountRecordStatus::Live);
+    let _future = record(root.path(), "future", "H:", MountRecordStatus::Live);
+    let path = root.path().join("mounts/h.json");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace("\"live\"", "\"later\"")).unwrap();
+    // A snapshot mount is separate from the live volume.
+    let _snapshot = record(root.path(), "stale", "I:", MountRecordStatus::Live);
+    let path = root.path().join("mounts/i.json");
+    let mut snapshot: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    snapshot["snapshot_id"] = "one".into();
+    fs::write(&path, snapshot.to_string()).unwrap();
+
+    let body = status(root.path()).await;
+    for (name, state, reason) in [
+        ("starting", "starting", "mount_starting"),
+        ("silent", "unknown", "diagnostics_unavailable"),
+        ("degraded", "unknown", "diagnostics_unavailable"),
+        ("failed", "failed", "mount_failed"),
+        ("stale", "disconnected", "stale_record"),
+        ("twice", "unknown", "multiple_mounts"),
+        ("future", "unknown", "unrecognized_status"),
+    ] {
+        let v = volume(&body, name);
+        assert_eq!(
+            (&v["state"], &v["reason"]),
+            (&state.into(), &reason.into()),
+            "{name}"
+        );
+        assert!(v["sync"].is_null() && v["cache"].is_null() && v["uuid"].is_null());
+    }
+    assert_eq!(volume(&body, "starting")["mount"]["mount_point"], "A:");
+    assert_eq!(body["discovery_complete"], true);
+}
+
+#[tokio::test]
+async fn dashboard_unattributed_active_record_prevents_disconnected_claims() {
+    let root = tempfile::tempdir().unwrap();
+    known_volume(root.path(), "alpha");
+    let lock = record(root.path(), "alpha", "A:", MountRecordStatus::Live);
+    fs::write(root.path().join("mounts/a.json"), b"{broken").unwrap();
+    let body = status(root.path()).await;
+    assert_eq!(body["discovery_complete"], false);
+    assert_eq!(volume(&body, "alpha")["state"], "unknown");
+    assert_eq!(volume(&body, "alpha")["reason"], "discovery_incomplete");
+    // Without an owner the same file is only a leftover.
+    drop(lock);
+    let body = status(root.path()).await;
+    assert_eq!(body["discovery_complete"], true);
+    assert_eq!(volume(&body, "alpha")["state"], "disconnected");
+}
+
+#[tokio::test]
+async fn dashboard_rejects_invalid_mount_identity() {
+    for (point, state) in [
+        ("", MountRecordStatus::Starting),
+        ("B:", MountRecordStatus::Failed),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        known_volume(root.path(), "alpha");
+        let _lock = record(root.path(), "alpha", "A:", state);
+        let path = root.path().join("mounts/a.json");
+        let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        raw["mount_point"] = point.into();
+        fs::write(path, raw.to_string()).unwrap();
+        let body = status(root.path()).await;
+        assert_eq!(body["discovery_complete"], false);
+        assert_eq!(volume(&body, "alpha")["reason"], "discovery_incomplete");
+    }
+}
+
+#[tokio::test]
+async fn dashboard_indeterminate_lock_is_incomplete() {
+    let root = tempfile::tempdir().unwrap();
+    known_volume(root.path(), "alpha");
+    known_volume(root.path(), "other");
+    drop(record(root.path(), "alpha", "A:", MountRecordStatus::Live));
+    let lock = root.path().join("mounts/a.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(lock).unwrap();
+    let body = status(root.path()).await;
+    assert_eq!(body["discovery_complete"], false);
+    assert_eq!(volume(&body, "alpha")["reason"], "discovery_incomplete");
+    assert_eq!(volume(&body, "other")["state"], "disconnected");
+}
+
+#[tokio::test]
+async fn dashboard_discovery_failure_is_an_error_not_an_empty_list() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("meta"), b"not a directory").unwrap();
+    let server = LocalStatusServer::start(root.path().into(), 0)
+        .await
+        .unwrap();
+    let response = request(server.address(), "GET", STATUS, "").await;
+    assert_eq!(response.status, 503);
+    assert_eq!(
+        response.body,
+        json!({"api_version": 1, "error": "discovery_unavailable"})
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn dashboard_is_loopback_read_only_and_same_origin() {
+    let root = tempfile::tempdir().unwrap();
+    let server = LocalStatusServer::start(root.path().into(), 0)
+        .await
+        .unwrap();
+    let address = server.address();
+    assert_eq!(address.ip(), std::net::Ipv4Addr::LOCALHOST);
+
+    let origin = format!("Origin: http://{address}\r\nSec-Fetch-Site: same-origin\r\n");
+    let ok = request(address, "GET", STATUS, &origin).await;
+    assert_eq!(ok.status, 200);
+    assert!(!ok.head.contains("access-control-"));
+    for header in [
+        "content-type: application/json",
+        "cache-control: no-store",
+        "x-content-type-options: nosniff",
+        "cross-origin-resource-policy: same-origin",
+    ] {
+        assert!(ok.head.contains(header), "{header}");
+    }
+    let head = request(address, "HEAD", STATUS, "").await;
+    assert_eq!((head.status, head.body), (200, Value::Null));
+
+    for method in ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+        let r = request(address, method, STATUS, "Content-Length: 0\r\n").await;
+        assert_eq!(r.status, 405, "{method}");
+        assert!(r.head.contains("allow: get, head"));
+        assert!(!r.head.contains("access-control-"));
+    }
+    assert_eq!(request(address, "GET", "/", "").await.status, 404);
+    for bad in [
+        "Origin: http://evil.example\r\n",
+        "Origin: null\r\n",
+        "Origin: http://localhost:1\r\n",
+        "Sec-Fetch-Site: cross-site\r\n",
+        "Sec-Fetch-Site: same-site\r\n",
+    ] {
+        let r = request(address, "GET", STATUS, bad).await;
+        assert_eq!(r.status, 403, "{bad}");
+        assert_eq!(r.body["error"], "cross_origin");
+    }
+    let port = address.port();
+    let named = send(
+        address,
+        format!("GET {STATUS} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(named.status, 200);
+    // A rebound DNS name reaches loopback but keeps its own Host.
+    for (target, host) in [
+        (STATUS.to_owned(), format!("Host: evil.example:{port}\r\n")),
+        (STATUS.to_owned(), "Host: 127.0.0.1:1\r\n".to_owned()),
+        (STATUS.to_owned(), String::new()),
+        (
+            format!("http://evil.example{STATUS}"),
+            format!("Host: {address}\r\n"),
+        ),
+    ] {
+        let r = send(address, format!("GET {target} HTTP/1.1\r\n{host}\r\n")).await;
+        assert_eq!(r.status, 403, "{target} {host}");
+        assert_eq!(r.body["error"], "forbidden_host");
+    }
+    server.stop().await;
+    assert!(tokio::net::TcpStream::connect(address).await.is_err());
+}
+
+#[cfg(unix)]
+struct Mount {
+    _lock: fs::File,
+    discovery: LocalDiagnosticsDiscovery,
+    listener: tokio::net::UnixListener,
+}
+
+#[cfg(unix)]
+fn mount(root: &Path, name: &str, point: &str, status: MountRecordStatus) -> Mount {
+    let lock = record(root, name, point, status);
+    let mounts = root.join("mounts");
+    let mut discovery = sample_discovery(5);
+    discovery.volume = name.into();
+    discovery.volume_uuid = UUID.into();
+    discovery.mount_point = point.into();
+    discovery.pid = std::process::id();
+    let cache = root.join("meta").join(name).join("cache").join(UUID);
+    fs::create_dir_all(&cache).unwrap();
+    discovery.cache_path = cache.to_str().unwrap().into();
+    discovery.auth_token = "ipc-secret".into();
+    discovery.endpoint = crate::diagnostics::test_endpoint(&mounts, point, std::process::id());
+    let path = mount_record_path_in_mounts_dir(&mounts, point, "json");
+    let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    raw["cache_path"] = discovery.cache_path.clone().into();
+    raw["diagnostics"] = serde_json::to_value(&discovery).unwrap();
+    fs::write(path, raw.to_string()).unwrap();
+    let LocalDiagnosticsEndpoint::UnixSocket { path } = &discovery.endpoint;
+    let listener = tokio::net::UnixListener::bind(path).unwrap();
+    Mount {
+        _lock: lock,
+        discovery,
+        listener,
+    }
+}
+
+#[cfg(unix)]
+fn health() -> Value {
+    let mut h = DiagnosticsHealthSnapshot {
+        generated_unix_ms: now(),
+        ..Default::default()
+    };
+    h.sync_safety.state = VfsSyncSafetyState::Safe;
+    h.sync_safety.generation = Some(7);
+    h.write_path.snapshot.publisher_pid = std::process::id();
+    let pg = &mut h.synchronization.state.pg_sync;
+    pg.backend = Some(studiofs_meta::schema::MetadataBackend::Postgres);
+    pg.lifecycle = studiofs_meta::PgSyncLifecycle::Live;
+    pg.source_connected = true;
+    pg.local_applied_version = Some(9);
+    pg.remote_head_version = Some(9);
+    let mut value = serde_json::to_value(h).unwrap();
+    value["schema_version"] = 2.into();
+    value
+}
+
+/// Answers authenticated requests and returns how many connections arrived.
+#[cfg(unix)]
+async fn serve(mount: &Mount, legacy: bool, mut sample: Value, done: impl Future) -> usize {
+    let mut connections = 0;
+    tokio::pin!(done);
+    loop {
+        let stream = tokio::select! {
+            _ = &mut done => return connections,
+            accepted = mount.listener.accept() => accepted.unwrap().0,
+        };
+        connections += 1;
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        while stream.read_line(&mut line).await.unwrap() != 0 {
+            let request: Value = serde_json::from_str(&line).unwrap();
+            line.clear();
+            assert_eq!(request["auth_token"], "ipc-secret");
+            sample["generated_unix_ms"] = (now() - sample["age"].as_u64().unwrap_or(0)).into();
+            let reply = match request["type"].as_str().unwrap() {
+                "session_info" => json!({"type": "session_info", "session": mount.discovery}),
+                "health" => json!({"type": "health", "health": sample}),
+                // v5 producers before the bounded summary close on this tag.
+                "runtime_summary" if legacy => break,
+                "runtime_summary" => json!({
+                    "type": "runtime_summary",
+                    "snapshot": sample,
+                    "events": [{
+                        "sequence": 3, "generated_unix_ms": now(),
+                        "subsystem": "zeroio", "kind": "publish_failed",
+                    }],
+                }),
+                other => panic!("unexpected request {other}"),
+            };
+            stream
+                .get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dashboard_reports_live_mount_without_secrets_and_coalesces_polls() {
+    let root = tempfile::tempdir().unwrap();
+    known_volume(root.path(), "demo");
+    known_volume(root.path(), "idle");
+    let mount = mount(root.path(), "demo", "live", MountRecordStatus::Live);
+    let mut sample = health();
+    sample["upload"]["pending_uploads"] = 2.into();
+    sample["upload"]["pending_upload_bytes"] = 4096.into();
+    sample["upload"]["pending_upload_bytes_complete"] = false.into();
+    sample["upload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("completed_uploads");
+    let server = LocalStatusServer::start(root.path().into(), 0)
+        .await
+        .unwrap();
+    let address = server.address();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let client = async {
+        let get = || request(address, "GET", STATUS, "");
+        let (a, b, c, d) = tokio::join!(get(), get(), get(), get());
+        tx.send(()).unwrap();
+        for other in [b, c, d] {
+            assert_eq!(other.body, a.body);
+        }
+        a.body
+    };
+    let (connections, body) = tokio::join!(serve(&mount, false, sample, rx), client);
+    assert_eq!(connections, 1, "concurrent polls share one IPC sample");
+    server.stop().await;
+
+    let v = volume(&body, "demo");
+    assert_eq!(v["state"], "unknown");
+    assert_eq!(v["reason"], "sample_not_fresh");
+    assert_eq!(v["sync"]["validity"], "conflict");
+    assert_eq!(v["uuid"], UUID);
+    assert_eq!(v["mount"]["mount_point"], "live");
+    assert_eq!(v["mount"]["read_only"], false);
+    assert_eq!(v["sync"]["schema_version"], 1);
+    assert_eq!(v["sync"]["outbound"], "pending");
+    assert_eq!(v["transfer"]["pending_uploads"], 2);
+    assert_eq!(v["transfer"]["pending_upload_bytes"], 4096);
+    assert_eq!(v["transfer"]["pending_upload_bytes_complete"], false);
+    assert!(
+        v["transfer"]["completed_uploads"].is_null(),
+        "missing is not zero"
+    );
+    assert_eq!(v["metadata"]["remote_head_version"], 9);
+    assert!(v["cache"]["disk_total_bytes"].as_u64().unwrap() > 0);
+    assert!(!body.to_string().contains(root.path().to_str().unwrap()));
+    assert_eq!(v["recent_events"][0]["kind"], "publish_failed");
+    assert_eq!(volume(&body, "idle")["state"], "disconnected");
+    let text = body.to_string();
+    for private in [
+        "ipc-secret",
+        "auth_token",
+        "cache_path",
+        ".sock",
+        "session-123",
+    ] {
+        assert!(!text.contains(private), "{private}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dashboard_degraded_evidence_and_older_hosts() {
+    for (case, state) in [
+        ("healthy", "mounted"),
+        ("record", "degraded"),
+        ("record_conflict", "degraded"),
+        ("offline", "degraded"),
+        ("incomplete", "unknown"),
+        ("offline_conflict", "degraded"),
+        ("degraded_conflict", "degraded"),
+        ("fatal_conflict", "degraded"),
+        ("no_safety", "mounted"),
+        ("foreign_pid", "unknown"),
+        ("stale", "unknown"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let recorded = if matches!(case, "record" | "record_conflict") {
+            MountRecordStatus::Degraded
+        } else {
+            MountRecordStatus::Live
+        };
+        let mount = mount(root.path(), "demo", "live", recorded);
+        let mut sample = health();
+        if case.ends_with("_conflict") || case == "incomplete" {
+            sample["upload"]["pending_upload_bytes_complete"] = false.into();
+        }
+        let pg = &mut sample["synchronization"]["state"]["pg_sync"];
+        match case {
+            "offline" => {
+                pg["source_connected"] = false.into();
+                pg["last_sync_error"] = "remote_unavailable".into();
+            }
+            "offline_conflict" => pg["source_connected"] = false.into(),
+            "degraded_conflict" => pg["lifecycle"] = "degraded".into(),
+            "fatal_conflict" => pg["lifecycle"] = "fatal".into(),
+            "no_safety" => {
+                sample.as_object_mut().unwrap().remove("sync_safety");
+            }
+            // The fixture host answers with this sample age.
+            "stale" => {
+                pg["lifecycle"] = "fatal".into();
+                sample["age"] = 5_000.into();
+            }
+            "foreign_pid" => {
+                sample["write_path"]["publisher_pid"] = (std::process::id() + 1).into();
+            }
+            _ => {}
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let client = async {
+            let body = status(root.path()).await;
+            tx.send(()).unwrap();
+            body
+        };
+        let (_, body) = tokio::join!(serve(&mount, true, sample, rx), client);
+        let v = volume(&body, "demo");
+        assert_eq!(v["state"], state, "{case}: {v}");
+        assert!(
+            v["recent_events"].is_null(),
+            "older host has no event summary"
+        );
+        match case {
+            "offline" => assert_eq!(v["metadata"]["last_error"], "remote_unavailable"),
+            "incomplete" => {
+                assert_eq!(v["reason"], "sample_not_fresh");
+                assert_eq!(v["sync"]["validity"], "conflict");
+            }
+            "healthy" => assert_eq!(v["sync"]["outbound"], "synchronized"),
+            "no_safety" => assert_eq!(v["sync"]["outbound"], "unknown"),
+            "stale" => {
+                assert_eq!(v["reason"], "sample_not_fresh");
+                assert_eq!(v["sync"]["validity"], "stale");
+                assert_eq!(v["sync"]["outbound"], "unknown");
+            }
+            "foreign_pid" => assert_eq!(v["reason"], "diagnostics_unavailable"),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dashboard_hung_mount_is_bounded_and_does_not_hide_others() {
+    let root = tempfile::tempdir().unwrap();
+    known_volume(root.path(), "idle");
+    // Listener exists but nobody accepts or replies.
+    let _hung = mount(root.path(), "hung", "live", MountRecordStatus::Live);
+    let started = std::time::Instant::now();
+    let body = status(root.path()).await;
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(volume(&body, "hung")["state"], "unknown");
+    assert_eq!(volume(&body, "idle")["state"], "disconnected");
+}

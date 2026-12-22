@@ -4,7 +4,7 @@
   "inputs": {
     "lockfile": {
       "path": "Cargo.lock",
-      "sha256": "15fff472b7d4868fdfead541a5fd4113eae71ccf08107690a0f785a1cd32c990",
+      "sha256": "643aa287bb70f6b03a7b971288204f24bd2e3c7101693a066fa07d57ef66e314",
       "sha256_input": "LF-normalized bytes"
     },
     "metadata_snapshot": {
@@ -15,22 +15,22 @@
     "windows-x86_64": {
       "triple": "x86_64-pc-windows-msvc",
       "selection_source": "cargo tree -e normal,build package set and features; roles propagated through target-filtered metadata restricted to that set",
-      "package_count": 351
+      "package_count": 352
     },
     "linux-x86_64": {
       "triple": "x86_64-unknown-linux-gnu",
       "selection_source": "cargo tree -e normal,build package set and features; roles propagated through target-filtered metadata restricted to that set",
-      "package_count": 388
+      "package_count": 389
     },
     "macos-aarch64": {
       "triple": "aarch64-apple-darwin",
       "selection_source": "cargo tree -e normal,build package set and features; roles propagated through target-filtered metadata restricted to that set",
-      "package_count": 390
+      "package_count": 391
     }
   },
   "package_counts": {
-    "lock_rows": 680,
-    "registry_third_party": 668,
+    "lock_rows": 681,
+    "registry_third_party": 669,
     "workspace": 12
   },
   "packages": [
@@ -22990,6 +22990,20 @@
               "target": null
             }
           ]
+        },
+        {
+          "from": {
+            "name": "studiofs",
+            "version": "0.3.1",
+            "source": null,
+            "workspace_path": "crates/studiofs"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
         }
       ],
       "targets": {
@@ -23118,6 +23132,86 @@
             "default",
             "std"
           ]
+        }
+      }
+    },
+    {
+      "name": "httpdate",
+      "version": "1.0.4",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3",
+      "package_kind": "third-party",
+      "license_expression": "MIT OR Apache-2.0",
+      "license_expression_id": "spdx:db11fec9946737df",
+      "repository": "https://github.com/pyfisch/httpdate",
+      "manifest": {
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#httpdate@1.0.4/Cargo.toml",
+        "sha256": "07f63c53bbaf033f28a61e90812ea802d124b82144d605c7c325677a569c512f"
+      },
+      "license_evidence": [
+        {
+          "path": "Cargo.toml",
+          "sha256": "07f63c53bbaf033f28a61e90812ea802d124b82144d605c7c325677a569c512f",
+          "archive_member_sha256": "07f63c53bbaf033f28a61e90812ea802d124b82144d605c7c325677a569c512f",
+          "archive_member_status": "verified"
+        },
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "4d10fe5f3aa176b05b229a248866bad70b834c173f1252a814ff4748d8a13837",
+          "archive_member_sha256": "4d10fe5f3aa176b05b229a248866bad70b834c173f1252a814ff4748d8a13837",
+          "archive_member_status": "verified"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "934887691e05d69d7c86ad3f2c360980fa30c15b035e351f3c9865e99da4debc",
+          "archive_member_sha256": "934887691e05d69d7c86ad3f2c360980fa30c15b035e351f3c9865e99da4debc",
+          "archive_member_status": "verified"
+        }
+      ],
+      "cargo_cache_checksum_evidence": {
+        "kind": "crate-archive",
+        "path": "registry/cache/crates-io/httpdate-1.0.4.crate",
+        "sha256": "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
+      },
+      "source_integrity_status": "verified",
+      "license_evidence_status": "present",
+      "distribution_obligation_profile": "spdx:db11fec9946737df",
+      "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
+      "target_scope_classification": "selected-for-studiofs-target",
+      "nonproduction_scope_hints": [],
+      "resolved_incoming_dependency_edges": [
+        {
+          "from": {
+            "name": "hyper",
+            "version": "1.13.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        }
+      ],
+      "targets": {
+        "windows-x86_64": {
+          "roles": [
+            "runtime"
+          ],
+          "enabled_features": []
+        },
+        "linux-x86_64": {
+          "roles": [
+            "runtime"
+          ],
+          "enabled_features": []
+        },
+        "macos-aarch64": {
+          "roles": [
+            "runtime"
+          ],
+          "enabled_features": []
         }
       }
     },
@@ -23319,6 +23413,20 @@
               "target": null
             }
           ]
+        },
+        {
+          "from": {
+            "name": "studiofs",
+            "version": "0.3.1",
+            "source": null,
+            "workspace_path": "crates/studiofs"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
         }
       ],
       "targets": {
@@ -23329,7 +23437,8 @@
           "enabled_features": [
             "client",
             "default",
-            "http1"
+            "http1",
+            "server"
           ]
         },
         "linux-x86_64": {
@@ -23339,7 +23448,8 @@
           "enabled_features": [
             "client",
             "default",
-            "http1"
+            "http1",
+            "server"
           ]
         },
         "macos-aarch64": {
@@ -23349,7 +23459,8 @@
           "enabled_features": [
             "client",
             "default",
-            "http1"
+            "http1",
+            "server"
           ]
         }
       }
@@ -23542,6 +23653,20 @@
             "name": "hyper-rustls",
             "version": "0.27.7",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "studiofs",
+            "version": "0.3.1",
+            "source": null,
+            "workspace_path": "crates/studiofs"
           },
           "dependency_kinds": [
             {
@@ -52291,12 +52416,12 @@
       "repository": "https://github.com/valandreev/studiofs-cli",
       "manifest": {
         "path": "crates/studiofs/Cargo.toml",
-        "sha256": "144506eac31817dc13ea9b9aab79488c3f27afa469d54b897c56ce4a4ec3a4e3"
+        "sha256": "6ed0acea7c9552261e15bc3a20025cbd2d7a0c16a0f21ec23bf386e23bf91806"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "144506eac31817dc13ea9b9aab79488c3f27afa469d54b897c56ce4a4ec3a4e3"
+          "sha256": "6ed0acea7c9552261e15bc3a20025cbd2d7a0c16a0f21ec23bf386e23bf91806"
         }
       ],
       "cargo_cache_checksum_evidence": null,

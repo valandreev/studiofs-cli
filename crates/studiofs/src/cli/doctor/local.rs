@@ -476,9 +476,7 @@ async fn live_sample(mut reader: LocalEvidenceReader, dir: &Path, uuid: &str) ->
         return unreachable_mount();
     };
     let fresh = sample.validity == Validity::Fresh;
-    // Age, identity and protocol checks precede Conflict in the classifier.
-    // Partial queue measurements do not invalidate explicit PG failures.
-    let current = fresh || (sample.validity == Validity::Conflict && g.backend_matches);
+    let current = g.can_report_failure(sample.validity);
     let mut f = if current && g.rebootstrap {
         Finding::new(
             Status::Fail,
