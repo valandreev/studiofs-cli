@@ -24,7 +24,8 @@ unmount the eight hours start. The usual address becomes
 - [x] (2026-12-22) Review follow-up: mounts keep a working service of another version,
   remaining test drivers opt out, Windows guide explains how to stop the service.
 - [x] (2026-12-22) Native Windows run, and a fix for the inherited output of a script.
-- [ ] Native run on macOS.
+- [x] (2026-12-22) Environment of the Windows service in the documented order.
+- [ ] Native run on macOS, and native Windows tests of the environment order.
 
 ## Surprises & Discoveries
 
@@ -69,6 +70,9 @@ unmount the eight hours start. The usual address becomes
 - Decision: on Windows start the service with `CreateProcessW` and no handle
   inheritance. Rationale: it covers handles that this process does not know, and
   stable Rust has no such option. Mount daemons end with the mount and keep `Command`.
+- Decision: compare names of its environment variables with `CompareStringOrdinal`.
+  Rationale: Windows wants the block in this order, and the standard library matches
+  names in the same way. ASCII rules would keep both `Ä` and `ä`.
 - Decision: `STUDIOFS_E2E_DISABLE_DASHBOARD=1` for test drivers only.
   Rationale: drivers create many client roots and check for open files.
 
