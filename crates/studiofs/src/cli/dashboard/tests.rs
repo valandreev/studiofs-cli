@@ -1,0 +1,323 @@
+use super::*;
+use serde_json::Value;
+use std::net::TcpListener;
+
+const FIXTURE_ROOT: &str = "STUDIOFS_TEST_DASHBOARD_ROOT";
+const FIXTURE_PORT: &str = "STUDIOFS_TEST_DASHBOARD_PORT";
+const FIXTURE_VERSION: &str = "STUDIOFS_TEST_DASHBOARD_VERSION";
+const FIXTURE_IDLE_MS: &str = "STUDIOFS_TEST_DASHBOARD_IDLE_MS";
+const LONG: Duration = Duration::from_secs(120);
+
+/// Child process of the other tests. Does nothing in an ordinary test run.
+#[test]
+fn dashboard_service_fixture() {
+    let Some(root) = std::env::var_os(FIXTURE_ROOT) else {
+        return;
+    };
+    let var = |name| std::env::var(name).unwrap();
+    serve_root(
+        Path::new(&root),
+        var(FIXTURE_PORT).parse().unwrap(),
+        &var(FIXTURE_VERSION),
+        Duration::from_millis(var(FIXTURE_IDLE_MS).parse().unwrap()),
+    )
+    .unwrap();
+}
+
+struct Root(tempfile::TempDir);
+
+impl Root {
+    fn new() -> Self {
+        Self(studiofs_test_support::workspace_target_tempdir(
+            "dashboard-",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    fn paths(&self) -> Paths {
+        Paths::new(self.path())
+    }
+
+    fn launch_with(&self, port: u16, version: &str, idle: Duration) -> Result<Dashboard> {
+        Launcher {
+            paths: self.paths(),
+            version,
+            port,
+            start: || {
+                Ok(Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        "cli::dashboard::tests::dashboard_service_fixture",
+                    ])
+                    .env(FIXTURE_ROOT, self.path())
+                    .env(FIXTURE_PORT, port.to_string())
+                    .env(FIXTURE_VERSION, version)
+                    .env(FIXTURE_IDLE_MS, idle.as_millis().to_string())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .spawn()?)
+            },
+        }
+        .launch()
+    }
+
+    fn launch(&self) -> Dashboard {
+        self.launch_with(0, "1.0.0", LONG).unwrap()
+    }
+
+    fn service(&self) -> Service {
+        self.paths().service().expect("published service")
+    }
+
+    fn wait_stopped(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock_held(&self.paths().record) == Some(true) {
+            assert!(Instant::now() < deadline, "the service did not stop");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = self.paths().retire();
+        if !thread::panicking() {
+            self.wait_stopped();
+        }
+    }
+}
+
+fn get(port: u16, path: &str) -> String {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    body.to_owned()
+}
+
+fn status(port: u16) -> Value {
+    serde_json::from_str(&get(port, STATUS_PATH)).unwrap()
+}
+
+#[test]
+fn dashboard_repeated_launches_share_one_service_for_all_volumes() {
+    let root = Root::new();
+    // No volume exists yet, and concurrent launches agree on one process.
+    let ports: Vec<_> = thread::scope(|scope| {
+        let launches: Vec<_> = (0..4).map(|_| scope.spawn(|| root.launch().port)).collect();
+        launches.into_iter().map(|l| l.join().unwrap()).collect()
+    });
+    assert!(ports.iter().all(|port| *port == ports[0]), "{ports:?}");
+    let first = root.service();
+    // The address that launchers open is the page itself, with its assets.
+    let page = get(first.port, "/");
+    assert!(page.contains("<title>StudioFS Dashboard</title>"), "{page}");
+    for asset in ["/dashboard.css", "/dashboard.mjs"] {
+        assert!(page.contains(asset), "{asset}");
+        assert!(!get(first.port, asset).is_empty(), "{asset}");
+    }
+    assert_eq!(status(first.port)["volumes"], serde_json::json!([]));
+
+    for name in ["archive", "projects", "media"] {
+        let dir = root.path().join("meta").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{name}.db")), b"fixture").unwrap();
+    }
+    let mounts = root.path().join("mounts");
+    fs::create_dir_all(&mounts).unwrap();
+    let mut owners = Vec::new();
+    for name in ["projects", "media"] {
+        let point = format!("/mnt/{name}");
+        let path = |ext| utils::mount_record_path_in_mounts_dir(&mounts, &point, ext);
+        let lock = File::create(path("lock")).unwrap();
+        lock.lock().unwrap();
+        owners.push(lock);
+        let record = utils::MountRecordInfo {
+            pid: std::process::id(),
+            volume: name.into(),
+            mount_point: point.clone(),
+            status: utils::MountRecordStatus::Starting,
+            ..Default::default()
+        };
+        fs::write(path("json"), serde_json::to_vec(&record).unwrap()).unwrap();
+    }
+
+    let again = root.launch();
+    assert_eq!((again.port, again.moved), (first.port, false));
+    assert_eq!(root.service().instance, first.instance);
+    // The report is reused for up to a second.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let states = loop {
+        let report = status(again.port);
+        let states: Vec<_> = report["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| format!("{} {}", v["name"], v["state"]).replace('"', ""))
+            .collect();
+        if !states.is_empty() || Instant::now() >= deadline {
+            break states;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        states,
+        [
+            "archive disconnected",
+            "media starting",
+            "projects starting"
+        ]
+    );
+}
+
+#[test]
+fn dashboard_uses_a_free_port_when_the_usual_one_is_taken() {
+    let foreign = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let taken = foreign.local_addr().unwrap().port();
+    let root = Root::new();
+    let dashboard = root.launch_with(taken, "1.0.0", LONG).unwrap();
+    assert!(dashboard.moved);
+    assert_ne!(dashboard.port, taken);
+    assert!(status(dashboard.port)["volumes"].is_array());
+    // A later launch finds the service at its actual port.
+    let again = root.launch_with(taken, "1.0.0", LONG).unwrap();
+    assert_eq!((again.port, again.moved), (dashboard.port, false));
+}
+
+#[test]
+fn dashboard_ignores_the_record_of_a_dead_service() {
+    let root = Root::new();
+    let foreign = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let stale = Service {
+        instance: "dead".into(),
+        pid: 4242,
+        port: foreign.local_addr().unwrap().port(),
+        version: "1.0.0".into(),
+    };
+    fs::create_dir_all(root.paths().dir).unwrap();
+    utils::write_json_file_atomically(&root.paths().record, &stale).unwrap();
+    assert_ne!(root.launch().port, stale.port);
+    assert_ne!(root.service().instance, "dead");
+}
+
+#[test]
+fn dashboard_replaces_a_service_from_another_version() {
+    let root = Root::new();
+    root.launch();
+    let old = root.service();
+    let started = Instant::now();
+    root.launch_with(0, "1.0.1", LONG).unwrap();
+    let new = root.service();
+    assert_eq!(new.version, "1.0.1");
+    assert_ne!(new.pid, old.pid);
+    assert!(!answers(old.port), "the previous service must stop");
+    assert!(started.elapsed() < ANSWER_GRACE, "no wait for a timeout");
+}
+
+#[test]
+fn dashboard_replaces_an_unresponsive_service() {
+    let root = Root::new();
+    fs::create_dir_all(root.paths().dir).unwrap();
+    // Accepts connections in the backlog but never answers.
+    let hung = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let lock = root.paths().open_lock("service.lock").unwrap();
+    lock.lock().unwrap();
+    let record = Service {
+        instance: "hung".into(),
+        pid: 4242,
+        port: hung.local_addr().unwrap().port(),
+        version: "1.0.0".into(),
+    };
+    utils::write_json_file_atomically(&root.paths().record, &record).unwrap();
+    thread::scope(|scope| {
+        let launch = scope.spawn(|| root.launch());
+        let deadline = Instant::now() + LAUNCH_DEADLINE;
+        while root.paths().record.exists() {
+            assert!(Instant::now() < deadline, "the record was not withdrawn");
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(lock);
+        assert_ne!(launch.join().unwrap().port, record.port);
+    });
+}
+
+#[test]
+fn dashboard_unused_service_exits_and_can_start_again() {
+    let root = Root::new();
+    root.launch_with(0, "1.0.0", Duration::from_millis(200))
+        .unwrap();
+    root.wait_stopped();
+    assert!(!root.paths().record.exists());
+    root.launch();
+}
+
+#[test]
+fn dashboard_reports_a_service_that_cannot_start() {
+    let root = Root::new();
+    let error = Launcher {
+        paths: root.paths(),
+        version: "1.0.0",
+        port: 0,
+        // Rejected by the test harness, so this child exits with an error.
+        start: || {
+            Ok(Command::new(std::env::current_exe()?)
+                .arg("--not-an-option")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?)
+        },
+    }
+    .launch()
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("stopped during startup"),
+        "{error}"
+    );
+}
+
+#[test]
+fn dashboard_prints_the_local_url_when_no_browser_opens() {
+    let output = |moved, result: Result<()>| {
+        let mut out = Vec::new();
+        let dashboard = Dashboard { port: 4321, moved };
+        let open = |url: &str| {
+            assert_eq!(url, "http://127.0.0.1:4321/");
+            result
+        };
+        present(&dashboard, open, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let url = "StudioFS dashboard: http://127.0.0.1:4321/\n";
+    assert_eq!(output(false, Ok(())), url);
+    let failed = output(false, Err(anyhow::anyhow!("no graphical session")));
+    assert!(failed.starts_with(url), "{failed}");
+    assert!(failed.contains("Could not open a browser: no graphical session"));
+    assert!(output(true, Ok(())).contains("Port 17997 is not available"));
+}
+
+#[cfg(unix)]
+#[test]
+fn dashboard_browser_failure_is_detected() {
+    browser::run(&mut Command::new("true")).unwrap();
+    assert!(browser::run(&mut Command::new("false")).is_err());
+    assert!(browser::run(&mut Command::new("studiofs-no-such-opener")).is_err());
+}
+
+#[test]
+fn dashboard_command_takes_no_volume() {
+    assert!(crate::cli::parse_for_test(&["dashboard"]).is_ok());
+    assert!(crate::cli::parse_for_test(&["dashboard", "projects"]).is_err());
+    assert!(crate::cli::parse_for_test(&["dashboard", "--host", "0.0.0.0"]).is_err());
+}

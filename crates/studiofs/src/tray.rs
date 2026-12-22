@@ -2,6 +2,8 @@ use crate::cli::mount::MountArgs;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod menu;
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod supported {
@@ -245,6 +247,7 @@ mod supported {
                 TrayIconBuilder::new()
                     .with_icon(icon)
                     .with_tooltip(self.tooltip_text())
+                    .with_menu(Box::new(super::menu::build()?))
                     .build()?,
             );
             self.last_colors = Some([COLOR_BLACK; 2]);
@@ -1062,6 +1065,7 @@ mod supported {
             let tray = TrayIconBuilder::new()
                 .with_icon(mask.tinted_icon([COLOR_BLACK; 2]).expect("boot icon"))
                 .with_tooltip("starting mount")
+                .with_menu(Box::new(crate::tray::menu::build().expect("tray menu")))
                 .build()
                 .expect("a watcher may appear after tray startup");
             for mode in [

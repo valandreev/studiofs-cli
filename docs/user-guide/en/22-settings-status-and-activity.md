@@ -102,7 +102,19 @@ Use `studiofs doctor projectfs --local-only` to skip service probes and DNS. Rea
 
 ## The dashboard: every volume on one page
 
-The dashboard planned for StudioFS 0.3.2 is a page in your browser that shows every volume known to this computer, including those that are not mounted. It is served by StudioFS on this computer and cannot be opened from another one. There is no login. Other people signed in to the same computer can also open it and see volume names and mount points.
+Starting with StudioFS 0.3.2, open the dashboard with one command. It needs no volume name:
+
+```bash
+studiofs dashboard
+```
+
+The command starts the dashboard, or finds the one that is already running, prints its local address and tries to open it in your browser. If no browser opens, copy the address into a browser on the same computer. The address is normally `http://127.0.0.1:17997/`. If another program uses that port, the command shows a different one.
+
+You can also choose **Open Dashboard** in the menu of the StudioFS icon, if your desktop shows that icon. It opens the same page for all volumes, not a separate one for each mount.
+
+The dashboard keeps running after you close the terminal or unmount a volume. It stops by itself after eight hours without use. If the page says that it cannot reach the dashboard service, run `studiofs dashboard` again and use the address it prints.
+
+The dashboard is a page in your browser that shows every volume known to this computer, including those that are not mounted. It is served by StudioFS on this computer and cannot be opened from another one. There is no login. Other people signed in to the same computer can also open it and see volume names and mount points.
 
 The page only shows status. It cannot mount, unmount or repair anything. It updates about every two seconds while its tab is visible.
 

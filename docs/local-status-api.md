@@ -22,11 +22,43 @@ the socket listens. The address is not configurable. Port 0 picks a free port,
 and `address()` returns the result. A port in use is an ordinary bind error.
 `stop()` (or dropping the value) closes the listener and all connections.
 
-The server runs inside the process that starts it, for one client root, whether
-or not a volume is mounted. It is not a daemon and does not belong to a mount.
-No command starts it yet: port choice, reuse of a running instance and the
-browser launch belong to SFS-997. The [dashboard page](#dashboard-page) is on
-the same listener, because the bridge rejects requests from any other origin.
+The server serves one client root, whether or not a volume is mounted. The
+[dashboard page](#dashboard-page) is on the same listener, because the bridge
+rejects requests from any other origin. Launchers open `http://127.0.0.1:<port>/`.
+
+### Launching
+
+`studiofs dashboard` and the tray action **Open Dashboard** share one launcher,
+[cli/dashboard.rs](../crates/studiofs/src/cli/dashboard.rs). It starts or reuses
+one detached process per client root and opens the browser. The process belongs
+to no mount and no terminal. The command always prints the URL. Without a usable
+browser it also says why and still succeeds. The tray writes such problems to
+the log of its mount.
+
+The service prefers port 17997. When it is taken, for example by the dashboard of
+another account, the service uses a free port and the command says so. Later
+launches find the actual port in the service record.
+
+`<client-root>/dashboard` holds the coordination files:
+
+| File | Purpose |
+| --- | --- |
+| `service.lock` | Locked by the serving process. The system releases it after a crash. |
+| `service.json` | Instance, PID, port and version. Without the lock it is only a leftover. |
+| `launch.lock` | Lets one launcher at a time decide whether to start a service. |
+
+The service exits when `service.json` no longer names it. A launcher removes that
+file to replace a service of another StudioFS version, or one that has not
+answered for five seconds. There is no HTTP route for this. A process that still
+does not stop is reported with its PID and is never killed. A launcher checks a
+service with `OPTIONS /api/v1/status`: the 405 reply needs no report, so a slow
+mount cannot make the service look unresponsive.
+
+The service also exits after eight hours without a connection. A visible page
+keeps it alive, but a hidden tab makes no requests. If the service has stopped,
+the page cannot start it, so launch the dashboard again. A tab left open recovers
+only when the new service gets the same port. Its log is `dashboard.log.<date>`
+in the logs directory.
 
 ## Requests
 

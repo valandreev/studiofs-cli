@@ -16,13 +16,6 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::prelude::*;
 
 mod cli;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "local status bridge started by the upcoming dashboard and tray launchers"
-    )
-)]
 mod dashboard;
 mod diagnostics;
 mod investigation;
