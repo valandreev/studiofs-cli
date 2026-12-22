@@ -313,7 +313,7 @@ test("transfer speed and latency come from two current reports", async () => {
   assert.match(row(now, "upload-speed"), /0 B\/s now; 1\.0 MiB\/s average, 2\.0 MiB\/s peak over 4 s/);
   assert.equal(bars(now, "upload-speed"), 2, "a measured zero is drawn");
   assert.match(row(now, "download-speed"), /0 B\/s now/);
-  assert.match(row(now, "download-time"), /25 ms average over 4 s/);
+  assert.equal(row(now, "download-time"), "Time per download attempt 25 ms average over 4 s");
   assert.match(row(now, "upload-time"), /Not measured/);
   assert.match(row(now, "queued-downloads"), /6$/);
 });

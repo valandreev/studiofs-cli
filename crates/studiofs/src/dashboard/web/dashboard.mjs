@@ -246,7 +246,7 @@ function downloadTime(history, current) {
   if (!points.length) return UNKNOWN;
   const attempts = sum(points, (point) => point.download_attempts);
   const period = duration(seconds(points) * 1000);
-  if (!attempts) return `No downloads in the last ${period}`;
+  if (!attempts) return `No download attempts in the last ${period}`;
   const ms = sum(points, (point) => point.download_attempt_ms) / attempts;
   return `${ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`} average over ${period}`;
 }
@@ -254,7 +254,7 @@ function downloadTime(history, current) {
 const activityRows = (history, current) => [
   speed("upload-speed", "Upload speed", "completed_upload_bytes", history, current),
   speed("download-speed", "Download speed", "downloaded_bytes", history, current),
-  ["download-time", "Time per download", downloadTime(history, current)],
+  ["download-time", "Time per download attempt", downloadTime(history, current)],
   // The mount has no counter for this.
   ["upload-time", "Time per upload", "Not measured by StudioFS"],
 ];

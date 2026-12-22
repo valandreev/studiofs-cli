@@ -215,7 +215,13 @@ yet, against `dirty_limit_bytes`.
 ### Download time
 
 `download_attempt_ms` divided by `download_attempts` gives the mean time of one
-read from object storage, including failed attempts and decryption.
+attempt to read from object storage, not of a successful or end-to-end read.
+Failed attempts and timeouts count, and each retry is a separate attempt. One
+attempt can send several requests.
+
+The time includes decryption. For a partial read it also includes decompression.
+For a full read, decompression and the checksum check run later and are excluded.
+Delays between attempts and waits for the download speed limit are never included.
 
 ### Not in v1
 
