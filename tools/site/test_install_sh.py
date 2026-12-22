@@ -78,7 +78,6 @@ class InstallSh(unittest.TestCase):
         libs = f'echo "\t{fuse} (libc6,x86-64) => /usr/lib/{fuse}"' if fuse else "true"
         stub(self.stubs, "ldconfig", f'echo "1 libs found in cache"; {libs}')
         stub(self.stubs, "getconf", f'[ "$1" = GNU_LIBC_VERSION ] && echo "glibc {glibc}" || exit 1')
-        stub(self.stubs, "readelf", "true")
         if fusermount:
             stub(self.stubs, "fusermount3", f'echo "fusermount3 version: {fusermount}"')
 
@@ -136,7 +135,7 @@ class InstallSh(unittest.TestCase):
         self.assertIn(archive, self.downloads())
         profile = (self.home / ".bashrc").read_text()
         self.assertEqual(profile.count('export PATH="$HOME/.local/bin:$PATH"'), 1)
-        self.assertNotIn("Missing", result.stdout)
+        self.assertNotIn("  - FUSE", result.stdout)
         self.assertFalse(list(self.bin.glob(".studiofs*")))
 
         # A second run never downloads or touches the installed file.
@@ -183,6 +182,16 @@ class InstallSh(unittest.TestCase):
         result = self.run_installer()
         self.assertInstalled(result)
         self.assertIn("FUSE 3.10.2", result.stdout)
+
+    def test_linux_reports_the_readelf_that_the_updater_uses(self):
+        # `studiofs upgrade` runs /usr/bin/readelf, so another copy on PATH does not count.
+        self.linux()
+        stub(self.stubs, "readelf", "true")
+        self.release("x86_64-linux-gnu")
+        result = self.run_installer()
+        self.assertInstalled(result)
+        check = self.assertNotIn if os.access("/usr/bin/readelf", os.X_OK) else self.assertIn
+        check("binutils", result.stdout)
 
     def test_checksum_mismatch_installs_nothing(self):
         self.linux()
@@ -283,7 +292,7 @@ class InstallSh(unittest.TestCase):
         self.assertEqual(self.downloads(), [])
 
     def test_missing_or_old_macfuse_is_reported_but_installed(self):
-        for found in (None, "5.4.1"):
+        for found in (None, "5.4.1", "6.0.0"):
             with self.subTest(macfuse=found):
                 if self.studiofs.exists():
                     self.studiofs.unlink()
@@ -291,7 +300,7 @@ class InstallSh(unittest.TestCase):
                 self.release("aarch64-apple-darwin")
                 result = self.run_installer(shell="/bin/zsh")
                 self.assertInstalled(result)
-                self.assertIn("macFUSE 5.5", result.stdout)
+                self.assertIn("macFUSE 5.5 or a later 5.x release", result.stdout)
 
 
 if __name__ == "__main__":

@@ -69,23 +69,26 @@ function Install-StudioFS {
     if (-not $vcInstalled) {
         $missing += "Microsoft Visual C++ Redistributable ($vcArch): https://aka.ms/vs/17/release/vc_redist.$vcArch.exe"
     }
-    # The same rule as `studiofs doctor`: the WinFsp DLL must report version 2.1 or later.
+    # The same minimum as `studiofs doctor` (tools/release/platform-requirements.json), and the
+    # same search order as StudioFS: a DLL beside the program wins over the installed package.
+    $winfspMajor = 2; $winfspMinor = 2
     $winfsp = $null
+    $candidates = @(Join-Path $dir $winfspDll)
     foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
-        if ($root -and -not $winfsp) {
-            $candidate = Join-Path $root "WinFsp\bin\$winfspDll"
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $winfsp = $candidate }
-        }
+        if ($root) { $candidates += Join-Path $root "WinFsp\bin\$winfspDll" }
+    }
+    foreach ($candidate in $candidates) {
+        if (-not $winfsp -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { $winfsp = $candidate }
     }
     $winfspFound = ''
     $winfspOk = $false
     if ($winfsp) {
         $info = (Get-Item -LiteralPath $winfsp).VersionInfo
         $winfspFound = " (found $($info.FileMajorPart).$($info.FileMinorPart))"
-        $winfspOk = $info.FileMajorPart -gt 2 -or ($info.FileMajorPart -eq 2 -and $info.FileMinorPart -ge 1)
+        $winfspOk = $info.FileMajorPart -eq $winfspMajor -and $info.FileMinorPart -ge $winfspMinor
     }
     if (-not $winfspOk) {
-        $missing += "WinFsp 2026 or later$winfspFound from https://winfsp.dev/rel/ (needs administrator rights; restart if asked)"
+        $missing += "WinFsp 2026 (DLL version $winfspMajor.$winfspMinor) or a later $winfspMajor.x release$winfspFound from https://winfsp.dev/rel/ (needs administrator rights; restart if asked)"
     }
 
     # 3. Latest stable release: GitHub redirects /latest to /tag/vX.Y.Z.

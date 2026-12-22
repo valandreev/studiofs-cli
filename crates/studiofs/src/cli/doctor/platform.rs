@@ -11,6 +11,7 @@ fn inspect() -> Finding {
     use studiofs_linux_fuse::AllowOtherPermission;
     unsafe extern "C" {
         fn fuse_version() -> libc::c_int;
+        fn fuse_pkgversion() -> *const libc::c_char;
     }
     // SAFETY: the linked libfuse3 exports this argument-free version query.
     if unsafe { fuse_version() } < 302 || studiofs_linux_fuse::check_worker_configuration().is_err()
@@ -44,7 +45,13 @@ fn inspect() -> Finding {
             );
         }
     };
-    linux_runtime(permission, std::env::var_os("PATH"))
+    let ready = linux_runtime(permission, std::env::var_os("PATH"));
+    if ready.status != Status::Pass {
+        return ready;
+    }
+    // SAFETY: libfuse3 returns a static NUL-terminated string.
+    let version = unsafe { std::ffi::CStr::from_ptr(fuse_pkgversion()) };
+    fuse_finding(version.to_str().ok().and_then(parse_version)).unwrap_or(ready)
 }
 
 #[cfg(target_os = "linux")]
@@ -174,6 +181,9 @@ fn inspect() -> Finding {
                     "Review the macFUSE installation and system extension approval.",
                 );
             }
+            if let Some(finding) = macfuse_finding(macfuse_version()) {
+                return finding;
+            }
             if !studiofs_macfuse::low_level::allow_other_permitted() {
                 return Finding::new(
                     Status::Warning,
@@ -198,6 +208,23 @@ fn inspect() -> Finding {
     }
 }
 
+/// Reads the same bundle version as `site/install.sh`.
+#[cfg(target_os = "macos")]
+fn macfuse_version() -> Option<[u32; 3]> {
+    let output = std::process::Command::new("/usr/bin/defaults")
+        .args([
+            "read",
+            "/Library/Filesystems/macfuse.fs/Contents/Info",
+            "CFBundleShortVersionString",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_version(std::str::from_utf8(&output.stdout).ok()?)
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn inspect() -> Finding {
     Finding::new(
@@ -218,30 +245,46 @@ fn inspect() -> Finding {
             "Check the WinFsp installation and DLL architecture.",
         );
     }
-    match winfsp_version() {
-        Some((2, 1..)) => Finding::new(
+    winfsp_finding(winfsp_version())
+}
+
+#[cfg(any(test, windows))]
+fn winfsp_finding(found: Option<[u32; 3]>) -> Finding {
+    match support(found, component_minimum("winfsp", "min")) {
+        Support::Supported => Finding::new(
             Status::Pass,
             "winfsp_ready",
-            "Windows loaded a WinFsp 2.x runtime with the 2.1 interface or later.",
+            "Windows loaded a supported WinFsp 2.x runtime.",
             "Kernel driver access and drive availability were not tested.",
         ),
-        Some((0..=1, _) | (2, 0)) => Finding::new(
+        // The 2.1 interface can still mount, but lacks the 2.2 deadlock and security fixes.
+        Support::Older
+            if support(found, component_minimum("winfsp", "abi_min")) == Support::Supported =>
+        {
+            Finding::new(
+                Status::Warning,
+                "winfsp_outdated",
+                "Windows loaded a WinFsp runtime older than the supported minimum.",
+                "Install WinFsp 2026 (DLL version 2.2) or a later 2.x release.",
+            )
+        }
+        Support::Older => Finding::new(
             Status::Fail,
             "winfsp_incompatible",
-            "Windows loaded an older WinFsp runtime.",
-            "Review the WinFsp 2.1 runtime requirement.",
+            "Windows loaded an incompatible older WinFsp runtime.",
+            "Install WinFsp 2026 (DLL version 2.2) or a later 2.x release.",
         ),
-        _ => Finding::new(
+        Support::Unverified => Finding::new(
             Status::Unknown,
             "winfsp_version_unknown",
             "Windows loaded WinFsp but compatibility could not be verified.",
-            "Check the installed DLL version against the WinFsp 2.1 interface.",
+            "Use WinFsp 2026 (DLL version 2.2) or a later 2.x release.",
         ),
     }
 }
 
 #[cfg(windows)]
-fn winfsp_version() -> Option<(u32, u32)> {
+fn winfsp_version() -> Option<[u32; 3]> {
     use windows::{
         Win32::{
             Storage::FileSystem::{
@@ -285,7 +328,7 @@ fn winfsp_version() -> Option<(u32, u32)> {
             .cast::<VS_FIXEDFILEINFO>()
             .read_unaligned()
             .dwFileVersionMS;
-        Some((version >> 16, version & 0xffff))
+        Some([version >> 16, version & 0xffff, 0])
     }
 }
 
@@ -340,4 +383,164 @@ fn doctor_deferred_allow_other_does_not_hide_missing_helper() {
     let result = linux_runtime(studiofs_linux_fuse::AllowOtherPermission::Deferred, None);
     assert_eq!(result.status, Status::Fail);
     assert_eq!(result.reason, "mount_helper_missing");
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Support {
+    Supported,
+    Older,
+    /// Unreadable, or a newer major version that StudioFS was never checked against.
+    Unverified,
+}
+
+fn support(found: Option<[u32; 3]>, minimum: Option<[u32; 3]>) -> Support {
+    match (found, minimum) {
+        (Some(found), Some(minimum)) if found[0] <= minimum[0] => {
+            if found >= minimum {
+                Support::Supported
+            } else {
+                Support::Older
+            }
+        }
+        _ => Support::Unverified,
+    }
+}
+
+/// Reads up to three dotted numbers and ignores a suffix such as `-rc1`.
+fn parse_version(text: &str) -> Option<[u32; 3]> {
+    let mut version = [0; 3];
+    let numbers = text.trim().split(['-', '+']).next()?;
+    for (index, part) in numbers.split('.').take(3).enumerate() {
+        version[index] = part.parse().ok()?;
+    }
+    Some(version)
+}
+
+#[cfg(any(test, windows, target_os = "macos"))]
+fn component_minimum(component: &str, key: &str) -> Option<[u32; 3]> {
+    let requirements: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tools/release/platform-requirements.json"
+    ))
+    .ok()?;
+    parse_version(requirements[component][key].as_str()?)
+}
+
+/// Returns nothing when the installed macFUSE is supported.
+#[cfg(any(test, target_os = "macos"))]
+fn macfuse_finding(found: Option<[u32; 3]>) -> Option<Finding> {
+    match support(found, component_minimum("macfuse", "min")) {
+        Support::Supported => None,
+        Support::Older => Some(Finding::new(
+            Status::Warning,
+            "macfuse_outdated",
+            "The installed macFUSE is older than the supported minimum.",
+            "Install macFUSE 5.5 or a later 5.x release.",
+        )),
+        Support::Unverified => Some(Finding::new(
+            Status::Unknown,
+            "macfuse_version_unknown",
+            "macFUSE is installed but its version could not be verified.",
+            "Use macFUSE 5.5 or a later 5.x release.",
+        )),
+    }
+}
+
+/// Returns nothing when the loaded libfuse3 is supported.
+#[cfg(any(test, target_os = "linux"))]
+fn fuse_finding(found: Option<[u32; 3]>) -> Option<Finding> {
+    // libfuse 3.17 changed the SONAME from libfuse3.so.3 to libfuse3.so.4.
+    let abi = if found >= Some([3, 17, 0]) { "4" } else { "3" };
+    let minimum = serde_json::from_str::<serde_json::Value>(include_str!(
+        "../../../../../tools/release/linux-packages.json"
+    ))
+    .ok()
+    .and_then(|packages| parse_version(packages[abi]["linux"]["fuse_min"].as_str()?));
+    match support(found, minimum) {
+        Support::Supported => None,
+        // Source builds work from libfuse 3.2, so this is not a failure.
+        Support::Older => Some(Finding::new(
+            Status::Warning,
+            "fuse_outdated",
+            "Linux loaded a libfuse3 older than the supported minimum.",
+            "Update the distribution FUSE packages. See the platform requirements in docs/releases.md.",
+        )),
+        Support::Unverified => Some(Finding::new(
+            Status::Unknown,
+            "fuse_version_unknown",
+            "Linux loaded libfuse3 but its version could not be verified.",
+            "See the platform requirements in docs/releases.md.",
+        )),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn platform_requirement_versions_parse() {
+    assert_eq!(parse_version("5.5"), Some([5, 5, 0]));
+    assert_eq!(parse_version("3.10.2\n"), Some([3, 10, 2]));
+    assert_eq!(parse_version("3.18.2-rc1"), Some([3, 18, 2]));
+    assert_eq!(parse_version(""), None);
+    assert_eq!(parse_version("unknown"), None);
+}
+
+#[cfg(test)]
+#[test]
+fn platform_requirement_winfsp_thresholds() {
+    for (found, status, reason) in [
+        (Some([1, 12, 0]), Status::Fail, "winfsp_incompatible"),
+        (Some([2, 0, 0]), Status::Fail, "winfsp_incompatible"),
+        (Some([2, 1, 0]), Status::Warning, "winfsp_outdated"),
+        (Some([2, 2, 0]), Status::Pass, "winfsp_ready"),
+        (Some([2, 3, 0]), Status::Pass, "winfsp_ready"),
+        (Some([3, 0, 0]), Status::Unknown, "winfsp_version_unknown"),
+        (None, Status::Unknown, "winfsp_version_unknown"),
+    ] {
+        let result = winfsp_finding(found);
+        assert_eq!(
+            (result.status, result.reason),
+            (status, reason),
+            "{found:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn platform_requirement_macfuse_thresholds() {
+    for (found, expected) in [
+        (Some([5, 4, 9]), Some((Status::Warning, "macfuse_outdated"))),
+        (Some([4, 9, 0]), Some((Status::Warning, "macfuse_outdated"))),
+        (Some([5, 5, 0]), None),
+        (Some([5, 6, 1]), None),
+        (
+            Some([6, 0, 0]),
+            Some((Status::Unknown, "macfuse_version_unknown")),
+        ),
+        (None, Some((Status::Unknown, "macfuse_version_unknown"))),
+    ] {
+        let result = macfuse_finding(found).map(|f| (f.status, f.reason));
+        assert_eq!(result, expected, "{found:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn platform_requirement_fuse_thresholds() {
+    for (found, expected) in [
+        (Some([3, 10, 1]), Some((Status::Warning, "fuse_outdated"))),
+        (Some([3, 10, 2]), None),
+        (Some([3, 16, 2]), None),
+        // libfuse 3.17 changed the SONAME to libfuse3.so.4.
+        (Some([3, 17, 4]), Some((Status::Warning, "fuse_outdated"))),
+        (Some([3, 18, 1]), Some((Status::Warning, "fuse_outdated"))),
+        (Some([3, 18, 2]), None),
+        (
+            Some([4, 0, 0]),
+            Some((Status::Unknown, "fuse_version_unknown")),
+        ),
+        (None, Some((Status::Unknown, "fuse_version_unknown"))),
+    ] {
+        let result = fuse_finding(found).map(|f| (f.status, f.reason));
+        assert_eq!(result, expected, "{found:?}");
+    }
 }

@@ -52,6 +52,7 @@ main() {
                 aarch64 | arm64) arch="aarch64" ;;
                 *) fail "Unsupported processor: $(uname -m). StudioFS supports x86_64 and ARM64." ;;
             esac
+            # Package minimums from tools/release/linux-packages.json.
             libs="$(ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null || true)"
             if has_lib "$libs" libfuse3.so.4; then
                 suffix="-fuse4" fuse_min="3.18.2" glibc_min="2.43"
@@ -75,7 +76,8 @@ main() {
             if [ -z "$fuse" ] || ! version_at_least "$fuse" "$fuse_min"; then
                 add_missing "FUSE $fuse_min or later${fuse:+ (found $fuse)}: $(linux_install_hint)"
             fi
-            if ! command -v readelf >/dev/null 2>&1; then
+            # The updater runs this exact path, so another copy on PATH does not help.
+            if [ ! -x /usr/bin/readelf ]; then
                 add_missing "binutils, used by 'studiofs upgrade': $(linux_install_hint binutils)"
             fi
             target="$arch-linux-gnu$suffix"
@@ -195,8 +197,11 @@ linux_install_hint() {
 check_macfuse() {
     plist="/Library/Filesystems/macfuse.fs/Contents/Info"
     found="$(defaults read "$plist" CFBundleShortVersionString 2>/dev/null || true)"
-    if [ -z "$found" ] || ! version_at_least "$found" 5.5; then
-        add_missing "macFUSE 5.5 or later${found:+ (found $found)} from https://macfuse.github.io/ or 'brew install --cask macfuse'. Then approve its system extension in System Settings > Privacy & Security and restart."
+    # The same minimum as `studiofs doctor` (tools/release/platform-requirements.json).
+    macfuse_min="5.5"
+    if [ -z "$found" ] || [ "${found%%.*}" != "${macfuse_min%%.*}" ] ||
+        ! version_at_least "$found" "$macfuse_min"; then
+        add_missing "macFUSE $macfuse_min or a later ${macfuse_min%%.*}.x release${found:+ (found $found)} from https://macfuse.github.io/ or 'brew install --cask macfuse'. Then approve its system extension in System Settings > Privacy & Security and restart."
     fi
 }
 

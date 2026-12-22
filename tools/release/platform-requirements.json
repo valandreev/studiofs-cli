@@ -1,0 +1,4 @@
+{
+  "winfsp": {"release": "WinFsp 2026", "min": "2.2", "abi_min": "2.1"},
+  "macfuse": {"release": "macFUSE 5.5", "min": "5.5"}
+}

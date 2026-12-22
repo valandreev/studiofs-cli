@@ -37,7 +37,7 @@ studio does not allow running scripts from the internet, use the manual download
 
 ## Install WinFSP first
 
-Download and install **WinFSP 2026 or later** from the [official WinFSP repository’s releases page](https://github.com/winfsp/winfsp/releases). StudioFS uses several newer WinFSP features, so earlier versions are not supported. Windows may ask for administrator privileges because this installs a file system driver. If the installer asks you to restart, do so before checking StudioFS. On a workstation with restricted permissions, ask an administrator to handle this step.
+Download and install **WinFSP 2026 (DLL version 2.2) or a later 2.x release** from the [official WinFSP repository’s releases page](https://github.com/winfsp/winfsp/releases). Earlier versions are not supported: WinFSP 2026 fixes deadlocks during cached writes and change notifications, and several security vulnerabilities. Install the final release, not a beta. Windows may ask for administrator privileges because this installs a file system driver. If the installer asks you to restart, do so before checking StudioFS. On a workstation with restricted permissions, ask an administrator to handle this step.
 
 ## Download StudioFS
 

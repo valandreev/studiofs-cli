@@ -149,11 +149,15 @@ setuid-root helper, Doctor also checks that `NoNewPrivs` is clear and the
 capability bounding set includes `CAP_SYS_ADMIN`. It reads Linux settings
 from absolute `XDG_CONFIG_HOME` or `$HOME/.config` without creating them. The dynamic
 loader must first start StudioFS. See [Linux archive selection](releases.md)
-for ABI requirements. Windows checks the architecture-specific WinFsp runtime
-and its file version against the 2.1 interface. macOS follows
-`STUDIOFS_MOUNT_BACKEND`, checking the legacy helper and `allow_other` policy
+for ABI requirements. Versions follow the [platform requirements](releases.md#install-the-platform-requirements).
+Windows checks the file version of the architecture-specific WinFsp DLL that
+StudioFS loaded, not the installed package. macOS follows
+`STUDIOFS_MOUNT_BACKEND`, checking the legacy helper, macFUSE version and `allow_other` policy
 or FSKit build support and access to `/Volumes`. Extension approval can remain
-unknown. No check mounts, installs software, elevates privileges or proves
+unknown. A component older than the minimum that can still work is a warning.
+A newer major version, or one that cannot be read, is unknown. Doctor cannot check
+glibc or the Visual C++ runtime because StudioFS does not start without them.
+It does not check binutils, which only `studiofs upgrade` uses. No check mounts, installs software, elevates privileges or proves
 access to a particular mount directory.
 
 ## Stdout schema version 1

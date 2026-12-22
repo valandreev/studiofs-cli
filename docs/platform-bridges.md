@@ -184,7 +184,7 @@ workers before releasing the channel. The selected backend name is included in
 mount diagnostics/status as `macFUSE-FSKit`.
 
 This path is intentionally opt-in: mount points must be below `/Volumes`, macOS
-15.4+ and macFUSE 5.3.3+ are required, and the framework must be installed
+15.4+ and macFUSE 5.5+ (5.x) are required, and the framework must be installed
 under `/Library/Filesystems/macfuse.fs/Contents/Frameworks` or the parent path
 supplied through `STUDIOFS_MFMOUNT_FRAMEWORK_DIR`; if it is not available, the
 package still builds the legacy bridge and rejects the FSKit selector as
@@ -764,7 +764,7 @@ fallback process. Run the focused mounted `SIGKILL` regression with:
 | macOS: `volname` | `"StudioFS"` |
 | macOS: `local` | Yes |
 | macOS: cache policy | UBC for fitting read-only files, with `keep_cache` only for a stable content generation; direct I/O for write-capable `open`, oversized, or unknown-state read-only handles |
-| macOS: validated macFUSE | 5.2.0 |
+| macOS: minimum macFUSE | [5.5](releases.md#install-the-platform-requirements) |
 
 ### macOS cache and I/O policy
 

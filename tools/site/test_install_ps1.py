@@ -25,7 +25,7 @@ else:
 
 
 @unittest.skipUnless(os.name == "nt", "requires Windows")
-class InstallPs1(unittest.TestCase):
+class Ps1Fixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.build = Path(tempfile.mkdtemp(prefix="studiofs-install-ps1-build-"))
@@ -38,6 +38,22 @@ class InstallPs1(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.build, ignore_errors=True)
 
+    def release(self, corrupt=False):
+        name = f"studiofs-{VERSION}-{TARGET}"
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr(f"{name}/studiofs.exe", self.program)
+            archive.writestr(f"{name}/BUILD-INFO.json", "{}")
+        data = buffer.getvalue()
+        folder = self.tmp / "web" / "releases" / "download" / f"v{VERSION}"
+        folder.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(b"other" if corrupt else data).hexdigest()
+        (folder / f"{name}.zip").write_bytes(data)
+        (folder / f"{name}.zip.sha256").write_text(f"{digest}  {name}.zip\n", newline="\n")
+
+
+@unittest.skipUnless(os.name == "nt", "requires Windows")
+class InstallPs1(Ps1Fixture):
     def setUp(self):
         import winreg
 
@@ -88,19 +104,6 @@ class InstallPs1(unittest.TestCase):
                 if name.upper().startswith("STUDIOFS_INSTALLER"):
                     names.append(name)
                 index += 1
-
-    def release(self, corrupt=False):
-        name = f"studiofs-{VERSION}-{TARGET}"
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as archive:
-            archive.writestr(f"{name}/studiofs.exe", self.program)
-            archive.writestr(f"{name}/BUILD-INFO.json", "{}")
-        data = buffer.getvalue()
-        folder = self.tmp / "web" / "releases" / "download" / f"v{VERSION}"
-        folder.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256(b"other" if corrupt else data).hexdigest()
-        (folder / f"{name}.zip").write_bytes(data)
-        (folder / f"{name}.zip.sha256").write_text(f"{digest}  {name}.zip\n", newline="\n")
 
     def run_installer(self, shell="powershell", hide_winfsp=False):
         env = dict(os.environ)
@@ -172,6 +175,67 @@ class InstallPs1(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("checksum", result.stdout + result.stderr)
         self.assertFalse(self.installed.exists())
+
+
+@unittest.skipUnless(os.name == "nt", "requires Windows")
+class WinFspThreshold(Ps1Fixture):
+    """Fixture DLLs with real version resources. The user Path is never written."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="studiofs-install-ps1-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.local = self.tmp / "Local AppData"
+        self.local.mkdir()
+        self.server = Releases(self.tmp / "web")
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.release()
+
+    def dll(self, path, version):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
+        source = f'[assembly: System.Reflection.AssemblyFileVersion("{version}.0.0")] public class Fixture {{}}'
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                        f"Add-Type -TypeDefinition '{source}' -OutputAssembly '{path}'"],
+                       check=True, capture_output=True, timeout=60)
+
+    def report(self):
+        script = SCRIPT.read_text(encoding="utf-8")
+        body, call, _ = script.rpartition("\nInstall-StudioFS")
+        self.assertTrue(call)
+        harness = self.tmp / "harness.ps1"
+        harness.write_text(body + "\nfunction Add-StudioFSToPath([string]$dir) {}\nInstall-StudioFS\n")
+        (self.local / "Programs" / "StudioFS" / "studiofs.exe").unlink(missing_ok=True)
+        env = dict(os.environ)
+        env["LOCALAPPDATA"] = str(self.local)
+        env["STUDIOFS_INSTALL_RELEASES"] = f"http://127.0.0.1:{self.server.server_port}/releases"
+        env["PROGRAMFILES(X86)"] = str(self.tmp / "x86")
+        env["PROGRAMFILES"] = str(self.tmp / "native")
+        shell = shutil.which("powershell")
+        env["PATH"] = str(Path(env["SYSTEMROOT"]) / "System32")  # Hide an installed studiofs.
+        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                                 "-File", str(harness)], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_version_thresholds(self):
+        installed = self.tmp / "x86" / "WinFsp" / "bin" / "winfsp-x64.dll"
+        for version, accepted in (("2.1", False), ("2.2", True), ("2.3", True), ("3.0", False)):
+            with self.subTest(version=version):
+                self.dll(installed, version)
+                output = self.report()
+                if accepted:
+                    self.assertNotIn("WinFsp 2026", output)
+                else:
+                    self.assertIn("WinFsp 2026 (DLL version 2.2) or a later 2.x release", output)
+                    self.assertIn(f"found {version}", output)
+
+    def test_dll_that_studiofs_loads_first_is_the_one_checked(self):
+        # StudioFS prefers a DLL beside its executable over the installed package.
+        self.dll(self.tmp / "x86" / "WinFsp" / "bin" / "winfsp-x64.dll", "2.2")
+        self.dll(self.local / "Programs" / "StudioFS" / "winfsp-x64.dll", "2.0")
+        self.assertIn("found 2.0", self.report())
 
 
 if __name__ == "__main__":
