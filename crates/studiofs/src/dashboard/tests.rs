@@ -628,6 +628,8 @@ async fn dashboard_degraded_evidence_and_older_hosts() {
             }
             "healthy" => {
                 assert_eq!(v["sync"]["outbound"], "synchronized");
+                // This host omits the coverage marker, which is not false.
+                assert!(v["transfer"]["pending_upload_bytes_complete"].is_null());
                 let fixture: Value =
                     serde_json::from_str(include_str!("web/report.fixture.json")).unwrap();
                 assert_same_keys("report", &fixture, &body);

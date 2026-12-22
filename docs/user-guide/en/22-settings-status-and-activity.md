@@ -122,7 +122,7 @@ Read these two lines separately:
 * **Local data** describes writes accepted on this computer and their sync to the local disk. An accepted write can still be in memory.
 * **Published** describes the work of this mount in shared storage. Only `Synchronized at last check` confirms that everything was published, and only at that moment. Other computers can still be behind.
 
-Below them are the time of the last successful check and the next action. For a mounted volume you also see unfinished local data, free space on the cache disk, and uploads and downloads. The page warns when less than 10% of the cache disk is free. `Unknown` means that the mount did not report a value. It never means zero. The page does not show how much space the cache uses yet. Use `studiofs status` for that.
+Below them are the time of the last successful check and the next action. For a mounted volume you also see unfinished local data, free space on the cache disk, and uploads and downloads. If the cache is in its default location, the page warns when less than 10% of that disk is free. For a custom cache directory, free space is `Unknown` and there is no warning, so check that disk yourself. `Unknown` means that the mount did not report a value. It never means zero. The page does not show how much space the cache uses yet. Use `studiofs status` for that.
 
 `(last known)` marks older evidence. If the page loses contact with StudioFS, every volume becomes `Unknown` until a new report arrives. Do not delete the local cache because of an unknown status.
 

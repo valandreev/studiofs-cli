@@ -146,8 +146,10 @@ sample time. Startup catch-up after attach appears as `mounted` with
   `pending_upload_bytes_complete`, `oldest_pending_upload_age_ms`,
   `active_uploads`, `pending_retries`, `completed_uploads`,
   `completed_upload_bytes`, `downloads`, `downloaded_bytes`, `download_errors`,
-  `download_retries`. Unless `pending_upload_bytes_complete` is true, treat the
-  pending bytes as a lower bound.
+  `download_retries`. `pending_upload_bytes` is exact when
+  `pending_upload_bytes_complete` is true and a lower bound when it is false.
+  When it is null, an older mount did not report coverage and the bytes can be
+  an estimate, so treat the size as unknown. The upload count stays valid.
 - `recent_events`: up to 16 objects with `sequence`, `generated_unix_ms`,
   `subsystem` and `kind`. These are activity headers, not only errors; upload
   publication failures have the kind `publish_failed`. Null means that the mount
@@ -184,11 +186,14 @@ at a time with an eight-second limit. A hidden tab makes no requests.
 | Last report older than ten seconds, or the clock moved back | The same |
 | `sync.validity` other than `fresh` | Pending or failed work is marked as last known. Publication is never confirmed. |
 | Null measurement | Unknown. A measured zero is shown as 0. |
+| Unrecognized enum value | Unknown |
+| `pending_upload_bytes_complete` true, false or null | Exact size, “at least”, or size unknown |
 
 “Local data” comes from `phases.accepted_writes` and `phases.local_durability`,
 and “Published” only from `sync.outbound`. The low-space warning uses the same
-10 percent limit as Doctor. The last successful check is the newest fresh sample
-that this page received. Reloading the page forgets it.
+10 percent limit as Doctor. It needs a known disk capacity, so a custom cache
+location shows unknown and never warns. The last successful check is the newest
+fresh sample that this page received. Reloading the page forgets it.
 
 The UI checks run the page code against a small DOM stand-in with a fixed clock
 and fixed replies. They need Node.js and no packages:

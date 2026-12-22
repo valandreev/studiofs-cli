@@ -94,11 +94,14 @@ const words = (code) => String(code).replaceAll("_", " ");
 
 function localData(phases, suffix) {
   const accepted = phases?.accepted_writes === "observed";
-  const text = {
-    pending: `${accepted ? "Writes accepted; some" : "Some"} data is not synced to the local disk yet`,
-    observed: `${accepted ? "Writes accepted; local" : "Local"} disk sync observed`,
-  }[phases?.local_durability] ?? (accepted ? "Writes accepted; local disk sync not confirmed" : null);
-  return text ? text + suffix : UNKNOWN;
+  switch (phases?.local_durability) {
+    case "pending":
+      return `${accepted ? "Writes accepted; some" : "Some"} data is not synced to the local disk yet${suffix}`;
+    case "observed":
+      return `${accepted ? "Writes accepted; local" : "Local"} disk sync observed${suffix}`;
+    default:
+      return accepted ? `Writes accepted; local disk sync not confirmed${suffix}` : UNKNOWN;
+  }
 }
 
 function published(sync, current) {
@@ -116,8 +119,13 @@ function published(sync, current) {
   }
 }
 
+const SERVICES = new Map([
+  ["connected", "Connected"],
+  ["disconnected", "Disconnected"],
+]);
+
 function metadataService(volume, current) {
-  const label = current && { connected: "Connected", disconnected: "Disconnected" }[volume.sync.metadata_service];
+  const label = current && SERVICES.get(volume.sync.metadata_service);
   const error = volume.metadata?.last_error;
   return (label || UNKNOWN) + (error ? `; last error: ${words(error)}` : "");
 }
@@ -136,11 +144,15 @@ function incoming(volume, current) {
   }
 }
 
+/** Without a coverage marker the size can be an estimate in either direction. */
+function pendingSize({ pending_upload_bytes: size, pending_upload_bytes_complete: complete }) {
+  if (!isNumber(size) || typeof complete !== "boolean") return "size unknown";
+  return complete ? bytes(size) : `at least ${bytes(size)}`;
+}
+
 function pendingUploads(transfer) {
   if (!isNumber(transfer.pending_uploads)) return UNKNOWN;
-  const size = bytes(transfer.pending_upload_bytes);
-  const bound = transfer.pending_upload_bytes_complete === true || size === UNKNOWN ? "" : "at least ";
-  const parts = [`${count(transfer.pending_uploads)} (${size === UNKNOWN ? "size unknown" : bound + size})`];
+  const parts = [`${count(transfer.pending_uploads)} (${pendingSize(transfer)})`];
   if (transfer.active_uploads > 0) parts.push(`${count(transfer.active_uploads)} active`);
   if (transfer.pending_retries > 0) parts.push(`${count(transfer.pending_retries)} waiting to retry`);
   if (transfer.pending_uploads > 0 && isNumber(transfer.oldest_pending_upload_age_ms))
@@ -420,8 +432,11 @@ export function start({ document, fetch, now, setTimeout, clearTimeout }) {
       clearTimeout(tickTimer);
     }
   });
-  tick();
-  refresh();
+  // A tab opened in the background starts when it is first shown.
+  if (visible()) {
+    tick();
+    refresh();
+  }
 }
 
 if (typeof document !== "undefined")

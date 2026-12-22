@@ -30,7 +30,9 @@ class Element {
 
 const settle = () => new Promise(setImmediate);
 
-async function open(...replies) {
+const open = (...replies) => openAs("visible", ...replies);
+
+async function openAs(visibilityState, ...replies) {
   const ids = [...HTML.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
   const nodes = Object.fromEntries(ids.map((id) => [id, new Element("div")]));
   const timers = new Map();
@@ -40,7 +42,7 @@ async function open(...replies) {
   const page = {
     nodes, requests: [], timers,
     document: {
-      visibilityState: "visible",
+      visibilityState,
       createElement: (tag) => new Element(tag),
       getElementById: (id) => nodes[id] ?? null,
       addEventListener: (type, run) => { listeners[type] = run; },
@@ -256,11 +258,31 @@ test("missing measurements are unknown, measured zero is zero", async () => {
   const [card] = page.cards();
   for (const label of ["unpublished", "disk", "cache-hits", "pending-uploads", "uploaded", "downloaded"])
     assert.match(row(card, label), /Unknown/, label);
-  const partial = await open(report([live((v) => {
-    v.transfer.pending_uploads = 2; v.transfer.pending_upload_bytes = 4096;
-    v.transfer.pending_upload_bytes_complete = false;
-  })]));
-  assert.match(row(partial.cards()[0], "pending-uploads"), /at least 4\.0 KiB/);
+});
+
+test("pending upload size follows its reported coverage", async () => {
+  const shown = async (complete) => row((await open(report([live((v) => {
+    Object.assign(v.transfer, { pending_uploads: 2, pending_upload_bytes: 4096, pending_upload_bytes_complete: complete });
+  })]))).cards()[0], "pending-uploads");
+  assert.equal(await shown(true), "Waiting to upload 2 (4.0 KiB)");
+  assert.equal(await shown(false), "Waiting to upload 2 (at least 4.0 KiB)");
+  // An older mount omits the marker and may have estimated the size.
+  assert.equal(await shown(null), "Waiting to upload 2 (size unknown)");
+});
+
+test("unrecognized enum values are unknown", async () => {
+  // The second name exists on every JavaScript object.
+  for (const value of ["later_value", "constructor"]) {
+    const page = await open(report([live((v) => {
+      Object.assign(v.sync, { outbound: value, inbound: value, metadata_service: value });
+      Object.assign(v.sync.phases, { accepted_writes: value, local_durability: value });
+    })]));
+    const [card] = page.cards();
+    assert.equal(row(card, "local"), "Local data Unknown");
+    assert.equal(row(card, "published"), "Published Unknown");
+    assert.equal(row(card, "metadata"), "Metadata service Unknown");
+    assert.equal(row(card, "incoming"), "Incoming changes Unknown");
+  }
 });
 
 test("low disk space uses the Doctor threshold", async () => {
@@ -320,6 +342,16 @@ test("refresh is bounded to one request at a time and pauses when hidden", async
   await page.setVisible(true);
   assert.equal(page.requests.length, 7);
   assert.equal(page.cards()[0].dataset.state, "unknown", "the minute-old report is not current");
+});
+
+test("a tab opened in the background waits until it is shown", async () => {
+  const page = await openAs("hidden", report([live()]));
+  await page.advance(60_000);
+  assert.equal(page.requests.length, 0);
+  assert.equal(page.timers.size, 0);
+  await page.setVisible(true);
+  assert.equal(page.requests.length, 1);
+  assert.equal(page.cards()[0].dataset.state, "mounted");
 });
 
 test("a tab hidden during a request does not schedule another", async () => {
