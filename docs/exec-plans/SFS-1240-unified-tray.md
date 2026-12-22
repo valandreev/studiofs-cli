@@ -47,6 +47,10 @@ desktop reports one; the menu action stays everywhere.
   menu could not open a browser.
 - The native macOS check showed the tooltip of the system on top of the panel. The icon
   now gets it only if there is no panel, as on Windows.
+- The Ubuntu CI job failed because a removed icon still looked like a dead bus. On few
+  CPUs the backend shuts its socket down but never closes it. This was a defect of the
+  helper: when a volume was mounted while the last one ended, the helper showed a new
+  icon and then stopped itself. The helper now ignores the sockets that it closed.
 - Three tests were wrong outside Linux. The keeper tests ran a shell that the Windows
   launcher cannot start that way, so exit codes were lost and one test passed for the
   wrong reason. One test unlocked a file twice, which Windows refuses. One set a socket
@@ -77,8 +81,9 @@ desktop reports one; the menu action stays everywhere.
   Rationale: a server would otherwise start one process per mount and minute.
 - Decision: the monitor thread looks for a hung-up Unix socket of the helper and ends
   the process after two such polls in a row. Rationale: the backend does not report the
-  loss, this needs no new dependency, and it works while the icon thread is blocked. An
-  icon that is being removed looks the same for a moment, hence two polls.
+  loss, this needs no new dependency, and it works while the icon thread is blocked. A
+  socket that is not connected yet looks the same, hence two polls. Sockets of removed
+  icons are remembered and ignored.
 - Decision: on Linux the helper first applies the check that the browser action uses.
   Rationale: an icon whose only action fails must not keep others away.
 - Decision: no double-click on macOS and Linux; the menu action remains.

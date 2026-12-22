@@ -298,6 +298,9 @@ mod supported {
             if mounts.is_empty() {
                 #[cfg(not(target_os = "linux"))]
                 self.set_hovered(None);
+                #[cfg(target_os = "linux")]
+                remove_icon(self.tray_icon.take());
+                #[cfg(not(target_os = "linux"))]
                 drop(self.tray_icon.take());
                 self.mounts = None;
                 if !self.ownership.retain()? {
@@ -797,7 +800,7 @@ mod supported {
                         std::process::exit(1);
                     }
                     // The backend waits forever on a dead bus. Twice in a row,
-                    // because an icon that is being removed looks the same.
+                    // because a socket that is not connected yet looks the same.
                     #[cfg(target_os = "linux")]
                     {
                         let before = std::mem::replace(&mut disconnected, session_bus_lost());
@@ -821,39 +824,69 @@ mod supported {
             })
     }
 
+    /// Sockets of removed icons. The backend shuts them down, but may never close
+    /// them. Then they look like a connection that the bus closed.
+    #[cfg(target_os = "linux")]
+    static REMOVED: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
+
+    #[cfg(target_os = "linux")]
+    fn remove_icon(icon: Option<TrayIcon>) {
+        let mut removed = REMOVED.lock();
+        // Returns after the shutdown of the connection.
+        drop(icon);
+        *removed = hung_up_sockets();
+    }
+
     /// Whether the other side closed the D-Bus connection of the icon, which the
     /// backend does not report. Between two polls of the monitor this process has no
     /// other connected Unix socket that can be closed from outside.
     #[cfg(target_os = "linux")]
     fn session_bus_lost() -> bool {
+        // An icon that is just being removed needs no bus. Never wait for it.
+        REMOVED.try_lock().is_some_and(|removed| {
+            hung_up_sockets()
+                .iter()
+                .any(|socket| !removed.contains(socket))
+        })
+    }
+
+    /// The identities of all Unix sockets of this process that are shut down.
+    #[cfg(target_os = "linux")]
+    fn hung_up_sockets() -> Vec<PathBuf> {
         let Ok(descriptors) = std::fs::read_dir("/proc/self/fd") else {
-            return false;
+            return Vec::new();
+        };
+        let hung_up = |fd| {
+            let mut state = libc::pollfd {
+                fd,
+                events: 0,
+                revents: 0,
+            };
+            let mut domain = 0;
+            let mut size = size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: both calls only query a descriptor, and every pointer
+            // outlives its call. One closed since the listing gives an error.
+            unsafe {
+                libc::poll(&raw mut state, 1, 0) == 1
+                    && state.revents & libc::POLLHUP != 0
+                    && libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_DOMAIN,
+                        (&raw mut domain).cast(),
+                        &raw mut size,
+                    ) == 0
+                    && domain == libc::AF_UNIX
+            }
         };
         descriptors
-            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-            .any(|fd| {
-                let mut state = libc::pollfd {
-                    fd,
-                    events: 0,
-                    revents: 0,
-                };
-                let mut domain = 0;
-                let mut size = size_of::<libc::c_int>() as libc::socklen_t;
-                // SAFETY: both calls only query a descriptor, and every pointer
-                // outlives its call. One closed since the listing gives an error.
-                unsafe {
-                    libc::poll(&raw mut state, 1, 0) == 1
-                        && state.revents & libc::POLLHUP != 0
-                        && libc::getsockopt(
-                            fd,
-                            libc::SOL_SOCKET,
-                            libc::SO_DOMAIN,
-                            (&raw mut domain).cast(),
-                            &raw mut size,
-                        ) == 0
-                        && domain == libc::AF_UNIX
-                }
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let fd = path.file_name()?.to_str()?.parse().ok()?;
+                // "socket:[inode]"
+                hung_up(fd).then(|| std::fs::read_link(&path).ok())?
             })
+            .collect()
     }
 
     struct MountReader {
@@ -1205,13 +1238,14 @@ mod supported {
                     .expect("update tooltip without a watcher");
             }
             assert!(!session_bus_lost());
-            drop(tray);
-            // The monitor must not take a removed icon for a lost bus.
-            let deadline = Instant::now() + SHUTDOWN_GRACE;
-            while session_bus_lost() {
-                assert!(Instant::now() < deadline, "the old connection stays open");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            // The backend can leave its closed socket open for good.
+            remove_icon(Some(tray));
+            assert!(!session_bus_lost(), "a removed icon is not a lost bus");
+            // It must not hide that the next connection is closed.
+            let (_connection, bus) = std::os::unix::net::UnixStream::pair().unwrap();
+            assert!(!session_bus_lost());
+            drop(bus);
+            assert!(session_bus_lost());
         }
 
         #[cfg(target_os = "linux")]
