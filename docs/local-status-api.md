@@ -35,7 +35,10 @@ to no mount and no terminal. The command always prints the URL. Without a usable
 browser it also says why and still succeeds. The tray writes such problems to
 the log of its mount.
 
-The service prefers port 17997. When it is taken, for example by the dashboard of
+Every mount uses the same launcher, but never opens a browser. See
+[mounts](#mounts).
+
+The service prefers port 11515. When it is taken, for example by the dashboard of
 another account, the service uses a free port and the command says so. Later
 launches find the actual port in the service record.
 
@@ -54,11 +57,35 @@ does not stop is reported with its PID and is never killed. A launcher checks a
 service with `OPTIONS /api/v1/status`: the 405 reply needs no report, so a slow
 mount cannot make the service look unresponsive.
 
-The service also exits after eight hours without a connection. A visible page
-keeps it alive, but a hidden tab makes no requests. If the service has stopped,
+Without an active mount, the service also exits after eight hours without a
+connection. A visible page keeps it alive, but a hidden tab makes no requests. If the service has stopped,
 the page cannot start it, so launch the dashboard again. A tab left open recovers
 only when the new service gets the same port. Its log is `dashboard.log.<date>`
 in the logs directory.
+
+### Mounts
+
+Once the native mount is attached, the mount process starts or reuses the service
+in the background. This applies to foreground, detached and snapshot mounts on
+every platform. The mount does not wait for it. A failure is a warning in the log
+of the mount and changes nothing else.
+
+A mount is active while its process holds `<client-root>/mounts/<name>.lock`,
+whatever its record says. The service checks these locks once a minute and again
+before an idle exit. It does not contact the mounts for this. While one lock is
+held, or cannot be checked, the service stays. The eight hours start when the last
+mount ends, to within a minute.
+
+Each mount also checks once a minute that some process still serves. If none does,
+the mount starts one. This covers a crash and a service manager that stops the
+dashboard together with the mount that started it. A mount does not restart a
+service that is only unresponsive; the next launch replaces it.
+
+The service holds no open file or socket of the mount that started it. On Linux
+such a copy would keep `fusermount3` from detaching a killed mount.
+
+`STUDIOFS_E2E_DISABLE_DASHBOARD=1` turns the start by mounts off for test drivers.
+It is not a user setting and does not affect `studiofs dashboard` or the tray.
 
 ## Requests
 

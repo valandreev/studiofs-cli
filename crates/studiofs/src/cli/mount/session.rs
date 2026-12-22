@@ -3,7 +3,7 @@
 use super::MountCommand;
 use super::backend::{BackendLaunch, MountBackend, default_mount_backend};
 use crate::cli::runtime_tuning::PublicRuntimeTuningArgs;
-use crate::cli::{WRITE_PATH_OBSERVABILITY_FILE, snapshot};
+use crate::cli::{WRITE_PATH_OBSERVABILITY_FILE, dashboard, snapshot};
 use crate::cli::{mount_profile, mount_profile_types, settings, utils};
 use crate::diagnostics::{
     DiagnosticsDataSource, LiveMountDiagnosticsSource, LiveMountRuntimeFingerprint,
@@ -14,8 +14,8 @@ use jiff::Timestamp;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 #[cfg(test)]
 use std::sync::{Mutex as StdMutex, OnceLock, Weak};
 use std::thread::JoinHandle;
@@ -107,7 +107,12 @@ struct PreparedMount {
     format_info: Option<FormatInfo>,
     foreground: Option<PreparedForegroundRuntime>,
     mount_lock: Option<utils::MountLockGuard>,
+    on_attached: Option<AttachedHook>,
 }
+
+/// Runs on the thread that serves the mount, so it must not block. The channel
+/// disconnects when the backend returns.
+type AttachedHook = Box<dyn FnOnce(mpsc::Receiver<()>) + Send>;
 
 pub(crate) struct MountSession {
     prepared: PreparedMount,
@@ -1226,6 +1231,7 @@ impl MountSession {
             settings::load_studiofs_config()?,
             default_mount_backend,
         )
+        .map(Self::with_dashboard)
     }
 
     pub(crate) fn prepare_snapshot(command: MountCommand) -> anyhow::Result<Self> {
@@ -1239,6 +1245,7 @@ impl MountSession {
             settings::load_studiofs_config()?,
             default_mount_backend,
         )
+        .map(Self::with_dashboard)
     }
 
     fn prepare_with_backend_factory<Factory>(
@@ -1255,6 +1262,11 @@ impl MountSession {
         })?;
         let prepared = plan.prepare(backend_factory)?;
         Ok(Self { prepared })
+    }
+
+    fn with_dashboard(mut self) -> Self {
+        self.prepared.on_attached = Some(Box::new(dashboard::keep_while_mounted));
+        self
     }
 
     pub(crate) fn launch(self) -> anyhow::Result<()> {
@@ -1275,6 +1287,7 @@ impl MountPlan {
                 format_info: None,
                 foreground: None,
                 mount_lock: None,
+                on_attached: None,
             });
         }
 
@@ -1612,6 +1625,7 @@ impl MountPlan {
                 format_info: Some(format_info),
                 foreground: Some(foreground),
                 mount_lock: Some(mount_lock),
+                on_attached: None,
             }),
             Err(error) => {
                 cleanup_failed_preparation(
@@ -2072,6 +2086,9 @@ impl MountRuntimeGuard {
         if foreground.access.is_revoked() {
             return Err(studiofs_meta::engine::MetaError::ControllerAccessDenied.into());
         }
+        let ready = monitor.ready_callback();
+        let on_attached = self.prepared.on_attached.take();
+        let (_mounted, unmounted) = mpsc::channel();
         let serve_result = foreground.backend.serve(BackendLaunch {
             access: foreground.access.clone(),
             vfs,
@@ -2081,7 +2098,12 @@ impl MountRuntimeGuard {
             read_only: read_only_mount,
             #[cfg(target_os = "linux")]
             allow_other: allow_other_mount,
-            mount_ready_callback: monitor.ready_callback(),
+            mount_ready_callback: Box::new(move || {
+                ready();
+                if let Some(attached) = on_attached {
+                    attached(unmounted);
+                }
+            }),
             #[cfg(all(unix, not(target_os = "linux")))]
             run_in_foreground,
         });
@@ -4789,6 +4811,57 @@ mod tests {
             utils::read_pid_file(&actual_mount_path).is_err(),
             "successful launch should remove pid file"
         );
+    }
+
+    #[test]
+    fn attached_hook_runs_only_for_an_attached_mount() {
+        for fail in [false, true] {
+            let temp = studiofs_test_support::workspace_target_tempdir("test-");
+            let (meta_dir, engine, _) = seed_mount_meta_db(&temp, "demo");
+            drop(engine);
+            let mount_point = startup_mount_point(&temp);
+            let mut prepared = MountPlan::resolve(MountRequest {
+                command: mount_command(
+                    "demo",
+                    &meta_dir,
+                    Some(mount_point.to_string()),
+                    Some(temp.path().join("cache")),
+                    Some("64GB"),
+                ),
+                settings_config: startup_settings_config(
+                    mount_point.to_string(),
+                    None,
+                    Some("64GB"),
+                ),
+            })
+            .unwrap()
+            .prepare(|| {
+                Box::new(FakeBackend {
+                    events: Arc::default(),
+                    fail,
+                    inspect: None,
+                })
+            })
+            .unwrap();
+            let point = prepared.plan.actual_mount_path.clone();
+            let observed = Arc::new(Mutex::new(None));
+            let hook = observed.clone();
+            prepared.on_attached = Some(Box::new(move |unmounted| {
+                let status = utils::read_mount_record(&point).unwrap().status;
+                let mounted = unmounted.try_recv() == Err(mpsc::TryRecvError::Empty);
+                *hook.lock().unwrap() = Some((status, mounted, unmounted));
+            }));
+
+            assert_eq!(prepared.launch().is_err(), fail);
+
+            let observed = observed.lock().unwrap().take();
+            assert_eq!(observed.is_some(), !fail);
+            if let Some((status, mounted, unmounted)) = observed {
+                assert_ne!(status, utils::MountRecordStatus::Starting);
+                assert!(mounted);
+                assert_eq!(unmounted.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            }
+        }
     }
 
     #[test]

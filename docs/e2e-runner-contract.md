@@ -534,6 +534,8 @@ sync catches up, including disappearance of the deleted path. The seam is only
 the debug/E2E `STUDIOFS_E2E_DISABLE_METADATA_BACKGROUND_POLL=1` mount
 environment switch; it must not be used as a production behavior or scenario
 pass condition.
+Every client also gets `STUDIOFS_E2E_DISABLE_DASHBOARD=1`, so that no dashboard
+process outlives a scenario. See [mounts](local-status-api.md#mounts).
 `mounted-symlink-attribute-convergence` appends after the invalidation-dropout
 promotion scenario and writes `symlink-attribute-summary.json`,
 `operations.ndjson`, and `validation.json`. It uses three mounted clients to

@@ -30,3 +30,20 @@ pub(crate) fn lock_held(record: &Path) -> Option<bool> {
         Err(fs::TryLockError::Error(_)) => None,
     }
 }
+
+/// Every mount holds its lifecycle lock until it exits. What cannot be read
+/// counts as active, so that nobody mistakes it for an unmount.
+pub(crate) fn any_mount_active(mounts: &Path) -> bool {
+    let entries = match fs::read_dir(mounts) {
+        Ok(entries) => entries,
+        Err(error) => return error.kind() != io::ErrorKind::NotFound,
+    };
+    entries.into_iter().any(|entry| {
+        entry.map_or(true, |entry| {
+            let path = entry.path();
+            path.extension()
+                .is_some_and(|extension| extension == "lock")
+                && lock_held(&path) != Some(false)
+        })
+    })
+}

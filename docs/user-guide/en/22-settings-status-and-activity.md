@@ -102,17 +102,17 @@ Use `studiofs doctor projectfs --local-only` to skip service probes and DNS. Rea
 
 ## The dashboard: every volume on one page
 
-Starting with StudioFS 0.3.2, open the dashboard with one command. It needs no volume name:
+Starting with StudioFS 0.3.2, mounting a volume also starts the dashboard. It does not open your browser. If the dashboard cannot start, the volume works as usual. Open the page with one command, which needs no volume name:
 
 ```bash
 studiofs dashboard
 ```
 
-The command starts the dashboard, or finds the one that is already running, prints its local address and tries to open it in your browser. If no browser opens, copy the address into a browser on the same computer. The address is normally `http://127.0.0.1:17997/`. If another program uses that port, the command shows a different one.
+The command starts the dashboard, or finds the one that is already running, prints its local address and tries to open it in your browser. If no browser opens, copy the address into a browser on the same computer. The address is normally `http://127.0.0.1:11515/`. If another program uses that port, the command shows a different one.
 
 You can also choose **Open Dashboard** in the menu of the StudioFS icon, if your desktop shows that icon. It opens the same page for all volumes, not a separate one for each mount.
 
-The dashboard keeps running after you close the terminal or unmount a volume. It stops by itself after eight hours without use. If the page says that it cannot reach the dashboard service, run `studiofs dashboard` again and use the address it prints.
+There is one dashboard for all volumes. It stays available while at least one of them is mounted. After you unmount the last one, it stops by itself after eight hours without use. You can also start it with no volume mounted. If the page says that it cannot reach the dashboard service, run `studiofs dashboard` again and use the address it prints.
 
 The dashboard is a page in your browser that shows every volume known to this computer, including those that are not mounted. It is served by StudioFS on this computer and cannot be opened from another one. There is no login. Other people signed in to the same computer can also open it and see volume names and mount points.
 

@@ -2344,6 +2344,11 @@ fn client_env(client: &ClientSpec) -> Vec<(String, String)> {
             "STUDIOFS_METADATA_INVALIDATION_SYNC_INTERVAL_MS".to_string(),
             "250".to_string(),
         ),
+        // Otherwise one background process per client root outlives the scenario.
+        (
+            "STUDIOFS_E2E_DISABLE_DASHBOARD".to_string(),
+            "1".to_string(),
+        ),
         // Keep native WinFSP kernel metadata cache expiration (TTL) within the
         // bounded 5-second convergence window used by mounted E2E scenarios,
         // matching the Linux and macOS bridge defaults.

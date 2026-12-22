@@ -286,7 +286,8 @@ class Client:
         self.root = self.dir / "client"
         self.cache = self.dir / "cache"
         self.root.mkdir(parents=True, exist_ok=True)
-        self.env = dict(os.environ, STUDIOFS_CLIENT_ROOT=str(self.root))
+        # The dashboard outlives a mount and would keep its log and lock in the client root open.
+        self.env = dict(os.environ, STUDIOFS_CLIENT_ROOT=str(self.root), STUDIOFS_E2E_DISABLE_DASHBOARD="1")
         self.step = 0
         self.proc = None
 

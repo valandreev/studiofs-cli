@@ -88,9 +88,14 @@ impl LocalStatusServer {
         self.address
     }
 
-    /// Time since the last connection or, without one, since the start.
+    /// Time since the last connection or `keep_alive` or, without one, since
+    /// the start.
     pub(crate) fn idle_for(&self) -> Duration {
         self.last_used.lock().elapsed()
+    }
+
+    pub(crate) fn keep_alive(&self) {
+        *self.last_used.lock() = Instant::now();
     }
 
     pub(crate) async fn stop(mut self) {
