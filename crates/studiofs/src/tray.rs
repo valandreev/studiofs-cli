@@ -901,7 +901,8 @@ mod supported {
             }
             Validity::Conflict | Validity::Fresh => {}
         }
-        if investigate && (gauges.rebootstrap || gauges.blocked) {
+        // As in Doctor, incomplete gauges can still prove a failure.
+        if gauges.rebootstrap || gauges.blocked {
             Some("sync blocked, check studiofs status")
         } else if health.actions.contains(&Action::CheckConnection) {
             Some("offline, check metadata connection")
@@ -1341,7 +1342,7 @@ mod supported {
             use studiofs_meta::PgSyncLifecycle;
             use studiofs_vfs::{VfsSyncSafetyReason as Reason, VfsSyncSafetyState as State};
             type Edit = fn(&mut DiagnosticsHealthSnapshot);
-            let cases: [(Edit, u64, &str); 11] = [
+            let cases: [(Edit, u64, &str); 13] = [
                 (|_| {}, 10_001, "changes synchronized; safe to shut down"),
                 (
                     |h| h.synchronization.state.pg_sync.remote_head_version = Some(9),
@@ -1404,6 +1405,25 @@ mod supported {
                         let pg = &mut h.synchronization.state.pg_sync;
                         pg.lifecycle = PgSyncLifecycle::Fatal;
                         pg.source_connected = false;
+                    },
+                    10_001,
+                    "sync unconfirmed; sync blocked, check studiofs status",
+                ),
+                (
+                    // An unknown upload length must not hide a fatal state.
+                    |h| {
+                        h.upload.pending_upload_bytes_complete = Some(false);
+                        h.sync_safety.state = State::Syncing;
+                        h.synchronization.state.pg_sync.lifecycle = PgSyncLifecycle::Fatal;
+                    },
+                    10_001,
+                    "changes pending; sync blocked, check studiofs status",
+                ),
+                (
+                    |h| {
+                        h.upload.pending_upload_bytes_complete = Some(false);
+                        h.sync_safety.state = State::Unknown;
+                        h.synchronization.state.pg_sync.rebootstrap_required = true;
                     },
                     10_001,
                     "sync unconfirmed; sync blocked, check studiofs status",

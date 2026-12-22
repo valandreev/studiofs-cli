@@ -70,7 +70,9 @@ The tray polls mount-local Health diagnostics every 300 ms while starting,
 active, or unavailable, and every 750 ms when idle. Each poll uses the
 [local evidence reader](diagnostics-sync-health.md#local-evidence-reader), which
 verifies the mount session and has a one-second deadline. The tray also rejects a
-reply from any process other than its own mount. Health reads runtime counters
+reply from any process other than its own mount. After a fatal metadata error it
+accepts its own failed mount record only while Health also reports the fatal state.
+Health reads runtime counters
 and pending work without enumerating inode lifecycles; per-inode ZeroIO details are computed only for explicit
 RuntimeSnapshot requests. Reported activity expires after two seconds without
 a fresh heartbeat, including active upload estimates. Startup remains in its
