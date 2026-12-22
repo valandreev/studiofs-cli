@@ -37,8 +37,12 @@ desktop reports one; the menu action stays everywhere.
   the menu. StatusNotifierItem on Linux has one "activate" call, which hosts send
   after a single click or a double-click.
 - The FUSE run showed that a mount gave up after its helper was killed, because it took
-  every failed exit for a missing desktop. Now only exit code 1, the helper's own
-  error, means that.
+  every failed exit for a missing desktop. Now only exit code 69 means that. Code 1 is
+  also what a forced end on Windows gives.
+- A review found that the Linux backend waits forever on a dead session bus, so the old
+  helper kept the lock and a new desktop session got no icon. It also found that a
+  helper without a display could take the icon of the desktop on a shared bus, where its
+  menu could not open a browser.
 - The diagnostics fixture of the tests returned before its socket was bound. Under load
   about 5% of the tray test runs failed, including older tests. The fixture now waits
   for the socket. The product was not affected: its next poll succeeds.
@@ -63,6 +67,12 @@ desktop reports one; the menu action stays everywhere.
   and the lock must become free.
 - Decision: a mount does not try again after a helper reported that no tray exists.
   Rationale: a server would otherwise start one process per mount and minute.
+- Decision: the monitor thread looks for a hung-up Unix socket of the helper and ends
+  the process after two such polls in a row. Rationale: the backend does not report the
+  loss, this needs no new dependency, and it works while the icon thread is blocked. An
+  icon that is being removed looks the same for a moment, hence two polls.
+- Decision: on Linux the helper first applies the check that the browser action uses.
+  Rationale: an icon whose only action fails must not keep others away.
 - Decision: no double-click on macOS and Linux; the menu action remains.
   Rationale: see the discoveries. The issue asks for the menu where the host does not
   deliver double-clicks.
@@ -75,17 +85,21 @@ One icon now stands for all mounted volumes of a client root. All checks below r
 Linux with private directories, a private D-Bus and disposable PostgreSQL and S3
 containers.
 
-- Before the change six of the seven tests in `tools/test-linux-tray.py` failed, because
-  no shared helper existed. The seventh checks that a failed mount starts none. All
-  seven pass now.
+- Before the change six of the first seven tests in `tools/test-linux-tray.py` failed,
+  because no shared helper existed. The seventh checks that a failed mount starts none.
+  The review added two, for a dead bus and a headless helper. Both failed on the first
+  version of this change. All nine pass now.
 - 50 tray unit tests pass. After the fixture fix 766 runs in parallel had no failure.
 - Three real FUSE mounts started at the same time gave one helper and one icon. With the
   object storage paused, a 48 MiB file gave a red icon and "changes pending (48MB left)"
   for its volume. The flag returned after the upload, and reads did not change it.
   Killing the first mount kept the icon. The last unmount took 0.5 s and removed it. No
   browser was opened.
-- A mount without a session bus worked and its helper exited. A later mount on the
-  desktop showed both volumes. A killed helper was replaced after 60 s.
+- A mount without a display worked and its helper exited, although it shared the bus of
+  the desktop. A later mount on the desktop showed both volumes. A killed helper was
+  replaced after 60 s.
+- After the session bus of a mount was killed, its helper exited within a second. The
+  mount still worked, and the next mount on another bus showed both volumes.
 - Clippy accepts the Windows and macOS code including its tests. For this the native C
   parts were replaced by stubs, so nothing was linked or run there.
 

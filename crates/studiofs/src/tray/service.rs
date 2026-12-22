@@ -5,6 +5,7 @@
 //! `<client-root>/tray/icon.lock` and exits after the last mount.
 use crate::{
     cli::{
+        CommandExit,
         dashboard::{Child, start_background, started_by_mounts},
         utils,
     },
@@ -27,6 +28,13 @@ use std::{
 /// How often a mount looks for the helper. A service manager can stop the helper
 /// together with the mount that started it.
 const HELPER_CHECK: Duration = Duration::from_secs(60);
+
+/// The helper cannot show an icon in this session, so a mount must not try again.
+/// Not 1: a crash, a lost desktop and the Windows Task Manager can also give that.
+pub(super) const NO_DESKTOP: CommandExit = CommandExit {
+    code: 69,
+    label: "no desktop for the tray icon",
+};
 
 /// Called once a mount is attached. Returns at once and reports problems only
 /// in the log. `mounted` disconnects when the mount ends.
@@ -78,9 +86,10 @@ fn keep(
         }
         match helper.as_mut().map(Child::try_wait) {
             None | Some(Ok(None)) => {}
-            // Finished, crashed or killed.
-            Some(Ok(Some(status))) if status.code() != Some(1) => helper = None,
-            // Its own error: without a desktop the next attempt would fail as well.
+            // Finished, crashed, killed or disconnected from its desktop.
+            Some(Ok(Some(status))) if status.code() != Some(NO_DESKTOP.code.into()) => {
+                helper = None;
+            }
             Some(result) => {
                 tracing::debug!(?result, "no tray icon; the mount is not affected");
                 return;
@@ -451,12 +460,14 @@ mod tests {
             })
         };
         assert!(starts(&root, kill, 3) >= 3);
+        // As after `TerminateProcess(_, 1)` or without the session bus.
+        assert!(starts(&root, || ended_helper("exit 1"), 3) >= 3);
     }
 
     #[test]
     fn a_mount_without_a_desktop_tries_once() {
         let root = Root::new();
-        assert_eq!(starts(&root, || ended_helper("exit 1"), 2), 1);
+        assert_eq!(starts(&root, || ended_helper("exit 69"), 2), 1);
         assert_eq!(starts(&root, || anyhow::bail!("no such program"), 2), 1);
     }
 

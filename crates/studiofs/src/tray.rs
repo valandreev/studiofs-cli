@@ -14,11 +14,12 @@ mod supported {
     #[cfg(windows)]
     use super::hover::{self, HoverWindow};
     use super::overview::{self, MountStatus, TrayActivity, TrayPulseMode, combined_mode};
-    use super::service::{ActiveMount, Ownership, active_mounts};
+    use super::service::{ActiveMount, NO_DESKTOP, Ownership, active_mounts};
     use crate::diagnostics::{
         collector::{HealthGauges, LocalEvidenceReader},
         model::{self, Action, Inbound, Outbound, SyncHealth, Validity},
     };
+    use anyhow::Context as _;
     use image::imageops::FilterType;
     use image::{GrayImage, ImageFormat};
     #[cfg(target_os = "macos")]
@@ -250,7 +251,7 @@ mod supported {
             if let Some(tooltip) = self.native_tooltip() {
                 builder = builder.with_tooltip(tooltip);
             }
-            self.tray_icon = Some(builder.build()?);
+            self.tray_icon = Some(builder.build().context(NO_DESKTOP)?);
             self.last_colors = Some(colors);
             Ok(())
         }
@@ -646,8 +647,14 @@ mod supported {
     }
 
     /// `studiofs internal tray`: show the icon until the last mount ends. Exits at
-    /// once while another helper shows it, and with an error without a desktop.
+    /// once while another helper shows it, and with `NO_DESKTOP` without a desktop.
     pub(crate) fn run_helper() -> anyhow::Result<()> {
+        // A service or SSH login can share the bus of the desktop. Its icon would
+        // appear there, but could not open the dashboard.
+        #[cfg(target_os = "linux")]
+        if !crate::cli::dashboard::browser::available() {
+            return Err(NO_DESKTOP.into());
+        }
         let root = crate::cli::utils::get_client_root()?;
         let Some(ownership) = Ownership::acquire(&root)? else {
             return Ok(());
@@ -660,7 +667,7 @@ mod supported {
         let mut event_loop_builder = EventLoop::<TrayUserEvent>::with_user_event();
         #[cfg(target_os = "macos")]
         configure_macos_tray_event_loop_builder(&mut event_loop_builder);
-        let event_loop = event_loop_builder.build()?;
+        let event_loop = event_loop_builder.build().context(NO_DESKTOP)?;
         #[cfg(target_os = "macos")]
         configure_macos_accessory_activation_policy();
 
@@ -768,6 +775,8 @@ mod supported {
             .name("studiofs-tray-monitor".to_string())
             .spawn(move || {
                 let mut unused_since: Option<Instant> = None;
+                #[cfg(target_os = "linux")]
+                let mut disconnected = false;
                 while !stop.load(Ordering::Acquire) {
                     let mounts = monitor.poll();
                     let mode = combined_mode(&mounts);
@@ -781,6 +790,16 @@ mod supported {
                         tracing::warn!("the desktop does not release the tray icon; stopping");
                         std::process::exit(1);
                     }
+                    // The backend waits forever on a dead bus. Twice in a row,
+                    // because an icon that is being removed looks the same.
+                    #[cfg(target_os = "linux")]
+                    {
+                        let before = std::mem::replace(&mut disconnected, session_bus_lost());
+                        if before && disconnected {
+                            tracing::warn!("the session bus is gone; stopping the tray icon");
+                            std::process::exit(1);
+                        }
+                    }
 
                     // Send a heartbeat even when unchanged so the UI can expire a stuck monitor.
                     if !send_event(TrayUserEvent::Mounts(mounts, Instant::now())) {
@@ -792,6 +811,41 @@ mod supported {
                         break;
                     }
                     std::thread::park_timeout(diagnostics_poll_interval(mode));
+                }
+            })
+    }
+
+    /// Whether the other side closed the D-Bus connection of the icon, which the
+    /// backend does not report. Between two polls of the monitor this process has no
+    /// other connected Unix socket that can be closed from outside.
+    #[cfg(target_os = "linux")]
+    fn session_bus_lost() -> bool {
+        let Ok(descriptors) = std::fs::read_dir("/proc/self/fd") else {
+            return false;
+        };
+        descriptors
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            .any(|fd| {
+                let mut state = libc::pollfd {
+                    fd,
+                    events: 0,
+                    revents: 0,
+                };
+                let mut domain = 0;
+                let mut size = size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: both calls only query a descriptor, and every pointer
+                // outlives its call. One closed since the listing gives an error.
+                unsafe {
+                    libc::poll(&raw mut state, 1, 0) == 1
+                        && state.revents & libc::POLLHUP != 0
+                        && libc::getsockopt(
+                            fd,
+                            libc::SOL_SOCKET,
+                            libc::SO_DOMAIN,
+                            (&raw mut domain).cast(),
+                            &raw mut size,
+                        ) == 0
+                        && domain == libc::AF_UNIX
                 }
             })
     }
@@ -1144,7 +1198,14 @@ mod supported {
                 tray.set_tooltip(Some(format!("{mode:?}")))
                     .expect("update tooltip without a watcher");
             }
+            assert!(!session_bus_lost());
             drop(tray);
+            // The monitor must not take a removed icon for a lost bus.
+            let deadline = Instant::now() + SHUTDOWN_GRACE;
+            while session_bus_lost() {
+                assert!(Instant::now() < deadline, "the old connection stays open");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
 
         #[cfg(target_os = "linux")]

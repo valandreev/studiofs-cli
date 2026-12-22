@@ -31,6 +31,8 @@ TARGET = Path(__file__).resolve().parents[1] / "target"
 WATCHER = "org.kde.StatusNotifierWatcher"
 ITEM = "org.kde.StatusNotifierItem"
 MENU = "com.canonical.dbusmenu"
+# The exit code that tells a mount not to try again.
+NO_DESKTOP = 69
 
 DBusGMainLoop(set_as_default=True)
 
@@ -77,10 +79,12 @@ class TrayTests(unittest.TestCase):
         fcntl.flock(lock, fcntl.LOCK_EX)
         return lock
 
-    def helper(self, address=None, **overrides):
+    def helper(self, address=None, headless=False, **overrides):
         env = dict(os.environ, STUDIOFS_CLIENT_ROOT=str(self.root), HOME=str(self.root))
-        for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
+        for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "BROWSER"):
             env.pop(name, None)
+        if not headless:
+            env["BROWSER"] = "unused"
         if address:
             env["DBUS_SESSION_BUS_ADDRESS"] = address
         env.update(overrides)
@@ -164,7 +168,7 @@ class TrayTests(unittest.TestCase):
         browser.chmod(0o755)
         self.addCleanup(self.stop_dashboard)
         mounted = self.mount("projects")
-        helper = self.helper(BROWSER="unused", PATH=f"{tools}:{os.environ['PATH']}")
+        helper = self.helper(PATH=f"{tools}:{os.environ['PATH']}")
         self.wait("an icon appears", lambda: watcher.items)
         item = self.bus.get_object(watcher.items[0], "/MenuBar")
         menu = dbus.Interface(item, MENU)
@@ -203,8 +207,47 @@ class TrayTests(unittest.TestCase):
     def test_without_a_session_bus_the_helper_gives_up(self):
         self.mount("projects")
         helper = self.helper(address="unix:path=" + str(self.root / "missing"))
-        self.assertEqual(helper.wait(timeout=10), 1)
+        self.assertEqual(helper.wait(timeout=10), NO_DESKTOP)
         self.assertTrue(self.tray_lock_is_free())
+
+    def test_a_headless_helper_leaves_the_icon_to_the_desktop(self):
+        """A service or SSH login has the bus of the desktop, but no display."""
+        watcher = self.watch()
+        mounted = self.mount("projects")
+        headless = self.helper(headless=True)
+        self.wait("the headless helper exits", lambda: headless.poll() is not None)
+        self.assertEqual(headless.returncode, NO_DESKTOP)
+        self.assertEqual(watcher.items, [])
+
+        desktop = self.helper()
+        self.wait("an icon appears", lambda: watcher.items)
+        mounted.close()
+        self.assertEqual(desktop.wait(timeout=5), 0)
+
+    def test_a_dead_session_bus_releases_the_icon(self):
+        daemon = subprocess.Popen(
+            ["dbus-daemon", "--session", "--nofork", "--print-address"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(self.reap, daemon)
+        address = daemon.stdout.readline().strip()
+        old_bus = dbus.bus.BusConnection(address)
+        old_bus.set_exit_on_disconnect(False)
+        old_watcher = Watcher(old_bus, True)
+        mounted = self.mount("projects")
+        old = self.helper(address=address)
+        self.wait("an icon on the old desktop", lambda: old_watcher.items)
+
+        daemon.kill()
+        self.wait("the helper of the old desktop exits", lambda: old.poll() is not None)
+        # Not a refusal: the mount may start another helper.
+        self.assertEqual(old.returncode, 1)
+        self.assertTrue(self.tray_lock_is_free())
+
+        watcher = self.watch()
+        new = self.helper()
+        self.wait("an icon on the new desktop", lambda: watcher.items)
+        mounted.close()
+        self.assertEqual(new.wait(timeout=5), 0)
 
     def test_without_a_mount_no_icon_stays(self):
         self.watch()

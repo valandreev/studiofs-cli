@@ -65,10 +65,17 @@ desktop session. It belongs to no mount and no terminal:
   none is left, the process removes the icon and exits. If the desktop blocks this for
   two seconds, the process stops itself.
 - Each mount checks once a minute that an icon process exists and starts one if it
-  crashed. The icon can therefore be missing for up to a minute.
-- Without a usable desktop session the process exits at once, and the mount that
-  started it does not try again. A later mount from the desktop shows the icon for all
-  volumes.
+  crashed or was stopped. The icon can therefore be missing for up to a minute.
+- Without a usable desktop session the process exits at once with code 69, and the
+  mount that started it does not try again. A later mount from the desktop shows the
+  icon for all volumes.
+- On Linux a usable session needs the session bus and one of `DISPLAY`,
+  `WAYLAND_DISPLAY` or `BROWSER`, as for opening the dashboard. A mount in an SSH login
+  or a service without them starts no icon, even if it shares the bus of the desktop.
+  Start a user service that mounts a volume after `graphical-session.target`.
+- On Linux the process also exits when its session bus ends, for example after a
+  logout. The next mount from the new desktop session shows the icon again for all
+  volumes. The mounts themselves are not affected.
 
 A mount never waits for the icon process. A failure to start or show an icon is only
 written to the log and changes neither the mount nor its shutdown. Problems of the
@@ -178,7 +185,8 @@ in a temporary client root. It checks that simultaneous starts give one icon, th
 the icon survives the end of the first mount and goes with the last, that the menu
 opens the address of the running dashboard, that nothing opens before that, and that
 a failed mount starts no icon process. It also covers a missing bus, a bus that never
-answers, and a watcher that never replies.
+answers, a bus that ends, a watcher that never replies, and a process without a display
+that shares the bus of the desktop.
 
 These checks do not establish rendering or a mounted lifecycle. Before release, check
 all colors, the tooltip with several volumes, the menu and the double-click on real

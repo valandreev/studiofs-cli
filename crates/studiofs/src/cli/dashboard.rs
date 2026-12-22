@@ -29,7 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod browser;
+pub(crate) mod browser;
 #[cfg(windows)]
 mod detached;
 #[cfg(test)]
