@@ -128,7 +128,15 @@ impl LocalEvidenceReader {
     }
 
     pub(crate) async fn health_with_gauges(&mut self) -> Option<(SyncHealth, HealthGauges)> {
-        let (d, value) = self.request(None).await?;
+        self.read_health(None).await
+    }
+
+    pub(crate) async fn tray_health(&mut self, pid: u32) -> Option<(SyncHealth, HealthGauges)> {
+        self.read_health(Some(pid)).await
+    }
+
+    async fn read_health(&mut self, tray_pid: Option<u32>) -> Option<(SyncHealth, HealthGauges)> {
+        let (d, value) = self.request_for(None, tray_pid).await?;
         let upload = &value["upload"];
         let pg = &value["synchronization"]["state"]["pg_sync"];
         let retries = |stats: &Value| stats["pending_retry_count"].as_u64().unwrap_or(0) > 0;
@@ -147,7 +155,17 @@ impl LocalEvidenceReader {
             blocked: pg["lifecycle"] == "fatal",
         };
         let health = self.observe(&d, value, now_unix_millis()).health;
-        (health.source == Source::Live).then_some((health, gauges))
+        if health.source != Source::Live
+            && !(tray_pid.is_some() && health.source == Source::Retained)
+        {
+            return None;
+        }
+        // Pin only after successful authentication. A partial startup record
+        // leaves discovery retryable on the next bounded poll.
+        if self.uuid.is_empty() {
+            self.uuid = d.volume_uuid;
+        }
+        Some((health, gauges))
     }
 
     #[cfg(all(test, unix))]

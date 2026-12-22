@@ -6,12 +6,38 @@ impl LocalEvidenceReader {
         &self,
         limit: Option<usize>,
     ) -> Option<(LocalDiagnosticsDiscovery, Value)> {
+        self.request_for(limit, None).await
+    }
+
+    pub(super) async fn request_for(
+        &self,
+        limit: Option<usize>,
+        tray_pid: Option<u32>,
+    ) -> Option<(LocalDiagnosticsDiscovery, Value)> {
+        if self.volume.is_empty() || (self.uuid.is_empty() && tray_pid.is_none()) {
+            return None;
+        }
         let end = tokio::time::Instant::now() + DEADLINE;
         tokio::time::timeout_at(end, async {
-            let d = self.select().await?;
+            // As in status_sample, check UUID conflicts before opening the
+            // endpoint, even on the first poll without a pinned identity.
+            let discovered;
+            let uuid = if self.uuid.is_empty() {
+                discovered = self.select_record(None, tray_pid).await?.0.volume_uuid;
+                &discovered
+            } else {
+                &self.uuid
+            };
+            let (d, fatal) = self.select_record(Some(uuid), tray_pid).await?;
             let stream = connect(&d).await?;
             let reply = exchange(stream, &d, limit, DEADLINE).await?;
-            if self.select().await? != d || tokio::time::Instant::now() >= end {
+            let (confirmed, still_fatal) =
+                self.select_record(Some(&d.volume_uuid), tray_pid).await?;
+            if confirmed != d
+                || fatal != still_fatal
+                || (fatal && reply["synchronization"]["state"]["pg_sync"]["lifecycle"] != "fatal")
+                || tokio::time::Instant::now() >= end
+            {
                 return None;
             }
             Some((d, reply))
@@ -21,11 +47,12 @@ impl LocalEvidenceReader {
         .flatten()
     }
 
+    #[cfg(test)]
     pub(super) async fn select(&self) -> Option<LocalDiagnosticsDiscovery> {
         if self.volume.is_empty() || self.uuid.is_empty() {
             return None;
         }
-        self.select_record(Some(&self.uuid)).await
+        Some(self.select_record(Some(&self.uuid), None).await?.0)
     }
 
     /// A busy redb may leave status with only the volume name. Resolve a
@@ -39,7 +66,7 @@ impl LocalEvidenceReader {
         tokio::time::timeout(DEADLINE, async {
             let mut reader = Self::new(root, volume, uuid.unwrap_or_default(), None);
             if uuid.is_none() {
-                reader.uuid = reader.select_record(None).await?.volume_uuid;
+                reader.uuid = reader.select_record(None, None).await?.0.volume_uuid;
             }
             let (session, value) = reader.request(None).await?;
             let health: DiagnosticsHealthSnapshot = serde_json::from_value(value).ok()?;
@@ -53,7 +80,11 @@ impl LocalEvidenceReader {
         .flatten()
     }
 
-    async fn select_record(&self, uuid: Option<&str>) -> Option<LocalDiagnosticsDiscovery> {
+    async fn select_record(
+        &self,
+        uuid: Option<&str>,
+        tray_pid: Option<u32>,
+    ) -> Option<(LocalDiagnosticsDiscovery, bool)> {
         let mut entries = tokio::fs::read_dir(&self.mounts).await.ok()?;
         let mut selected = None;
         for _ in 0..ENTRY_LIMIT {
@@ -132,13 +163,20 @@ impl LocalEvidenceReader {
                 &utils::sanitize_mount_point(&r.mount_point),
                 r.pid,
             );
+            // Attached mounts persist Failed during fatal metadata sync. Only
+            // their own tray can corroborate this state with authenticated Health.
+            let fatal = tray_pid == Some(r.pid)
+                && r.status == utils::MountRecordStatus::Failed
+                && r.sync_lifecycle.as_deref() == Some("fatal");
             if selected.is_some()
-                || !matches!(
-                    r.status,
-                    utils::MountRecordStatus::Mounted
-                        | utils::MountRecordStatus::Live
-                        | utils::MountRecordStatus::Degraded
-                )
+                || tray_pid.is_some_and(|pid| pid != r.pid)
+                || !(fatal
+                    || matches!(
+                        r.status,
+                        utils::MountRecordStatus::Mounted
+                            | utils::MountRecordStatus::Live
+                            | utils::MountRecordStatus::Degraded
+                    ))
                 || d.pid == 0
                 || d.pid != r.pid
                 || d.volume != self.volume
@@ -157,7 +195,7 @@ impl LocalEvidenceReader {
             {
                 return None;
             }
-            selected = Some(d);
+            selected = Some((d, fatal));
         }
         entries
             .next_entry()

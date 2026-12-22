@@ -322,10 +322,14 @@ pub(crate) fn serve_live_mount(
     runtime: &Handle,
     root: &Path,
     health: DiagnosticsHealthSnapshot,
+    status: utils::MountRecordStatus,
+    lifecycle: Option<&str>,
 ) -> (fs::File, LocalDiagnosticsHost) {
     let mounts = root.join("mounts");
     let mut source = static_source();
     source.session.pid = std::process::id();
+    // Windows pipe names include the mount point and PID, but not the client root.
+    source.session.mount_point = root.file_name().unwrap().to_string_lossy().into_owned();
     source.health = health;
     let mount_point = source.session.mount_point.clone();
     let path = |extension| utils::mount_record_path_in_mounts_dir(&mounts, &mount_point, extension);
@@ -341,7 +345,8 @@ pub(crate) fn serve_live_mount(
         volume: discovery.volume.clone(),
         mount_point: mount_point.clone(),
         cache_path: Some(discovery.cache_path.clone()),
-        status: utils::MountRecordStatus::Mounted,
+        status,
+        sync_lifecycle: lifecycle.map(str::to_owned),
         diagnostics: Some(discovery),
         ..Default::default()
     };

@@ -9,7 +9,6 @@ mod supported {
     use super::MountArgs;
     use crate::diagnostics::{
         collector::{HealthGauges, LocalEvidenceReader},
-        discover_local_sessions,
         model::{self, Action, Inbound, Outbound, SyncHealth, Validity},
     };
     use image::imageops::FilterType;
@@ -328,10 +327,8 @@ mod supported {
         }
 
         fn render_frame(&mut self) {
-            if matches!(
-                self.activity.mode,
-                TrayPulseMode::Idle | TrayPulseMode::Active
-            ) && self.last_activity_at.elapsed() > DIAGNOSTICS_MAX_AGE
+            if self.activity.mode != TrayPulseMode::Booting
+                && self.last_activity_at.elapsed() > DIAGNOSTICS_MAX_AGE
             {
                 self.set_activity(TrayActivity::new(TrayPulseMode::Unavailable));
             }
@@ -767,7 +764,9 @@ mod supported {
 
                 while !stop.load(Ordering::Acquire) {
                     if reader.is_none() {
-                        reader = find_local_mount_reader(process_id, &volume_name);
+                        reader = crate::cli::utils::get_client_root()
+                            .ok()
+                            .map(|root| LocalEvidenceReader::new(&root, &volume_name, "", None));
                     }
 
                     let next_activity = reader
@@ -858,29 +857,14 @@ mod supported {
         }
     }
 
-    fn find_local_mount_reader(process_id: u32, volume_name: &str) -> Option<LocalEvidenceReader> {
-        let session = discover_local_sessions()
-            .ok()?
-            .into_iter()
-            .find(|session| session.pid == process_id && session.volume == volume_name)?;
-        let root = crate::cli::utils::get_client_root().ok()?;
-        Some(LocalEvidenceReader::new(
-            &root,
-            volume_name,
-            &session.volume_uuid,
-            None,
-        ))
-    }
-
     fn current_activity_status(
         reader: &mut LocalEvidenceReader,
         process_id: u32,
     ) -> Option<TrayActivity> {
         let (health, gauges) = crate::runtime_bridge::block_on(async {
-            Ok::<_, std::io::Error>(reader.health_with_gauges().await)
+            Ok::<_, std::io::Error>(reader.tray_health(process_id).await)
         })
         .ok()??;
-        // The reader selects by volume. Only this mount's process may color its icon.
         (gauges.pid == process_id).then(|| activity_status(&health, &gauges))
     }
 
@@ -1029,6 +1013,7 @@ mod supported {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::cli::utils::MountRecordStatus;
         use crate::diagnostics::DiagnosticsHealthSnapshot;
 
         /// Classify as the reader does and keep its raw gauges.
@@ -1463,22 +1448,175 @@ mod supported {
             assert!(text.contains("\u{2026}: "));
         }
 
+        fn current_snapshot() -> DiagnosticsHealthSnapshot {
+            let mut snapshot = safe_snapshot();
+            snapshot.generated_unix_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            snapshot
+        }
+
+        #[test]
+        fn activity_fatal_requires_owned_live_mount() {
+            use studiofs_vfs::VfsSyncSafetyState as State;
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let pid = std::process::id();
+            for pending in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let mut snapshot = current_snapshot();
+                snapshot.sync_safety.state = if pending {
+                    State::Syncing
+                } else {
+                    State::Unknown
+                };
+                snapshot.upload.pending_uploads = usize::from(pending);
+                let pg = &mut snapshot.synchronization.state.pg_sync;
+                pg.lifecycle = studiofs_meta::PgSyncLifecycle::Fatal;
+                pg.source_connected = false;
+                let (lock, host) = crate::diagnostics::serve_live_mount(
+                    runtime.handle(),
+                    root.path(),
+                    snapshot,
+                    MountRecordStatus::Failed,
+                    Some("fatal"),
+                );
+                let mut doctor = LocalEvidenceReader::new(root.path(), "demo", "uuid", None);
+                assert!(runtime.block_on(doctor.health_with_gauges()).is_none());
+                let mut reader = LocalEvidenceReader::new(root.path(), "demo", "", None);
+                assert!(
+                    runtime
+                        .block_on(LocalEvidenceReader::status_sample(
+                            root.path(),
+                            "demo",
+                            None
+                        ))
+                        .is_none()
+                );
+                assert_eq!(
+                    current_activity_status(&mut reader, pid.wrapping_add(1)),
+                    None
+                );
+                let activity =
+                    current_activity_status(&mut reader, pid).expect("owned fatal health");
+                assert_eq!(
+                    activity.mode,
+                    if pending {
+                        TrayPulseMode::Active
+                    } else {
+                        TrayPulseMode::Unavailable
+                    }
+                );
+                assert_eq!(activity.reason, Some("sync blocked, check studiofs status"));
+                drop(lock);
+                assert_eq!(current_activity_status(&mut reader, pid), None);
+                runtime.block_on(host.stop());
+            }
+        }
+
+        #[test]
+        fn activity_failed_record_cannot_certify_sync_from_live_health() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let (_lock, host) = crate::diagnostics::serve_live_mount(
+                runtime.handle(),
+                root.path(),
+                current_snapshot(),
+                MountRecordStatus::Failed,
+                Some("fatal"),
+            );
+            let mut reader = LocalEvidenceReader::new(root.path(), "demo", "", None);
+            assert_eq!(
+                current_activity_status(&mut reader, std::process::id()),
+                None
+            );
+            runtime.block_on(host.stop());
+        }
+
+        #[test]
+        fn activity_clock_rollback_preserves_pending_without_confirming_sync() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let pid = std::process::id();
+            let mut reader = LocalEvidenceReader::new(root.path(), "demo", "uuid", None);
+            let mut doctor = LocalEvidenceReader::new(root.path(), "demo", "uuid", None);
+            let now = current_snapshot().generated_unix_ms;
+            for (offset, mode) in [
+                (0, TrayPulseMode::Idle),
+                (1, TrayPulseMode::Active),
+                (2, TrayPulseMode::Unavailable),
+            ] {
+                let mut snapshot = safe_snapshot();
+                snapshot.generated_unix_ms = now - offset;
+                if offset == 1 {
+                    snapshot.sync_safety.state = studiofs_vfs::VfsSyncSafetyState::Syncing;
+                    snapshot.upload.pending_uploads = 1;
+                }
+                let (_lock, host) = crate::diagnostics::serve_live_mount(
+                    runtime.handle(),
+                    root.path(),
+                    snapshot,
+                    MountRecordStatus::Mounted,
+                    None,
+                );
+                assert_eq!(
+                    runtime.block_on(doctor.health_with_gauges()).is_some(),
+                    offset == 0
+                );
+                let activity =
+                    current_activity_status(&mut reader, pid).expect("authenticated health");
+                assert_eq!(activity.mode, mode);
+                if offset > 0 {
+                    assert_eq!(activity.reason, Some("status stale, check mount and clock"));
+                }
+                runtime.block_on(host.stop());
+            }
+        }
+
+        #[test]
+        fn activity_retries_discovery_after_blank_identity() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let pid = std::process::id();
+            let (_lock, host) = crate::diagnostics::serve_live_mount(
+                runtime.handle(),
+                root.path(),
+                current_snapshot(),
+                MountRecordStatus::Mounted,
+                None,
+            );
+            let path = crate::cli::utils::mount_record_path_in_mounts_dir(
+                &root.path().join("mounts"),
+                &root.path().file_name().unwrap().to_string_lossy(),
+                "json",
+            );
+            let original = std::fs::read(&path).unwrap();
+            let mut record: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            record["diagnostics"]["volume_uuid"] = " ".into();
+            std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+            let mut reader = LocalEvidenceReader::new(root.path(), "demo", "", None);
+            assert_eq!(current_activity_status(&mut reader, pid), None);
+            std::fs::write(&path, original).unwrap();
+            assert!(current_activity_status(&mut reader, pid).is_some());
+            runtime.block_on(host.stop());
+        }
+
         #[test]
         fn activity_comes_from_the_authenticated_reader_of_this_process() {
             let runtime = tokio::runtime::Runtime::new().expect("diagnostics runtime");
             let root = tempfile::tempdir().expect("client root");
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_millis() as u64;
-            let mut snapshot = safe_snapshot();
-            snapshot.generated_unix_ms = now;
+            let mut snapshot = current_snapshot();
             snapshot.sync_safety.state = studiofs_vfs::VfsSyncSafetyState::Syncing;
             snapshot.upload.pending_uploads = 1;
             snapshot.upload.pending_upload_bytes = 42;
             snapshot.upload.pending_retry_count = 1;
-            let (_lock, host) =
-                crate::diagnostics::serve_live_mount(runtime.handle(), root.path(), snapshot);
+            let (_lock, host) = crate::diagnostics::serve_live_mount(
+                runtime.handle(),
+                root.path(),
+                snapshot,
+                MountRecordStatus::Mounted,
+                None,
+            );
             let mut reader = LocalEvidenceReader::new(root.path(), "demo", "uuid", None);
             let process_id = std::process::id();
             let activity = current_activity_status(&mut reader, process_id)
@@ -1506,6 +1644,11 @@ mod supported {
             for activity in [
                 TrayActivity::new(TrayPulseMode::Idle),
                 TrayActivity {
+                    mode: TrayPulseMode::Unavailable,
+                    pending_upload_bytes: None,
+                    reason: Some("sync blocked, check studiofs status"),
+                },
+                TrayActivity {
                     mode: TrayPulseMode::Active,
                     pending_upload_bytes: Some(42),
                     reason: None,
@@ -1524,6 +1667,7 @@ mod supported {
 
                 assert_eq!(app.activity.mode, TrayPulseMode::Unavailable);
                 assert_eq!(app.activity.pending_upload_bytes, None);
+                assert_eq!(app.activity.reason, None);
                 let tooltip = app.tooltip_text();
                 assert!(!tooltip.contains("safe to shut down"));
                 assert!(!tooltip.contains("changes pending"));
