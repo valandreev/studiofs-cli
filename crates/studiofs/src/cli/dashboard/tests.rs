@@ -429,6 +429,10 @@ fn dashboard_service_holds_no_descriptor_of_its_starter() {
     use std::os::{fd::AsRawFd, unix::net::UnixStream};
     let root = Root::new();
     let (mut helper, mount) = UnixStream::pair().unwrap();
+    // macOS refuses this once the other end is closed.
+    helper
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     // SAFETY: clears a flag of a descriptor that this test owns.
     assert_eq!(
         unsafe { libc::fcntl(mount.as_raw_fd(), libc::F_SETFD, 0) },
@@ -436,9 +440,6 @@ fn dashboard_service_holds_no_descriptor_of_its_starter() {
     );
     root.launch();
     drop(mount);
-    helper
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
     assert_eq!(helper.read(&mut [0]).expect("the service keeps it open"), 0);
     assert!(answers(root.service().port));
 }

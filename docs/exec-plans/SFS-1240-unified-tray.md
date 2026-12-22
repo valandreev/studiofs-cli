@@ -22,7 +22,9 @@ desktop reports one; the menu action stays everywhere.
   only by the compiler and Clippy.
 - [x] (2026-12-22) Real D-Bus and FUSE runs with disposable services.
 - [x] (2026-12-22) Documentation in English and Ukrainian, checks, local commit.
-- [ ] Native Windows and macOS checks, once the owner makes these machines available.
+- [x] (2026-12-22) Native Windows and macOS checks of `6db3ce4f4`, done separately from
+  this implementation.
+- [ ] Native macOS check that only the panel of StudioFS appears.
 
 ## Surprises & Discoveries
 
@@ -43,6 +45,12 @@ desktop reports one; the menu action stays everywhere.
   helper kept the lock and a new desktop session got no icon. It also found that a
   helper without a display could take the icon of the desktop on a shared bus, where its
   menu could not open a browser.
+- The native macOS check showed the tooltip of the system on top of the panel. The icon
+  now gets it only if there is no panel, as on Windows.
+- Three tests were wrong outside Linux. The keeper tests ran a shell that the Windows
+  launcher cannot start that way, so exit codes were lost and one test passed for the
+  wrong reason. One test unlocked a file twice, which Windows refuses. One set a socket
+  timeout after the other end was closed, which macOS refuses.
 - The diagnostics fixture of the tests returned before its socket was bound. Under load
   about 5% of the tray test runs failed, including older tests. The fixture now waits
   for the socket. The product was not affected: its next poll succeeds.
@@ -103,10 +111,15 @@ containers.
 - Clippy accepts the Windows and macOS code including its tests. For this the native C
   parts were replaced by stubs, so nothing was linked or run there.
 
-Not verified: any real desktop. On Windows this is the hover text at several screen
-scales, the double-click, the right-click menu and the icon after the first mount ends.
-On macOS it is the panel with several lines and the menu. The Windows session also has
-to run the three `dashboard_environment_*` tests and the quick start.
+- Native Windows, reported by the separate check: two WinFsp mounts shared one icon, the
+  hover text listed both, the double-click and the menu opened the dashboard, and
+  unmounting one and then the other behaved as described. The three
+  `dashboard_environment_*` tests passed.
+- Native macOS, reported by the separate check: two mounts shared one icon with correct
+  colors, and the menu, the first and last unmount and the restart of the helper worked.
+
+Not verified: a graphical Linux desktop, the Windows hover text at several screen scales,
+the corrected tests on Windows and macOS, and the macOS tooltip after its fix.
 
 ## Context and Orientation
 

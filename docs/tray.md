@@ -1,9 +1,14 @@
 # Tray indicator
 
 StudioFS shows one icon in the system tray or menu bar for all volumes that are
-mounted on this computer. No `--tray` option is needed. The icon appears after the
-first volume is mounted, in the foreground or with `--detach`, and disappears after
-the last one is unmounted. It describes work accepted by these mounts.
+mounted from the same client root, normally all volumes of the user. No `--tray` option
+is needed. The icon appears after the first volume is mounted, in the foreground or with
+`--detach`, and disappears after the last one is unmounted. It describes work accepted
+by these mounts.
+
+Mounts with different `STUDIOFS_CLIENT_ROOT` values have separate icons. On Windows,
+mounts started in different desktop sessions can also have separate icons. Each icon
+shows all volumes of its client root.
 
 Volumes that are known but not mounted appear only in the dashboard. Snapshot mounts
 are not included, because they accept no changes.
@@ -35,7 +40,7 @@ when every pending length is known. Without it the amount is unknown, not zero.
 - Windows limits its own tooltips to 127 characters, so StudioFS draws this text in a
   small window of its own. If that window cannot be created, Windows shows the text
   when it fits, and otherwise the state of all volumes and their number.
-- macOS shows a panel below the icon.
+- macOS shows a panel below the icon instead of the tooltip of the system.
 - On Linux the desktop draws the tooltip. GNOME hosts may not display it even though
   StudioFS supplies the text.
 

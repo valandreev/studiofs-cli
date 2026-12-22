@@ -226,6 +226,7 @@ mod tests {
     };
 
     const LONG: Duration = Duration::from_secs(20);
+    const FIXTURE_EXIT: &str = "STUDIOFS_TEST_TRAY_HELPER_EXIT";
 
     struct Root(tempfile::TempDir);
 
@@ -355,7 +356,6 @@ mod tests {
         // If the new mount was faster, its helper has the icon.
         let _mount = root.mount("next");
         let _other = Ownership::acquire(root.path()).unwrap().unwrap();
-        ownership.lock.unlock().unwrap();
         assert!(!ownership.lock().unwrap());
     }
 
@@ -406,20 +406,43 @@ mod tests {
         }
     }
 
-    /// A helper that ends at once, as the shell command says.
-    fn ended_helper(how: &str) -> Result<Child> {
-        let (shell, option) = if cfg!(windows) {
-            ("cmd", "/C")
-        } else {
-            ("sh", "-c")
-        };
-        let mut command = Command::new(shell);
+    /// Child process of the next tests. Does nothing in an ordinary test run.
+    #[test]
+    fn helper_exit_fixture() {
+        match std::env::var(FIXTURE_EXIT).as_deref() {
+            Ok("never") => thread::sleep(LONG),
+            Ok(code) => std::process::exit(code.parse().unwrap()),
+            Err(_) => {}
+        }
+    }
+
+    /// This test program in the role of a helper, started as the real one.
+    fn fixture(exit: &str) -> Result<Child> {
+        let mut command = Command::new(std::env::current_exe()?);
         command
-            .args([option, how])
+            .args(["--exact", "tray::service::tests::helper_exit_fixture"])
+            .env(FIXTURE_EXIT, exit)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         crate::cli::dashboard::spawn_detached(&mut command)
+    }
+
+    fn killed_helper() -> Result<Child> {
+        let mut child = fixture("never")?;
+        child.kill()?;
+        Ok(child)
+    }
+
+    /// Without this, a fixture that does not run would look like a success.
+    #[test]
+    fn helper_exit_codes_reach_the_mount() {
+        for code in [0, 1, 69, 101] {
+            let status = fixture(&code.to_string()).unwrap().wait().unwrap();
+            assert_eq!(status.code(), Some(code));
+        }
+        let killed = killed_helper().unwrap().wait().unwrap();
+        assert_eq!(killed.code(), cfg!(windows).then_some(1));
     }
 
     /// Counts the starts of helpers while a volume is mounted.
@@ -444,30 +467,18 @@ mod tests {
     }
 
     #[test]
-    fn a_mount_replaces_a_stopped_helper_until_it_ends() {
+    fn a_mount_replaces_an_ended_helper_until_it_ends_itself() {
         let root = Root::new();
-        assert!(starts(&root, || ended_helper("exit 0"), 3) >= 3);
-    }
-
-    #[test]
-    fn a_mount_replaces_a_killed_helper() {
-        let root = Root::new();
-        let kill = || {
-            ended_helper(if cfg!(windows) {
-                "exit 101"
-            } else {
-                "kill -9 $$"
-            })
-        };
-        assert!(starts(&root, kill, 3) >= 3);
-        // As after `TerminateProcess(_, 1)` or without the session bus.
-        assert!(starts(&root, || ended_helper("exit 1"), 3) >= 3);
+        assert!(starts(&root, || fixture("0"), 3) >= 3, "finished");
+        assert!(starts(&root, || fixture("1"), 3) >= 3, "disconnected");
+        assert!(starts(&root, || fixture("101"), 3) >= 3, "panicked");
+        assert!(starts(&root, killed_helper, 3) >= 3, "killed");
     }
 
     #[test]
     fn a_mount_without_a_desktop_tries_once() {
         let root = Root::new();
-        assert_eq!(starts(&root, || ended_helper("exit 69"), 2), 1);
+        assert_eq!(starts(&root, || fixture("69"), 2), 1);
         assert_eq!(starts(&root, || anyhow::bail!("no such program"), 2), 1);
     }
 

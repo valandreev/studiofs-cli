@@ -241,6 +241,8 @@ mod supported {
                     })
                     .ok();
             }
+            #[cfg(target_os = "macos")]
+            self.hover.ensure_panel();
             let colors = [COLOR_BLACK; 2];
             let mut builder = TrayIconBuilder::new()
                 .with_icon(self.icon_mask.tinted_icon(colors)?)
@@ -270,16 +272,20 @@ mod supported {
 
         /// The text that the desktop itself shows.
         fn native_tooltip(&self) -> Option<String> {
+            // Both would appear on top of each other.
+            #[cfg(target_os = "macos")]
+            {
+                self.hover.panel.is_none().then(|| self.tooltip_text())
+            }
             #[cfg(windows)]
             {
-                // Both would appear on top of each other.
                 self.hover.is_none().then(|| {
                     self.mounts
                         .as_deref()
                         .map_or_else(|| self.tooltip_text(), overview::native_tooltip)
                 })
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
             Some(self.tooltip_text())
         }
 
