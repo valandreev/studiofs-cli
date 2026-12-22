@@ -1449,6 +1449,17 @@ pub struct VfsWritePathBackpressureStats {
     pub hard_events: u64,
 }
 
+/// Payload bytes kept by the local cache, from its own accounting counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfsLocalCacheBytes {
+    /// All stored payload bytes, including local-only scratch.
+    pub used_bytes: u64,
+    /// Stored bytes that are not uploaded yet.
+    pub dirty_bytes: u64,
+    /// Stored bytes that the cache may evict now.
+    pub evictable_bytes: u64,
+}
+
 /// Dirty-pressure metrics in write path memory and upload buffers.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct VfsWritePathDirtyPressureStats {
@@ -1845,6 +1856,9 @@ pub struct VfsWritePathObservabilitySnapshot {
     /// Dirty pressure metrics.
     #[serde(default)]
     pub dirty_pressure: VfsWritePathDirtyPressureStats,
+    /// Local cache occupancy. Absent when the cache could not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_cache: Option<VfsLocalCacheBytes>,
     /// Upload metrics.
     #[serde(default)]
     pub upload: VfsUploadStats,

@@ -71,7 +71,7 @@ pub use vfs::{
     VfsConfig, VfsConfigRaw, VfsConfigValidated, VfsError, VfsFetchStats,
     VfsForegroundReadProtectionStats, VfsFuseAsyncReadSnapshot, VfsFuseAsyncWriteSnapshot,
     VfsFuseConnectionSnapshot, VfsFuseInvalidationSnapshot, VfsIngressLane, VfsIngressPressure,
-    VfsIngressStats, VfsLatencyHistogramSnapshot, VfsLinuxFuseOpenCacheStats,
+    VfsIngressStats, VfsLatencyHistogramSnapshot, VfsLinuxFuseOpenCacheStats, VfsLocalCacheBytes,
     VfsMacFuseOpenCacheDecision, VfsMacFuseOpenCacheStats, VfsMacFuseOpenMemoryDirectIo,
     VfsNamespaceCacheSnapshot, VfsPortableAllocatorStats, VfsResult, VfsRuntimeEvent,
     VfsScratchAutoPromoteSnapshot, VfsScratchStatusSnapshot, VfsSyncSafetyReason,

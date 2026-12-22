@@ -16375,6 +16375,26 @@ fn write_path_steady_drain_quota_uses_configured_chunk() {
 }
 
 #[test]
+fn health_sample_reports_local_cache_bytes() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_test_vfs(&tmp, "health-local-cache");
+    let backend = &vfs.local_payload_backend;
+    backend.put(900_001, &[1; 30], false).unwrap();
+    backend.put(900_002, &[2; 70], true).unwrap();
+    backend.mark_uploading(900_002).unwrap();
+    backend.mark_uploaded(900_002).unwrap();
+
+    let expected = Some(VfsLocalCacheBytes {
+        used_bytes: 100,
+        dirty_bytes: 30,
+        evictable_bytes: 70,
+    });
+    assert_eq!(vfs.health_write_path().local_cache, expected);
+    let wire = serde_json::to_value(VfsWritePathObservabilitySnapshot::default()).unwrap();
+    assert!(wire.get("local_cache").is_none(), "unknown is not zero");
+}
+
+#[test]
 fn opportunistic_write_fh_uses_writer_cache_without_landing_journal() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "no-landing-zone");

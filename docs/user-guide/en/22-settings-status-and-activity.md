@@ -134,7 +134,11 @@ Read these two lines separately:
 * **Local data** describes writes accepted on this computer and their sync to the local disk. An accepted write can still be in memory.
 * **Published** describes the work of this mount in shared storage. Only `Synchronized at last check` confirms that everything was published, and only at that moment. Other computers can still be behind.
 
-Below them are the time of the last successful check and the next action. For a mounted volume you also see unfinished local data, free space on the cache disk, and uploads and downloads. If the cache is in its default location, the page warns when less than 10% of that disk is free. For a custom cache directory, free space is `Unknown` and there is no warning, so check that disk yourself. `Unknown` means that the mount did not report a value. It never means zero. The page does not show how much space the cache uses yet. Use `studiofs status` for that.
+Below them are the time of the last successful check and the next action. For a mounted volume you also see recent errors, cache use, metadata synchronization, and uploads and downloads. If the cache is in its default location, the page warns when less than 10% of that disk is free. For a custom cache directory, free space is `Unknown` and there is no warning, so check that disk yourself. `Unknown` means that the mount did not report a value. It never means zero.
+
+* **Cache** shows how much space the cache uses, how much is not uploaded yet and how much can be evicted. Pinned data cannot be evicted now because it is not uploaded, is in use or is local scratch. If the disk is low on space, free space outside the StudioFS cache. Do not delete the cache; it may hold unpublished writes.
+* **Activity in the last minute** shows upload and download speed while the page is open. An object counts when it is complete, so a large file can appear as a single peak. Reloading the page starts the history again.
+* **Metadata sync** shows how far this computer is behind the shared volume and when it last synchronized. It works the same way for PostgreSQL and for Valkey or Redis.
 
 `(last known)` marks older evidence. If the page loses contact with StudioFS, every volume becomes `Unknown` until a new report arrives. Do not delete the local cache because of an unknown status.
 
