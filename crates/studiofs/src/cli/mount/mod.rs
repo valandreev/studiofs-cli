@@ -99,9 +99,9 @@ immediately through the Local-First view. Other mounts converge after \
 background upload and metadata publish; close does not imply a global \
 close-to-open barrier.
 
-On Windows and macOS, StudioFS automatically attempts to show a tray / menu-bar \
-status indicator when GUI services are available. If tray initialization fails, \
-the mount continues normally in CLI mode.
+StudioFS automatically attempts to show one tray / menu-bar status indicator for \
+all mounted volumes when GUI services are available. The mount does not depend \
+on it.
 
 The process blocks while the filesystem is mounted. Press Ctrl+C to unmount.")]
 #[command(after_help = "\
@@ -225,22 +225,22 @@ pub(crate) struct MountArgs {
 }
 
 impl MountArgs {
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    pub(crate) fn should_detach(&self) -> bool {
-        self.detach
-    }
-
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    pub(crate) fn volume_name(&self) -> &str {
-        &self.name
-    }
-
-    pub(crate) fn dispatch_with_auto_tray(self) -> anyhow::Result<()> {
-        super::utils::validate_volume_name(&self.name)?;
-        crate::tray::dispatch_mount_with_auto_tray(self)
-    }
-
     pub(crate) fn dispatch(self) -> anyhow::Result<()> {
+        super::utils::validate_volume_name(&self.name)?;
+        // A mount keeps the stack size and the free main thread it has always had
+        // here. On Windows the main thread has only half of that stack.
+        #[cfg(any(windows, target_os = "macos"))]
+        if !self.detach {
+            return std::thread::Builder::new()
+                .name("studiofs-mount".into())
+                .spawn(move || self.launch())?
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("mount thread panicked")));
+        }
+        self.launch()
+    }
+
+    fn launch(self) -> anyhow::Result<()> {
         let command = MountCommand::from_args(self)?;
         #[cfg(windows)]
         super::winfsp_bootstrap::ensure_mountmgr_bootstrap()?;

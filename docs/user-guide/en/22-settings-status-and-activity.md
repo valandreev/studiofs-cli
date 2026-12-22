@@ -110,7 +110,7 @@ studiofs dashboard
 
 The command starts the dashboard, or finds the one that is already running, prints its local address and tries to open it in your browser. If no browser opens, copy the address into a browser on the same computer. The address is normally `http://127.0.0.1:11515/`. If another program uses that port, the command shows a different one.
 
-You can also choose **Open Dashboard** in the menu of the StudioFS icon, if your desktop shows that icon. It opens the same page for all volumes, not a separate one for each mount.
+You can also choose **Open Dashboard** in the menu of the StudioFS icon, if your desktop shows that icon. On Windows, right-click the icon for the menu, or double-click it to open the dashboard at once. It is the same page for all volumes.
 
 There is one dashboard for all volumes. It stays available while at least one of them is mounted. After you unmount the last one, it stops by itself after eight hours without use. You can also start it with no volume mounted. If the page says that it cannot reach the dashboard service, run `studiofs dashboard` again and use the address it prints.
 
@@ -170,11 +170,13 @@ studiofs perf Z: --interval 1000 --count 10 --json-lines > studiofs-perf.jsonl
 
 ## The synchronization icon: handy, but read the tooltip
 
-StudioFS automatically tries to show an indicator in the Windows or Linux system tray or the macOS menu bar. Whether it is visible depends on the graphical environment; no separate option is needed to enable it. If the indicator is missing, use the available command-line metrics.
+StudioFS automatically tries to show an indicator in the Windows or Linux system tray or the macOS menu bar. Starting with version 0.3.2, there is one icon for all mounted volumes. It appears after you mount the first one and disappears after you unmount the last. Whether it is visible depends on the graphical environment; no separate option is needed to enable it. If the indicator is missing, use the available command-line metrics.
 
-A red pulse means that changes accepted by this mount still need synchronization. This may involve writer data, staged or retrying uploads, file-version publication, or metadata acknowledgement. Finishing the upload of one object does not finish all of that work.
+A red pulse means that changes accepted by at least one volume still need synchronization. This may involve writer data, staged or retrying uploads, file-version publication, or metadata acknowledgement. Finishing the upload of one object does not finish all of that work.
 
-An animated blue-and-yellow flag appears when a fresh check confirms remote completion of the data and metadata accepted by this mount. Ordinary reads and prefetching do not themselves mean that you have outgoing changes. During startup, or when diagnostics are lost or become stale, the indicator cannot confirm completion; hover over it and read the tooltip.
+An animated blue-and-yellow flag appears when a fresh check confirms remote completion of the data and metadata accepted by every mounted volume. Ordinary reads and prefetching do not themselves mean that you have outgoing changes. During startup, or when diagnostics are lost or become stale, the indicator cannot confirm completion and is white; hover over it and read the tooltip.
+
+The tooltip starts with the state of all volumes. Below it is a line for each mounted volume with its name, its state and, when it is known, how much is left to upload. Volumes that need attention come first. Volumes that are not mounted are shown only in the dashboard.
 
 The tooltip also names the reason when there is one. `offline` means the metadata service is unreachable: check the network or VPN. `retrying uploads` means uploads are being repeated: check the network and S3 access. `catching up` means this computer is still applying other people's changes, so just wait. For `sync blocked`, `sync failed`, or `sync error`, keep the cache and run `studiofs status`. For `status stale` or `status unavailable`, check that the drive responds and the computer's clock is correct.
 

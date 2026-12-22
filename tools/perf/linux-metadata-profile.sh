@@ -48,9 +48,8 @@ mkdir -p "$OUT"
 CLK_TCK=$(getconf CLK_TCK)
 
 # libfuse request workers inherit the name of the thread that runs the mount.
-# With the tray that is the `studiofs-mount` thread; without it (headless host,
-# tray initialization failed) the mount runs on the main thread, so workers
-# carry the process name.
+# The mount runs on the main thread, so workers carry the process name. Older
+# builds with an active tray ran it on the `studiofs-mount` thread.
 FUSE_COMM=$(cat /proc/"$PID"/comm)
 if grep -qx 'studiofs-mount' /proc/"$PID"/task/*/comm 2>/dev/null; then
   FUSE_COMM=studiofs-mount

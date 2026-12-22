@@ -9,7 +9,7 @@ StudioFS accepts changes locally and uploads file contents to S3 in the backgrou
 
 Even closing a file or an application's request for `fsync` does not, by itself, confirm remote publication. And completing an upload to S3 is only part of the job: StudioFS also needs to publish the file version and receive metadata acknowledgement.
 
-The best time to check is **while the volume is still mounted**. Once it is unmounted, its indicator can no longer help you wait for transfers to finish.
+The best time to check is **while the volume is still mounted**. Once it is unmounted, the indicator no longer shows it and cannot help you wait for transfers to finish.
 
 ## Close your work applications first
 
@@ -19,10 +19,10 @@ Close file manager windows showing the drive. If a terminal is currently in a fo
 
 ## Wait for synchronization to be confirmed
 
-When a graphical environment is available, StudioFS automatically tries to show an indicator in the system tray or menu bar on Windows, macOS, and Linux. Whether it is actually visible depends on the environment; the mount can work without it. If the indicator is available, check its state:
+When a graphical environment is available, StudioFS automatically tries to show one indicator for all mounted volumes in the system tray or menu bar on Windows, macOS, and Linux. Whether it is actually visible depends on the environment; the mount can work without it. If the indicator is available, check its state:
 
 - **A red pulse** means local changes still need synchronization. Keep your computer running; restore access to S3, PostgreSQL, and the private network if needed.
-- **An animated blue-and-yellow flag** appears when StudioFS has confirmed remote completion of data and metadata changes accepted by this mount. A fresh indicator tooltip may say `safe to shut down`.
+- **An animated blue-and-yellow flag** appears when StudioFS has confirmed remote completion of data and metadata changes accepted by every mounted volume. A fresh indicator tooltip may say `safe to shut down`. If the icon is not a flag, hover over it: the tooltip shows the state of each volume, so you can check the one you want to unmount.
 
 Check the indicator after closing your applications: a new write after your check means new synchronization work. Then unmount the volume using the normal command below.
 

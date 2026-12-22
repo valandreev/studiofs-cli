@@ -3053,8 +3053,8 @@ with the audit baseline of about 1.5 ms per unlink and 4.2 ms per rename.
 
 libfuse's exit handler only sets the session's exited flag. The multi-thread
 loop sees it when the signal interrupts its own `sem_wait()`, and libfuse
-workers block exit signals. With the tray active, the main thread runs the tray
-event loop and receives a terminal Ctrl+C, so the loop never woke. The C shim
+workers block exit signals. When the tray still ran on the main thread of a mount, that
+thread received a terminal Ctrl+C, so the loop never woke. The C shim
 now wraps libfuse's SIGHUP/SIGINT/SIGTERM handler and re-sends the signal to the
 loop thread:
 
@@ -3063,7 +3063,7 @@ cargo test -p studiofs-linux-fuse --lib exit_signal_on_another_thread_wakes_the_
 ```
 
 This focused test does not establish mounted acceptance. The mounted check is
-Ctrl+C (or `kill -INT <pid>`) on `studiofs mount` with the tray active on Linux,
+Ctrl+C (or `kill -INT <pid>`) on `studiofs mount` on Linux,
 which must log `VFS shutdown: complete` and unmount.
 
 ### Linux Runtime Stats Surface

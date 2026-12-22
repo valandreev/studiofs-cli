@@ -29,16 +29,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod browser;
+pub(crate) mod browser;
 #[cfg(windows)]
 mod detached;
 #[cfg(test)]
 mod tests;
 
 #[cfg(windows)]
-use detached::Child;
+pub(crate) use detached::Child;
 #[cfg(unix)]
-use std::process::Child;
+pub(crate) use std::process::Child;
 
 /// Outside the ephemeral ranges, so the address usually survives a restart.
 const DEFAULT_PORT: u16 = 11515;
@@ -73,10 +73,11 @@ impl DashboardArgs {
     }
 }
 
-/// The tray has no terminal, so its problems go to the log of the mount.
+/// The tray has no terminal, so its problems go to its log.
 pub(crate) fn open_from_tray() {
     match launch(false) {
         Ok(dashboard) => {
+            tracing::info!(url = %dashboard.url(), "opening the dashboard");
             if let Err(error) = browser::open(&dashboard.url()) {
                 tracing::warn!(url = %dashboard.url(), error = %error, "could not open a browser for the dashboard");
             }
@@ -85,10 +86,15 @@ pub(crate) fn open_from_tray() {
     }
 }
 
+/// Whether mounts may start processes that outlive them.
+pub(crate) fn started_by_mounts() -> bool {
+    std::env::var(E2E_DISABLE_ENV).as_deref() != Ok("1")
+}
+
 /// Called once a mount is attached. Returns at once and reports problems only
 /// in the log. `mounted` disconnects when the mount ends.
 pub(crate) fn keep_while_mounted(mounted: mpsc::Receiver<()>) {
-    if std::env::var(E2E_DISABLE_ENV).as_deref() == Ok("1") {
+    if !started_by_mounts() {
         return;
     }
     let root = match utils::get_client_root() {
@@ -194,7 +200,7 @@ fn launch(any_version: bool) -> Result<Dashboard> {
         version: VERSION,
         any_version,
         port: DEFAULT_PORT,
-        start: || start_service(&root),
+        start: || start_background(&root, "dashboard-service", "dashboard"),
     }
     .launch()
 }
@@ -266,7 +272,7 @@ impl<Start: FnOnce() -> Result<Child>> Launcher<'_, Start> {
                 && service.pid == child.id()
                 && answers(service.port)
             {
-                // A tray or mount outlives the service and must not keep it as a
+                // The starter can outlive the service and must not keep it as a
                 // zombie. Unlike `thread::spawn`, a failure here does not panic.
                 let _ = thread::Builder::new().spawn(move || child.wait());
                 return Ok(Dashboard {
@@ -362,13 +368,15 @@ fn answers(port: u16) -> bool {
     reply().is_ok_and(|reply| String::from_utf8_lossy(&reply).contains("\"api_version\""))
 }
 
-fn start_service(root: &Path) -> Result<Child> {
+/// Runs an internal command in a process that outlives this one. `log` names its
+/// log file.
+pub(crate) fn start_background(root: &Path, action: &str, log: &str) -> Result<Child> {
     let mut command = Command::new(std::env::current_exe()?);
     command
-        .args(["internal", "dashboard-service"])
+        .args(["internal", action])
         .env(utils::CLIENT_ROOT_ENV, root)
-        // A detached mount passes its own log settings to its tray.
-        .env("STUDIOFS_DAEMON_LOG_STEM", "dashboard")
+        // A detached mount has its own log settings in the environment.
+        .env("STUDIOFS_DAEMON_LOG_STEM", log)
         .env("STUDIOFS_DAEMON_LOG_DIR", root.join("logs"))
         // An inherited directory inside a volume would block its unmount.
         .current_dir(root)
@@ -378,7 +386,7 @@ fn start_service(root: &Path) -> Result<Child> {
     spawn_detached(&mut command)
 }
 
-fn spawn_detached(command: &mut Command) -> Result<Child> {
+pub(crate) fn spawn_detached(command: &mut Command) -> Result<Child> {
     #[cfg(unix)]
     {
         close_descriptors_on_exec().context("keep open files out of the dashboard process")?;

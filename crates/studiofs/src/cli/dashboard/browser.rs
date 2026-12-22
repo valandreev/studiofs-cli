@@ -24,6 +24,15 @@ pub(super) fn open(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether this process can open a browser at all. Other systems tell only when
+/// they try.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn available() -> bool {
+    ["DISPLAY", "WAYLAND_DISPLAY", "BROWSER"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn open(url: &str) -> Result<()> {
     run(std::process::Command::new("/usr/bin/open").arg(url))
@@ -32,12 +41,7 @@ pub(super) fn open(url: &str) -> Result<()> {
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(super) fn open(url: &str) -> Result<()> {
     // Without a session xdg-open would run a text browser in this terminal.
-    anyhow::ensure!(
-        ["DISPLAY", "WAYLAND_DISPLAY", "BROWSER"]
-            .iter()
-            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())),
-        "no graphical session"
-    );
+    anyhow::ensure!(available(), "no graphical session");
     let mut command = std::process::Command::new("xdg-open");
     command.arg(url);
     crate::cli::mount::detach_process(&mut command)?;

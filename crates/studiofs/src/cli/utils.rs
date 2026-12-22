@@ -67,7 +67,7 @@ pub(crate) fn default_meta_dir_in_client_root(
     Ok(client_root.join("meta").join(volume_name))
 }
 
-pub(super) fn mounts_dir_in_client_root(client_root: &Path) -> PathBuf {
+pub(crate) fn mounts_dir_in_client_root(client_root: &Path) -> PathBuf {
     client_root.join("mounts")
 }
 
@@ -309,7 +309,7 @@ fn try_acquire_mount_lock_file(lock_file: File) -> Result<Option<File>> {
 const LOCK_PROBE_GRACE: Duration = Duration::from_millis(500);
 const LOCK_PROBE_RETRY: Duration = Duration::from_millis(5);
 
-pub(super) fn acquire_lock_file_after_probes(
+pub(crate) fn acquire_lock_file_after_probes(
     lock_file: &File,
     mut pause: impl FnMut(Duration),
 ) -> Result<bool> {

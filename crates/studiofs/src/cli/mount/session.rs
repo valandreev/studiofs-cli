@@ -9,6 +9,7 @@ use crate::diagnostics::{
     DiagnosticsDataSource, LiveMountDiagnosticsSource, LiveMountRuntimeFingerprint,
     LocalDiagnosticsHost, RuntimeProfilingBackend,
 };
+use crate::tray;
 use anyhow::Context;
 use jiff::Timestamp;
 use parking_lot::Mutex;
@@ -107,7 +108,7 @@ struct PreparedMount {
     format_info: Option<FormatInfo>,
     foreground: Option<PreparedForegroundRuntime>,
     mount_lock: Option<utils::MountLockGuard>,
-    on_attached: Option<AttachedHook>,
+    on_attached: Vec<AttachedHook>,
 }
 
 /// Runs on the thread that serves the mount, so it must not block. The channel
@@ -1231,7 +1232,8 @@ impl MountSession {
             settings::load_studiofs_config()?,
             default_mount_backend,
         )
-        .map(Self::with_dashboard)
+        .map(|session| session.once_attached(tray::keep_while_mounted))
+        .map(|session| session.once_attached(dashboard::keep_while_mounted))
     }
 
     pub(crate) fn prepare_snapshot(command: MountCommand) -> anyhow::Result<Self> {
@@ -1245,7 +1247,8 @@ impl MountSession {
             settings::load_studiofs_config()?,
             default_mount_backend,
         )
-        .map(Self::with_dashboard)
+        // A snapshot accepts no changes, so the tray icon does not include it.
+        .map(|session| session.once_attached(dashboard::keep_while_mounted))
     }
 
     fn prepare_with_backend_factory<Factory>(
@@ -1264,8 +1267,8 @@ impl MountSession {
         Ok(Self { prepared })
     }
 
-    fn with_dashboard(mut self) -> Self {
-        self.prepared.on_attached = Some(Box::new(dashboard::keep_while_mounted));
+    fn once_attached(mut self, hook: fn(mpsc::Receiver<()>)) -> Self {
+        self.prepared.on_attached.push(Box::new(hook));
         self
     }
 
@@ -1287,7 +1290,7 @@ impl MountPlan {
                 format_info: None,
                 foreground: None,
                 mount_lock: None,
-                on_attached: None,
+                on_attached: Vec::new(),
             });
         }
 
@@ -1625,7 +1628,7 @@ impl MountPlan {
                 format_info: Some(format_info),
                 foreground: Some(foreground),
                 mount_lock: Some(mount_lock),
-                on_attached: None,
+                on_attached: Vec::new(),
             }),
             Err(error) => {
                 cleanup_failed_preparation(
@@ -2087,8 +2090,14 @@ impl MountRuntimeGuard {
             return Err(studiofs_meta::engine::MetaError::ControllerAccessDenied.into());
         }
         let ready = monitor.ready_callback();
-        let on_attached = self.prepared.on_attached.take();
-        let (_mounted, unmounted) = mpsc::channel();
+        let (_mounted, on_attached): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.prepared.on_attached)
+                .into_iter()
+                .map(|hook| {
+                    let (mounted, unmounted) = mpsc::channel();
+                    (mounted, move || hook(unmounted))
+                })
+                .unzip();
         let serve_result = foreground.backend.serve(BackendLaunch {
             access: foreground.access.clone(),
             vfs,
@@ -2100,8 +2109,8 @@ impl MountRuntimeGuard {
             allow_other: allow_other_mount,
             mount_ready_callback: Box::new(move || {
                 ready();
-                if let Some(attached) = on_attached {
-                    attached(unmounted);
+                for attached in on_attached {
+                    attached();
                 }
             }),
             #[cfg(all(unix, not(target_os = "linux")))]
@@ -4846,7 +4855,7 @@ mod tests {
             let point = prepared.plan.actual_mount_path.clone();
             let observed = Arc::new(Mutex::new(None));
             let hook = observed.clone();
-            prepared.on_attached = Some(Box::new(move |unmounted| {
+            prepared.on_attached.push(Box::new(move |unmounted| {
                 let status = utils::read_mount_record(&point).unwrap().status;
                 let mounted = unmounted.try_recv() == Err(mpsc::TryRecvError::Empty);
                 *hook.lock().unwrap() = Some((status, mounted, unmounted));

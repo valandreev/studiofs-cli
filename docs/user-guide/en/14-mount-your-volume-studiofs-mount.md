@@ -121,11 +121,11 @@ When an application saves a file to the mounted volume, StudioFS first accepts t
 
 So closing a file, saving successfully, or seeing the `mount-check` folder **does not confirm that publication for your colleagues is complete**. Do not turn off the computer straight after a large export just because your editing application has closed its progress window.
 
-When a graphical environment is available, StudioFS automatically tries to show an indicator in the system tray or menu bar. The current implementation provides this for Windows, macOS, and Linux; whether it is actually visible depends on the graphical environment. You do not need a separate `--tray` option for `mount`. If the graphical indicator is unavailable, the mount can work through the command line.
+When a graphical environment is available, StudioFS automatically tries to show one indicator for all mounted volumes in the system tray or menu bar. The current implementation provides this for Windows, macOS, and Linux; whether it is actually visible depends on the graphical environment. You do not need a separate `--tray` option for `mount`. If the graphical indicator is unavailable, the mount can work through the command line.
 
-A red pulse means local changes still need synchronization. An animated blue-and-yellow flag appears after confirmation that accepted changes and metadata have finished transferring. A missing indicator or stale status confirms no such thing. Even after confirmation, an application can write something else.
+A red pulse means local changes on at least one volume still need synchronization. An animated blue-and-yellow flag appears after confirmation that accepted changes and metadata of all mounted volumes have finished transferring. A missing indicator or stale status confirms no such thing. Even after confirmation, an application can write something else.
 
-`--detach` alone does not guarantee that an indicator will appear. A background mount does not require one to work.
+`--detach` alone does not guarantee that an indicator will appear. A background mount does not require one to work. The indicator stays until you unmount the last volume.
 
 ## Finishing your first session
 

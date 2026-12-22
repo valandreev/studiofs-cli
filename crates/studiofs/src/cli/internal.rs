@@ -19,16 +19,10 @@ pub(crate) struct InternalArgs {
 impl InternalArgs {
     pub(crate) fn dispatch(self) -> anyhow::Result<()> {
         match self.action {
-            #[cfg(target_os = "linux")]
-            InternalAction::Tray {
-                process_id,
-                volume_name,
-            } => {
-                if let Err(error) = crate::tray::run_linux_tray_helper(process_id, volume_name) {
-                    tracing::debug!(error = %error, "tray helper unavailable; mount continues without tray");
-                }
-                Ok(())
-            }
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            InternalAction::Tray => crate::tray::run_helper().inspect_err(|error| {
+                tracing::debug!(error = %format!("{error:#}"), "no tray icon");
+            }),
             InternalAction::DashboardService => super::dashboard::serve(),
             InternalAction::WinfspBootstrapMountmgr => {
                 #[cfg(windows)]
@@ -103,12 +97,10 @@ impl InternalArgs {
 
 #[derive(Debug, Subcommand)]
 enum InternalAction {
-    #[cfg(target_os = "linux")]
+    /// Show one tray icon for all mounts of this client root until the last ends.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     #[command(hide = true)]
-    Tray {
-        process_id: u32,
-        volume_name: String,
-    },
+    Tray,
     /// Serve the dashboard of this client root until it is replaced or unused.
     #[command(name = "dashboard-service", hide = true)]
     DashboardService,
@@ -910,15 +902,10 @@ mod tests {
         ));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn hidden_internal_tray_subcommand_parses_parent_identity() {
-        let cli = crate::cli::parse_for_test(&["internal", "tray", "--", "123", "studio"]).unwrap();
-        assert!(
-            matches!(cli.command, crate::cli::Commands::Internal(InternalArgs {
-            action: InternalAction::Tray { process_id: 123, volume_name }
-        }) if volume_name == "studio")
-        );
+    fn hidden_internal_tray_subcommand_belongs_to_no_mount() {
+        assert!(crate::cli::parse_for_test(&["internal", "tray"]).is_ok());
+        assert!(crate::cli::parse_for_test(&["internal", "tray", "studio"]).is_err());
     }
 
     #[test]

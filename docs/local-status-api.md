@@ -33,7 +33,7 @@ rejects requests from any other origin. Launchers open `http://127.0.0.1:<port>/
 one detached process per client root and opens the browser. The process belongs
 to no mount and no terminal. The command always prints the URL. Without a usable
 browser it also says why and still succeeds. The tray writes such problems to
-the log of its mount.
+`<client-root>/logs/tray.log.<date>`.
 
 Every mount uses the same launcher, but never opens a browser. See
 [mounts](#mounts).
@@ -90,7 +90,8 @@ such a copy would keep `fusermount3` from detaching a killed mount. On Windows i
 would keep whoever captures the output of a script with a mount waiting.
 
 `STUDIOFS_E2E_DISABLE_DASHBOARD=1` turns the start by mounts off for test drivers.
-It is not a user setting and does not affect `studiofs dashboard` or the tray.
+It also stops mounts from starting the [tray icon](tray.md#lifecycle). It is not a
+user setting and does not affect `studiofs dashboard`.
 
 ## Requests
 
