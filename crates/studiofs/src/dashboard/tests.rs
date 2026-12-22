@@ -527,7 +527,7 @@ async fn dashboard_degraded_evidence_and_older_hosts() {
                 sample["age"] = 5_000.into();
             }
             "foreign_pid" => {
-                sample["write_path"]["publisher_pid"] = 1.into();
+                sample["write_path"]["publisher_pid"] = (std::process::id() + 1).into();
             }
             _ => {}
         }
