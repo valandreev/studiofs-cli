@@ -6,7 +6,7 @@ This ExecPlan is a living document kept under `.agent/PLANS.md`.
 
 Mounting a volume that has a `.Trashes` directory on macOS logged
 `WARN macFUSE callback returned error operation="setxattr" errno=102` every time. After this
-change a normal mount logs no such line, and every other rejected attribute write still does.
+change a normal mount logs no such line, and other VFS `setxattr` errors still do.
 
 ## Cause
 
@@ -24,8 +24,8 @@ in v0.2.0. Without a stored `.Trashes` nothing is logged. `.Spotlight-V100` and 
 - [x] Reproduce on disposable volumes and identify attribute, target and caller.
 - [x] Failing regression test, then the fix and `docs/platform-bridges.md`.
 - [x] Native A/B mounts and xattr readback after remount.
-- [x] Follow-up: the owner reported `trash-days` 0 at settings revision 1. Reproduced that state
-  (trash never enabled, `.Trashes` stored) and confirmed the same fix covers it.
+- [x] Follow-up: a synthetic volume with trash never enabled (`trash-days` 0, settings revision 1)
+  and a stored `.Trashes` shows the same warning, and the same fix covers it.
 
 ## Decision Log
 
@@ -55,5 +55,4 @@ logged the warning, without any test write to the trash directory:
     trash-days 0, `.Trashes` stored           2 of 2    0 of 2
     trash-days 0, no `.Trashes`               0 of 7    0 of 2
 
-Two of the six used a temporary diagnostic build. The owner's volume was not accessed. It reports
-`trash-days` 0 at revision 1, which matches the third row if its root has a `.Trashes` directory.
+Two of the six used a temporary diagnostic build. All volumes were synthetic.

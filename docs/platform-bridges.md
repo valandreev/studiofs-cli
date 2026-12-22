@@ -1013,8 +1013,8 @@ like Linux `info/` drafts; other clients never see it.
 `.Trashes/<uid>` and the retained views in it are synthesized and store no
 xattrs: `setxattr` and `removexattr` fail with `EOPNOTSUPP`. Finder sets
 `com.apple.FinderInfo` on `.Trashes/<uid>` at each mount, so legacy macFUSE
-does not log a warning for that one rejection. Any other rejected `setxattr`
-still logs one.
+does not log a warning for that one rejection. Other VFS `setxattr` errors
+still log one.
 
 Focused bridge checks (not full crate suites):
 
