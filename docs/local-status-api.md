@@ -268,8 +268,9 @@ keeps at most 30 intervals and one minute for each listed volume. It shows the
 latest speed, the average, the peak and one bar for each interval.
 
 An interval is dropped, never estimated, when a counter went back, the mount
-restarted, the clock moved back, a sample was not fresh or more than ten seconds
-passed. Bytes are counted when an object is completed, so a large object appears
+restarted, the clock moved back, a sample was not fresh, a request or its report
+failed, or more than ten seconds passed. A failure keeps the earlier intervals.
+Bytes are counted when an object is completed, so a large object appears
 as one peak. Reloading the page or losing the mount clears the history.
 
 Metadata rows are the same for PostgreSQL and Valkey or Redis. Codes longer than

@@ -562,6 +562,9 @@ export function start({ document, fetch, now, setTimeout, clearTimeout }) {
     loading = true;
     try {
       await load();
+      // A failed poll is a gap: the next sample starts a new interval.
+      if (problem)
+        histories = new Map([...histories].map(([name, history]) => [name, history && { ...history, last: null }]));
       render();
     } finally {
       loading = false;
