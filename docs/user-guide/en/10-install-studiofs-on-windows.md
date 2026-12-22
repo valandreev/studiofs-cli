@@ -18,7 +18,7 @@ checks its SHA-256 checksum and puts `studiofs.exe` into `%LOCALAPPDATA%\Program
 It adds that folder to your user Path, so a new PowerShell window finds `studiofs`. It needs
 neither Python nor administrator rights.
 
-At the end it lists anything that is still missing, such as WinFsp 2026 or later or the
+At the end it lists anything that is still missing, such as WinFsp or the
 Microsoft Visual C++ Redistributable, with download links. Install those components (WinFsp is
 described below), then open a new PowerShell window and check:
 

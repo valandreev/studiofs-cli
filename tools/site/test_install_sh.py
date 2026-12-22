@@ -107,7 +107,7 @@ class InstallSh(unittest.TestCase):
         (folder / f"{name}.tar.gz.sha256").write_text(f"{digest}  {name}.tar.gz\n")
         return f"/releases/download/v{VERSION}/{name}.tar.gz"
 
-    def run_installer(self, shell="/bin/bash", path_extra=(), system_path=("/usr/bin", "/bin")):
+    def run_installer(self, shell="/bin/bash", path_extra=(), system_path=("/usr/bin", "/bin"), script=SCRIPT):
         env = {
             "HOME": str(self.home),
             "SHELL": shell,
@@ -115,7 +115,7 @@ class InstallSh(unittest.TestCase):
             "STUDIOFS_INSTALL_RELEASES": f"http://127.0.0.1:{self.server.server_port}/releases",
             "LC_ALL": "C",
         }
-        return subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=60)
+        return subprocess.run(["/bin/sh", str(script)], env=env, capture_output=True, text=True, timeout=60)
 
     def downloads(self):
         return [p for p in self.server.requests if "/download/" in p]
@@ -176,22 +176,34 @@ class InstallSh(unittest.TestCase):
         self.assertIn("glibc 2.34", result.stderr)
         self.assertEqual(self.downloads(), [])
 
-    def test_linux_old_or_missing_fusermount_is_reported_but_installed(self):
-        self.linux(fusermount="3.9.0")
+    def test_linux_fusermount_versions(self):
         self.release("x86_64-linux-gnu")
-        result = self.run_installer()
-        self.assertInstalled(result)
-        self.assertIn("FUSE 3.10.2", result.stdout)
+        for version, report in (("3.10.2", False), ("3.10.1", True), ("4.0.0", True)):
+            with self.subTest(version=version):
+                self.linux(fusermount=version)
+                result = self.run_installer()
+                self.assertInstalled(result)
+                self.studiofs.unlink()
+                self.assertEqual("FUSE 3.10.2" in result.stdout, report, result.stdout)
+                if report:
+                    self.assertIn(f"FUSE 3.10.2 or a later 3.x release (found {version})", result.stdout)
 
     def test_linux_reports_the_readelf_that_the_updater_uses(self):
         # `studiofs upgrade` runs /usr/bin/readelf, so another copy on PATH does not count.
         self.linux()
         stub(self.stubs, "readelf", "true")
         self.release("x86_64-linux-gnu")
-        result = self.run_installer()
-        self.assertInstalled(result)
-        check = self.assertNotIn if os.access("/usr/bin/readelf", os.X_OK) else self.assertIn
-        check("binutils", result.stdout)
+        script = self.tmp / "install.sh"
+        readelf = self.tmp / "readelf"
+        script.write_text(SCRIPT.read_text().replace("/usr/bin/readelf", f'"{readelf}"'))
+        for present in (False, True):
+            with self.subTest(present=present):
+                if present:
+                    stub(self.tmp, "readelf", "true")
+                result = self.run_installer(script=script)
+                self.assertInstalled(result)
+                self.studiofs.unlink()
+                self.assertEqual("binutils" in result.stdout, not present, result.stdout)
 
     def test_checksum_mismatch_installs_nothing(self):
         self.linux()

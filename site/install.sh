@@ -73,8 +73,9 @@ main() {
                 fail "StudioFS requires glibc $glibc_min or later (found ${glibc#glibc }). Use a newer distribution."
             fi
             fuse="$(fusermount3 --version 2>&1 | sed -n 's/.*version: *\([0-9][0-9.]*\).*/\1/p' || true)"
-            if [ -z "$fuse" ] || ! version_at_least "$fuse" "$fuse_min"; then
-                add_missing "FUSE $fuse_min or later${fuse:+ (found $fuse)}: $(linux_install_hint)"
+            if [ -z "$fuse" ] || [ "${fuse%%.*}" != "${fuse_min%%.*}" ] ||
+                ! version_at_least "$fuse" "$fuse_min"; then
+                add_missing "FUSE $fuse_min or a later ${fuse_min%%.*}.x release${fuse:+ (found $fuse)}: $(linux_install_hint)"
             fi
             # The updater runs this exact path, so another copy on PATH does not help.
             if [ ! -x /usr/bin/readelf ]; then

@@ -189,10 +189,18 @@ The last column names the file that owns each value.
 | Visual C++ runtime | Microsoft Visual C++ v14 Redistributable for the same architecture, current version | reports if absent, does not check its version | cannot check: `studiofs.exe` does not start without it | this table |
 | binutils | any version that provides `/usr/bin/readelf` | reports | not checked; only `studiofs upgrade` needs it | `crates/studiofs/src/cli/upgrade/package/linux.rs` |
 
-A newer major version (WinFsp 3.x, macFUSE 6.x, FUSE 4.x) is unverified: the installers
-report it and `studiofs doctor` returns `unknown`. WinFsp 2026 betas also report 2.2 and
-cannot be told apart by this check; install the final release. StudioFS loads the WinFsp
-DLL beside `studiofs.exe` first, then the installed one, and both checks follow that order.
+The installers report unverified major versions (WinFsp 3.x, macFUSE 6.x, FUSE 4.x).
+`studiofs doctor` returns `unknown` when it encounters one. On macOS the installer
+checks the default legacy macFUSE requirements. Doctor skips the macFUSE version
+check for the experimental FSKit backend.
+
+The FUSE and macFUSE checks compare numeric versions. They can treat a prerelease
+such as `3.10.2-rc1` the same as `3.10.2`, just as they accept distribution revisions
+such as `3.10.2-1`. WinFsp 2026 betas also report DLL version 2.2. Use final releases.
+
+The Windows installer reads the first WinFsp DLL candidate on disk, checking beside
+`studiofs.exe` before the standard installation directories. This does not establish
+which DLL will load. Doctor checks the file version of the DLL StudioFS actually loaded.
 
 These are version checks. They do not prove that the kernel driver is approved or that a
 volume mounts. Mounted results per system are in [tests.md](tests.md). Mounts have been

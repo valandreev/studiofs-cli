@@ -250,8 +250,8 @@ nc -vz 100.101.102.103 5432
 
 | Система | Драйвер | Докладніше |
 | -- | -- | -- |
-| Windows x64 | [WinFSP 2026+](https://github.com/winfsp/winfsp/releases) | [глава 10](10-install-studiofs-on-windows.md) |
-| macOS | [macFUSE 5.5+](https://macfuse.github.io/) (потрібен дозвіл системного розширення й перезапуск) | [глава 11](11-install-studiofs-on-macos.md) |
+| Windows 11+ (x64, ARM64) | [WinFsp 2026 (DLL 2.2) або новіший випуск 2.x](https://github.com/winfsp/winfsp/releases) | [глава 10](10-install-studiofs-on-windows.md) |
+| macOS 15+ (Apple silicon) | [macFUSE 5.5 або новіший випуск 5.x](https://macfuse.github.io/) (потрібен дозвіл системного розширення й перезапуск) | [глава 11](11-install-studiofs-on-macos.md) |
 | Linux | `fuse3` з репозиторію дистрибутива | [глава 12](12-install-studiofs-on-linux.md) |
 
 Встановіть драйвер, а потім сам StudioFS. У macOS і Linux:

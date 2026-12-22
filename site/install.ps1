@@ -69,8 +69,8 @@ function Install-StudioFS {
     if (-not $vcInstalled) {
         $missing += "Microsoft Visual C++ Redistributable ($vcArch): https://aka.ms/vs/17/release/vc_redist.$vcArch.exe"
     }
-    # The same minimum as `studiofs doctor` (tools/release/platform-requirements.json), and the
-    # same search order as StudioFS: a DLL beside the program wins over the installed package.
+    # Read the first candidate's file version on disk. Doctor checks the loaded DLL.
+    # Both use the minimum in tools/release/platform-requirements.json.
     $winfspMajor = 2; $winfspMinor = 2
     $winfsp = $null
     $candidates = @(Join-Path $dir $winfspDll)

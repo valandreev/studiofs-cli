@@ -16,7 +16,7 @@ The installer downloads the latest stable StudioFS release, checks its SHA-256 c
 for the default zsh), so a new terminal window finds `studiofs`. It needs neither Python nor
 administrator rights.
 
-At the end it reports whether macFUSE 5.5 or later is missing. Install and approve macFUSE as
+At the end it reports whether the required macFUSE version is missing. Install and approve macFUSE as
 described below, then open a new terminal window and check:
 
 ```sh

@@ -250,8 +250,8 @@ nc -vz 100.101.102.103 5432
 
 | System | Driver | Details |
 | -- | -- | -- |
-| Windows x64 | [WinFSP 2026+](https://github.com/winfsp/winfsp/releases) | [chapter 10](10-install-studiofs-on-windows.md) |
-| macOS | [macFUSE 5.5+](https://macfuse.github.io/) (requires allowing the system extension and a restart) | [chapter 11](11-install-studiofs-on-macos.md) |
+| Windows 11+ (x64, ARM64) | [WinFsp 2026 (DLL 2.2) or a later 2.x release](https://github.com/winfsp/winfsp/releases) | [chapter 10](10-install-studiofs-on-windows.md) |
+| macOS 15+ (Apple silicon) | [macFUSE 5.5 or a later 5.x release](https://macfuse.github.io/) (requires allowing the system extension and a restart) | [chapter 11](11-install-studiofs-on-macos.md) |
 | Linux | `fuse3` from your distribution's repository | [chapter 12](12-install-studiofs-on-linux.md) |
 
 Install the driver, then StudioFS itself. On macOS and Linux:
