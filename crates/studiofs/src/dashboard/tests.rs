@@ -358,8 +358,10 @@ async fn dashboard_page_is_served_locally_without_collecting() {
         }
         assert!(!page.head.contains("access-control-"));
         // Everything the page loads comes from this listener.
+        // The SVG namespace is a name that browsers never request.
+        let text = page.text.replace("\"http://www.w3.org/2000/svg\"", "");
         assert!(
-            !page.text.contains("http://") && !page.text.contains("https://"),
+            !text.contains("http://") && !text.contains("https://"),
             "{path}"
         );
         let head = request(address, "HEAD", path, "").await;
@@ -439,6 +441,11 @@ fn health() -> Value {
     h.sync_safety.state = VfsSyncSafetyState::Safe;
     h.sync_safety.generation = Some(7);
     h.write_path.snapshot.publisher_pid = std::process::id();
+    h.write_path.snapshot.local_cache = Some(studiofs_vfs::VfsLocalCacheBytes {
+        used_bytes: 100,
+        dirty_bytes: 30,
+        evictable_bytes: 60,
+    });
     let pg = &mut h.synchronization.state.pg_sync;
     pg.backend = Some(studiofs_meta::schema::MetadataBackend::Postgres);
     pg.lifecycle = studiofs_meta::PgSyncLifecycle::Live;
@@ -643,6 +650,60 @@ async fn dashboard_degraded_evidence_and_older_hosts() {
             }
             "foreign_pid" => assert_eq!(v["reason"], "diagnostics_unavailable"),
             _ => {}
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dashboard_reports_live_metrics_for_both_shared_backends() {
+    for backend in ["postgres", "redis_compatible"] {
+        let root = tempfile::tempdir().unwrap();
+        let mount = mount(root.path(), "demo", "live", MountRecordStatus::Live);
+        let mut sample = health();
+        let pg = &mut sample["synchronization"]["state"]["pg_sync"];
+        pg["backend"] = backend.into();
+        pg["remote_head_version"] = 12.into();
+        pg["last_successful_sync_unix_ms"] = 1_797_999_999_000_u64.into();
+        sample["ingress"]["prefetch_queue_depth"] = 5.into();
+        sample["write_path"]["fetch"]["s3_get_calls"] = 4.into();
+        sample["write_path"]["fetch"]["s3_get_total_ms"] = 50.5.into();
+        let mut older = sample.clone();
+        // A mount without these readings, or one that could not read its index.
+        older["write_path"]
+            .as_object_mut()
+            .unwrap()
+            .remove("local_cache");
+        older["write_path"]["fetch"]
+            .as_object_mut()
+            .unwrap()
+            .remove("s3_get_calls");
+        for (sample, known) in [(sample, true), (older, false)] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let client = async {
+                let body = status(root.path()).await;
+                tx.send(()).unwrap();
+                body
+            };
+            let (_, body) = tokio::join!(serve(&mount, false, sample, rx), client);
+            let v = volume(&body, "demo");
+            assert_eq!(v["sync"]["backend"], backend);
+            assert_eq!(v["sync"]["inbound"], "catching_up");
+            assert_eq!(v["metadata"]["local_applied_version"], 9);
+            assert_eq!(v["metadata"]["remote_head_version"], 12);
+            assert_eq!(
+                v["metadata"]["last_successful_sync_unix_ms"],
+                1_797_999_999_000_u64
+            );
+            assert_eq!(v["transfer"]["queued_prefetches"], 5);
+            assert_eq!(v["transfer"]["download_attempt_ms"], 50.5);
+            let read = |group: &str, key: &str| v[group][key].as_u64();
+            let expected = |value| known.then_some(value);
+            assert_eq!(read("cache", "used_bytes"), expected(100));
+            assert_eq!(read("cache", "stored_dirty_bytes"), expected(30));
+            assert_eq!(read("cache", "evictable_bytes"), expected(60));
+            assert_eq!(read("cache", "pinned_bytes"), expected(40));
+            assert_eq!(read("transfer", "download_attempts"), expected(4));
         }
     }
 }

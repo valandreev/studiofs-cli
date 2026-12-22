@@ -20,10 +20,11 @@ const bare = (name, state, reason = null, mount = null) => ({
 
 // Only the DOM surface the page uses. Setting markup is deliberately absent.
 class Element {
-  constructor(tag) { this.tag = tag; this.children = []; this.dataset = {}; this.hidden = false; this.own = ""; }
+  constructor(tag) { this.tag = tag; this.children = []; this.dataset = {}; this.attributes = {}; this.hidden = false; this.own = ""; }
   set textContent(text) { this.own = String(text); this.children = []; }
   get textContent() { return this.own + this.children.map((c) => c.textContent).join(" "); }
   set innerHTML(_) { throw new Error("markup from data"); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.own = ""; this.children = nodes; }
 }
@@ -44,6 +45,7 @@ async function openAs(visibilityState, ...replies) {
     document: {
       visibilityState,
       createElement: (tag) => new Element(tag),
+      createElementNS: (_, tag) => new Element(tag),
       getElementById: (id) => nodes[id] ?? null,
       addEventListener: (type, run) => { listeners[type] = run; },
     },
@@ -92,16 +94,25 @@ async function openAs(visibilityState, ...replies) {
 const report = (volumes, extra = {}) => ({
   body: { api_version: 1, generated_unix_ms: 1_798_000_000_000, discovery_complete: true, volumes, ...extra },
 });
-const row = (card, label) => {
-  const find = (node) => {
-    for (const child of node.children) {
-      if (child.dataset.row === label) return child;
-      const inner = find(child);
-      if (inner) return inner;
-    }
-  };
-  return find(card)?.textContent ?? null;
+const find = (node, match) => {
+  for (const child of node.children) {
+    if (match(child)) return child;
+    const inner = find(child, match);
+    if (inner) return inner;
+  }
 };
+const row = (card, label) => find(card, (node) => node.dataset.row === label)?.textContent ?? null;
+/** Bars of the history chart in one row. Each bar is a measured interval. */
+const bars = (card, label) => {
+  const path = find(find(card, (node) => node.dataset.row === label), (node) => node.tag === "path");
+  return path ? path.attributes.d.match(/M/g).length : 0;
+};
+/** A live report taken `ms` after the fixture, with changed transfer counters. */
+const later = (ms, transfer = {}, change = () => {}) => report([live((v) => {
+  v.sync.generated_unix_ms += ms;
+  Object.assign(v.transfer, transfer);
+  change(v);
+})]);
 
 test("page assets are local and the page has no controls or credentials", () => {
   assert.deepEqual([...HTML.matchAll(/(?:src|href)="([^"]+)"/g)].map((m) => m[1]), [
@@ -152,7 +163,8 @@ test("a disconnected volume is neither synchronized nor zero", async () => {
     assert.match(row(card, "local"), /Unknown/);
     assert.match(row(card, "published"), /Unknown/);
     assert.match(row(card, "check"), /No live check/);
-    assert.match(card.textContent, /Cache and upload metrics are unavailable/);
+    assert.match(card.textContent, /Cache, transfer and metadata metrics are unavailable/);
+    assert.equal(row(card, "upload-speed"), null);
     assert.doesNotMatch(card.textContent, /synchronized|\b0\b/i);
   }
   assert.match(row(page.card("old"), "next"), /Mount it again/);
@@ -190,7 +202,7 @@ test("local acceptance, local durability and publication are separate", async ()
     v.sync.outbound = "pending";
     v.sync.actions = ["wait_for_publication"];
     v.sync.phases.local_durability = "pending";
-    Object.assign(v.transfer, { pending_uploads: 2, pending_upload_bytes: 4096, active_uploads: 1, oldest_pending_upload_age_ms: 65_000 });
+    Object.assign(v.transfer, { pending_uploads: 2, pending_upload_bytes: 4096, active_uploads: 1, pending_retries: 3, oldest_pending_upload_age_ms: 65_000 });
     v.cache.dirty_bytes = 4096;
   })]));
   const [card] = page.cards();
@@ -199,7 +211,7 @@ test("local acceptance, local durability and publication are separate", async ()
   assert.match(row(card, "published"), /Not fully published yet/);
   assert.match(row(card, "next"), /Keep the volume mounted/);
   assert.match(row(card, "pending-uploads"), /2 \(4\.0 KiB\)/);
-  assert.match(row(card, "pending-uploads"), /oldest 1 min/);
+  assert.match(row(card, "pending-uploads"), /1 active; retries so far: 3; oldest 1 min/);
   assert.match(row(card, "unpublished"), /4\.0 KiB of 2\.0 GiB/);
 
   const unproven = await open(report([live((v) => { v.sync.phases.local_durability = "unknown"; })]));
@@ -211,7 +223,7 @@ test("local acceptance, local durability and publication are separate", async ()
   })]));
   assert.match(row(failed.cards()[0], "published"), /Publication failed/);
   assert.match(row(failed.cards()[0], "next"), /Keep the local cache/);
-  assert.match(failed.cards()[0].textContent, /Recent publication failure/);
+  assert.match(row(failed.cards()[0], "publish-errors"), /1 in recent activity; latest /);
 });
 
 test("a degraded volume shows its connection and next action", async () => {
@@ -256,7 +268,11 @@ test("missing measurements are unknown, measured zero is zero", async () => {
     v.recent_events = null;
   })]));
   const [card] = page.cards();
-  for (const label of ["unpublished", "disk", "cache-hits", "pending-uploads", "uploaded", "downloaded"])
+  for (const label of [
+    "cache-used", "cache-dirty", "cache-evictable", "cache-pinned", "unpublished", "disk", "cache-hits",
+    "upload-speed", "download-speed", "download-time", "pending-uploads", "queued-downloads", "uploaded", "downloaded",
+    "versions", "lifecycle", "last-sync", "pending-changes", "publish-errors", "download-errors", "sync-errors",
+  ])
     assert.match(row(card, label), /Unknown/, label);
 });
 
@@ -268,6 +284,103 @@ test("pending upload size follows its reported coverage", async () => {
   assert.equal(await shown(false), "Waiting to upload 2 (at least 4.0 KiB)");
   // An older mount omits the marker and may have estimated the size.
   assert.equal(await shown(null), "Waiting to upload 2 (size unknown)");
+});
+
+test("cache occupancy is shown with units", async () => {
+  const [card] = (await open(report([live((v) => {
+    Object.assign(v.cache, { used_bytes: 8_388_608, stored_dirty_bytes: 512, evictable_bytes: 6_291_456, pinned_bytes: 2_097_152 });
+  })]))).cards();
+  assert.equal(row(card, "cache-used"), "Cache used 8.0 MiB");
+  assert.equal(row(card, "cache-dirty"), "Not uploaded yet 512 B");
+  assert.equal(row(card, "cache-evictable"), "Can be evicted 6.0 MiB");
+  assert.equal(row(card, "cache-pinned"), "Pinned (cannot be evicted now) 2.0 MiB");
+  assert.equal(row(card, "disk"), "Cache disk 500.0 GiB free of 1000.0 GiB");
+});
+
+test("transfer speed and latency come from two current reports", async () => {
+  const page = await open(
+    later(0, { completed_upload_bytes: 0, downloaded_bytes: 0, download_attempts: 10, download_attempt_ms: 1000 }),
+    later(2000, { completed_upload_bytes: 4_194_304, downloaded_bytes: 0, download_attempts: 14, download_attempt_ms: 1100 }),
+    later(4000, { completed_upload_bytes: 4_194_304, downloaded_bytes: 0, download_attempts: 14, download_attempt_ms: 1100, queued_prefetches: 6 }),
+  );
+  const [card] = page.cards();
+  assert.equal(row(card, "upload-speed"), "Upload speed Unknown until the next check");
+  assert.equal(bars(card, "upload-speed"), 0);
+  await page.advance(2000);
+  assert.match(row(page.cards()[0], "upload-speed"), /2\.0 MiB\/s now; 2\.0 MiB\/s average, 2\.0 MiB\/s peak over 2 s/);
+  await page.advance(2000);
+  const [now] = page.cards();
+  assert.match(row(now, "upload-speed"), /0 B\/s now; 1\.0 MiB\/s average, 2\.0 MiB\/s peak over 4 s/);
+  assert.equal(bars(now, "upload-speed"), 2, "a measured zero is drawn");
+  assert.match(row(now, "download-speed"), /0 B\/s now/);
+  assert.match(row(now, "download-time"), /25 ms average over 4 s/);
+  assert.match(row(now, "upload-time"), /Not measured/);
+  assert.match(row(now, "queued-downloads"), /6$/);
+});
+
+test("transfer history restarts instead of inventing a rate", async () => {
+  const bytes = (n) => ({ completed_upload_bytes: n });
+  const speed = async (...reports) => {
+    const page = await open(...reports);
+    await page.advance(2000 * (reports.length - 1));
+    return row(page.cards()[0], "upload-speed");
+  };
+  const unknown = /Unknown until the next check/;
+  // An operator reset, a new mount, a clock step and a long pause.
+  assert.match(await speed(later(0, bytes(900)), later(2000, bytes(100))), unknown);
+  assert.match(await speed(later(0, bytes(100)), later(2000, bytes(900), (v) => { v.mount.started_unix_ms += 1; })), unknown);
+  assert.match(await speed(later(2000, bytes(100)), later(0, bytes(900))), unknown);
+  assert.match(await speed(later(0, bytes(100)), later(60_000, bytes(900))), unknown);
+  // A sample that is not current gives neither a value nor a baseline.
+  const stale = later(2000, bytes(500), (v) => { v.sync.validity = "stale"; });
+  assert.equal(await speed(later(0, bytes(100)), stale), "Upload speed Unknown");
+  assert.match(await speed(later(0, bytes(100)), stale, later(4000, bytes(900))), unknown);
+  // A repeated sample adds nothing. A missing counter stays unknown.
+  assert.match(await speed(later(0, bytes(100)), later(0, bytes(100))), unknown);
+  assert.equal(await speed(later(0, bytes(null)), later(2000, bytes(null))), "Upload speed Unknown");
+});
+
+test("transfer history is bounded and ends with the mount or the service", async () => {
+  const page = await open(...Array.from({ length: 80 }, (_, i) => later(i * 2000, { completed_upload_bytes: i * 1024 })));
+  await page.advance(100_000);
+  assert.equal(bars(page.cards()[0], "upload-speed"), 30);
+  assert.match(row(page.cards()[0], "upload-speed"), /over 1 min/);
+  page.replies.splice(0, page.replies.length, new Error("refused"));
+  await page.advance(2000);
+  assert.equal(row(page.cards()[0], "upload-speed"), "Upload speed Unknown");
+  assert.equal(bars(page.cards()[0], "upload-speed"), 0);
+  page.replies.splice(0, page.replies.length, report([bare("projects", "disconnected")]), later(200_000, { completed_upload_bytes: 1e9 }));
+  await page.advance(2000);
+  assert.equal(row(page.cards()[0], "upload-speed"), null);
+  await page.advance(2000);
+  assert.match(row(page.cards()[0], "upload-speed"), /Unknown until the next check/);
+});
+
+test("metadata progress uses the same rows for both shared backends", async () => {
+  for (const [backend, label] of [["postgres", "PostgreSQL"], ["redis_compatible", "Valkey or Redis"]]) {
+    const behind = (v) => {
+      v.sync.backend = backend; v.sync.inbound = "catching_up";
+      Object.assign(v.metadata, { local_applied_version: 88, remote_head_version: 91, pending_ops: 2, inflight_ops: 1 });
+    };
+    const [card] = (await open(report([live(behind)]))).cards();
+    assert.equal(row(card, "backend"), `Backend ${label}`);
+    assert.equal(row(card, "versions"), "Versions Applied 88; shared 91 at last check; 3 behind");
+    assert.match(row(card, "lifecycle"), /Live/);
+    assert.match(row(card, "last-sync"), /\d/);
+    assert.equal(row(card, "pending-changes"), "Changes to publish 2 waiting; 1 in progress");
+    const [failed] = (await open(report([live((v) => {
+      behind(v);
+      v.state = "degraded"; v.reason = "attention_required"; v.sync.metadata_service = "disconnected";
+      Object.assign(v.metadata, { lifecycle: "degraded", last_error: "x".repeat(500), sync_errors: 7 });
+      Object.assign(v.transfer, { download_errors: 3, download_retries: 2 });
+    })]))).cards();
+    assert.match(row(failed, "lifecycle"), /Degraded/);
+    assert.match(row(failed, "sync-errors"), /7 since mount; last: x{64}$/);
+    assert.match(row(failed, "download-errors"), /3 since mount; retries: 2/);
+    const [old] = (await open(report([live((v) => { behind(v); v.sync.validity = "stale"; })]))).cards();
+    assert.equal(row(old, "versions"), "Versions Applied 88; shared 91; 3 behind");
+    assert.match(old.textContent, /Metadata sync\. Last known values/);
+  }
 });
 
 test("unrecognized enum values are unknown", async () => {
@@ -292,7 +405,7 @@ test("low disk space uses the Doctor threshold", async () => {
   const [card] = (await open(report([live((v) => {
     v.cache.disk_available_bytes = 1; v.cache.disk_total_bytes = 100;
   })]))).cards();
-  assert.equal(row(card, "next"), "Next action Free some space on the cache disk.");
+  assert.equal(row(card, "next"), "Next action Free space on this disk outside the StudioFS cache. Do not delete the cache; it may hold unpublished writes.");
   assert.match(await disk(10, 101), /Low space/);
   assert.doesNotMatch(await disk(10, 100), /Low space/);
   assert.match(await disk(0, 100), /Low space/);

@@ -7,6 +7,10 @@ const TICK_MS = 1_000;
 const REQUEST_DEADLINE_MS = 8_000;
 /** Above the slowest bounded collection plus one poll. Covers computer sleep. */
 const REPORT_EXPIRY_MS = 10_000;
+const HISTORY_MS = 60_000;
+const HISTORY_POINTS = 30;
+const MAX_CODE_LENGTH = 64;
+const SVG = "http://www.w3.org/2000/svg";
 const UNKNOWN = "Unknown";
 
 // Maps, unlike object literals, have no inherited names for a value to hit.
@@ -45,6 +49,8 @@ const FALLBACKS = new Map([
   ["disconnected", ["", "Mount the volume to check whether its work is published."]],
   ["unknown", ["This dashboard does not recognize the reported status.", `Update StudioFS. ${IF_IT_CONTINUES}`]],
 ]);
+const LOW_SPACE =
+  "Free space on this disk outside the StudioFS cache. Do not delete the cache; it may hold unpublished writes.";
 const EXPLAINED_BY_ACTIONS = new Set(["attention_required", "sample_not_fresh"]);
 
 const ACTIONS = new Map([
@@ -77,7 +83,7 @@ function bytes(value) {
     value /= 1024;
     unit += 1;
   }
-  return `${unit ? value.toFixed(1) : value} ${units[unit]}`;
+  return `${unit ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
 }
 
 function duration(ms) {
@@ -90,7 +96,7 @@ function duration(ms) {
 
 const ago = (ms) => (ms < 1_000 ? "just now" : `${duration(ms)} ago`);
 const clock = (ms) => new Date(ms).toLocaleString();
-const words = (code) => String(code).replaceAll("_", " ");
+const words = (code) => String(code).slice(0, MAX_CODE_LENGTH).replaceAll("_", " ");
 
 function localData(phases, suffix) {
   const accepted = phases?.accepted_writes === "observed";
@@ -154,7 +160,7 @@ function pendingUploads(transfer) {
   if (!isNumber(transfer.pending_uploads)) return UNKNOWN;
   const parts = [`${count(transfer.pending_uploads)} (${pendingSize(transfer)})`];
   if (transfer.active_uploads > 0) parts.push(`${count(transfer.active_uploads)} active`);
-  if (transfer.pending_retries > 0) parts.push(`${count(transfer.pending_retries)} waiting to retry`);
+  if (transfer.pending_retries > 0) parts.push(`retries so far: ${count(transfer.pending_retries)}`);
   if (transfer.pending_uploads > 0 && isNumber(transfer.oldest_pending_upload_age_ms))
     parts.push(`oldest ${duration(transfer.oldest_pending_upload_age_ms)}`);
   return parts.join("; ");
@@ -170,26 +176,144 @@ function disk(cache) {
   return isLow(cache) ? [`Low space: ${text}`, "warn"] : [text, ""];
 }
 
-function metrics({ cache, transfer }) {
+function cacheRows(cache) {
+  const limit = cache.dirty_limit_bytes;
+  const dirty = bytes(cache.dirty_bytes);
+  return [
+    ["cache-used", "Cache used", bytes(cache.used_bytes)],
+    ["cache-dirty", "Not uploaded yet", bytes(cache.stored_dirty_bytes)],
+    ["cache-evictable", "Can be evicted", bytes(cache.evictable_bytes)],
+    ["cache-pinned", "Pinned (cannot be evicted now)", bytes(cache.pinned_bytes)],
+    ["unpublished", "Unfinished local data", dirty === UNKNOWN || !(limit > 0) ? dirty : `${dirty} of ${bytes(limit)} limit`],
+    ["disk", "Cache disk", ...disk(cache)],
+    ["cache-hits", "Cache hits", total(cache.hits, cache.hit_bytes)],
+  ];
+}
+
+const transferRows = (transfer) => [
+  ["pending-uploads", "Waiting to upload", pendingUploads(transfer)],
+  ["queued-downloads", "Read-ahead queue", count(transfer.queued_prefetches)],
+  ["uploaded", "Uploaded", total(transfer.completed_uploads, transfer.completed_upload_bytes)],
+  ["downloaded", "Downloaded", total(transfer.downloads, transfer.downloaded_bytes)],
+];
+
+const COUNTERS = ["completed_upload_bytes", "downloaded_bytes", "download_attempts", "download_attempt_ms"];
+
+/**
+ * Changes between consecutive current samples of one mount, for about a minute.
+ * Anything else is a gap: it only ends the baseline.
+ */
+function track(history, { mount, sync, transfer }) {
+  const started = mount?.started_unix_ms;
+  const at = sync?.generated_unix_ms;
+  if (!sync || !transfer || !isNumber(started)) return undefined;
+  if (sync.validity !== "fresh" || !isNumber(at)) return history && { ...history, last: null };
+  const known = history?.started === started ? history : { last: null, points: [] };
+  const { last } = known;
+  if (last?.at === at) return history;
+  const points = known.points.filter((point) => point.to <= at && point.to > at - HISTORY_MS);
+  if (last && at > last.at && at - last.at <= REPORT_EXPIRY_MS) {
+    const point = { from: last.at, to: at };
+    for (const key of COUNTERS)
+      point[key] = isNumber(transfer[key]) && isNumber(last[key]) ? transfer[key] - last[key] : null;
+    // Counters go back only when an operator resets them.
+    if (COUNTERS.every((key) => !(point[key] < 0))) points.push(point);
+  }
+  const sample = { at };
+  for (const key of COUNTERS) sample[key] = transfer[key];
+  return { started, last: sample, points: points.slice(-HISTORY_POINTS) };
+}
+
+const sum = (points, value) => points.reduce((all, point) => all + value(point), 0);
+const seconds = (points) => sum(points, ({ from, to }) => to - from) / 1000;
+
+function speed(key, label, counter, history, current) {
+  const last = current ? history?.last : null;
+  if (!isNumber(last?.[counter])) return [key, label, UNKNOWN];
+  const points = history.points.filter((point) => point[counter] !== null);
+  if (!points.length) return [key, label, `${UNKNOWN} until the next check`];
+  const rates = points.map(({ from, to, [counter]: size }) => ({ from, to, rate: size / ((to - from) / 1000) }));
+  const newest = rates.at(-1);
+  const now = newest.to === last.at ? `${bytes(newest.rate)}/s now` : "Unknown now";
+  const average = bytes(sum(points, (point) => point[counter]) / seconds(points));
+  const peak = bytes(Math.max(...rates.map(({ rate }) => rate)));
+  const period = duration(seconds(points) * 1000);
+  return [key, label, `${now}; ${average}/s average, ${peak}/s peak over ${period}`, "", { label, rates, end: last.at }];
+}
+
+function downloadTime(history, current) {
+  const points = (current && history?.points.filter((p) => p.download_attempts !== null && p.download_attempt_ms !== null)) || [];
+  if (!points.length) return UNKNOWN;
+  const attempts = sum(points, (point) => point.download_attempts);
+  const period = duration(seconds(points) * 1000);
+  if (!attempts) return `No downloads in the last ${period}`;
+  const ms = sum(points, (point) => point.download_attempt_ms) / attempts;
+  return `${ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`} average over ${period}`;
+}
+
+const activityRows = (history, current) => [
+  speed("upload-speed", "Upload speed", "completed_upload_bytes", history, current),
+  speed("download-speed", "Download speed", "downloaded_bytes", history, current),
+  ["download-time", "Time per download", downloadTime(history, current)],
+  // The mount has no counter for this.
+  ["upload-time", "Time per upload", "Not measured by StudioFS"],
+];
+
+const BACKENDS = new Map([
+  ["postgres", "PostgreSQL"],
+  ["redis_compatible", "Valkey or Redis"],
+  ["redb_local", "None, local volume"],
+]);
+const LIFECYCLES = new Map([
+  ["local_ready", ["Local data is ready; sync is starting", "warn"]],
+  ["catching_up", ["Catching up", ""]],
+  ["target_reached", ["Startup changes applied", ""]],
+  ["allocator_pending", ["Waiting for permission to write", "warn"]],
+  ["live", ["Live", ""]],
+  ["degraded", ["Degraded; read-only until sync recovers", "warn"]],
+  ["fatal", ["Stopped after a fatal error", "bad"]],
+  ["read_only_compatible", ["Read-only for this StudioFS version", "warn"]],
+]);
+
+function versions({ local_applied_version: applied, remote_head_version: shared }, current) {
+  if (!isNumber(applied) && !isNumber(shared)) return UNKNOWN;
+  const behind = isNumber(applied) && isNumber(shared) && shared > applied ? `; ${count(shared - applied)} behind` : "";
+  return `Applied ${count(applied)}; shared ${count(shared)}${current ? " at last check" : ""}${behind}`;
+}
+
+function metadataRows(metadata, sync, current) {
+  const [state, tone] = LIFECYCLES.get(metadata.lifecycle) ?? [UNKNOWN, ""];
+  const time = metadata.last_successful_sync_unix_ms;
+  const { pending_ops: pending, inflight_ops: active } = metadata;
+  return [
+    ["backend", "Backend", BACKENDS.get(sync?.backend) ?? UNKNOWN],
+    ["versions", "Versions", versions(metadata, current)],
+    ["lifecycle", "Sync state", metadata.rebootstrap_required === true ? `${state}; a new metadata copy is required` : state, tone],
+    ["last-sync", "Last successful sync", isNumber(time) ? clock(time) : UNKNOWN],
+    ["pending-changes", "Changes to publish", isNumber(pending) || isNumber(active) ? `${count(pending)} waiting; ${count(active)} in progress` : UNKNOWN],
+  ];
+}
+
+function errorRows({ recent_events: events, transfer, metadata }) {
+  const errors = (key, label, number, detail) => {
+    if (number === 0 && !detail) return [key, label, "None since mount"];
+    const amount = isNumber(number) ? number > 0 && `${count(number)} since mount` : UNKNOWN;
+    return [key, label, [amount, detail].filter(Boolean).join("; "), number > 0 || detail ? "warn" : ""];
+  };
   const rows = [];
-  if (cache) {
-    const limit = cache.dirty_limit_bytes;
-    const dirty = bytes(cache.dirty_bytes);
-    rows.push(
-      ["unpublished", "Unfinished local data", dirty === UNKNOWN || !(limit > 0) ? dirty : `${dirty} of ${bytes(limit)} limit`],
-      ["disk", "Cache disk", ...disk(cache)],
-      ["cache-hits", "Cache hits", total(cache.hits, cache.hit_bytes)],
-    );
-  }
+  if (Array.isArray(events)) {
+    const failures = events.filter((event) => event?.kind === "publish_failed");
+    const time = failures.at(-1)?.generated_unix_ms;
+    rows.push(failures.length
+      ? ["publish-errors", "Publication", `${count(failures.length)} in recent activity; latest ${isNumber(time) ? clock(time) : "at an unknown time"}`, "warn"]
+      : ["publish-errors", "Publication", "None in recent activity"]);
+  } else rows.push(["publish-errors", "Publication", UNKNOWN]);
   if (transfer) {
-    rows.push(
-      ["pending-uploads", "Waiting to upload", pendingUploads(transfer)],
-      ["uploaded", "Uploaded", total(transfer.completed_uploads, transfer.completed_upload_bytes)],
-      ["downloaded", "Downloaded", total(transfer.downloads, transfer.downloaded_bytes)],
-    );
-    if (transfer.download_errors > 0)
-      rows.push(["download-errors", "Download errors", count(transfer.download_errors), "warn"]);
+    const retries = transfer.download_retries;
+    rows.push(errors("download-errors", "Downloads", transfer.download_errors, retries > 0 ? `retries: ${count(retries)}` : ""));
   }
+  if (metadata)
+    rows.push(errors("sync-errors", "Metadata sync", metadata.sync_errors, metadata.last_error ? `last: ${words(metadata.last_error)}` : ""));
   return rows;
 }
 
@@ -200,7 +324,7 @@ const isLow = (cache) =>
   cache.disk_available_bytes < Math.ceil(cache.disk_total_bytes / 10);
 
 /** Everything a card shows except the age of its check. */
-function describe(volume, expired) {
+function describe(volume, expired, history) {
   const known = STATES.has(volume.state) ? volume.state : "unknown";
   const state = expired ? "unknown" : known;
   const [label, tone] = STATES.get(state);
@@ -213,7 +337,7 @@ function describe(volume, expired) {
   const explained = actions.length > 0 && (known === "mounted" || EXPLAINED_BY_ACTIONS.has(volume.reason));
   let next = explained ? actions : [advice, ...actions];
   const lowSpace = current && isLow(volume.cache);
-  if (lowSpace) next = [...next.filter((text) => text !== NO_ACTION), "Free some space on the cache disk."];
+  if (lowSpace) next = [...next.filter((text) => text !== NO_ACTION), LOW_SPACE];
   if (expired) next = ["Wait for the dashboard to receive a new report."];
 
   const mount = volume.mount;
@@ -230,9 +354,9 @@ function describe(volume, expired) {
     );
   status.push(["next", "Next action", [...new Set(next)].join(" ")]);
 
-  const failure = Array.isArray(volume.recent_events)
-    ? volume.recent_events.findLast((event) => event?.kind === "publish_failed")
-    : null;
+  const { cache, metadata, transfer } = volume;
+  const measured = cache || metadata || transfer;
+  const title = (text) => `${text}${current ? "" : ". Last known values"}`;
   return {
     name: volume.name,
     state,
@@ -240,10 +364,14 @@ function describe(volume, expired) {
       ? [mount.mount_point, mount.read_only === true && "read-only"].filter(Boolean).join(" · ")
       : known === "disconnected" && !expired ? "Not mounted" : "Mount point unknown",
     meaning: expired ? "" : meaning,
-    failure: failure ? `Recent publication failure: ${isNumber(failure.generated_unix_ms) ? clock(failure.generated_unix_ms) : "time unknown"}` : "",
     status,
-    metrics: metrics(volume),
-    metricsTitle: `Cache and transfers (totals since mount)${current ? "" : ". Last known values"}`,
+    activity: transfer ? activityRows(history, current) : [],
+    sections: [
+      measured && [title("Recent errors"), errorRows(volume)],
+      cache && [title("Cache"), cacheRows(cache)],
+      metadata && [title("Metadata sync"), metadataRows(metadata, volume.sync, current)],
+      transfer && [title("Transfers (totals since mount)"), transferRows(transfer)],
+    ].filter(Boolean),
   };
 }
 
@@ -278,6 +406,7 @@ export function start({ document, fetch, now, setTimeout, clearTimeout }) {
   let tickTimer;
   let cards = new Map();
   let lastChecks = new Map();
+  let histories = new Map();
 
   const element = (tag, text = "", className = "") => {
     const node = document.createElement(tag);
@@ -289,13 +418,33 @@ export function start({ document, fetch, now, setTimeout, clearTimeout }) {
     if (node.textContent !== text) node.textContent = text;
     node.hidden = !text;
   };
+  /** One bar per measured interval. Gaps stay empty; a measured zero is a thin bar. */
+  const chart = ({ label, rates, end }) => {
+    const svg = document.createElementNS(SVG, "svg");
+    const path = document.createElementNS(SVG, "path");
+    const peak = Math.max(...rates.map(({ rate }) => rate));
+    const x = (time) => Math.max(0, 120 - (end - time) / (HISTORY_MS / 120));
+    const bar = ({ from, to, rate }) => {
+      const height = (peak ? Math.max(1, (rate / peak) * 24) : 1).toFixed(1);
+      const width = Math.max(0.5, x(to) - x(from) - 1).toFixed(1);
+      return `M${x(from).toFixed(1)} 24v-${height}h${width}v${height}z`;
+    };
+    svg.setAttribute("viewBox", "0 0 120 24");
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", `${label} during the last minute`);
+    path.setAttribute("d", rates.map(bar).join(""));
+    svg.append(path);
+    return svg;
+  };
   const table = (rows) => {
     const node = element("dl");
-    for (const [key, label, text, tone] of rows) {
+    for (const [key, label, text, tone, history] of rows) {
       const row = element("div");
       row.dataset.row = key;
       const value = element("dd", text);
       if (tone) value.dataset.tone = tone;
+      if (history) value.append(chart(history));
       row.append(element("dt", label), value);
       node.append(row);
     }
@@ -310,14 +459,12 @@ export function start({ document, fetch, now, setTimeout, clearTimeout }) {
     node.append(element("h2", view.name), element("p", view.place, "place"));
     if (view.meaning) node.append(element("p", view.meaning));
     node.append(table(view.status), check);
-    if (view.failure) {
-      const failure = element("p", view.failure);
-      failure.dataset.tone = "warn";
-      node.append(failure);
-    }
-    if (view.metrics.length) node.append(element("h3", view.metricsTitle), table(view.metrics));
-    else node.append(element("p", "Cache and upload metrics are unavailable.", "place"));
-    return { node, check, key };
+    const activity = element("div");
+    node.append(activity);
+    for (const [title, rows] of view.sections) node.append(element("h3", title), table(rows));
+    if (!view.sections.length)
+      node.append(element("p", "Cache, transfer and metadata metrics are unavailable.", "place"));
+    return { node, check, key, activity, activityKey: "[]" };
   }
 
   function render() {
@@ -342,13 +489,19 @@ export function start({ document, fetch, now, setTimeout, clearTimeout }) {
     const tally = new Map();
     const next = new Map();
     for (const volume of volumes) {
-      const view = describe(volume, expired);
+      const { activity, ...view } = describe(volume, expired, histories.get(volume.name));
       const label = STATES.get(view.state)[0].toLowerCase();
       tally.set(label, (tally.get(label) ?? 0) + 1);
       const key = JSON.stringify(view);
       const old = cards.get(volume.name);
       const card = old?.key === key ? old : build(view, key);
       setText(card.check, checked(volume, expired, Math.max(0, elapsed), lastChecks.get(volume.name), now()));
+      // Activity changes with every sample, so it must not rebuild the rest.
+      const activityKey = JSON.stringify(activity);
+      if (card.activityKey !== activityKey) {
+        card.activity.replaceChildren(...(activity.length ? [element("h3", "Activity in the last minute"), table(activity)] : []));
+        card.activityKey = activityKey;
+      }
       next.set(volume.name, card);
     }
     cards = next;
@@ -394,6 +547,7 @@ export function start({ document, fetch, now, setTimeout, clearTimeout }) {
     report = body;
     requestedAt = started;
     problem = null;
+    histories = new Map(report.volumes.map((volume) => [volume.name, track(histories.get(volume.name), volume)]));
     lastChecks = new Map(report.volumes.map(({ name, sync }) => [
       name,
       sync?.validity === "fresh" && isNumber(sync.generated_unix_ms) ? sync.generated_unix_ms : lastChecks.get(name),

@@ -101,6 +101,10 @@ struct Metadata {
 
 #[derive(Serialize)]
 struct Cache {
+    used_bytes: Option<u64>,
+    stored_dirty_bytes: Option<u64>,
+    evictable_bytes: Option<u64>,
+    pinned_bytes: Option<u64>,
     dirty_bytes: Option<u64>,
     dirty_limit_bytes: Option<u64>,
     hits: Option<u64>,
@@ -123,6 +127,9 @@ struct Transfer {
     downloaded_bytes: Option<u64>,
     download_errors: Option<u64>,
     download_retries: Option<u64>,
+    download_attempts: Option<u64>,
+    download_attempt_ms: Option<f64>,
+    queued_prefetches: Option<u64>,
 }
 
 impl Volume {
@@ -234,7 +241,16 @@ impl Cache {
     fn read(write_path: &Value, space: Option<Space>) -> Self {
         let pressure = &write_path["dirty_pressure"];
         let fetch = &write_path["fetch"];
+        let stored = &write_path["local_cache"];
+        let used = stored["used_bytes"].as_u64();
+        let evictable = stored["evictable_bytes"].as_u64();
         Self {
+            used_bytes: used,
+            stored_dirty_bytes: stored["dirty_bytes"].as_u64(),
+            evictable_bytes: evictable,
+            pinned_bytes: used
+                .zip(evictable)
+                .map(|(used, evictable)| used.saturating_sub(evictable)),
             dirty_bytes: pressure["total_dirty_bytes"].as_u64(),
             dirty_limit_bytes: pressure["dirty_limit_bytes"].as_u64(),
             hits: fetch["cache_hits"].as_u64(),
@@ -262,6 +278,9 @@ impl Transfer {
             downloaded_bytes: fetch["bytes_downloaded"].as_u64(),
             download_errors: fetch["s3_errors"].as_u64(),
             download_retries: fetch["retries"].as_u64(),
+            download_attempts: fetch["s3_get_calls"].as_u64(),
+            download_attempt_ms: fetch["s3_get_total_ms"].as_f64(),
+            queued_prefetches: value["ingress"]["prefetch_queue_depth"].as_u64(),
         }
     }
 }

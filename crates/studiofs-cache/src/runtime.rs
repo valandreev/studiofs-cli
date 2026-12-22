@@ -2039,21 +2039,21 @@ impl LocalPayloadBackend for LocalPayloadBackendRuntime {
         }
     }
 
-    fn storage_stats(&self) -> LocalPayloadStorageStats {
+    fn try_storage_stats(&self) -> Option<LocalPayloadStorageStats> {
         match self.index.stats() {
             Ok(stats) => {
                 let runtime_pinned_evictable_bytes = self.runtime_pinned.lock().evictable_bytes;
-                LocalPayloadStorageStats {
+                Some(LocalPayloadStorageStats {
                     current_bytes: stats.current_bytes,
                     dirty_bytes: stats.dirty_bytes,
                     evictable_bytes: stats
                         .evictable_bytes
                         .saturating_sub(runtime_pinned_evictable_bytes),
-                }
+                })
             }
             Err(error) => {
                 warn!(error = ?error, "local payload runtime index storage stats lookup failed");
-                LocalPayloadStorageStats::default()
+                None
             }
         }
     }
@@ -4902,6 +4902,11 @@ mod tests {
         );
         assert_eq!(reopened.storage_stats().evictable_bytes, 30);
         assert!(reopened.object_stats(20).unwrap().evictable);
+
+        // A failed reading is not an empty cache.
+        reopened.index.fail_next_read_for_test();
+        assert_eq!(reopened.try_storage_stats(), None);
+        assert_eq!(reopened.try_storage_stats().unwrap().current_bytes, 30);
     }
 
     #[test]

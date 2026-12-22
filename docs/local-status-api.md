@@ -104,7 +104,7 @@ at once and closes each after its reply or after ten seconds.
       },
       "sync": { "schema_version": 1, "validity": "fresh", "outbound": "pending" },
       "metadata": { "lifecycle": "live", "local_applied_version": 91, "remote_head_version": 91 },
-      "cache": { "dirty_bytes": 4096, "disk_available_bytes": 800000000000 },
+      "cache": { "used_bytes": 73400320, "dirty_bytes": 4096, "disk_available_bytes": 800000000000 },
       "transfer": { "pending_uploads": 2, "pending_upload_bytes": 4096 },
       "recent_events": []
     },
@@ -171,14 +171,17 @@ sample time. Startup catch-up after attach appears as `mounted` with
   `last_successful_sync_unix_ms`. It covers PostgreSQL and Redis-compatible
   services. `last_error` is a code such as `remote_unavailable` or `timeout`,
   never error text.
-- `cache`: `dirty_bytes`, `dirty_limit_bytes`, `hits`, `hit_bytes`,
+- `cache`: `used_bytes`, `stored_dirty_bytes`, `evictable_bytes`, `pinned_bytes`,
+  `dirty_bytes`, `dirty_limit_bytes`, `hits`, `hit_bytes`,
   `disk_available_bytes`, `disk_total_bytes`. Disk capacity is known only for the
-  default cache location.
+  default cache location. See [cache occupancy](#cache-occupancy).
 - `transfer`: `pending_uploads`, `pending_upload_bytes`,
   `pending_upload_bytes_complete`, `oldest_pending_upload_age_ms`,
   `active_uploads`, `pending_retries`, `completed_uploads`,
   `completed_upload_bytes`, `downloads`, `downloaded_bytes`, `download_errors`,
-  `download_retries`. `pending_upload_bytes` is exact when
+  `download_retries`, `download_attempts`, `download_attempt_ms`,
+  `queued_prefetches`. `pending_retries` is the sum of retries of the queued
+  uploads, not a number of uploads. `pending_upload_bytes` is exact when
   `pending_upload_bytes_complete` is true and a lower bound when it is false.
   When it is null, an older mount did not report coverage and the bytes can be
   an estimate, so treat the size as unknown. The upload count stays valid.
@@ -187,15 +190,37 @@ sample time. Startup catch-up after attach appears as `mounted` with
   publication failures have the kind `publish_failed`. Null means that the mount
   predates event headers, and an empty list means no events.
 
-Completed counts, `hits`, `downloads` and errors are totals since the mount
+Completed counts, `hits`, downloads, attempts and errors are totals since the mount
 started or an operator reset them. To show a rate, compare two reports with the
 same `mount.started_unix_ms` and drop the interval if a counter decreased.
 
+### Cache occupancy
+
+The cache index maintains these totals with every change. The mount reads them
+once per health sample, as it already did for cache pressure, without listing
+objects. They are null for a mount older than 0.3.2 and when the index could not
+be read.
+
+| Field | Bytes |
+| --- | --- |
+| `used_bytes` | All stored payloads, including local scratch |
+| `stored_dirty_bytes` | Stored payloads that are not uploaded yet |
+| `evictable_bytes` | Payloads that the cache may evict now |
+| `pinned_bytes` | `used_bytes` minus `evictable_bytes`: not uploaded, in use or scratch |
+
+`stored_dirty_bytes` is a part of `pinned_bytes`, so do not add them.
+`dirty_bytes` is separate. It measures writes that are not stored as payloads
+yet, against `dirty_limit_bytes`.
+
+### Download time
+
+`download_attempt_ms` divided by `download_attempts` gives the mean time of one
+read from object storage, including failed attempts and decryption.
+
 ### Not in v1
 
-Cache used, evictable and pinned bytes are absent. The mount computes them only
-in the expert snapshot, which walks local state and is unsuitable for periodic
-refresh. SFS-996 needs a cheap reading from the mount first.
+The mount does not measure the time of one upload, so there is no such field.
+Error text is also absent. Only codes, counts and event headers are reported.
 
 ## Dashboard page
 
@@ -218,6 +243,8 @@ at a time with an eight-second limit. A hidden tab makes no requests.
 | Last report older than ten seconds, or the clock moved back | The same |
 | `sync.validity` other than `fresh` | Pending or failed work is marked as last known. Publication is never confirmed. |
 | Null measurement | Unknown. A measured zero is shown as 0. |
+| `sync.validity` other than `fresh`, for metrics | Titles say “Last known values”. Speed and download time are unknown. |
+| Disconnected volume | Metrics are unavailable |
 | Unrecognized enum value | Unknown |
 | `pending_upload_bytes_complete` true, false or null | Exact size, “at least”, or size unknown |
 
@@ -226,6 +253,21 @@ and “Published” only from `sync.outbound`. The low-space warning uses the sa
 10 percent limit as Doctor. It needs a known disk capacity, so a custom cache
 location shows unknown and never warns. The last successful check is the newest
 fresh sample that this page received. Reloading the page forgets it.
+
+### Activity history
+
+The page keeps the history in memory. The bridge and the mount store nothing.
+Each pair of consecutive fresh samples of one mount gives one interval. The page
+keeps at most 30 intervals and one minute for each listed volume. It shows the
+latest speed, the average, the peak and one bar for each interval.
+
+An interval is dropped, never estimated, when a counter went back, the mount
+restarted, the clock moved back, a sample was not fresh or more than ten seconds
+passed. Bytes are counted when an object is completed, so a large object appears
+as one peak. Reloading the page or losing the mount clears the history.
+
+Metadata rows are the same for PostgreSQL and Valkey or Redis. Codes longer than
+64 characters are cut.
 
 The UI checks run the page code against a small DOM stand-in with a fixed clock
 and fixed replies. They need Node.js and no packages:

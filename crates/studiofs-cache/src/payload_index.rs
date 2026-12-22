@@ -445,6 +445,13 @@ impl CacheIndex {
 
     /// Read current accounting counters from the index.
     pub fn stats(&self) -> Result<CacheIndexStats, CacheIndexError> {
+        #[cfg(test)]
+        if self
+            .fail_next_read
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(CacheIndexError::Storage(RedbError::DatabaseClosed));
+        }
         let txn = self.db.begin_read().map_err(storage_error)?;
         Self::stats_from(&txn)
     }

@@ -1860,8 +1860,8 @@ mod tests {
             self.inner.is_evictable(object_id)
         }
 
-        fn storage_stats(&self) -> LocalPayloadStorageStats {
-            self.inner.storage_stats()
+        fn try_storage_stats(&self) -> Option<LocalPayloadStorageStats> {
+            self.inner.try_storage_stats()
         }
 
         fn object_stats(
@@ -1964,8 +1964,8 @@ mod tests {
             self.inner.is_evictable(object_id)
         }
 
-        fn storage_stats(&self) -> LocalPayloadStorageStats {
-            self.inner.storage_stats()
+        fn try_storage_stats(&self) -> Option<LocalPayloadStorageStats> {
+            self.inner.try_storage_stats()
         }
 
         fn object_stats(

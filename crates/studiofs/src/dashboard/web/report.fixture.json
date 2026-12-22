@@ -50,6 +50,10 @@
         "last_successful_sync_unix_ms": 1797999999000
       },
       "cache": {
+        "used_bytes": 8388608,
+        "stored_dirty_bytes": 0,
+        "evictable_bytes": 6291456,
+        "pinned_bytes": 2097152,
         "dirty_bytes": 0,
         "dirty_limit_bytes": 2147483648,
         "hits": 12,
@@ -69,7 +73,10 @@
         "downloads": 3,
         "downloaded_bytes": 6291456,
         "download_errors": 0,
-        "download_retries": 0
+        "download_retries": 0,
+        "download_attempts": 3,
+        "download_attempt_ms": 120.5,
+        "queued_prefetches": 0
       },
       "recent_events": []
     }

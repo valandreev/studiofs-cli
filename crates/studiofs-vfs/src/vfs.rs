@@ -83,17 +83,18 @@ pub use metrics::{
     VfsForegroundReadProtectionStats, VfsFuseAsyncReadSnapshot, VfsFuseAsyncWriteSnapshot,
     VfsFuseCallbackStats, VfsFuseConnectionSnapshot, VfsFuseInvalidationSnapshot, VfsFuseIoStats,
     VfsIngressLane, VfsIngressPressure, VfsIngressStats, VfsLatencyHistogramSnapshot,
-    VfsLinuxFuseOpenCacheStats, VfsMacFuseOpenCacheDecision, VfsMacFuseOpenCacheStats,
-    VfsMacFuseOpenMemoryDirectIo, VfsNamespaceCacheSnapshot, VfsNamespaceCreateObservabilityStats,
-    VfsPortableAllocatorStats, VfsReadPathStats, VfsRuntimeEvent, VfsScratchAutoPromoteSnapshot,
-    VfsScratchStatusSnapshot, VfsSyncSafetyReason, VfsSyncSafetySnapshot, VfsSyncSafetyState,
-    VfsSynchronizationStateSnapshot, VfsTransitMemorySnapshot, VfsUploadStats,
-    VfsWritePathBackpressureStats, VfsWritePathBurstStats, VfsWritePathCadenceStats,
-    VfsWritePathDirtyPressureStats, VfsWritePathDrainLagStats, VfsWritePathEagerFlushStats,
-    VfsWritePathLandingZoneStats, VfsWritePathLatencyQuantilesMs,
-    VfsWritePathLatencyQuantilesSaturated, VfsWritePathLocalCacheIoStats,
-    VfsWritePathObservabilitySnapshot, VfsWritePathStageLatencyStats, VfsWritePathSyncDataStats,
-    VfsWritePathTuningStats, VfsWritePathVfsWriteStats, VfsWritePathWinfspCallbackStats,
+    VfsLinuxFuseOpenCacheStats, VfsLocalCacheBytes, VfsMacFuseOpenCacheDecision,
+    VfsMacFuseOpenCacheStats, VfsMacFuseOpenMemoryDirectIo, VfsNamespaceCacheSnapshot,
+    VfsNamespaceCreateObservabilityStats, VfsPortableAllocatorStats, VfsReadPathStats,
+    VfsRuntimeEvent, VfsScratchAutoPromoteSnapshot, VfsScratchStatusSnapshot, VfsSyncSafetyReason,
+    VfsSyncSafetySnapshot, VfsSyncSafetyState, VfsSynchronizationStateSnapshot,
+    VfsTransitMemorySnapshot, VfsUploadStats, VfsWritePathBackpressureStats,
+    VfsWritePathBurstStats, VfsWritePathCadenceStats, VfsWritePathDirtyPressureStats,
+    VfsWritePathDrainLagStats, VfsWritePathEagerFlushStats, VfsWritePathLandingZoneStats,
+    VfsWritePathLatencyQuantilesMs, VfsWritePathLatencyQuantilesSaturated,
+    VfsWritePathLocalCacheIoStats, VfsWritePathObservabilitySnapshot,
+    VfsWritePathStageLatencyStats, VfsWritePathSyncDataStats, VfsWritePathTuningStats,
+    VfsWritePathVfsWriteStats, VfsWritePathWinfspCallbackStats,
     VfsWritePathWinfspForegroundFlushStats, VfsWritePathWinfspWritePathStats,
     VfsZeroIoCacheBytesSnapshot, VfsZeroIoDrilldownEntry, VfsZeroIoHealthSignal,
     VfsZeroIoRuntimeSnapshot, VfsZeroIoShutdownSnapshot, VfsZeroIoStartupReplaySnapshot,
@@ -9849,7 +9850,8 @@ impl StudioVfs {
         let fetch_total_max_ns = fetch_metrics.fetch_total_max_ns.load(Ordering::Relaxed);
         let pending_upload_bytes =
             usize::try_from(upload_stats.pending_upload_bytes).unwrap_or(usize::MAX);
-        let storage_stats = self.local_payload_backend.storage_stats();
+        let local_cache = self.local_payload_backend.try_storage_stats();
+        let storage_stats = local_cache.unwrap_or_default();
         let cache_pressure_bytes = usize::try_from(
             storage_stats
                 .current_bytes
@@ -10424,6 +10426,11 @@ impl StudioVfs {
                 dirty_peak_bytes,
                 staged_peak_bytes,
             },
+            local_cache: local_cache.map(|stats| VfsLocalCacheBytes {
+                used_bytes: stats.current_bytes,
+                dirty_bytes: stats.dirty_bytes,
+                evictable_bytes: stats.evictable_bytes,
+            }),
             upload: upload_stats,
             fetch: VfsFetchStats {
                 cache_hits: fetch_cache_hits,

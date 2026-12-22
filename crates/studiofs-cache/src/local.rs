@@ -314,9 +314,15 @@ pub trait LocalPayloadBackend: Send + Sync {
     /// Returns `true` if `object_id` is currently considered evictable.
     fn is_evictable(&self, object_id: u64) -> bool;
 
-    /// Returns aggregate storage statistics for the backend.
+    /// Returns aggregate storage statistics, or zeros when they are unavailable.
     fn storage_stats(&self) -> LocalPayloadStorageStats {
-        LocalPayloadStorageStats::default()
+        self.try_storage_stats().unwrap_or_default()
+    }
+
+    /// Returns aggregate storage statistics, or `None` when the backend does
+    /// not keep them or cannot read them.
+    fn try_storage_stats(&self) -> Option<LocalPayloadStorageStats> {
+        None
     }
 
     /// Returns per-object statistics for `object_id`, if available.
