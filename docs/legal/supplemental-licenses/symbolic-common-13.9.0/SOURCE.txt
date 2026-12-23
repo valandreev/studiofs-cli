@@ -1,4 +1,4 @@
 Repository: https://github.com/getsentry/symbolic
-Tag or commit: tag 12.17.2 (commit 8d78a4488250dec1b6f35bef0ead50ab56a56814; no vcs_info in crate)
+Tag or commit: tag 13.9.0 (commit a823d6f3f5197f5b1fe6c74c0ec126ec030a0a3a; no vcs_info in crate)
 Upstream files: LICENSE
 License expression (Cargo.toml): MIT

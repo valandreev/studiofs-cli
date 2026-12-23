@@ -1,5 +1,33 @@
 # Rust dependency license audit for v0.2.0
 
+## Pyroscope 2.2.0 profiling refresh (SFS-1237), 2026-12-23
+
+`pyroscope 2.2.0` replaces `2.0.0` in the Linux and macOS `studiofs` graphs.
+Upstream now carries the CPU sampler itself, so `pprof-pyroscope-fork 0.1500.3`
+and its `memmap2 0.5.10` leave the lockfile. The profiler uses the already
+locked `memmap2 0.9.12`, and `cargo audit` no longer reports RUSTSEC-2026-0186.
+The enabled features stay `backend-jemalloc` and `backend-pprof-rs`; the
+experimental mimalloc backend is not enabled or locked. Windows has no
+Pyroscope dependency.
+
+The update removes 30 package versions and adds 18, all in the profiler's
+dependency tree. `ruzstd 0.9.1` and `twox-hash 2.1.5` are the only new crate
+names; both are MIT and ship their license files. The other new versions keep
+the terms already reviewed for their crates. The highest declared Rust version
+among the additions is 1.88, below the workspace minimum of 1.95.
+
+`tikv-jemalloc-sys 0.7.1` bundles jemalloc 5.3.1. Its `COPYING` is byte-identical
+to the reviewed 0.6.1 copy, and BSD-2-Clause still applies beside the wrapper
+terms. `symbolic-common 13.9.0` and `symbolic-demangle 13.9.0` publish no root
+license, so their supplemental texts were renewed from upstream tag `13.9.0`.
+`symbolic-demangle` now enables only `rust`: its C++ and Swift demanglers are not
+compiled, but a source bundle still needs the packaged Swift and MSVC
+demangler notices.
+
+The inventory covers 669 lock entries, with 657 registry and 12 workspace
+packages. The release notice check reports zero unresolved entries, and the
+license policy probes and cargo-deny 0.20.2 pass.
+
 ## redb patch update (SFS-1236), 2026-12-22
 
 `redb 5.0.1` replaces `redb 5.0.0` for `studiofs-meta`, `studiofs-cache`,

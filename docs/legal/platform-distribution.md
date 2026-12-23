@@ -239,7 +239,7 @@ but no packaging change. SFS-853 owns generating the full notice file.
 | --- | --- | --- | --- |
 | `libmimalloc-sys` 0.1.49 | mimalloc 3.3.2 (C) | all | MIT |
 | `ring` 0.17.14 | BoringSSL-derived C/assembly | all | Apache-2.0 AND ISC |
-| `tikv-jemalloc-sys` 0.6.1 | jemalloc 5.3 (C), via `pyroscope` | Linux, macOS | crate MIT/Apache-2.0; jemalloc BSD-2-Clause |
+| `tikv-jemalloc-sys` 0.7.1 | jemalloc 5.3.1 (C), via `pyroscope` | Linux, macOS | crate MIT/Apache-2.0; jemalloc BSD-2-Clause |
 | `winfsp-sys` 0.12.1 | WinFsp import library | Windows | GPLv3 (WinFsp) |
 | `zstd-sys` 2.2.0 | libzstd 1.6.0 (C) | all | BSD-3-Clause (selected from upstream BSD-3-Clause OR GPL-2.0-only) |
 
