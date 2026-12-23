@@ -345,7 +345,7 @@ cargo test --locked -p studiofs --test redb_ownership redb_access_
 cargo test --locked -p studiofs-vfs --lib shutdown_owns_epoch_retry_before_reopening_local_stores
 ```
 
-The tests cover real file locks, redb 4.4.0 and 5.0.0 access in both
+The tests cover real file locks, redb 4.4.0 and 5.0.1 access in both
 directions, read-only snapshot reads, interrupted close followed by explicit
 recovery, and immediate reopen after shutdown joins workers. Windows tests
 check byte preservation after close or under a generation-byte lock, since

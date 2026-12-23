@@ -1545,6 +1545,64 @@ fn local_storage_diagnostics_keeps_exclusive_end_after_retained_event_tail() {
     assert_eq!(diagnostics.retained_local_event_span, Some(6));
 }
 
+/// Large values can sit above free space that is split into smaller pieces.
+/// Compaction must still move the small pages below them (redb 5.0.1).
+#[test]
+fn local_storage_compaction_reclaims_space_among_large_and_small_values() {
+    const SMALL_VALUES: usize = 200;
+    const LARGE_VALUES: usize = 40;
+    let small = |index: usize| (format!("user.small-{index:04}"), vec![index as u8; 3_000]);
+    let large = |index: usize, fill: u8| (format!("user.zlarge-{index:04}"), vec![fill; 10_000]);
+
+    let dir = studiofs_test_support::workspace_target_tempdir("test-mixed-compaction-");
+    let path = dir.path().join("meta.redb");
+    let engine = RedbMetaEngine::open(&path).unwrap();
+    engine.init_root(0, 0).unwrap();
+    let ino = engine
+        .create_file(ROOT_INO, b"mixed", 0, 0, 0o644)
+        .unwrap()
+        .ino;
+    let set = |(name, value): (String, Vec<u8>)| {
+        engine.set_xattr(ino, name.as_bytes(), &value, 0).unwrap();
+    };
+    (0..SMALL_VALUES).for_each(|index| set(small(index)));
+    (0..LARGE_VALUES).for_each(|index| set(large(index, 1)));
+    (0..LARGE_VALUES).for_each(|index| set(large(index, 2)));
+    for index in (0..SMALL_VALUES).filter(|index| index % 4 != 0) {
+        engine.remove_xattr(ino, small(index).0.as_bytes()).unwrap();
+    }
+    engine.sync_local_metadata().unwrap();
+
+    assert_eq!(
+        compact_local_storage_quiesced(&engine).result,
+        LocalStorageCompactionResult::Compacted
+    );
+    invalidate_local_storage_page_stats(&engine);
+    let diagnostics = engine.local_storage_diagnostics().unwrap().unwrap();
+    let physical = diagnostics.physical_file_bytes.unwrap();
+    let page_size = diagnostics.page_size_bytes.unwrap();
+    let allocated = diagnostics.allocated_pages.unwrap() * page_size;
+    drop(engine);
+
+    let engine = RedbMetaEngine::open(&path).unwrap();
+    for index in 0..SMALL_VALUES {
+        let (name, value) = small(index);
+        assert_eq!(
+            engine.get_xattr(ino, name.as_bytes()).unwrap(),
+            (index % 4 == 0).then_some(value)
+        );
+    }
+    for index in 0..LARGE_VALUES {
+        let (name, value) = large(index, 2);
+        assert_eq!(engine.get_xattr(ino, name.as_bytes()).unwrap(), Some(value));
+    }
+    // One large value spans a block of four pages. Less than two blocks may stay free.
+    assert!(
+        physical <= allocated + 8 * page_size,
+        "{physical} byte file for {allocated} allocated bytes"
+    );
+}
+
 #[test]
 fn local_storage_compaction_records_no_work_after_compaction() {
     let engine = temp_engine_without_periodic_barrier();

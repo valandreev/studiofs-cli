@@ -119,6 +119,24 @@ metadata uses shared read-only locks. The supported rollback is sequential,
 after clean unmount. On Linux, redb 4.2 and earlier used a different
 whole-file locking mechanism and are outside this compatibility baseline.
 
+#### redb 5.0.1 patch update
+
+StudioFS 0.3.2 uses redb 5.0.1 instead of 5.0.0. The patch keeps file
+format version 3 and the same lock protocol, so there is no identity change and no
+migration. A disposable check on Linux wrote metadata and payload-index files with
+one version, then opened, updated, compacted and reopened them with the other, in
+both directions. Values from 40 bytes to 61,000 bytes read back exactly, and each
+version refused a writer while the other held the file. 5.0.1 also recovered files
+that an aborted 5.0.0 process left behind.
+
+`compact()` in 5.0.0 could stop early and leave free space when values larger than a
+page sat above smaller ones. 5.0.1 reclaims it, which
+`local_storage_compaction_reclaims_space_among_large_and_small_values` checks through
+the production compaction path. Reclaiming more space makes compaction of such files
+take longer. 5.0.1 also applies
+`Builder::set_check_integrity_on_open` to read-only opens. StudioFS does not set that
+option, so its read-only opens behave as before.
+
 #### Rollback evidence
 
 Run on 2026-11-30, Windows 11 with WinFSP, against the `.env` RustFS bucket
