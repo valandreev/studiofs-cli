@@ -38,10 +38,15 @@ See the [architecture](architecture.md),
 | [0.2.4](release-notes/v0.2.4.md) | Local-only scratch layer via `.studiofsignore`, adaptive zstd payload compression and background cache scrub. |
 | [0.2.5](release-notes/v0.2.5.md) | Persisted-format compatibility baseline, format 7, capability checks and an explicit legacy adoption path. |
 | [0.2.6](release-notes/v0.2.6.md) | Maintenance: redb 5, OpenDAL, signing/HTTP transport, native dependencies and security updates without changing the adopted persisted-format identities. |
-| [0.2.7](release-notes/v0.2.7.md) | Valkey metadata alternative; backend-neutral replication, notifications, locks and maintenance; offline metadata migration between PostgreSQL and Valkey with `dump`/`load`. |
-| [0.2.8](release-notes/v0.2.8.md) | Mount access checks, cache and replay reliability, upload/Janitor safeguards and performance fixes. |
+| [0.2.7](https://github.com/valandreev/studiofs-cli/releases/tag/v0.2.7) | Valkey metadata alternative; backend-neutral replication, notifications, locks and maintenance; offline metadata migration between PostgreSQL and Valkey with `dump`/`load`. |
+| [0.2.8](release-notes/v0.2.8.md) | Mount access checks for 0.2.8 clients (older clients are not covered), cache and replay reliability, upload/Janitor safeguards and performance fixes. |
 | [0.3.0](release-notes/v0.3.0.md) | Rolling mixed-version upgrades, `compatibility`, binary self-update (`upgrade`), metadata update (`mupdate`) and Jiff-based time handling. |
-| [0.3.1](release-notes/v0.3.1.md) | Unified freshness-aware `status`, Doctor, non-mutating fsck checks, local diagnostic reports, installer, Linux FUSE ABI packages, Valkey daily snapshots and simultaneous live/snapshot mounts. |
+| [0.3.1](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.1) | Unified freshness-aware `status`, Doctor, non-mutating fsck checks, local diagnostic reports, installer, Linux FUSE ABI packages, Valkey daily snapshots and simultaneous live/snapshot mounts. |
+
+Publication status is taken from GitHub Releases. The repository's 0.2.7 and
+0.3.1 release-note files still carry historical draft labels; both versions have
+published stable releases with downloadable artifacts. Publication alone is not
+proof that every documented validation gate passed.
 
 For binary installation, platform requirements and verified artifacts see
 [GitHub Releases](https://github.com/valandreev/studiofs-cli/releases) and
