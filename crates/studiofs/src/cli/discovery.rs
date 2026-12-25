@@ -242,7 +242,7 @@ fn create_local_snapshot(
         ));
     }
 
-    std::fs::create_dir_all(meta_dir)?;
+    super::utils::create_private_dir_all(meta_dir)?;
     let active_db_path = meta_dir.join(format!("{name}.db"));
     ensure_active_database_absent(&active_db_path)?;
 
@@ -379,7 +379,10 @@ mod tests {
 
     #[test]
     fn discover_installs_checkpoint_without_opening_runtime_engine() {
-        let meta_dir = tempfile::tempdir().expect("create metadata directory");
+        let client = tempfile::tempdir().expect("create client directory");
+        let meta_dir =
+            super::super::utils::default_meta_dir_in_client_root(client.path(), "discovered")
+                .unwrap();
         let checkpoint_dir = tempfile::tempdir().expect("create checkpoint source directory");
         let checkpoint_source_path = checkpoint_dir.path().join("source.db");
         let checkpoint_source =
@@ -392,12 +395,18 @@ mod tests {
             .expect("encode serving checkpoint");
         drop(checkpoint_source);
 
-        let db_path = create_local_snapshot(
-            "discovered",
-            meta_dir.path(),
-            test_discovered_state(checkpoint),
-        )
-        .expect("install discovered checkpoint");
+        let db_path =
+            create_local_snapshot("discovered", &meta_dir, test_discovered_state(checkpoint))
+                .expect("install discovered checkpoint");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&client.path().join("meta")), 0o700);
+            assert_eq!(mode(&meta_dir), 0o700);
+            assert_eq!(mode(&db_path), 0o600);
+        }
 
         let engine = RedbMetaEngine::open(&db_path).expect("open installed local database");
         assert_eq!(
@@ -420,7 +429,7 @@ mod tests {
         );
         assert!(engine.get_attr(studiofs_meta::ROOT_INO).is_ok());
         assert_eq!(
-            std::fs::read_dir(meta_dir.path())
+            std::fs::read_dir(&meta_dir)
                 .expect("read metadata directory")
                 .count(),
             1,

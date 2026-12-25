@@ -26,6 +26,12 @@ starts. The root contains local metadata databases, mount records, daemon logs,
 investigation artifacts, and the default cache path `<client-root>/meta/<name>/cache`
 when neither `--cache-dir` nor persisted `cache_dir` is set.
 
+On Unix, StudioFS requests mode `0700` for new client state directories
+and its settings directory, and `0600` for new local metadata databases,
+settings files and coordination locks. The process umask can restrict these
+modes further. These creation defaults leave existing client roots, custom
+cache directories and mount points alone.
+
 Mount records can contain a live diagnostics authentication token. Keep the
 client root private and exclude raw mount records from support bundles. The
 mount process publishes diagnostics and lifecycle changes by replacing the

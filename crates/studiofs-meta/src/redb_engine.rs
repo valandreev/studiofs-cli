@@ -1182,6 +1182,26 @@ impl RedbMetaEngine {
         Ok(write)
     }
 
+    fn create_database(path: &Path) -> Result<Database, redb::DatabaseError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            // Supply the creation mode before redb writes any metadata. As with
+            // Database::create, redb owns locking and initializes only empty files.
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)?;
+            Database::builder().create_with_backend(redb::backends::FileBackend::new(file))
+        }
+        #[cfg(not(unix))]
+        Database::create(path)
+    }
+
     /// Open or create a metadata database at the given path.
     pub fn open(path: impl AsRef<Path>) -> MetaResult<Self> {
         Self::open_with_relaxed_interval(
@@ -1237,7 +1257,7 @@ impl RedbMetaEngine {
                         MetaError::Storage(format!("failed to create directory for redb: {error}"))
                     })?;
                 }
-                Database::create(path)
+                Self::create_database(path)
             }
             // An interrupted create can leave a zero-byte file. redb samples the
             // length under its exclusive lock, so create() only initializes it
@@ -1247,7 +1267,7 @@ impl RedbMetaEngine {
                     && std::fs::metadata(path)
                         .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0) =>
             {
-                Database::create(path)
+                Self::create_database(path)
             }
             Err(error) => return Err(error),
         }

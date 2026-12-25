@@ -382,7 +382,7 @@ fn run(request: InitRunRequest) -> anyhow::Result<()> {
     // ── 4. Create metadata directory and initialize local DB ─────────────────
     let mut cleanup_stage = InitMarkerCleanupStage::BeforeRemoteMetadata;
     let init_result = (|| -> anyhow::Result<FormatInfo> {
-        std::fs::create_dir_all(&meta_dir)?;
+        super::utils::create_private_dir_all(&meta_dir)?;
 
         let db_path = meta_dir.join(format!("{name}.db"));
         info!("initializing volume {name:?} at {db_path:?}");

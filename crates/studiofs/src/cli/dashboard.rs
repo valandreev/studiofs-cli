@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
@@ -235,12 +235,7 @@ impl Paths {
     }
 
     fn open_lock(&self, name: &str) -> io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.dir.join(name))
+        utils::open_private_lock(&self.dir.join(name))
     }
 }
 
@@ -256,7 +251,7 @@ struct Launcher<'a, Start> {
 impl<Start: FnOnce() -> Result<Child>> Launcher<'_, Start> {
     fn launch(self) -> Result<Dashboard> {
         let paths = &self.paths;
-        fs::create_dir_all(&paths.dir)
+        utils::create_private_dir_all(&paths.dir)
             .with_context(|| format!("create dashboard directory '{}'", paths.dir.display()))?;
         let _launch = self.lock()?;
         if let Some(service) = self.running()? {
@@ -423,7 +418,7 @@ fn close_descriptors_on_exec() -> io::Result<()> {
 
 fn serve_root(root: &Path, port: u16, version: &str, idle_exit: Duration) -> Result<()> {
     let paths = Paths::new(root);
-    fs::create_dir_all(&paths.dir)?;
+    utils::create_private_dir_all(&paths.dir)?;
     let lock = paths.open_lock("service.lock")?;
     anyhow::ensure!(
         utils::acquire_lock_file_after_probes(&lock, thread::sleep)?,

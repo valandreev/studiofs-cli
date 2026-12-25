@@ -1262,12 +1262,7 @@ impl InvestigationStore {
     fn lock_store(&self) -> Result<StoreLockGuard> {
         ensure_private_directory(&self.base_dir)?;
         let lock_path = self.base_dir.join(".store.lock");
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
+        let lock_file = crate::cli::utils::open_private_lock(&lock_path)
             .with_context(|| format!("open investigation lock '{}'", lock_path.display()))?;
         ensure_private_file(&lock_path)?;
         lock_file
@@ -1510,7 +1505,7 @@ fn cleanup_orphaned_store_file<T>(
 }
 
 fn ensure_private_directory(path: &Path) -> Result<()> {
-    fs::create_dir_all(path)
+    crate::cli::utils::create_private_dir_all(path)
         .with_context(|| format!("create investigation directory '{}'", path.display()))?;
     set_private_directory_permissions(path)?;
     Ok(())
@@ -1642,6 +1637,8 @@ mod tests {
 
         assert_eq!(dir, root.join("investigations"));
         assert!(dir.is_dir());
+        #[cfg(unix)]
+        assert_eq!(unix_mode(&root), 0o700);
     }
 
     #[test]

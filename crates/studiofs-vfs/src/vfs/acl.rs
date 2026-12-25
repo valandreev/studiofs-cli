@@ -473,6 +473,47 @@ mod tests {
     }
 
     #[test]
+    fn shared_file_access_follows_principal_across_creator_ids() {
+        use super::super::OpenFlags;
+
+        let tmp = studiofs_test_support::workspace_target_tempdir("acl-shared-");
+        let (rt, vfs, meta) = make_unstarted_test_vfs(
+            &tmp,
+            "shared",
+            VfsConfig {
+                principal: "reviewer".into(),
+                ..VfsConfig::default()
+            },
+        );
+        let _guard = rt.enter();
+        // Seed other creators' files directly in local metadata. This exercises
+        // VFS open decisions, independent of native mount visibility.
+        let dir = meta
+            .create_dir(ROOT_INO, b"shared", 1000, 1000, 0o755)
+            .unwrap();
+        vfs.set_acl_rule(dir.ino, "reviewer", AccessLevel::ReadOnly)
+            .unwrap();
+        for (name, uid) in [(b"first".as_slice(), 1001), (b"second", 1002)] {
+            let file = meta.create_file(dir.ino, name, uid, 1000, 0o600).unwrap();
+            let ino = vfs.lookup(dir.ino, name).unwrap().ino;
+            assert_eq!(ino, file.ino);
+            let fh = vfs.open_file(ino, OpenFlags::RDONLY, false).unwrap();
+            rt.block_on(vfs.release_fh(fh)).unwrap();
+            assert!(matches!(
+                vfs.open_file(ino, OpenFlags::RDWR, false),
+                Err(VfsError::Meta(MetaError::AccessDenied {
+                    actual: AccessLevel::ReadOnly,
+                    ..
+                }))
+            ));
+            vfs.set_acl_rule(ino, "reviewer", AccessLevel::ReadWrite)
+                .unwrap();
+            let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+            rt.block_on(vfs.release_fh(fh)).unwrap();
+        }
+    }
+
+    #[test]
     fn readdir_batch_inherits_parent_and_prefers_principal_over_wildcard() {
         let tmp = studiofs_test_support::workspace_target_tempdir("acl-list-");
         let (rt, vfs, _) = make_unstarted_test_vfs(
