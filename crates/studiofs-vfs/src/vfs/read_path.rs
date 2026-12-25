@@ -3499,6 +3499,8 @@ pub(super) mod tests {
         backend
     }
 
+    use studiofs_cache::local::CorruptEvictionOutcome;
+
     pub(in crate::vfs) struct CountingLocalPayloadBackend {
         pub(in crate::vfs) get_gate: IoGate,
         pub(in crate::vfs) contains_gate: IoGate,
@@ -3511,6 +3513,7 @@ pub(super) mod tests {
         remove_batch_calls: AtomicU64,
         fail_next_remove_batch: AtomicBool,
         force_short_read: AtomicBool,
+        short_checks: std::sync::Mutex<Vec<(u64, u64, CorruptEvictionOutcome)>>,
         read_threads: std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>,
     }
 
@@ -3528,6 +3531,7 @@ pub(super) mod tests {
                 remove_batch_calls: AtomicU64::new(0),
                 fail_next_remove_batch: AtomicBool::new(false),
                 force_short_read: AtomicBool::new(false),
+                short_checks: Default::default(),
                 read_threads: std::sync::Mutex::new(std::collections::HashSet::new()),
             }
         }
@@ -3577,6 +3581,20 @@ pub(super) mod tests {
     impl LocalPayloadBackend for CountingLocalPayloadBackend {
         fn as_any(&self) -> &dyn Any {
             self
+        }
+
+        fn evict_truncated_download(
+            &self,
+            id: u64,
+            required_len: u64,
+        ) -> Result<CorruptEvictionOutcome, studiofs_cache::local::LocalPayloadBackendError>
+        {
+            let outcome = self.inner.evict_truncated_download(id, required_len)?;
+            self.short_checks
+                .lock()
+                .unwrap()
+                .push((id, required_len, outcome));
+            Ok(outcome)
         }
 
         fn get(&self, object_id: u64) -> Option<Bytes> {
@@ -3914,6 +3932,82 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn committed_short_reads_revalidate_downloads_and_pending_uploads() {
+        check_short_reads(false);
+    }
+
+    #[test]
+    fn metadata_graph_short_reads_revalidate_downloads_and_pending_uploads() {
+        check_short_reads(true);
+    }
+
+    fn check_short_reads(metadata_graph: bool) {
+        use CorruptEvictionOutcome::{Evicted, NotCorrupt, NotEligible};
+        let tmp = studiofs_test_support::workspace_target_tempdir("short-reads-");
+        let (rt, mut vfs, meta) = make_unstarted_test_vfs(&tmp, "short-reads");
+        let backend = install_counting_backend(&mut vfs);
+        rt.block_on(async {
+            for (id, expected) in [(8110, Evicted), (8111, NotCorrupt), (8112, NotEligible)] {
+                let file = vfs
+                    .create(ROOT_INO, id.to_string().as_bytes(), 0, 0, 0o644)
+                    .unwrap();
+                let payload = PayloadRef::new_partial(id, 5);
+                meta.stage_payload_slice(file.ino, 0, &payload).unwrap();
+                let store = vfs.cached_store();
+                let bytes = Bytes::from_static(b"scene");
+                let len = if expected == Evicted { 2 } else { 5 };
+                store
+                    .put(id, &bytes[..len], expected != NotEligible)
+                    .unwrap();
+                if expected == NotEligible {
+                    store.submit_upload(file.ino, 0, id, 1);
+                }
+                backend.set_force_short_read(expected != Evicted);
+                // Complete the local singleflight join with synthetic bytes.
+                let tx = vfs.fetch_scheduler().test_insert_inflight_fetch(id);
+                let respond = async {
+                    while tx.receiver_count() == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    tx.send(crate::fetch::BroadcastResult::Success(bytes.clone()))
+                        .unwrap();
+                };
+                let read = async {
+                    if metadata_graph {
+                        vfs.read_metadata_block_from_slice_graph_async(file.ino, 0, 5)
+                            .await
+                            .unwrap()
+                            .unwrap()
+                    } else {
+                        let mut out = [0; 5];
+                        DataReader::new(&vfs, file.ino, 0, 5, None, None)
+                            .assemble_committed_payload_into(&payload, 0, &mut out)
+                            .await
+                            .unwrap();
+                        Bytes::copy_from_slice(&out)
+                    }
+                };
+                let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(read, respond)
+                })
+                .await
+                .unwrap();
+                assert_eq!(result, bytes);
+                assert_eq!(store.contains(id), expected != Evicted);
+                assert_eq!(
+                    std::mem::take(&mut *backend.short_checks.lock().unwrap()),
+                    [(id, 5, expected)]
+                );
+                if expected == NotEligible {
+                    assert!(store.is_pinned(id));
+                    assert_eq!(store.get_for_upload(id), Some(bytes));
+                    assert_eq!(store.pending_upload_count(), 1);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn committed_scratch_read_preserves_local_payload_for_retry() {
         let tmp = studiofs_test_support::workspace_target_tempdir("scratch-read-");
         let (rt, mut vfs, _meta) = make_unstarted_test_vfs(&tmp, "scratch-read");
@@ -3943,6 +4037,10 @@ pub(super) mod tests {
                     .assemble_committed_payload_into(&payload, 0, &mut out)
                     .await
                     .is_err()
+            );
+            assert_eq!(
+                *backend.short_checks.lock().unwrap(),
+                [(object, 5, CorruptEvictionOutcome::NotEligible)]
             );
             backend.set_force_short_read(false);
             reader
@@ -3980,6 +4078,10 @@ pub(super) mod tests {
                 )
                 .await
                 .unwrap();
+            assert!(
+                backend.short_checks.lock().unwrap().is_empty(),
+                "complete staged bytes satisfy the read before eviction"
+            );
             assert_eq!(&out, b"pending");
             assert_eq!(
                 store.get_for_upload(object).as_deref(),

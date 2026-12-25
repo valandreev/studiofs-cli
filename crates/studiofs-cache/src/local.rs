@@ -133,6 +133,15 @@ pub enum LocalPayloadBackendError {
     Other(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
+/// Which owners have already released an object selected for cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadCleanup {
+    /// Only ordinary, clean cache entries may be evicted.
+    Evict,
+    /// The writer or namespace has relinquished this object.
+    Discard,
+}
+
 /// Minimal local payload API required by read/write/upload paths.
 pub trait LocalPayloadBackend: Send + Sync {
     /// Checks the cached physical-space reserve at scratch write admission.
@@ -228,6 +237,21 @@ pub trait LocalPayloadBackend: Send + Sync {
         Ok(())
     }
 
+    /// Persist immutable writer objects, returning only newly created IDs.
+    /// Concurrent backends must identify previous owners under their mutation gates.
+    fn put_writer_batch(
+        &self,
+        entries: &[LocalPayloadPut],
+    ) -> Result<Vec<u64>, LocalPayloadBackendError> {
+        let new: Vec<_> = entries
+            .iter()
+            .filter(|entry| !self.contains(entry.object_id))
+            .cloned()
+            .collect();
+        self.put_batch(&new)?;
+        Ok(new.iter().map(|entry| entry.object_id).collect())
+    }
+
     /// Flushes any buffered payload data and makes it durable.
     fn sync_data(&self) -> Result<(), LocalPayloadBackendError>;
 
@@ -294,6 +318,18 @@ pub trait LocalPayloadBackend: Send + Sync {
     ///
     /// Returns an error if the durable lifecycle removal cannot be committed.
     fn remove_batch(&self, object_ids: &[u64]) -> Result<(), LocalPayloadBackendError>;
+
+    /// Run companion cleanup for eligible objects under the same mutation
+    /// gates as pinning and removal. The callback must not reenter the backend.
+    /// Return true from the callback to also remove the primary payload.
+    fn cleanup_unpinned(
+        &self,
+        _object_ids: &[u64],
+        _mode: PayloadCleanup,
+        _cleanup: &mut dyn FnMut(u64) -> std::io::Result<bool>,
+    ) -> Result<Vec<u64>, LocalPayloadBackendError> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
+    }
 
     /// Returns the ordered snapshot of dirty payload object ids.
     fn dirty_object_ids(&self) -> Vec<u64>;

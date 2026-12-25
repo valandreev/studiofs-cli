@@ -7358,6 +7358,37 @@ fn retired_payload_reclamation_skips_busy_inode_without_queueing_on_its_gate() {
 }
 
 #[test]
+fn retired_payload_rechecks_runtime_pin_at_removal_and_retries() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("late-pin-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "late-pin");
+    rt.block_on(async {
+        let attr = vfs.create(ROOT_INO, b"empty", 0, 0, 0o644).unwrap();
+        let id = 991_910;
+        let store = vfs.cached_store();
+        store.put(id, b"scene", false).unwrap();
+        store.link_upload_stage_batch(&[id]).unwrap();
+        store.submit_upload(attr.ino, 0, id, 0);
+        let op = vfs
+            .pending_uploads_snapshot_for_inode(attr.ino)
+            .pop()
+            .unwrap();
+        store.cancel_upload(&op);
+        let backend = vfs.local_payload_backend.clone();
+        *vfs.state.read.before_retired_payload_removal.lock() =
+            Some(Box::new(move || backend.pin(id)));
+        vfs.reclaim_retired_local_payloads().await.unwrap();
+        assert!(store.contains(id));
+        assert!(store.has_staged_upload(id));
+        assert!(store.retired_uploads()[&attr.ino].contains(&id));
+        vfs.local_payload_backend.unpin(id);
+        vfs.reclaim_retired_local_payloads().await.unwrap();
+        assert!(!store.contains(id));
+        assert!(!store.has_staged_upload(id));
+        assert!(store.retired_uploads().is_empty());
+    });
+}
+
+#[test]
 fn retired_payload_reclamation_retries_stage_cleanup_failure() {
     let tmp = studiofs_test_support::workspace_target_tempdir("scrub-retry-");
     let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "retire-retry");
@@ -17979,6 +18010,55 @@ fn payload_evict_does_not_cancel_unpublished_inode_missing_from_snapshot() {
             vfs.local_payload_backend().contains(object_id),
             "an unpublished inode must retain its payload until its upload lifecycle completes"
         );
+    });
+}
+
+#[test]
+fn metadata_eviction_keeps_unsubmitted_local_writer_bytes() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("writer-retention-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "writer-retention");
+    rt.block_on(async {
+        let store = vfs.cached_store();
+        store.put(8020, b"scene", false).unwrap();
+        store.link_upload_stage_batch(&[8020]).unwrap();
+        vfs.evict_payload_objects_from_caches(42, &[8020]).await;
+        assert!(store.contains(8020));
+        assert!(store.has_staged_upload(8020));
+    });
+}
+
+#[test]
+fn cleanup_keeps_runtime_pins_and_evicts_unowned_neighbors() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("cleanup-pins-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "cleanup-pins");
+    rt.block_on(async {
+        let store = vfs.cached_store();
+        for id in 8010..8016 {
+            store.put(id, b"scene", true).unwrap();
+            store.link_upload_stage_batch(&[id]).unwrap();
+            if id % 2 == 0 {
+                vfs.local_payload_backend.pin(id);
+            }
+        }
+        vfs.evict_payload_objects_from_caches(42, &[8010, 8011])
+            .await;
+        vfs.evict_inode_from_caches(43, &[8012, 8013]).await;
+        vfs.finalize_deleted_inode_runtime_cleanup_deferred_cache_eviction(44, vec![8014, 8015]);
+        let tasks = std::mem::take(&mut *vfs.state.shutdown.background_cleanup_tasks.lock());
+        assert!(!tasks.is_empty());
+        for task in tasks {
+            tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        for id in 8010..8016 {
+            assert_eq!(store.contains(id), id % 2 == 0, "primary {id}");
+            assert_eq!(store.has_staged_upload(id), id % 2 == 0, "stage {id}");
+            if id % 2 == 0 {
+                vfs.local_payload_backend.unpin(id);
+            }
+        }
     });
 }
 

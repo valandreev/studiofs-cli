@@ -112,6 +112,9 @@
 //! reference. `submit_uploads_batch` groups first pins by stripe and releases
 //! each stripe before taking the next. Payload I/O holding a matching gate
 //! can stall that stripe while other stripes remain available.
+//! Conditional cleanup locks the distinct cached-store stripes of a bounded
+//! chunk in ascending order before entering backend gates. It keeps both
+//! sets of gates through stage, hot copy and primary removal.
 //! Backend code holding a payload gate or `runtime_pinned` must not re-enter
 //! cached-store pin accounting. Backend batch gates are deduplicated and acquired in
 //! ascending stripe order. These auxiliary locks are outside `LockTier` and

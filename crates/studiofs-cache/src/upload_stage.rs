@@ -73,24 +73,24 @@ impl UploadStageStore {
         })?;
         fs::create_dir_all(stage_dir)?;
 
-        self.link_payload_prepared(object_id)
+        self.link_payload_prepared(object_id).map(drop)
     }
 
-    fn link_payload_prepared(&self, object_id: u64) -> Result<(), UploadStageStoreError> {
+    fn link_payload_prepared(&self, object_id: u64) -> Result<bool, UploadStageStoreError> {
         let payload_path = self.layout.payload_object_path(object_id);
         let stage_path = self.layout.upload_stage_object_path(object_id);
 
         match fs::hard_link(&payload_path, &stage_path) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 if stage_path.try_exists().unwrap_or(false) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let _ = fs::remove_file(&stage_path);
                 match fs::hard_link(&payload_path, &stage_path) {
-                    Ok(()) => Ok(()),
+                    Ok(()) => Ok(true),
                     Err(retry_error) if retry_error.kind() == io::ErrorKind::AlreadyExists => {
-                        Ok(())
+                        Ok(false)
                     }
                     Err(retry_error) => Err(UploadStageStoreError::Io(retry_error)),
                 }
@@ -101,6 +101,14 @@ impl UploadStageStore {
 
     /// Links each object id in `object_ids`, preparing shared shard directories once per batch.
     pub fn link_payload_batch(&self, object_ids: &[u64]) -> Result<(), UploadStageStoreError> {
+        self.link_payload_batch_tracking(object_ids, |_| {})
+    }
+
+    pub(crate) fn link_payload_batch_tracking(
+        &self,
+        object_ids: &[u64],
+        mut created: impl FnMut(u64),
+    ) -> Result<(), UploadStageStoreError> {
         let mut prepared_dirs = HashSet::<PathBuf>::new();
         for &object_id in object_ids {
             let stage_path = self.layout.upload_stage_object_path(object_id);
@@ -114,7 +122,9 @@ impl UploadStageStore {
                 fs::create_dir_all(stage_dir)?;
                 prepared_dirs.insert(stage_dir.to_path_buf());
             }
-            self.link_payload_prepared(object_id)?;
+            if self.link_payload_prepared(object_id)? {
+                created(object_id);
+            }
         }
         Ok(())
     }

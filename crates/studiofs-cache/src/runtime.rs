@@ -25,8 +25,15 @@ pub use disk_pressure::PhysicalSpaceStatus;
 use crate::local::{
     CorruptEvictionOutcome, LocalPayloadBackend, LocalPayloadBackendError,
     LocalPayloadLifecycleState, LocalPayloadObjectStats, LocalPayloadOrigin, LocalPayloadPut,
-    LocalPayloadStorageStats, LocalPayloadUploadState, ObservedPayload,
+    LocalPayloadStorageStats, LocalPayloadUploadState, ObservedPayload, PayloadCleanup,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchPutMode {
+    Normal,
+    Stage,
+    Scratch,
+}
 
 pub(crate) const PAYLOAD_MUTATION_STRIPES: usize = 64;
 /// Upper bound on payloads removed under one set of mutation stripes.
@@ -907,6 +914,13 @@ impl LocalPayloadBackendRuntime {
 
     fn remove_payload_chunk(&self, object_ids: &[u64]) -> Result<(), LocalPayloadBackendError> {
         let _mutations = self.lock_payload_mutations(object_ids);
+        self.remove_payload_chunk_locked(object_ids)
+    }
+
+    fn remove_payload_chunk_locked(
+        &self,
+        object_ids: &[u64],
+    ) -> Result<(), LocalPayloadBackendError> {
         if self.index.any_present(object_ids)? {
             return self.remove_payloads_locked(object_ids);
         }
@@ -1567,10 +1581,11 @@ impl LocalPayloadBackendRuntime {
     fn put_batch_with_mode(
         &self,
         entries: &[LocalPayloadPut],
-        scratch: bool,
-    ) -> Result<(), LocalPayloadBackendError> {
+        mode: BatchPutMode,
+    ) -> Result<Vec<u64>, LocalPayloadBackendError> {
+        let scratch = mode == BatchPutMode::Scratch;
         if entries.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         // Reserve the entire writer set before any optional downloads, while
@@ -1643,7 +1658,7 @@ impl LocalPayloadBackendRuntime {
         }
 
         if updates.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let mut written_object_ids = persisted_entries
@@ -1652,6 +1667,20 @@ impl LocalPayloadBackendRuntime {
             .collect::<Vec<_>>();
         let _mutations = self.lock_payload_mutations(&written_object_ids);
         let mut protected = HashSet::new();
+        // A retry must not overwrite an existing object or acquire rollback
+        // ownership of its bytes. A missing file still needs materialization.
+        if mode == BatchPutMode::Stage {
+            for entry in self
+                .index
+                .get_entries(&written_object_ids)?
+                .into_iter()
+                .flatten()
+            {
+                if self.payload_store.payload_path_exists(entry.object_id)? {
+                    protected.insert(entry.object_id);
+                }
+            }
+        }
         for update in &updates {
             if update.evictable
                 && self.download_would_replace_protected_payload(update.object_id)?
@@ -1664,7 +1693,7 @@ impl LocalPayloadBackendRuntime {
             persisted_entries.retain(|entry| !protected.contains(&entry.object_id));
             written_object_ids.retain(|id| !protected.contains(id));
             if updates.is_empty() {
-                return Ok(());
+                return Ok(Vec::new());
             }
         }
         self.index.clear_checksums_before_put(&written_object_ids)?;
@@ -1692,7 +1721,7 @@ impl LocalPayloadBackendRuntime {
 
         self.refresh_runtime_pin_bytes(&written_object_ids);
         batch_commit.complete();
-        Ok(())
+        Ok(written_object_ids)
     }
 }
 
@@ -1849,7 +1878,15 @@ impl LocalPayloadBackend for LocalPayloadBackendRuntime {
     }
 
     fn put_batch(&self, entries: &[LocalPayloadPut]) -> Result<(), LocalPayloadBackendError> {
-        self.put_batch_with_mode(entries, false)
+        self.put_batch_with_mode(entries, BatchPutMode::Normal)
+            .map(drop)
+    }
+
+    fn put_writer_batch(
+        &self,
+        entries: &[LocalPayloadPut],
+    ) -> Result<Vec<u64>, LocalPayloadBackendError> {
+        self.put_batch_with_mode(entries, BatchPutMode::Stage)
     }
 
     fn admit_scratch_write(&self) -> Result<(), LocalPayloadBackendError> {
@@ -1866,7 +1903,8 @@ impl LocalPayloadBackend for LocalPayloadBackendRuntime {
         &self,
         entries: &[LocalPayloadPut],
     ) -> Result<(), LocalPayloadBackendError> {
-        self.put_batch_with_mode(entries, true)
+        self.put_batch_with_mode(entries, BatchPutMode::Scratch)
+            .map(drop)
     }
 
     fn sync_data(&self) -> Result<(), LocalPayloadBackendError> {
@@ -1958,6 +1996,39 @@ impl LocalPayloadBackend for LocalPayloadBackendRuntime {
 
     fn remove(&self, object_id: u64) -> Result<(), LocalPayloadBackendError> {
         self.remove_batch(&[object_id])
+    }
+
+    fn cleanup_unpinned(
+        &self,
+        object_ids: &[u64],
+        mode: PayloadCleanup,
+        cleanup: &mut dyn FnMut(u64) -> io::Result<bool>,
+    ) -> Result<Vec<u64>, LocalPayloadBackendError> {
+        let mut removed = Vec::new();
+        for chunk in object_ids.chunks(PAYLOAD_REMOVAL_CHUNK_OBJECTS) {
+            let _mutations = self.lock_payload_mutations(chunk);
+            let start = removed.len();
+            for &id in chunk {
+                if self.is_runtime_pinned(id) {
+                    continue;
+                }
+                if mode == PayloadCleanup::Evict
+                    && !self
+                        .index
+                        .get_entry(id)?
+                        .is_some_and(|entry| self.can_evict_locked(&entry))
+                {
+                    continue;
+                }
+                if cleanup(id)? {
+                    removed.push(id);
+                }
+            }
+            if removed.len() > start {
+                self.remove_payload_chunk_locked(&removed[start..])?;
+            }
+        }
+        Ok(removed)
     }
 
     fn remove_batch(&self, object_ids: &[u64]) -> Result<(), LocalPayloadBackendError> {
@@ -3004,6 +3075,33 @@ mod tests {
             assert_eq!(backend.object_stats(id).unwrap(), before);
             assert_eq!(backend.get(id).unwrap().as_ref(), b"scene");
         }
+    }
+
+    #[test]
+    fn cleanup_unpinned_holds_mutation_gate_during_companion_removal() {
+        let temp = studiofs_test_support::workspace_target_tempdir("cleanup-gate-");
+        let layout = LocalPayloadLayout::from_cache_root(temp.path());
+        create_v3_marker(&layout);
+        let backend = LocalPayloadBackendRuntime::open(LocalPayloadBackendConfig {
+            cache_root: temp.path().to_path_buf(),
+            volume_uuid: [0xCD; 16],
+        })
+        .unwrap();
+        backend.put(1, b"one", true).unwrap();
+        backend.put(2, b"two", true).unwrap();
+        backend.pin(2);
+        let removed = backend
+            .cleanup_unpinned(&[1, 2], PayloadCleanup::Evict, &mut |id| {
+                assert_eq!(id, 1);
+                assert!(backend.payload_mutation_gates[1].try_lock().is_none());
+                assert!(backend.payload_mutation_gates[3].try_lock().is_some());
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(removed, [1]);
+        assert!(!backend.contains(1));
+        assert!(backend.contains(2));
+        backend.unpin(2);
     }
 
     #[test]
