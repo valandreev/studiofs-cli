@@ -2630,7 +2630,7 @@ impl StudioVfs {
     pub(super) fn confirmed_unbound(&self, ino: Ino) -> bool {
         // A stale link count or parent hint cannot establish absence. Keep
         // local work if even one binding remains possible or the index fails.
-        matches!(self.sync_meta().entry_bindings_for_inode(ino), Ok(bindings) if bindings.is_empty())
+        matches!(self.sync_meta().has_authoritative_binding(ino), Ok(false))
     }
 
     fn heal_orphaned_dentry(&self, parent: Ino, name: &[u8], expected_ino: Ino) -> bool {

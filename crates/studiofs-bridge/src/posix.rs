@@ -172,6 +172,18 @@ mod tests {
     }
 
     #[test]
+    fn missing_payload_is_io_error_while_missing_inode_is_enoent() {
+        let missing = VfsError::Fetch(studiofs_vfs::fetch::FetchError::NotFound {
+            key: "fixture".into(),
+        });
+        assert_eq!(vfs_err_to_errno(&missing), libc::EIO);
+        assert_eq!(
+            vfs_err_to_errno(&VfsError::Meta(MetaError::InodeNotFound(2))),
+            libc::ENOENT
+        );
+    }
+
+    #[test]
     fn storage_full_errors_map_to_enospc() {
         let storage_full = VfsError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull));
         let raw_enospc = VfsError::Io(std::io::Error::from_raw_os_error(libc::ENOSPC));

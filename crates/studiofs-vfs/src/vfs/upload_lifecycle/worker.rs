@@ -507,6 +507,9 @@ where
                 if self.shutdown.uploader_shutdown_requested() {
                     return UploadOutcome::Shutdown;
                 }
+                if matches!(error, VfsError::RemoteContentPending) {
+                    return self.requeue_with_backoff(op);
+                }
                 if self.policy.is_invalid_regular_file_graph_error(&error) {
                     let attr_size = self
                         .policy
@@ -525,7 +528,7 @@ where
                             "failed to persist upload failure state while quarantining inode"
                         );
                         self.policy.mark_upload_sticky_error(op.ino, &state_error);
-                        return self.requeue_after_terminal_cleanup_failure(op);
+                        return self.requeue_with_backoff(op);
                     }
                     self.policy
                         .quarantine_invalid_regular_file_graph(op.ino, attr_size, &error);
@@ -544,7 +547,7 @@ where
                             error = %cancel_error,
                             "upload cancel cleanup failed for deleted inode; preserving pending upload for retry"
                         );
-                        return self.requeue_after_terminal_cleanup_failure(op);
+                        return self.requeue_with_backoff(op);
                     }
                     self.shutdown.record_canceled_deleted();
                     self.shutdown.maybe_clear_deleted_inode_marker(op.ino);
@@ -1111,14 +1114,14 @@ where
         capped.saturating_add(Duration::from_millis(jitter_ms))
     }
 
-    fn requeue_after_terminal_cleanup_failure(&self, mut op: PendingUpload) -> UploadOutcome {
+    fn requeue_with_backoff(&self, mut op: PendingUpload) -> UploadOutcome {
         op.retry_count = op.retry_count.saturating_add(1);
         let delay = self.upload_requeue_delay(&op);
         op.not_before_unix_ms =
             now_unix_millis().saturating_add(delay.as_millis().clamp(0, u64::MAX as u128) as u64);
         self.shutdown.record_requeue();
         if !self.shutdown.uploader_shutdown_requested() && !self.coordinator.requeue_upload(op) {
-            error!("failed to requeue upload after terminal cleanup failure");
+            error!("failed to requeue deferred upload");
         }
         if self.shutdown.uploader_shutdown_requested() {
             UploadOutcome::Shutdown
@@ -1572,21 +1575,25 @@ impl VfsUploadMetaPort {
     }
 }
 
-fn upload_inode_attr(result: VfsResult<InodeAttr>) -> VfsResult<Option<InodeAttr>> {
-    // Returning None authorizes removal of the only local copy.
-    match result {
-        Ok(attr) => Ok(Some(attr)),
-        Err(VfsError::Meta(studiofs_meta::MetaError::InodeNotFound(_))) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 impl UploadMetaPort for VfsUploadMetaPort {
     async fn get_attr(&self, ino: Ino) -> VfsResult<Option<InodeAttr>> {
         let meta = self.vfs.meta.clone();
-        upload_inode_attr(
-            run_meta_maintenance(meta, move |engine: Arc<dyn VfsMeta>| engine.get_attr(ino)).await,
-        )
+        run_meta_maintenance(meta, move |engine: Arc<dyn VfsMeta>| {
+            // None authorizes removal of the only local copy. A binding
+            // can arrive before its attributes during reconciliation.
+            match engine.get_attr(ino) {
+                Ok(attr) => Ok(Ok(Some(attr))),
+                Err(studiofs_meta::MetaError::InodeNotFound(id)) if id == ino => {
+                    if engine.has_authoritative_binding(ino)? {
+                        Ok(Err(VfsError::RemoteContentPending))
+                    } else {
+                        Ok(Ok(None))
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        })
+        .await?
     }
 
     type InodeUploadGate = super::super::file_session::FileSessionCleanup;
@@ -3148,7 +3155,7 @@ mod tests {
     impl UploadMetaPort for FakeMeta {
         async fn get_attr(&self, ino: Ino) -> VfsResult<Option<InodeAttr>> {
             if let Some(error) = self.attr_error.lock().take() {
-                return upload_inode_attr(Err(error));
+                return Err(error);
             }
             let mut attrs = self.attrs.lock();
             let attr = attrs.get(&ino).cloned().flatten();
@@ -3636,6 +3643,44 @@ mod tests {
                 0
             );
         });
+    }
+
+    #[test]
+    fn vfs_upload_meta_defers_bound_inode_until_attributes_reconcile() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "upload-attr-pending");
+        let attr = vfs.create(1, b"pending", 0, 0, 0o644).unwrap();
+        let port = VfsUploadMetaPort { vfs };
+        meta.remove_attr(attr.ino).unwrap();
+        assert!(matches!(
+            rt.block_on(port.get_attr(attr.ino)),
+            Err(VfsError::RemoteContentPending)
+        ));
+        meta.set_attr(&attr).unwrap();
+        assert_eq!(
+            rt.block_on(port.get_attr(attr.ino)).unwrap().unwrap().ino,
+            attr.ino
+        );
+    }
+
+    #[tokio::test]
+    async fn process_upload_defers_incomplete_metadata_without_failing_payload() {
+        let (processor, coordinator, local, meta, _, _, policy) = processor_fixture();
+        let op = make_pending_upload();
+        coordinator.pending_inodes.lock().insert(op.ino);
+        *meta.attr_error.lock() = Some(VfsError::RemoteContentPending);
+        assert_eq!(
+            processor.process_upload(op.clone()).await,
+            UploadOutcome::Requeued
+        );
+        assert!(coordinator.cancelled.lock().is_empty());
+        assert!(local.removed.lock().is_empty());
+        assert!(local.upload_stage_removed.lock().is_empty());
+        assert!(policy.sticky_errors.lock().is_empty());
+        let requeued = coordinator.requeued.lock();
+        assert_eq!(requeued.len(), 1);
+        assert_eq!(requeued[0].object_id, op.object_id);
+        assert!(requeued[0].not_before_unix_ms > op.not_before_unix_ms);
     }
 
     #[test]
@@ -4413,13 +4458,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn process_upload_cancels_when_attr_reports_missing_inode() {
+    async fn process_upload_cancels_when_attr_confirms_deleted_inode() {
         let (processor, coordinator, local, meta, _, _, _) = processor_fixture();
         let op = make_pending_upload();
         coordinator.pending_inodes.lock().insert(op.ino);
-        *meta.attr_error.lock() = Some(VfsError::Meta(studiofs_meta::MetaError::InodeNotFound(
-            op.ino,
-        )));
+        meta.attrs.lock().insert(op.ino, None);
 
         let outcome = processor.process_upload(op.clone()).await;
 

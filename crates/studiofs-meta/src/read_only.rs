@@ -332,6 +332,10 @@ where
         self.inner.readdir(parent)
     }
 
+    fn has_authoritative_binding(&self, ino: Ino) -> MetaResult<bool> {
+        self.inner.has_authoritative_binding(ino)
+    }
+
     fn entry_bindings_for_inode(&self, ino: Ino) -> MetaResult<Vec<(Ino, Vec<u8>)>> {
         self.inner.entry_bindings_for_inode(ino)
     }

@@ -5547,6 +5547,7 @@ fn startup_replay_preserves_bound_upload_until_attributes_reconcile() {
     vfs.replay_dirty_uploads_from_local_backend(&pending, &[]);
     assert!(vfs.local_payload_backend().contains(9102));
     assert_eq!(vfs.pending_uploads_for_inode(attr.ino), vec![(0, 9102, 1)]);
+    assert!(vfs.live_extent_records_for_inode(attr.ino).is_empty());
 
     meta.set_attr(&attr).unwrap();
     let pending = vfs.cached_store().snapshot_pending_uploads();
@@ -5555,23 +5556,6 @@ fn startup_replay_preserves_bound_upload_until_attributes_reconcile() {
         vfs.live_extent_records_for_inode(attr.ino),
         vec![(0, 9102, 1)]
     );
-}
-
-#[test]
-fn startup_replay_preserves_bound_empty_draft_without_writer_intent() {
-    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
-    let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "bound-draft");
-    let mut attr = vfs.create(ROOT_INO, b"draft", 0, 0, 0o644).unwrap();
-    attr.upload_state = MetaUploadState::Uploading;
-    meta.set_attr(&attr).unwrap();
-    vfs.replay_dirty_uploads_after_unclean_shutdown(
-        &[],
-        std::slice::from_ref(&attr),
-        true,
-        Some(HashSet::new()),
-    );
-    assert_eq!(meta.lookup(ROOT_INO, b"draft").unwrap().ino, attr.ino);
-    assert_eq!(meta.get_attr(attr.ino).unwrap().size, 0);
 }
 
 #[test]
@@ -5655,11 +5639,20 @@ fn startup_replay_preserves_ready_empty_file_without_landing_record() {
     let created = vfs
         .create(1, b"preserved-empty-file.bin", 0, 0, 0o644)
         .expect("create empty file");
+    let mut interrupted = created.clone();
+    interrupted.upload_state = MetaUploadState::Uploading;
+    meta.set_attr(&interrupted).unwrap();
     let attr = meta.get_attr(created.ino).expect("load empty file");
     assert!(attr.is_unpublished_empty_draft());
 
     vfs.replay_dirty_uploads_after_unclean_shutdown(&[], &[attr], true, Some(HashSet::new()));
 
+    assert_eq!(
+        meta.lookup(ROOT_INO, b"preserved-empty-file.bin")
+            .unwrap()
+            .ino,
+        created.ino
+    );
     let recovered = meta
         .get_attr(created.ino)
         .expect("load recovered empty file");
@@ -28665,13 +28658,13 @@ fn committed_copy_rejects_short_payload() {
     let err = vfs
         .copy_committed_payload_into_range(b"abcd", &block, 0, &mut dst)
         .expect_err("short committed payload should error");
-    let message = match err {
-        VfsError::Other(message) => message,
-        other => panic!("expected VfsError::Other, got {other}"),
-    };
+    assert_eq!(
+        crate::bridge::classify_vfs_error(&err),
+        crate::bridge::BridgeVfsErrorKind::DataCorruption
+    );
     assert!(
-        message.contains("committed payload object too short"),
-        "error message should highlight short committed payload"
+        err.to_string()
+            .contains("committed payload object too short")
     );
 }
 

@@ -14,10 +14,9 @@ impl RedbMetaEngine {
         condition: Removal,
     ) -> MetaResult<Option<DirEntryValue>> {
         let txn = self.begin_write_txn()?;
-        let entry = match condition {
-            Removal::Dangling(_) => Self::lookup_merged_exact_in_write_txn(&txn, parent, name)?,
-            _ => Self::lookup_merged_in_write_txn(&txn, parent, name)?,
-        };
+        // Removal and its event use the supplied key, so a folded sibling
+        // must never satisfy the lookup.
+        let entry = Self::lookup_merged_exact_in_write_txn(&txn, parent, name)?;
         let Some(entry) = entry else {
             txn.abort().map_err(|e| MetaError::Storage(e.to_string()))?;
             return Ok(None);
@@ -61,11 +60,11 @@ impl RedbMetaEngine {
             .map_err(|e| MetaError::Storage(e.to_string()))?;
         Self::collect_overlay_dentries_from_tables(&current, &base, &tombstones)
     }
-}
 
-impl MetaNamespace for RedbMetaEngine {
-    fn entry_bindings_for_inode(&self, ino: Ino) -> MetaResult<Vec<(Ino, Vec<u8>)>> {
-        let txn = self.begin_read_txn()?;
+    fn entry_bindings_in_snapshot(
+        txn: &redb::ReadTransaction,
+        ino: Ino,
+    ) -> MetaResult<Vec<(Ino, Vec<u8>)>> {
         let prefix = dentry_by_inode_prefix(ino);
         let range_end = prefix_successor(&prefix);
         let mut bindings = Vec::new();
@@ -88,6 +87,35 @@ impl MetaNamespace for RedbMetaEngine {
         bindings.sort_unstable();
         bindings.dedup();
         Ok(bindings)
+    }
+}
+
+impl MetaNamespace for RedbMetaEngine {
+    fn entry_bindings_for_inode(&self, ino: Ino) -> MetaResult<Vec<(Ino, Vec<u8>)>> {
+        Self::entry_bindings_in_snapshot(&self.begin_read_txn()?, ino)
+    }
+
+    fn has_authoritative_binding(&self, ino: Ino) -> MetaResult<bool> {
+        let txn = self.begin_read_txn()?;
+        let base = txn
+            .open_table(BASE_DENTRIES_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let current = txn
+            .open_table(DENTRIES_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let tombstones = txn
+            .open_table(DENTRY_TOMBSTONES_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        for (parent, name) in Self::entry_bindings_in_snapshot(&txn, ino)? {
+            let key = encode_dentry_key(parent, &name);
+            if Self::lookup_merged_exact_key_from_opened_tables(&base, &current, &tombstones, &key)?
+                .0
+                .is_some_and(|entry| entry.ino == ino)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn lookup(&self, parent: Ino, name: &[u8]) -> MetaResult<DirEntryValue> {

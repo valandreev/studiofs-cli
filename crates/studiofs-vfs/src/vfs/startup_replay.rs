@@ -175,10 +175,9 @@ impl<'a> StartupReplayCoordinator<'a> {
     }
 
     fn should_remove_unpublished_regular_inode(&self, attr: &InodeAttr) -> bool {
-        let has_abandoned_writer_intent = Self::is_unpublished_empty_writer_intent(attr);
         (Self::is_lost_unpublished_regular_upload(attr) && self.vfs.confirmed_unbound(attr.ino))
             || (self.recovered_after_unclean_shutdown
-                && (Self::is_live_zero_size_unpublished_draft(attr) || has_abandoned_writer_intent)
+                && Self::is_unpublished_empty_writer_intent(attr)
                 && attr.nlink == 1
                 && self
                     .landing_recovery_inodes
@@ -1108,9 +1107,11 @@ mod tests {
             .expect("create empty draft");
         let mut attr = meta.get_attr(created.ino).expect("load empty draft");
         attr.upload_state = MetaUploadState::Uploading;
-        meta.set_attr(&attr).expect("persist interrupted draft");
+        // set_attr normalizes equal epochs and sizes to Ready. Supply the
+        // interrupted state directly to the replay classifier.
+        assert!(StartupReplayCoordinator::is_live_zero_size_unpublished_draft(&attr));
 
-        let mut coordinator = StartupReplayCoordinator::new(&vfs, &[], false, None);
+        let mut coordinator = StartupReplayCoordinator::new(&vfs, &[], true, Some(HashSet::new()));
         coordinator.process_attr(&attr);
         assert!(
             coordinator

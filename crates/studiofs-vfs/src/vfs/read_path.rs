@@ -104,6 +104,44 @@ struct ReadDataPlanner {
     claim_buffers: ReadClaimBuffers,
 }
 
+/// Validate the entire resolved mapping before clipping it to a read or
+/// using a local extent as a shortcut. Holes and tombstones have no mapping.
+pub(super) fn validated_mapping(span: &ResolvedSliceSpan) -> VfsResult<(ReadRange, PayloadRef)> {
+    let block = span.payload.as_ref().ok_or_else(|| {
+        VfsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "mapped slice has no payload reference",
+        ))
+    })?;
+    let invalid = || {
+        VfsError::Fetch(crate::fetch::FetchError::CorruptFragment {
+            object_id: block.object_id,
+            reason: "invalid committed payload range".into(),
+        })
+    };
+    if span.range.end > DEFAULT_CHUNK_SIZE
+        || span.range.len() != block.length
+        || block.offset.checked_add(block.length).is_none()
+    {
+        return Err(invalid());
+    }
+    let chunk_base = span
+        .chunk_id
+        .0
+        .checked_mul(u64::from(DEFAULT_CHUNK_SIZE))
+        .ok_or_else(invalid)?;
+    let span_range = ReadRange::new(
+        chunk_base
+            .checked_add(u64::from(span.range.start))
+            .ok_or_else(invalid)?,
+        chunk_base
+            .checked_add(u64::from(span.range.end))
+            .ok_or_else(invalid)?,
+    )
+    .ok_or_else(invalid)?;
+    Ok((span_range, *block))
+}
+
 impl ReadDataPlanner {
     fn new(offset: u64, length: u64) -> Option<Self> {
         let read_end = offset.checked_add(length)?;
@@ -159,32 +197,7 @@ impl ReadDataPlanner {
             if span.source != source_filter {
                 continue;
             }
-            let block = span.payload.as_ref().ok_or_else(|| {
-                VfsError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "mapped slice has no payload reference",
-                ))
-            })?;
-            let invalid = || {
-                VfsError::Fetch(crate::fetch::FetchError::CorruptFragment {
-                    object_id: block.object_id,
-                    reason: "invalid committed payload range".into(),
-                })
-            };
-            let chunk_base = span
-                .chunk_id
-                .0
-                .checked_mul(u64::from(DEFAULT_CHUNK_SIZE))
-                .ok_or_else(invalid)?;
-            let span_range = ReadRange::new(
-                chunk_base
-                    .checked_add(u64::from(span.range.start))
-                    .ok_or_else(invalid)?,
-                chunk_base
-                    .checked_add(u64::from(span.range.end))
-                    .ok_or_else(invalid)?,
-            )
-            .ok_or_else(invalid)?;
+            let (span_range, block) = validated_mapping(span)?;
             let Some(clipped) = span_range.intersection(self.requested) else {
                 continue;
             };
@@ -192,23 +205,11 @@ impl ReadDataPlanner {
             let claim_buffers = &self.claim_buffers;
             let segments = &mut self.segments;
             for overlap in &claim_buffers.claimed {
-                // This overlap has already been claimed. Skipping it would
-                // report success with bytes that no source actually filled.
-                let delta =
-                    u32::try_from(overlap.start() - span_range.start()).map_err(|_| invalid())?;
-                let block_length =
-                    u32::try_from(overlap.end() - overlap.start()).map_err(|_| invalid())?;
-                let block_offset = block.offset.checked_add(delta).ok_or_else(invalid)?;
-                if delta
-                    .checked_add(block_length)
-                    .is_none_or(|end| end > block.length)
-                    || block_offset.checked_add(block_length).is_none()
-                {
-                    return Err(invalid());
-                }
-                let mut planned_block = *block;
-                planned_block.offset = block_offset;
-                planned_block.length = block_length;
+                // Both offsets fit the validated chunk and payload ranges.
+                let delta = (overlap.start() - span_range.start()) as u32;
+                let mut planned_block = block;
+                planned_block.offset += delta;
+                planned_block.length = (overlap.end() - overlap.start()) as u32;
                 segments.push(ReadSegment {
                     range: *overlap,
                     source: source_ctor(planned_block),
@@ -726,15 +727,15 @@ impl<'a> DataReader<'a> {
             chunk_base.saturating_add(u64::from(span.range.end)) <= target.start()
         });
         for span in &resolved[start_index..] {
-            let chunk_base = chunk_start_offset(span.chunk_id, DEFAULT_CHUNK_SIZE);
-            let span_start = chunk_base.saturating_add(u64::from(span.range.start));
-            if span_start >= target.end() {
+            if cursor == target.end() {
                 break;
             }
-            let span_end = chunk_base.saturating_add(u64::from(span.range.end));
-            let Some(span_range) = ReadRange::new(span_start, span_end) else {
-                continue;
+            let Ok((span_range, payload)) = validated_mapping(span) else {
+                return false;
             };
+            if span_range.start() >= target.end() {
+                break;
+            }
             let Some(overlap) = span_range.intersection(target) else {
                 continue;
             };
@@ -747,9 +748,6 @@ impl<'a> DataReader<'a> {
             ) {
                 return false;
             }
-            let Some(payload) = span.payload.as_ref() else {
-                return false;
-            };
             let span_delta = overlap.start().saturating_sub(span_range.start());
             let Some(payload_offset) = u64::from(payload.offset).checked_add(span_delta) else {
                 return false;
@@ -1995,7 +1993,6 @@ impl StudioVfs {
         }
 
         let block_start = (block_index as u64).saturating_mul(self.block_size as u64);
-        let block_end = block_start.saturating_add(logical_len as u64);
         let meta = self.meta.clone();
         let resolved = run_meta(meta, move |engine: Arc<dyn VfsMeta>| {
             engine.lookup_regular_file_slices(ino, block_start, logical_len as u64)
@@ -2005,128 +2002,20 @@ impl StudioVfs {
             return Ok(None);
         }
 
-        let requested =
-            ReadRange::new(block_start, block_end).expect("metadata block range is non-empty");
+        // Read-modify-write needs the metadata view alone, with the same
+        // mapping checks and exact payload reads as a foreground read.
+        let mut planner = ReadDataPlanner::new(block_start, logical_len as u64)
+            .ok_or_else(|| VfsError::Other("metadata block range overflow".into()))?;
+        planner.claim_resolved_metadata_in_place(&resolved)?;
+        let mut segments = planner.finish();
+        segments.sort_by_key(|segment| segment.range.start());
+        let reader = DataReader::new(self, ino, block_start, logical_len as u64, None, None);
         let mut buffer = vec![0u8; logical_len];
-        for span in &resolved {
-            let Some(block) = span.payload.as_ref() else {
-                continue;
-            };
-
-            let chunk_base = chunk_start_offset(span.chunk_id, DEFAULT_CHUNK_SIZE);
-            let Some(span_range) = ReadRange::new(
-                chunk_base.saturating_add(span.range.start as u64),
-                chunk_base.saturating_add(span.range.end as u64),
-            ) else {
-                continue;
-            };
-            let Some(overlap) = span_range.intersection(requested) else {
-                continue;
-            };
-
-            let dst_start = usize::try_from(overlap.start().saturating_sub(block_start)).map_err(
-                |_| {
-                    VfsError::Other(format!(
-                        "metadata payload read start does not fit usize: ino={}, block_index={}, start={}",
-                        ino, block_index, overlap.start()
-                    ))
-                },
-            )?;
-            let dst_end =
-                usize::try_from(overlap.end().saturating_sub(block_start)).map_err(|_| {
-                    VfsError::Other(format!(
-                        "metadata payload read end does not fit usize: ino={}, block_index={}, end={}",
-                        ino, block_index, overlap.end()
-                    ))
-                })?;
-            let dst = &mut buffer[dst_start..dst_end];
-
-            let delta = overlap.start().saturating_sub(span_range.start());
-            let delta_u32 = u32::try_from(delta).map_err(|_| {
-                VfsError::Other(format!(
-                    "metadata payload read delta does not fit u32: ino={}, block_index={}, delta={}",
-                    ino, block_index, delta
-                ))
-            })?;
-            let mut planned_block = *block;
-            planned_block.offset =
-                planned_block.offset.checked_add(delta_u32).ok_or_else(|| {
-                    VfsError::Other(format!(
-                        "metadata payload read offset overflow: ino={}, block_index={}, object_id={}",
-                        ino, block_index, planned_block.object_id
-                    ))
-                })?;
-            planned_block.length =
-                u32::try_from(overlap.end().saturating_sub(overlap.start())).map_err(|_| {
-                    VfsError::Other(format!(
-                        "metadata payload read span too large: ino={}, block_index={}, start={}, end={}",
-                        ino, block_index, overlap.start(), overlap.end()
-                    ))
-                })?;
-
-            let mut span_resolved = false;
-            let block_offset = usize::try_from(planned_block.offset).map_err(|_| {
-                VfsError::Other(format!(
-                    "metadata payload offset does not fit usize: object_id={}, offset={}",
-                    planned_block.object_id, planned_block.offset
-                ))
-            })?;
-            if let Some(read) = self
-                .payload_store_read_into_async(planned_block.object_id, block_offset, dst)
-                .await?
-            {
-                if read == dst.len() {
-                    span_resolved = true;
-                } else {
-                    error!(
-                        object_id = planned_block.object_id,
-                        ino,
-                        block_index,
-                        requested = dst.len(),
-                        read,
-                        "metadata slice-graph base read saw short local payload read; evicting before refetch"
-                    );
-                    if let Err(evict_error) = self
-                        .payload_store_remove_async(planned_block.object_id)
-                        .await
-                    {
-                        warn!(
-                            object_id = planned_block.object_id,
-                            error = %evict_error,
-                            "metadata slice-graph base read failed to evict short-read local payload"
-                        );
-                    }
-                }
-            }
-
-            if !span_resolved {
-                match self
-                    .fetch_block_for_ref_after_local_miss(&planned_block)
-                    .await
-                {
-                    Ok(data) => {
-                        self.copy_committed_payload_into_range(
-                            data.as_ref(),
-                            &planned_block,
-                            overlap.start(),
-                            dst,
-                        )?;
-                    }
-                    Err(crate::fetch::FetchError::NotFound { key }) => {
-                        warn!(
-                            object_id = planned_block.object_id,
-                            ino,
-                            block_index,
-                            key = %key,
-                            "metadata slice-graph base read missing remote fragment"
-                        );
-                        return Err(VfsError::Fetch(crate::fetch::FetchError::NotFound { key }));
-                    }
-                    Err(error) => return Err(VfsError::Fetch(error)),
-                }
-            }
+        if reader.assemble_into(&segments, &mut buffer).await? != logical_len {
+            return Err(VfsError::Io(std::io::Error::from(
+                std::io::ErrorKind::UnexpectedEof,
+            )));
         }
-
         Ok(Some(Bytes::from(buffer)))
     }
 
@@ -2762,6 +2651,30 @@ pub(super) mod tests {
             let mut out = [0xaa; 8];
             assert_eq!(vfs.read_into(ino, 4, &mut out).await.unwrap(), 4);
             assert_eq!(out, [0, 0, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa]);
+            let boundary = vfs.block_size;
+            let spans =
+                [(boundary - 4, 8009), (boundary, 8010)].map(|(start, id)| ResolvedSliceSpan {
+                    chunk_id: ChunkId(0),
+                    range: SliceRange::new(start, start + 4).unwrap(),
+                    source: ResolvedSliceSource::Base,
+                    slice_id: None,
+                    slice_order: None,
+                    payload: Some(PayloadRef::new_partial(id, 4)),
+                });
+            let multi = DataReader::new(&vfs, ino, u64::from(boundary - 4), 8, None, Some(&spans));
+            multi.prefetch_only().await.unwrap();
+            assert!(!vfs.has_local_payload(8009) && !vfs.has_local_payload(8010));
+            assert!(matches!(
+                multi.read_into(&mut out).await,
+                Err(VfsError::Fetch(crate::fetch::FetchError::NotFound { .. }))
+            ));
+            let rmw = vfs
+                .read_metadata_block_from_slice_graph_async(ino, 0, 8)
+                .await;
+            assert!(matches!(
+                rmw,
+                Err(VfsError::Fetch(crate::fetch::FetchError::NotFound { .. }))
+            ));
             let full = vfs.read_into(ino, 0, &mut out).await;
             let mut reader = DataReader::new(&vfs, ino, 1, 2, None, None);
             reader.allow_partial_remote_read = true;
@@ -2780,7 +2693,53 @@ pub(super) mod tests {
                 ),
                 "{partial:?}"
             );
+            assert_eq!(
+                crate::bridge::classify_vfs_error(&full.unwrap_err()),
+                crate::bridge::BridgeVfsErrorKind::DataCorruption
+            );
+            vfs.local_payload_backend()
+                .put(8009, b"data", false)
+                .unwrap();
+            let block = vfs
+                .read_metadata_block_from_slice_graph_async(ino, 0, 8)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(block.as_ref(), b"data\0\0\0\0");
+            vfs.local_payload_backend()
+                .put(8010, b"more", false)
+                .unwrap();
+            assert_eq!(multi.read_into(&mut out).await.unwrap(), 8);
+            assert_eq!(&out, b"datamore");
         });
+    }
+
+    #[test]
+    fn committed_reader_rmw_requires_complete_persisted_extent() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _) = make_unstarted_test_vfs(&tmp, "rmw-pending");
+        let ino = vfs.create(ROOT_INO, b"pending", 0, 0, 0o644).unwrap().ino;
+        vfs.state.local_dirty.pending_payloads.lock().insert(
+            (ino, 0),
+            PendingPayload {
+                data: Bytes::new(),
+                dirty: false,
+                reserved_object_id: Some(793),
+                persisted_len: Some(4),
+            },
+        );
+        vfs.local_payload_backend().put(793, b"ab", false).unwrap();
+        assert!(rt.block_on(vfs.read_block_if_exists(ino, 0)).is_err());
+        vfs.local_payload_backend()
+            .put(793, b"abcd", false)
+            .unwrap();
+        assert_eq!(
+            rt.block_on(vfs.read_block_if_exists(ino, 0))
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"abcd"
+        );
     }
 
     #[test]
@@ -2842,13 +2801,61 @@ pub(super) mod tests {
                     source,
                     ResolvedSliceSource::Base | ResolvedSliceSource::Overlay
                 ) {
-                    assert!(read.is_err(), "mapped range without a reference: {read:?}");
+                    assert_eq!(
+                        crate::bridge::classify_vfs_error(&read.unwrap_err()),
+                        crate::bridge::BridgeVfsErrorKind::DataCorruption
+                    );
                 } else {
                     assert_eq!(read.unwrap(), 4);
                     assert_eq!(out, [0; 4]);
                 }
             }
         });
+    }
+
+    #[test]
+    fn committed_reader_checks_entire_mapping_before_clipping() {
+        let mut span = ResolvedSliceSpan {
+            chunk_id: ChunkId(0),
+            range: SliceRange::new(0, 4).unwrap(),
+            source: ResolvedSliceSource::Base,
+            slice_id: None,
+            slice_order: None,
+            payload: Some(PayloadRef::new_partial(42, 2)),
+        };
+        let check = |span: &ResolvedSliceSpan| {
+            let mut planner = ReadDataPlanner::new(0, 1).unwrap();
+            assert!(
+                planner
+                    .claim_resolved_metadata_in_place(std::slice::from_ref(span))
+                    .is_err()
+            );
+            assert!(!DataReader::resolved_slices_match_pending_extent(
+                4,
+                0,
+                42,
+                std::slice::from_ref(span),
+                read_range(0, 1)
+            ));
+        };
+        check(&span);
+        span.range.end = DEFAULT_CHUNK_SIZE + 1;
+        span.payload = Some(PayloadRef::new_partial(42, span.range.end));
+        check(&span);
+        span.range.end = 4;
+        span.payload = Some(PayloadRef {
+            offset: u32::MAX - 2,
+            ..PayloadRef::new_partial(42, 4)
+        });
+        check(&span);
+        span.payload = Some(PayloadRef::new_partial(42, 4));
+        span.chunk_id = ChunkId(u64::MAX / u64::from(DEFAULT_CHUNK_SIZE) + 1);
+        check(&span);
+        span.chunk_id = ChunkId(u64::MAX / u64::from(DEFAULT_CHUNK_SIZE));
+        span.range = SliceRange::new(DEFAULT_CHUNK_SIZE - 4, DEFAULT_CHUNK_SIZE).unwrap();
+        check(&span);
+        span.range = SliceRange::new(DEFAULT_CHUNK_SIZE - 5, DEFAULT_CHUNK_SIZE - 1).unwrap();
+        assert_eq!(super::validated_mapping(&span).unwrap().0.end(), u64::MAX);
     }
 
     #[test]

@@ -2255,6 +2255,12 @@ pub trait MetaNamespace: Send + Sync {
     /// is only a hint (hardlinks and cross-directory renames do not update it).
     fn entry_bindings_for_inode(&self, ino: Ino) -> MetaResult<Vec<(Ino, Vec<u8>)>>;
 
+    /// Check exact namespace ownership before retiring local data. Engines
+    /// without a merged view conservatively keep all index candidates.
+    fn has_authoritative_binding(&self, ino: Ino) -> MetaResult<bool> {
+        Ok(!self.entry_bindings_for_inode(ino)?.is_empty())
+    }
+
     /// Add a directory entry. Returns error if it already exists.
     fn add_entry(&self, parent: Ino, name: &[u8], entry: &DirEntryValue) -> MetaResult<()>;
 

@@ -93,6 +93,10 @@ impl MetaNamespace for PgMetaEngine {
         self.local.readdir(parent)
     }
 
+    fn has_authoritative_binding(&self, ino: Ino) -> MetaResult<bool> {
+        self.local.has_authoritative_binding(ino)
+    }
+
     fn entry_bindings_for_inode(&self, ino: Ino) -> MetaResult<Vec<(Ino, Vec<u8>)>> {
         self.local.entry_bindings_for_inode(ino)
     }

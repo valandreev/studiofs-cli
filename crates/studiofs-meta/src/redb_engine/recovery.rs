@@ -102,6 +102,10 @@ impl RedbMetaEngine {
             if let Some(entry) = entry
                 && entry.ino == intent.ino
                 && entry.kind == intent.kind
+                // A local create intent cannot authorize a base tombstone.
+                && txn.open_table(BASE_DENTRIES_TABLE)
+                    .map_err(|e| MetaError::Storage(e.to_string()))?
+                    .get(encode_dentry_key(intent.parent, &intent.name).as_slice())?.is_none()
                 && Self::inode_missing_in_write_txn(&txn, intent.ino)?
             {
                 Self::remove_dentry_overlay_in_txn(&txn, intent.parent, &intent.name)?;

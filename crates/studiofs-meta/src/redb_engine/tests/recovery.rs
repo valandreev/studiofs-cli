@@ -719,3 +719,98 @@ fn test_recover_pending_create_requires_matching_entry_kind() {
     assert!(engine.recover_pending_creates().unwrap().is_empty());
     assert_eq!(engine.lookup(ROOT_INO, name).unwrap().ino, ino);
 }
+
+#[test]
+fn orphan_finalization_uses_exact_merged_ownership_before_display_filtering() {
+    use crate::engine::OrphanInodeFinalization;
+
+    for (overlay, tombstone, bound) in [
+        (None, false, true),
+        (Some(77), false, true),
+        (Some(88), false, false),
+        (None, true, false),
+    ] {
+        let engine = temp_engine();
+        engine.set_remote_namespace_visibility_filter(true).unwrap();
+        let txn = engine.begin_write_txn().unwrap();
+        let entry = |ino| DirEntryValue {
+            ino,
+            kind: FileType::RegularFile,
+        };
+        RedbMetaEngine::set_base_dentry_in_txn(&txn, ROOT_INO, b"MiXeD", &entry(77)).unwrap();
+        if let Some(ino) = overlay {
+            RedbMetaEngine::set_dentry_in_txn(&txn, ROOT_INO, b"MiXeD", &entry(ino)).unwrap();
+        }
+        if tombstone {
+            RedbMetaEngine::remove_dentry_overlay_in_txn(&txn, ROOT_INO, b"MiXeD").unwrap();
+        }
+        txn.commit().unwrap();
+        let sequence = engine.get_counter(NEXT_EVENT_SEQ).unwrap();
+        assert_eq!(engine.has_authoritative_binding(77).unwrap(), bound);
+        assert_eq!(
+            engine.finalize_orphan_inode(77, 0).unwrap() == OrphanInodeFinalization::Live,
+            bound
+        );
+        assert_eq!(engine.get_counter(NEXT_EVENT_SEQ).unwrap(), sequence);
+    }
+}
+
+#[test]
+fn dangling_repair_requires_exact_spelling_and_missing_attributes() {
+    let engine = temp_engine();
+    let attr = engine.create_file(ROOT_INO, b"MiXeD", 0, 0, 0o644).unwrap();
+    assert!(
+        engine
+            .remove_dangling_entry_if_matches(ROOT_INO, b"MiXeD", attr.ino)
+            .unwrap()
+            .is_none()
+    );
+    engine.remove_attr(attr.ino).unwrap();
+    let sequence = engine.get_counter(NEXT_EVENT_SEQ).unwrap();
+    assert!(engine.remove_entry(ROOT_INO, b"mixed").is_err());
+    assert!(
+        engine
+            .remove_entry_if_matches(ROOT_INO, b"mixed", attr.ino)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        engine
+            .remove_dangling_entry_if_matches(ROOT_INO, b"mixed", attr.ino)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(engine.get_counter(NEXT_EVENT_SEQ).unwrap(), sequence);
+    assert_eq!(engine.lookup(ROOT_INO, b"MiXeD").unwrap().ino, attr.ino);
+    assert!(
+        engine
+            .remove_dangling_entry_if_matches(ROOT_INO, b"MiXeD", attr.ino)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(engine.get_counter(NEXT_EVENT_SEQ).unwrap(), sequence + 1);
+}
+
+#[test]
+fn test_recover_pending_create_preserves_imported_binding() {
+    let engine = temp_engine();
+    let ino = engine.next_inode().unwrap();
+    let name = b"imported";
+    let kind = FileType::RegularFile;
+    engine
+        .add_pending_create(&PendingCreateRecord {
+            ino,
+            parent: ROOT_INO,
+            name: name.to_vec(),
+            kind,
+            created_at: 0,
+        })
+        .unwrap();
+    let txn = engine.begin_write_txn().unwrap();
+    RedbMetaEngine::set_base_dentry_in_txn(&txn, ROOT_INO, name, &DirEntryValue { ino, kind })
+        .unwrap();
+    txn.commit().unwrap();
+
+    assert!(engine.recover_pending_creates().unwrap().is_empty());
+    assert_eq!(engine.lookup(ROOT_INO, name).unwrap().ino, ino);
+}
