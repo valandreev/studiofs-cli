@@ -713,6 +713,25 @@ fn redb_access_invalid_redb_file_is_distinct_from_unsupported_format() {
     assert!(unsupported.to_string().contains("file format"));
 }
 
+#[cfg(unix)]
+#[test]
+fn private_state_database_is_private_on_creation_and_reopens_in_place() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = studiofs_test_support::workspace_target_tempdir("redb-mode-");
+    let path = dir.path().join("local.db");
+    let engine = RedbMetaEngine::open(&path).unwrap();
+    engine.init_root(1000, 1000).unwrap();
+    drop(engine);
+    let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(), 0o600);
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let reopened = RedbMetaEngine::open(&path).unwrap();
+    assert_eq!(reopened.get_attr(ROOT_INO).unwrap().ino, ROOT_INO);
+    assert_eq!(mode(), 0o640);
+}
+
 #[test]
 fn redb_access_writable_open_initializes_a_zero_byte_file_left_by_an_interrupted_create() {
     let dir = studiofs_test_support::workspace_target_tempdir("redb-zero-byte-");

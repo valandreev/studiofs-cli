@@ -132,14 +132,20 @@ fn load_studiofs_config_from_path(path: &Path) -> anyhow::Result<StudioFsConfig>
 }
 
 fn save_studiofs_config_to_path(path: &Path, config: &StudioFsConfig) -> anyhow::Result<()> {
+    use std::io::Write;
+
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        super::utils::create_private_dir_all(parent)?;
     }
 
     let content = toml::to_string_pretty(config).map_err(|e| {
         anyhow::anyhow!("failed to serialize config file '{}': {e}", path.display())
     })?;
-    std::fs::write(path, content)?;
+    super::utils::private_file_options()
+        .create(true)
+        .truncate(true)
+        .open(path)?
+        .write_all(content.as_bytes())?;
     Ok(())
 }
 
@@ -401,6 +407,34 @@ mod tests {
             "29",
         ])
         .expect("new public runtime tuning flags should parse");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_state_settings_preserve_custom_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = studiofs_test_support::workspace_target_tempdir("settings-");
+        let config_dir = temp.path().join("studiofs");
+        let config = config_dir.join(CONFIG_FILE_NAME);
+        let cache = temp.path().join("shared-cache");
+        let mount = temp.path().join("mount");
+        for dir in [&cache, &mount] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        run_with_config_path(
+            SettingsArgs {
+                cache_dir: Some(cache.clone()),
+                mount_point: Some(mount.to_str().unwrap().into()),
+                ..SettingsArgs::default()
+            },
+            &config,
+        )
+        .unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&cache), mode(&mount)), (0o750, 0o750));
+        assert_eq!((mode(&config_dir), mode(&config)), (0o700, 0o600));
     }
 
     #[test]

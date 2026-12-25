@@ -9,6 +9,23 @@ const FIXTURE_IDLE_MS: &str = "STUDIOFS_TEST_DASHBOARD_IDLE_MS";
 const FIXTURE_CALLER: &str = "STUDIOFS_TEST_DASHBOARD_CALLER";
 const LONG: Duration = Duration::from_secs(120);
 
+#[cfg(unix)]
+#[test]
+fn private_state_dashboard_lock_preserves_existing_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = Root::new();
+    let paths = root.paths();
+    fs::create_dir(&paths.dir).unwrap();
+    fs::set_permissions(&paths.dir, fs::Permissions::from_mode(0o750)).unwrap();
+    let lock = paths.open_lock("service.lock").unwrap();
+    assert_eq!(lock.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(paths.dir).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+}
+
 /// Child process of the other tests. Does nothing in an ordinary test run.
 #[test]
 fn dashboard_service_fixture() {

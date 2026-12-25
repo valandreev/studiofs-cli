@@ -17,7 +17,7 @@ use crate::{
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io,
     path::{Path, PathBuf},
     sync::mpsc,
@@ -131,14 +131,9 @@ impl Ownership {
     pub(super) fn acquire(root: &Path) -> Result<Option<Self>> {
         let path = lock_path(root);
         let dir = path.parent().unwrap_or(root);
-        fs::create_dir_all(dir)
+        utils::create_private_dir_all(dir)
             .with_context(|| format!("create tray directory '{}'", dir.display()))?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
+        let lock = utils::open_private_lock(&path)
             .with_context(|| format!("open tray lock '{}'", path.display()))?;
         let ownership = Self {
             lock,
@@ -269,6 +264,19 @@ mod tests {
             fs::write(path("json"), serde_json::to_vec(record).unwrap()).unwrap();
             lock
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_state_tray_creates_private_client_directories_and_lock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = Root::new();
+        let root = temp.path().join("client");
+        let _ownership = Ownership::acquire(&root).unwrap().unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&root), mode(&root.join("tray"))), (0o700, 0o700));
+        assert_eq!(mode(&lock_path(&root)), 0o600);
     }
 
     /// Like the exit of the mount process. A child that another test starts at this

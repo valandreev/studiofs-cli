@@ -298,9 +298,10 @@ Windows per-file security descriptors are not persisted: the descriptor passed
 to `Create` is ignored, security queries use a context-wide descriptor, and
 `SetSecurity` is unsupported. A true value for
 `STUDIOFS_WINFSP_PERSISTENT_ACLS` now rejects mount startup; the capability is
-always disabled. VFS per-inode ACL enforcement for the configured mount
-principal is independent and unchanged. Full Windows per-file ACL persistence
-is future work scoped separately.
+always disabled. For users who can see the mount, the StudioFS ACL for the
+configured mount principal determines shared-file access regardless of who
+created the file. A read-only grant allows reads and prevents writes. Mount
+visibility is a separate platform concern.
 
 `STUDIOFS_WINFSP_SECTOR_SIZE` and `STUDIOFS_WINFSP_ALLOCATION_UNIT_SIZE` are the primary WinFSP bridge throughput geometry controls for local payload I/O.
 The metadata timeout fields are mount-time WinFSP parameters. health

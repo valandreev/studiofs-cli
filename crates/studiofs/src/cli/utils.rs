@@ -9,6 +9,31 @@ use uuid::Uuid;
 
 pub(crate) const CLIENT_ROOT_ENV: &str = "STUDIOFS_CLIENT_ROOT";
 
+/// Only for StudioFS state. The mode applies to newly created components,
+/// leaving existing directories and their contents alone.
+pub(crate) fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(path)
+}
+
+pub(crate) fn private_file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
+pub(crate) fn open_private_lock(path: &Path) -> io::Result<File> {
+    private_file_options()
+        .read(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
 pub(crate) fn get_client_root() -> Result<PathBuf> {
     get_client_root_with(|key| std::env::var_os(key))
 }
@@ -134,14 +159,14 @@ pub fn normalize_mount_point(mp: &str) -> String {
 /// `<client-root>/mounts/`, defaulting to `~/.studiofs/mounts/`.
 pub fn get_mounts_dir() -> Result<PathBuf> {
     let dir = mounts_dir_in_client_root(&get_client_root()?);
-    std::fs::create_dir_all(&dir)?;
+    create_private_dir_all(&dir)?;
     Ok(dir)
 }
 
 /// `<client-root>/logs/`, defaulting to `~/.studiofs/logs/`.
 pub fn get_logs_dir() -> Result<PathBuf> {
     let dir = logs_dir_in_client_root(&get_client_root()?);
-    std::fs::create_dir_all(&dir)?;
+    create_private_dir_all(&dir)?;
     Ok(dir)
 }
 
@@ -286,13 +311,7 @@ pub(crate) fn mount_lock_file_path(mount_point: &str) -> Result<PathBuf> {
 
 fn open_mount_lock_file(mount_point: &str) -> Result<File> {
     let path = mount_lock_file_path(mount_point)?;
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(Into::into)
+    Ok(open_private_lock(&path)?)
 }
 
 fn try_acquire_mount_lock_file(lock_file: File) -> Result<Option<File>> {
@@ -400,11 +419,7 @@ pub(super) fn write_json_file_atomically(
     // Win32 and fail past MAX_PATH, while std adds the `\\?\` long-path prefix.
     let mut temporary = tempfile::Builder::new()
         .make_in(parent, |candidate| {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            options.open(candidate)
+            private_file_options().create_new(true).open(candidate)
         })
         .with_context(|| format!("create temporary file near '{}'", path.display()))?;
     {
@@ -1484,20 +1499,8 @@ mod tests {
     fn try_acquire_mount_lock_file_reports_contention() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let lock_path = tmp.path().join("mount.lock");
-        let first = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .unwrap();
-        let second = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .unwrap();
+        let first = open_private_lock(&lock_path).unwrap();
+        let second = open_private_lock(&lock_path).unwrap();
 
         let guard = try_acquire_mount_lock_file(first)
             .unwrap()
@@ -1508,13 +1511,7 @@ mod tests {
         );
         drop(guard);
 
-        let third = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .unwrap();
+        let third = open_private_lock(&lock_path).unwrap();
         assert!(
             try_acquire_mount_lock_file(third).unwrap().is_some(),
             "lock should be acquirable again after release"

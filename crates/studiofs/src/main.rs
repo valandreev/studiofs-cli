@@ -68,7 +68,7 @@ fn init_tracing(log_level: &str) -> anyhow::Result<Option<WorkerGuard>> {
         std::env::var("STUDIOFS_DAEMON_LOG_DIR"),
     ) {
         let logs_dir = PathBuf::from(logs_dir);
-        fs::create_dir_all(&logs_dir)?;
+        cli::utils::create_private_dir_all(&logs_dir)?;
         let today = jiff::tz::TimeZone::UTC.to_datetime(Timestamp::now()).date();
         let prune_error = prune_old_daemon_logs(&logs_dir, &stem, today).err();
 
