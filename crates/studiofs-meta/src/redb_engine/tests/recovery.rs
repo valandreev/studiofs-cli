@@ -814,3 +814,48 @@ fn test_recover_pending_create_preserves_imported_binding() {
     assert!(engine.recover_pending_creates().unwrap().is_empty());
     assert_eq!(engine.lookup(ROOT_INO, name).unwrap().ino, ino);
 }
+
+#[test]
+fn test_recover_pending_create_reveals_different_imported_binding() {
+    let engine = temp_engine();
+    let name = b"shared";
+    let ino = engine.next_inode().unwrap();
+    let kind = FileType::RegularFile;
+    engine
+        .add_pending_create(&PendingCreateRecord {
+            ino,
+            parent: ROOT_INO,
+            name: name.to_vec(),
+            kind,
+            created_at: 0,
+        })
+        .unwrap();
+    engine
+        .add_entry(ROOT_INO, name, &DirEntryValue { ino, kind })
+        .unwrap();
+
+    let imported = engine.next_inode().unwrap();
+    let txn = engine.begin_write_txn().unwrap();
+    RedbMetaEngine::set_base_dentry_in_txn(
+        &txn,
+        ROOT_INO,
+        name,
+        &DirEntryValue {
+            ino: imported,
+            kind,
+        },
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    assert_eq!(engine.lookup(ROOT_INO, name).unwrap().ino, ino);
+    let sequence = engine.get_counter(NEXT_EVENT_SEQ).unwrap();
+
+    assert_eq!(engine.recover_pending_creates().unwrap(), vec![ROOT_INO]);
+    assert_eq!(engine.lookup(ROOT_INO, name).unwrap().ino, imported);
+    assert!(engine.entry_bindings_for_inode(ino).unwrap().is_empty());
+    assert!(engine.has_authoritative_binding(imported).unwrap());
+    assert!(engine.local_overlay_dentries().unwrap().is_empty());
+    assert!(engine.list_pending_creates().unwrap().is_empty());
+    assert!(engine.recover_pending_creates().unwrap().is_empty());
+    assert_eq!(engine.get_counter(NEXT_EVENT_SEQ).unwrap(), sequence);
+}

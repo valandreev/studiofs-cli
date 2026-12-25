@@ -2591,6 +2591,42 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn healing_preserves_pending_state_while_last_release_owns_inode() {
+        use studiofs_meta::MetaFsOps;
+
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "healing-release");
+        let name = b"closing";
+        let ino = meta.create_file(ROOT_INO, name, 0, 0, 0o644).unwrap().ino;
+        let handle = vfs.handle_table.open(ino, OpenFlags::RDWR, None, false);
+        let dirty = seed_pending_read_state(&vfs, ino);
+        vfs.state.namespace.dirty_attrs.lock().insert(ino, dirty);
+        let (_, remaining, _, release) = vfs.handle_table.close_with(handle.fh, |_, _| {}).unwrap();
+        let release = release.expect("last close must retain the inode");
+        assert_eq!(remaining, 0);
+        meta.remove_attr(ino).unwrap();
+
+        assert!(
+            vfs.heal_dangling_entry_if_inode_missing(ROOT_INO, name)
+                .unwrap()
+        );
+        assert_eq!(
+            vfs.state
+                .namespace
+                .dirty_attrs
+                .lock()
+                .get(&ino)
+                .map(|attr| attr.size),
+            Some(5)
+        );
+        assert_eq!(
+            vfs.state.local_dirty.pending_payloads.lock()[&(ino, 0)].data,
+            &b"stale"[..]
+        );
+        drop(release);
+    }
+
+    #[test]
     fn healing_one_name_preserves_pending_bytes_for_another_binding() {
         use studiofs_meta::{MetaFsOps, MetaNamespace};
 

@@ -247,6 +247,11 @@ impl HandleTable {
         self.take_orphan(ino)
     }
 
+    /// The counts entry survives the last close until every LastRelease drops.
+    pub(super) fn has_open_handle_or_release(&self, ino: Ino) -> bool {
+        self.handles.read().counts.contains_key(&ino)
+    }
+
     /// Get the number of open handles for an inode.
     pub(super) fn open_count(&self, ino: Ino) -> u32 {
         self.handles
@@ -470,8 +475,10 @@ mod tests {
         ht.mark_orphan(42);
         drop(second);
         assert_eq!(ht.open_count(42), 0);
+        assert!(ht.has_open_handle_or_release(42));
         assert!(!ht.begin_stale_cleanup(42));
         drop(first);
+        assert!(!ht.has_open_handle_or_release(42));
         assert!(ht.begin_stale_cleanup(42));
     }
 

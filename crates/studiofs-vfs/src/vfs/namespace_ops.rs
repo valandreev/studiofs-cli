@@ -2648,7 +2648,7 @@ impl StudioVfs {
             meta.get_attr(expected_ino),
             Err(MetaError::InodeNotFound(_))
         ) && self.confirmed_unbound(expected_ino)
-            && self.handle_table.open_count(expected_ino) == 0
+            && !self.handle_table.has_open_handle_or_release(expected_ino)
         {
             self.clear_pending_payloads_for_inode(expected_ino);
             self.clear_inode_incarnation(expected_ino);

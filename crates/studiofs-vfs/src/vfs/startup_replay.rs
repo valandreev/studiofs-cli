@@ -8,11 +8,11 @@ use super::overlay::{
 };
 use super::{PendingUpload, StudioVfs, VfsResult, ZEROIO_REPLAY_EVENT_SAMPLE_LIMIT};
 use studiofs_cache::local::{LocalPayloadLifecycleState, LocalPayloadOrigin};
-use studiofs_meta::MetaError;
 use studiofs_meta::schema::{
     DEFAULT_CHUNK_SIZE, UploadState as MetaUploadState, chunk_start_offset,
 };
 use studiofs_meta::types::{FileType, Ino, InodeAttr, block_index_from_offset};
+use studiofs_meta::{MetaError, OrphanInodeFinalization};
 use tracing::{debug, info, warn};
 
 pub(super) struct StartupReplayCoordinator<'a> {
@@ -471,18 +471,22 @@ impl StartupReplayCoordinator<'_> {
         }
     }
 
-    fn mark_pending_uploads_without_attrs_stale(&mut self) {
+    fn classify_unresolved_pending_uploads(&mut self, removed: &HashSet<Ino>) {
         let mut unbound = HashMap::new();
         for op in self.pending_catalog.ops() {
             if self.seen_replay_inodes.contains(&op.ino) {
                 continue;
             }
-            if !*unbound
-                .entry(op.ino)
-                .or_insert_with(|| self.vfs.confirmed_unbound(op.ino))
-            {
-                // Keep the upload and its bytes until attributes reconcile.
-                // Do not promote it to a readable extent without an epoch.
+            // A removal candidate may have reconciled since the initial scan.
+            // Only a completed removal can retire its pending bytes.
+            let stale = if self.lost_unpublished_upload_inodes.contains(&op.ino) {
+                removed.contains(&op.ino)
+            } else {
+                *unbound
+                    .entry(op.ino)
+                    .or_insert_with(|| self.vfs.confirmed_unbound(op.ino))
+            };
+            if !stale {
                 self.quarantined_object_ids.insert(op.object_id);
                 continue;
             }
@@ -511,16 +515,19 @@ impl StartupReplayCoordinator<'_> {
         }
     }
 
-    fn remove_lost_unpublished_upload_inodes(&self) {
-        if self.lost_unpublished_upload_inodes.is_empty() {
-            return;
-        }
-
+    fn remove_lost_unpublished_upload_inodes(&self) -> HashSet<Ino> {
+        let mut removed = HashSet::new();
         for ino in &self.lost_unpublished_upload_inodes {
             let meta = self.vfs.sync_meta();
             let attr = match meta.get_attr(*ino) {
                 Ok(attr) => attr,
-                Err(MetaError::InodeNotFound(_)) => continue,
+                Err(MetaError::InodeNotFound(missing)) if missing == *ino => {
+                    // An earlier cleanup may already have retired this inode.
+                    if self.vfs.confirmed_unbound(*ino) {
+                        removed.insert(*ino);
+                    }
+                    continue;
+                }
                 Err(error) => {
                     warn!(
                         ino,
@@ -551,12 +558,17 @@ impl StartupReplayCoordinator<'_> {
                 }
             }
             // Recheck all bindings in the transaction that retires the inode.
-            if let Err(error) =
-                meta.finalize_orphan_inode(*ino, InodeAttr::now_nanos() / 1_000_000_000)
-            {
-                warn!(ino, error = %error, "startup recovery could not finalize unpublished orphan");
+            match meta.finalize_orphan_inode(*ino, InodeAttr::now_nanos() / 1_000_000_000) {
+                Ok(OrphanInodeFinalization::Removed { .. }) => {
+                    removed.insert(*ino);
+                }
+                Ok(OrphanInodeFinalization::Live | OrphanInodeFinalization::Deferred) => {}
+                Err(error) => {
+                    warn!(ino, error = %error, "startup recovery could not finalize unpublished orphan");
+                }
             }
         }
+        removed
     }
 
     fn mark_live_zero_size_unpublished_inodes_ready(&self) {
@@ -835,8 +847,6 @@ impl StartupReplayCoordinator<'_> {
     }
 
     fn finish(mut self) {
-        self.mark_pending_uploads_without_attrs_stale();
-        self.discard_quarantined_dirty_objects();
         self.merge_pending_live_extents();
         let replayed_blocks = self.restored_live_extents as u64;
         let mut replayed_object_ids: Vec<_> = self
@@ -900,7 +910,9 @@ impl StartupReplayCoordinator<'_> {
             }
         }
 
-        self.remove_lost_unpublished_upload_inodes();
+        let removed = self.remove_lost_unpublished_upload_inodes();
+        self.classify_unresolved_pending_uploads(&removed);
+        self.discard_quarantined_dirty_objects();
         self.mark_live_zero_size_unpublished_inodes_ready();
         for (ino, content_epoch) in &self.pending_epoch_finalizations {
             self.vfs.queue_epoch_finalization(*ino, *content_epoch);
@@ -1063,6 +1075,65 @@ mod tests {
             StartupReplayCoordinator::is_lost_unpublished_regular_upload(&attr),
             "startup replay should still clean up unlinked zero-size unpublished inodes"
         );
+    }
+
+    #[test]
+    fn unclean_replay_cancels_upload_only_for_retired_writer_intent() {
+        use studiofs_meta::MetaNamespace;
+
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "startup-pending-writers");
+        let stage = |name: &[u8], object_id| {
+            let mut attr = vfs.create(1, name, 0, 0, 0o644).unwrap();
+            attr.content_epoch = 1;
+            attr.upload_state = MetaUploadState::Uploading;
+            meta.set_attr(&attr).unwrap();
+            vfs.local_payload_backend()
+                .put(object_id, b"data", false)
+                .unwrap();
+            vfs.cached_store().submit_upload(attr.ino, 0, object_id, 1);
+            meta.get_attr(attr.ino).unwrap()
+        };
+        let abandoned = stage(b"abandoned", 9811);
+        let mut recovered = stage(b"recovered", 9812);
+        let removed = stage(b"removed", 9813);
+        let bound = stage(b"bound", 9814);
+        let pending = vfs.cached_store().snapshot_pending_uploads();
+        assert_eq!(pending.len(), 4);
+        let mut replay = StartupReplayCoordinator::new(&vfs, &pending, true, Some(HashSet::new()));
+        for attr in [&abandoned, &recovered, &removed, &bound] {
+            replay.process_attr(attr);
+            assert!(replay.lost_unpublished_upload_inodes.contains(&attr.ino));
+        }
+        // A later local attribute can invalidate the initial cleanup decision.
+        recovered.size = 4;
+        meta.set_attr(&recovered).unwrap();
+        meta.remove_entry(1, b"removed").unwrap();
+        meta.remove_attr(removed.ino).unwrap();
+        meta.remove_attr(bound.ino).unwrap();
+        replay.finish();
+
+        assert_eq!(meta.lookup(1, b"recovered").unwrap().ino, recovered.ino);
+        assert!(vfs.local_payload_backend().contains(9812));
+        assert_eq!(
+            vfs.pending_uploads_for_inode(recovered.ino),
+            vec![(0, 9812, 1)]
+        );
+        assert!(matches!(
+            meta.get_attr(abandoned.ino),
+            Err(MetaError::InodeNotFound(_))
+        ));
+        assert!(matches!(
+            meta.lookup(1, b"abandoned"),
+            Err(MetaError::EntryNotFound { .. })
+        ));
+        assert!(vfs.pending_uploads_for_inode(abandoned.ino).is_empty());
+        assert!(!vfs.local_payload_backend().contains(9811));
+        assert!(!vfs.cached_store().is_pinned(9811));
+        assert_eq!(vfs.pending_uploads_for_inode(bound.ino), vec![(0, 9814, 1)]);
+        assert!(vfs.local_payload_backend().contains(9814));
+        assert!(vfs.pending_uploads_for_inode(removed.ino).is_empty());
+        assert!(!vfs.local_payload_backend().contains(9813));
     }
 
     #[test]

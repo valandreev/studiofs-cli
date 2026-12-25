@@ -102,13 +102,18 @@ impl RedbMetaEngine {
             if let Some(entry) = entry
                 && entry.ino == intent.ino
                 && entry.kind == intent.kind
-                // A local create intent cannot authorize a base tombstone.
-                && txn.open_table(BASE_DENTRIES_TABLE)
-                    .map_err(|e| MetaError::Storage(e.to_string()))?
-                    .get(encode_dentry_key(intent.parent, &intent.name).as_slice())?.is_none()
                 && Self::inode_missing_in_write_txn(&txn, intent.ino)?
+                && Self::lookup_exact_in_write_table(
+                    &txn,
+                    BASE_DENTRIES_TABLE,
+                    intent.parent,
+                    &intent.name,
+                )?
+                .is_none_or(|base| base.ino != intent.ino)
             {
-                Self::remove_dentry_overlay_in_txn(&txn, intent.parent, &intent.name)?;
+                // Discard only the stale local row. A tombstone would also
+                // hide a different imported binding at this exact name.
+                Self::remove_dentry_mirror_in_txn(&txn, intent.parent, &intent.name)?;
                 healed = healed.saturating_add(1);
                 touched_parents.insert(intent.parent);
             }
