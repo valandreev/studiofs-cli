@@ -2065,6 +2065,62 @@ fn write_batch_intent_path_hex(content: &mut String, path: &Path) {
     }
 }
 
+#[derive(Debug)]
+struct PreparedBatchPayload<'a> {
+    entry: PayloadBatchEntry<'a>,
+    payload_path: PathBuf,
+    payload_dir: PathBuf,
+}
+
+#[derive(Debug)]
+struct StagedBatchPayload<'a> {
+    entry: PayloadBatchEntry<'a>,
+    payload_path: PathBuf,
+    payload_dir: PathBuf,
+    temp_path: PathBuf,
+    read_handle: Option<Arc<CachedReadHandle>>,
+}
+
+// Until rename, ownership follows the staged entry through worker-local and joined
+// vectors. Early returns (including a sibling worker failure) drop every owner.
+impl Drop for StagedBatchPayload<'_> {
+    fn drop(&mut self) {
+        if !self.temp_path.as_os_str().is_empty() {
+            drop(self.read_handle.take());
+            let _ = std::fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StagedPayloadFile {
+    path: PathBuf,
+    file: File,
+    io_mode: PayloadFileIoMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PayloadFileIoMode {
+    Buffered,
+    Unbuffered,
+}
+
+fn staged_read_handle(
+    file: File,
+    io_mode: PayloadFileIoMode,
+    retain: bool,
+) -> Option<Arc<CachedReadHandle>> {
+    #[cfg(windows)]
+    {
+        retain.then(|| Arc::new(CachedReadHandle::new(file, io_mode)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (file, io_mode, retain);
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3887,61 +3943,5 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(report.temp_files_removed, 1);
         assert!(!prepared.payload_path.exists());
-    }
-}
-
-#[derive(Debug)]
-struct PreparedBatchPayload<'a> {
-    entry: PayloadBatchEntry<'a>,
-    payload_path: PathBuf,
-    payload_dir: PathBuf,
-}
-
-#[derive(Debug)]
-struct StagedBatchPayload<'a> {
-    entry: PayloadBatchEntry<'a>,
-    payload_path: PathBuf,
-    payload_dir: PathBuf,
-    temp_path: PathBuf,
-    read_handle: Option<Arc<CachedReadHandle>>,
-}
-
-// Until rename, ownership follows the staged entry through worker-local and joined
-// vectors. Early returns (including a sibling worker failure) drop every owner.
-impl Drop for StagedBatchPayload<'_> {
-    fn drop(&mut self) {
-        if !self.temp_path.as_os_str().is_empty() {
-            drop(self.read_handle.take());
-            let _ = std::fs::remove_file(&self.temp_path);
-        }
-    }
-}
-
-#[derive(Debug)]
-struct StagedPayloadFile {
-    path: PathBuf,
-    file: File,
-    io_mode: PayloadFileIoMode,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PayloadFileIoMode {
-    Buffered,
-    Unbuffered,
-}
-
-fn staged_read_handle(
-    file: File,
-    io_mode: PayloadFileIoMode,
-    retain: bool,
-) -> Option<Arc<CachedReadHandle>> {
-    #[cfg(windows)]
-    {
-        retain.then(|| Arc::new(CachedReadHandle::new(file, io_mode)))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (file, io_mode, retain);
-        None
     }
 }
