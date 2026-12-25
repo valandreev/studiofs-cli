@@ -600,6 +600,9 @@ impl StudioVfs {
         parent: Ino,
         name: &[u8],
     ) -> VfsResult<studiofs_meta::trash::RetainedEntry> {
+        // Destination validation needs the committed directory. Wait before
+        // taking the restore gate or staging any source data.
+        self.wait_for_deferred_namespace_create(parent).await?;
         // The copy and its cleanup reach the private receipt subtree through the
         // ordinary entrypoints; only this seam may do so.
         super::retained_views::trusted_retained_scope(

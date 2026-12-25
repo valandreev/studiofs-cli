@@ -16,8 +16,8 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::local::{
-    LocalPayloadBackend, LocalPayloadLifecycleState, LocalPayloadObjectStats, LocalPayloadPut,
-    LocalPayloadStorageStats,
+    LocalPayloadBackend, LocalPayloadBackendError, LocalPayloadLifecycleState,
+    LocalPayloadObjectStats, LocalPayloadPut, LocalPayloadStorageStats, PayloadCleanup,
 };
 use crate::metrics::{CachePipelineMetrics, CachePipelineMetricsSnapshot};
 use crate::runtime::{LocalPayloadLayout, PAYLOAD_MUTATION_STRIPES};
@@ -261,6 +261,8 @@ pub struct CachedStoreWriterSlice {
     active_start: u64,
     /// Next object id that should be assigned to a staged block.
     next_object_id: ObjectId,
+    /// A previous staging attempt by this writer failed to remove its own primary.
+    pending_rollback: Option<ObjectId>,
     /// Timestamp when this writer slice was created.
     created_at: Instant,
     /// Buffered write pages pending staging or flushing.
@@ -570,6 +572,7 @@ impl CachedStore {
         CachedStoreWriterSlice {
             active_start: config.base_offset,
             next_object_id: config.first_object_id,
+            pending_rollback: None,
             created_at: Instant::now(),
             store: Arc::clone(self),
             config,
@@ -740,6 +743,68 @@ impl CachedStore {
         self.persist_writer_slices(entries, false)
     }
 
+    // Lock in the same order as upload submission, logical pins before
+    // backend mutation gates. Never reenter either from the callback.
+    fn cleanup_unpinned(
+        &self,
+        object_ids: &[ObjectId],
+        mode: PayloadCleanup,
+        mut cleanup: impl FnMut(ObjectId) -> io::Result<bool>,
+    ) -> Result<Vec<ObjectId>, LocalPayloadBackendError> {
+        let mut removed = Vec::new();
+        for chunk in object_ids.chunks(crate::PAYLOAD_REMOVAL_CHUNK_OBJECTS) {
+            let mut sorted = chunk.to_vec();
+            sorted.sort_unstable_by_key(|&id| (pin_stripe_index(id), id));
+            sorted.dedup();
+            let mut guards = Vec::new();
+            let mut candidates = Vec::new();
+            for group in sorted.chunk_by(|a, b| pin_stripe_index(*a) == pin_stripe_index(*b)) {
+                let guard = self.pin_stripe(group[0]).lock();
+                candidates.extend(group.iter().copied().filter(|&id| !guard.contains(id)));
+                guards.push(guard);
+            }
+            removed.extend(self.local_payload_backend.cleanup_unpinned(
+                &candidates,
+                mode,
+                &mut cleanup,
+            )?);
+        }
+        Ok(removed)
+    }
+
+    /// Remove primary, stage and hot copies together for eligible objects.
+    /// The returned IDs exclude any objects retained by other owners.
+    pub fn cleanup_payloads(
+        &self,
+        object_ids: &[ObjectId],
+        mode: PayloadCleanup,
+    ) -> Result<Vec<ObjectId>, LocalPayloadBackendError> {
+        self.cleanup_unpinned(object_ids, mode, |id| {
+            self.upload_stage_store
+                .remove(id)
+                .map_err(|UploadStageStoreError::Io(error)| error)?;
+            self.remove_hot_upload(id);
+            Ok(true)
+        })
+    }
+
+    fn rollback_staging(&self, created: &[ObjectId], links: Vec<ObjectId>) {
+        let primary: HashSet<_> = created.iter().copied().collect();
+        let stages: HashSet<_> = links.into_iter().collect();
+        for &id in primary.union(&stages) {
+            if let Err(error) = self.cleanup_unpinned(&[id], PayloadCleanup::Discard, |id| {
+                if stages.contains(&id) {
+                    self.upload_stage_store
+                        .remove(id)
+                        .map_err(|UploadStageStoreError::Io(error)| error)?;
+                }
+                Ok(primary.contains(&id))
+            }) {
+                warn!(object_id = id, ?error, "failed to roll back staged payload");
+            }
+        }
+    }
+
     /// Persists writer slices using local-only storage for scratch inodes.
     pub fn persist_writer_slices(
         &self,
@@ -765,38 +830,26 @@ impl CachedStore {
             })
             .collect::<Vec<_>>();
         let result = if scratch {
-            self.local_payload_backend.put_scratch_batch(&puts)
+            self.local_payload_backend
+                .put_scratch_batch(&puts)
+                .map(|()| Vec::new())
         } else {
-            self.local_payload_backend.put_batch(&puts)
+            self.local_payload_backend.put_writer_batch(&puts)
         };
-        if let Err(source) = result {
-            if let Err(cleanup_error) = self.local_payload_backend.remove_batch(&object_ids) {
-                warn!(
-                    object_count = object_ids.len(),
-                    error = ?cleanup_error,
-                    "failed to clean up local payloads after staging failure"
-                );
-            }
-            return Err(CachedStoreWriterError::LocalPayload {
-                object_id: first_object_id,
-                source,
-            });
-        }
-        if !scratch && let Err(source) = self.upload_stage_store.link_payload_batch(&object_ids) {
-            if let Err(cleanup_error) = self.upload_stage_store.remove_batch(&object_ids) {
-                warn!(
-                    object_count = object_ids.len(),
-                    error = ?cleanup_error,
-                    "failed to clean up upload stages after linking failure"
-                );
-            }
-            if let Err(cleanup_error) = self.local_payload_backend.remove_batch(&object_ids) {
-                warn!(
-                    object_count = object_ids.len(),
-                    error = ?cleanup_error,
-                    "failed to clean up local payloads after linking failure"
-                );
-            }
+        // Only the backend knows which writes committed. Its recovery intent
+        // owns partial outputs. A retry can also include previously indexed
+        // slices that have not reached upload submission yet.
+        let created = result.map_err(|source| CachedStoreWriterError::LocalPayload {
+            object_id: first_object_id,
+            source,
+        })?;
+        let mut links = Vec::new();
+        if !scratch
+            && let Err(source) = self
+                .upload_stage_store
+                .link_payload_batch_tracking(&object_ids, |id| links.push(id))
+        {
+            self.rollback_staging(&created, links);
             return Err(CachedStoreWriterError::UploadStage {
                 object_id: first_object_id,
                 source,
@@ -1559,26 +1612,32 @@ impl CachedStoreWriterSlice {
         let can_reuse_hot_payload = self.dirty_bytes() == 0;
         let object_id = self.next_object_id;
 
-        if let Err(source) = self.store.local_payload_backend.put_owned(LocalPayloadPut {
+        let put = LocalPayloadPut {
             object_id,
             data: payload.clone(),
             evictable: false,
-        }) {
-            self.restore_staged_prefix(payload);
-            return Err(CachedStoreWriterError::LocalPayload { object_id, source });
-        }
+        };
+        let created = match self.store.local_payload_backend.put_writer_batch(&[put]) {
+            Ok(created) => created,
+            Err(source) => {
+                self.restore_staged_prefix(payload);
+                return Err(CachedStoreWriterError::LocalPayload { object_id, source });
+            }
+        };
         if let Err(source) = self.store.upload_stage_store.link_payload(object_id) {
             self.restore_staged_prefix(payload);
-            // This writer still owns the object id: upload submission follows linking.
-            if let Err(cleanup_error) = self.store.local_payload_backend.remove(object_id) {
-                warn!(
-                    object_id,
-                    error = ?cleanup_error,
-                    "failed to clean up local payload after linking failure"
-                );
+            let retrying_rollback = self.pending_rollback.take() == Some(object_id);
+            if (!created.is_empty() || retrying_rollback)
+                && let Err(error) =
+                    self.store
+                        .cleanup_unpinned(&[object_id], PayloadCleanup::Discard, |_| Ok(true))
+            {
+                self.pending_rollback = Some(object_id);
+                warn!(object_id, ?error, "failed to roll back writer payload");
             }
             return Err(CachedStoreWriterError::UploadStage { object_id, source });
         }
+        self.pending_rollback = None;
         self.cache_hot_upload_if_enabled(object_id, payload, can_reuse_hot_payload);
         self.next_object_id = self.next_object_id.saturating_add(1);
         self.store.metrics.materialize_batches.record_batch(
@@ -2104,10 +2163,10 @@ mod tests {
             self.inner.put(object_id, data, evictable)
         }
 
-        fn put_owned(
+        fn put_writer_batch(
             &self,
-            put: LocalPayloadPut,
-        ) -> Result<(), crate::local::LocalPayloadBackendError> {
+            entries: &[LocalPayloadPut],
+        ) -> Result<Vec<u64>, crate::local::LocalPayloadBackendError> {
             if self
                 .fail_next_owned_put
                 .swap(false, std::sync::atomic::Ordering::AcqRel)
@@ -2116,12 +2175,14 @@ mod tests {
                     std::io::Error::other("injected owned put failure"),
                 )));
             }
-            self.puts.lock().push(RecordedPayloadPut {
-                object_id: put.object_id,
-                data: put.data.clone(),
-                used_owned_entry_point: true,
-            });
-            self.inner.put_owned(put)
+            self.puts
+                .lock()
+                .extend(entries.iter().map(|put| RecordedPayloadPut {
+                    object_id: put.object_id,
+                    data: put.data.clone(),
+                    used_owned_entry_point: true,
+                }));
+            self.inner.put_writer_batch(entries)
         }
 
         fn sync_data(&self) -> Result<(), crate::local::LocalPayloadBackendError> {
@@ -2169,12 +2230,19 @@ mod tests {
         }
 
         fn remove(&self, object_id: u64) -> Result<(), crate::local::LocalPayloadBackendError> {
-            if self.fail_next_remove.swap(false, Ordering::SeqCst) {
-                return Err(crate::local::LocalPayloadBackendError::Io(
-                    std::io::Error::other("injected remove failure"),
-                ));
-            }
             self.inner.remove(object_id)
+        }
+
+        fn cleanup_unpinned(
+            &self,
+            ids: &[u64],
+            mode: crate::local::PayloadCleanup,
+            cleanup: &mut dyn FnMut(u64) -> std::io::Result<bool>,
+        ) -> Result<Vec<u64>, crate::local::LocalPayloadBackendError> {
+            if self.fail_next_remove.swap(false, Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected remove failure").into());
+            }
+            self.inner.cleanup_unpinned(ids, mode, cleanup)
         }
 
         fn remove_batch(
@@ -2328,6 +2396,155 @@ mod tests {
         assert_eq!(op.object_id, staged[0].object_id);
         assert_eq!(op.ino, 7);
         assert_eq!(op.offset, 0);
+    }
+
+    #[test]
+    fn cleanup_unpinned_preserves_hot_and_staged_copies_until_last_pin() {
+        let dir = studiofs_test_support::workspace_target_tempdir("cleanup-hot-");
+        let backend =
+            open_local_payload_backend(dir.path(), "00000000-0000-0000-0000-000000000001")
+                .unwrap()
+                .backend;
+        let (store, _rx) = CachedStore::open(
+            CachedStoreConfig::new(dir.path()).with_upload_hot_bytes(64),
+            backend.clone(),
+        )
+        .unwrap();
+        let mut writer = store.open_writer_slice(writer_config());
+        writer.write_at(0, b"abcdefgh").unwrap();
+        let id = writer.flush_to(8).unwrap()[0].object_id;
+        let op = store.snapshot_pending_uploads_for_ino(7).pop().unwrap();
+        backend.pin(id);
+        let cleanup = || {
+            store
+                .cleanup_payloads(&[id], PayloadCleanup::Discard)
+                .unwrap()
+        };
+        assert!(cleanup().is_empty());
+        store.cancel_upload(&op);
+        assert!(!store.is_pinned(id));
+        assert!(cleanup().is_empty());
+        assert!(store.contains(id));
+        assert!(store.has_staged_upload(id));
+        assert!(store.get_hot_upload(id).is_some());
+        backend.unpin(id);
+        assert_eq!(cleanup(), [id]);
+        assert!(!store.contains(id));
+        assert!(!store.has_staged_upload(id));
+        assert!(store.get_hot_upload(id).is_none());
+    }
+
+    #[test]
+    fn staging_link_failure_preserves_unsubmitted_batch_and_rolls_back_new_outputs() {
+        let dir = studiofs_test_support::workspace_target_tempdir("stage-retry-");
+        let (store, _rx) = temp_cached_store(&dir);
+        let mut config = writer_config();
+        config.submit_upload = false;
+        let mut writer = store.open_writer_slice(config);
+        writer
+            .write_at(0, b"abcdefghabcdefghabcdefghabcdefghabcdefgh")
+            .unwrap();
+        let entries = writer.detach_completed_blocks(5).unwrap();
+        assert_eq!(entries.len(), 5);
+        store
+            .persist_detached_staged_slices(entries[..1].to_vec())
+            .unwrap();
+        store.put(10_001, b"abcdefgh", false).unwrap();
+        // A prior primary eviction may have left only the upload stage.
+        store.put(10_002, b"abcdefgh", false).unwrap();
+        store.link_upload_stage_batch(&[10_002]).unwrap();
+        store.remove(10_002).unwrap();
+        let layout = LocalPayloadLayout::from_cache_root(dir.path());
+        let path = layout.upload_stage_object_path(10_004);
+        let parent = path.parent().unwrap();
+        std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        std::fs::File::create(parent).unwrap();
+        assert!(matches!(
+            store.persist_detached_staged_slices(entries),
+            Err(CachedStoreWriterError::UploadStage { .. })
+        ));
+        assert_eq!(store.pending_upload_count(), 0);
+        for id in [10_000, 10_001] {
+            assert_eq!(
+                store.local_payload_backend.get(id).as_deref(),
+                Some(b"abcdefgh".as_slice())
+            );
+        }
+        assert!(store.has_staged_upload(10_000));
+        assert!(!store.has_staged_upload(10_001));
+        assert_eq!(
+            store.get_staged_for_upload(10_002).as_deref(),
+            Some(b"abcdefgh".as_slice())
+        );
+        assert!(!store.has_staged_upload(10_003));
+        for id in [10_002, 10_003, 10_004] {
+            assert!(!store.contains(id));
+        }
+    }
+
+    #[test]
+    fn staging_link_failure_preserves_unsubmitted_single_payload() {
+        let dir = studiofs_test_support::workspace_target_tempdir("stage-retry-");
+        let (store, _rx) = temp_cached_store(&dir);
+        store.put(10_000, b"abcdefgh", false).unwrap();
+        let layout = LocalPayloadLayout::from_cache_root(dir.path());
+        let path = layout.upload_stage_object_path(10_000);
+        let parent = path.parent().unwrap();
+        std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        std::fs::File::create(parent).unwrap();
+        let mut writer = store.open_writer_slice(writer_config());
+        writer.write_at(0, b"abcdefgh").unwrap();
+        assert!(matches!(
+            writer.flush_to(8),
+            Err(CachedStoreWriterError::UploadStage { .. })
+        ));
+        assert_eq!(
+            store.local_payload_backend.get(10_000).as_deref(),
+            Some(b"abcdefgh".as_slice())
+        );
+        assert_eq!(writer.dirty_bytes(), 8);
+    }
+
+    #[test]
+    fn detached_persist_retry_keeps_existing_payload_after_batch_error() {
+        for submit_upload in [true, false] {
+            assert_retry_keeps_existing_payload(submit_upload);
+        }
+    }
+
+    fn assert_retry_keeps_existing_payload(submit_upload: bool) {
+        let dir = studiofs_test_support::workspace_target_tempdir("pending-retry-");
+        let inner = open_local_payload_backend(dir.path(), "00000000-0000-0000-0000-000000000001")
+            .unwrap()
+            .backend;
+        let backend = Arc::new(RecordingOwnedPayloadBackend::new(inner));
+        let (store, _rx) =
+            CachedStore::open(CachedStoreConfig::new(dir.path()), backend.clone()).unwrap();
+        let mut config = writer_config();
+        config.submit_upload = submit_upload;
+        let mut writer = store.open_writer_slice(config);
+        writer.write_at(0, b"abcdefgh").unwrap();
+        let detached = writer.detach_completed_blocks(1).unwrap();
+        store
+            .persist_detached_staged_slices(detached.clone())
+            .unwrap();
+        let object = detached[0].staged.object_id;
+        // Force a put for a new neighbor alongside the already persisted slice.
+        writer.write_at(8, b"ijklmnop").unwrap();
+        let mut retry = detached;
+        retry.extend(writer.detach_completed_blocks(1).unwrap());
+        backend.fail_next_owned_put.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            store.persist_detached_staged_slices(retry),
+            Err(CachedStoreWriterError::LocalPayload { .. })
+        ));
+        assert_eq!(
+            store.get_for_upload(object).as_deref(),
+            Some(b"abcdefgh".as_slice())
+        );
+        assert_eq!(store.is_pinned(object), submit_upload);
+        assert!(store.has_staged_upload(object));
+        assert_eq!(store.pending_upload_count(), usize::from(submit_upload));
     }
 
     #[test]

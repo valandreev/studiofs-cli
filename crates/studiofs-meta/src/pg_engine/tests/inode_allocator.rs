@@ -41,6 +41,76 @@ fn persisted_pg_client_slot_roundtrips_in_local_counter() {
 }
 
 #[test]
+fn scratch_restore_allocates_missing_parent_in_inode_namespace_and_promotes_in_place() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let parent = pg.next_inode().unwrap();
+    let file = pg.next_inode().unwrap();
+    pg.local
+        .apply_replica_serving_state(&[
+            MetaEvent::SetAttr {
+                attr: InodeAttr::new_dir(parent, ROOT_INO, 0, 0, 0o755),
+            },
+            MetaEvent::AddEntry {
+                parent: ROOT_INO,
+                name: b"work".to_vec(),
+                entry: DirEntryValue {
+                    ino: parent,
+                    kind: FileType::Directory,
+                },
+            },
+        ])
+        .unwrap();
+    pg.create_scratch_entry(
+        parent,
+        b"scene.tmp",
+        &InodeAttr::new_file(file, parent, 0, 0, 0o644),
+    )
+    .unwrap();
+    pg.local
+        .apply_replica_serving_state(&[
+            MetaEvent::RemoveAttr { ino: parent },
+            MetaEvent::RemoveEntry {
+                parent: ROOT_INO,
+                name: b"work".to_vec(),
+            },
+        ])
+        .unwrap();
+
+    let events_before = pg.local.read_events_range(0, u64::MAX).unwrap().len();
+    let orphan = pg.list_scratch_orphans().unwrap().pop().unwrap();
+    let restored = pg
+        .restore_scratch_orphan(orphan.timestamp_unix_ms, &orphan.root_old_path, None, None)
+        .unwrap();
+    assert_eq!(restored.ino, file);
+    assert_eq!(restored.parent, file + 1);
+    assert_eq!(
+        pg.lookup_scratch_entry(ROOT_INO, b"work").unwrap(),
+        Some(restored.parent)
+    );
+    assert_eq!(
+        pg.local.read_events_range(0, u64::MAX).unwrap().len(),
+        events_before
+    );
+    pg.local
+        .promote_scratch_in_place(
+            ROOT_INO,
+            b"work",
+            restored.parent,
+            &HashSet::from([restored.parent]),
+            &HashSet::from([file]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(pg.lookup(ROOT_INO, b"work").unwrap().ino, restored.parent);
+    assert_eq!(
+        pg.lookup_scratch_entry(restored.parent, b"scene.tmp")
+            .unwrap(),
+        Some(file)
+    );
+    assert!(pg.next_inode().unwrap() > restored.parent);
+}
+
+#[test]
 fn allocator_uses_separate_inode_and_payload_namespaces() {
     let (_dir, pg) = temp_pg_engine_for_unit();
 

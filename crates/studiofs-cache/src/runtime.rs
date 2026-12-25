@@ -25,8 +25,15 @@ pub use disk_pressure::PhysicalSpaceStatus;
 use crate::local::{
     CorruptEvictionOutcome, LocalPayloadBackend, LocalPayloadBackendError,
     LocalPayloadLifecycleState, LocalPayloadObjectStats, LocalPayloadOrigin, LocalPayloadPut,
-    LocalPayloadStorageStats, LocalPayloadUploadState, ObservedPayload,
+    LocalPayloadStorageStats, LocalPayloadUploadState, ObservedPayload, PayloadCleanup,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchPutMode {
+    Normal,
+    Stage,
+    Scratch,
+}
 
 pub(crate) const PAYLOAD_MUTATION_STRIPES: usize = 64;
 /// Upper bound on payloads removed under one set of mutation stripes.
@@ -907,6 +914,13 @@ impl LocalPayloadBackendRuntime {
 
     fn remove_payload_chunk(&self, object_ids: &[u64]) -> Result<(), LocalPayloadBackendError> {
         let _mutations = self.lock_payload_mutations(object_ids);
+        self.remove_payload_chunk_locked(object_ids)
+    }
+
+    fn remove_payload_chunk_locked(
+        &self,
+        object_ids: &[u64],
+    ) -> Result<(), LocalPayloadBackendError> {
         if self.index.any_present(object_ids)? {
             return self.remove_payloads_locked(object_ids);
         }
@@ -1394,6 +1408,18 @@ impl LocalPayloadBackendRuntime {
         self.put_payload(object_id, data, true, xxh64, true)
     }
 
+    // A read fill is optional. Recheck after budget admission under the same
+    // mutation gate as writer puts, upload transitions and runtime pins.
+    fn download_would_replace_protected_payload(
+        &self,
+        object_id: u64,
+    ) -> Result<bool, LocalPayloadBackendError> {
+        Ok(self
+            .index
+            .get_entry(object_id)?
+            .is_some_and(|entry| !self.can_evict_locked(&entry)))
+    }
+
     fn put_payload(
         &self,
         object_id: u64,
@@ -1424,6 +1450,9 @@ impl LocalPayloadBackendRuntime {
                 return Ok(());
             }
         } else {
+            if evictable && self.download_would_replace_protected_payload(object_id)? {
+                return Ok(());
+            }
             // The file may be replaced before the new index row commits.
             self.index.clear_checksums_before_put(&[object_id])?;
         }
@@ -1549,22 +1578,47 @@ fn check_scrub_payload(
 }
 
 impl LocalPayloadBackendRuntime {
+    // Only an indexed object with a primary file can be reused without a write.
+    fn existing_stage_objects(
+        &self,
+        ids: &[u64],
+    ) -> Result<HashSet<u64>, LocalPayloadBackendError> {
+        let mut existing = HashSet::new();
+        for entry in self.index.get_entries(ids)?.into_iter().flatten() {
+            if self.payload_store.payload_path_exists(entry.object_id)? {
+                existing.insert(entry.object_id);
+            }
+        }
+        Ok(existing)
+    }
+
     fn put_batch_with_mode(
         &self,
         entries: &[LocalPayloadPut],
-        scratch: bool,
-    ) -> Result<(), LocalPayloadBackendError> {
+        mode: BatchPutMode,
+    ) -> Result<Vec<u64>, LocalPayloadBackendError> {
+        let scratch = mode == BatchPutMode::Scratch;
         if entries.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         // Reserve the entire writer set before any optional downloads, while
         // preserving the original order for file and index publication.
         let mut reservation = self.put_reservation();
+        let mut unreserved = HashSet::new();
         if !scratch && self.budget_governor.budget_bytes().is_some() {
+            if mode == BatchPutMode::Stage {
+                // Reused writer outputs are already in the committed byte count.
+                let ids: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| !entry.evictable)
+                    .map(|entry| entry.object_id)
+                    .collect();
+                unreserved = self.existing_stage_objects(&ids)?;
+            }
             let writer_bytes = entries
                 .iter()
-                .filter(|entry| !entry.evictable)
+                .filter(|entry| !entry.evictable && !unreserved.contains(&entry.object_id))
                 .fold(0_u64, |total, entry| {
                     total.saturating_add(entry.data.len() as u64)
                 });
@@ -1628,14 +1682,56 @@ impl LocalPayloadBackendRuntime {
         }
 
         if updates.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
-        let written_object_ids = persisted_entries
+        let mut written_object_ids = persisted_entries
             .iter()
             .map(|entry| entry.object_id)
             .collect::<Vec<_>>();
-        let _mutations = self.lock_payload_mutations(&written_object_ids);
+        let (_mutations, mut protected) = loop {
+            let mutations = self.lock_payload_mutations(&written_object_ids);
+            if mode != BatchPutMode::Stage {
+                break (mutations, HashSet::new());
+            }
+            let existing = self.existing_stage_objects(&written_object_ids)?;
+            if unreserved.is_subset(&existing) {
+                break (mutations, existing);
+            }
+
+            // Admission can reclaim a previously uploaded output. Reserve its
+            // replacement outside the gates, then recheck ownership. Each pass
+            // removes at least one ID from the original exemption set.
+            drop(mutations);
+            let extra = updates
+                .iter()
+                .filter(|entry| {
+                    !entry.evictable
+                        && unreserved.contains(&entry.object_id)
+                        && !existing.contains(&entry.object_id)
+                })
+                .fold(0_u64, |total, entry| {
+                    total.saturating_add(entry.payload_len)
+                });
+            unreserved.retain(|id| existing.contains(id));
+            reservation.committed = None;
+            reservation.admit(extra, None)?;
+        };
+        for update in &updates {
+            if update.evictable
+                && self.download_would_replace_protected_payload(update.object_id)?
+            {
+                protected.insert(update.object_id);
+            }
+        }
+        if !protected.is_empty() {
+            updates.retain(|entry| !protected.contains(&entry.object_id));
+            persisted_entries.retain(|entry| !protected.contains(&entry.object_id));
+            written_object_ids.retain(|id| !protected.contains(id));
+            if updates.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
         self.index.clear_checksums_before_put(&written_object_ids)?;
 
         let batch_commit = self
@@ -1661,7 +1757,7 @@ impl LocalPayloadBackendRuntime {
 
         self.refresh_runtime_pin_bytes(&written_object_ids);
         batch_commit.complete();
-        Ok(())
+        Ok(written_object_ids)
     }
 }
 
@@ -1818,7 +1914,15 @@ impl LocalPayloadBackend for LocalPayloadBackendRuntime {
     }
 
     fn put_batch(&self, entries: &[LocalPayloadPut]) -> Result<(), LocalPayloadBackendError> {
-        self.put_batch_with_mode(entries, false)
+        self.put_batch_with_mode(entries, BatchPutMode::Normal)
+            .map(drop)
+    }
+
+    fn put_writer_batch(
+        &self,
+        entries: &[LocalPayloadPut],
+    ) -> Result<Vec<u64>, LocalPayloadBackendError> {
+        self.put_batch_with_mode(entries, BatchPutMode::Stage)
     }
 
     fn admit_scratch_write(&self) -> Result<(), LocalPayloadBackendError> {
@@ -1835,7 +1939,8 @@ impl LocalPayloadBackend for LocalPayloadBackendRuntime {
         &self,
         entries: &[LocalPayloadPut],
     ) -> Result<(), LocalPayloadBackendError> {
-        self.put_batch_with_mode(entries, true)
+        self.put_batch_with_mode(entries, BatchPutMode::Scratch)
+            .map(drop)
     }
 
     fn sync_data(&self) -> Result<(), LocalPayloadBackendError> {
@@ -1927,6 +2032,39 @@ impl LocalPayloadBackend for LocalPayloadBackendRuntime {
 
     fn remove(&self, object_id: u64) -> Result<(), LocalPayloadBackendError> {
         self.remove_batch(&[object_id])
+    }
+
+    fn cleanup_unpinned(
+        &self,
+        object_ids: &[u64],
+        mode: PayloadCleanup,
+        cleanup: &mut dyn FnMut(u64) -> io::Result<bool>,
+    ) -> Result<Vec<u64>, LocalPayloadBackendError> {
+        let mut removed = Vec::new();
+        for chunk in object_ids.chunks(PAYLOAD_REMOVAL_CHUNK_OBJECTS) {
+            let _mutations = self.lock_payload_mutations(chunk);
+            let start = removed.len();
+            for &id in chunk {
+                if self.is_runtime_pinned(id) {
+                    continue;
+                }
+                if mode == PayloadCleanup::Evict
+                    && !self
+                        .index
+                        .get_entry(id)?
+                        .is_some_and(|entry| self.can_evict_locked(&entry))
+                {
+                    continue;
+                }
+                if cleanup(id)? {
+                    removed.push(id);
+                }
+            }
+            if removed.len() > start {
+                self.remove_payload_chunk_locked(&removed[start..])?;
+            }
+        }
+        Ok(removed)
     }
 
     fn remove_batch(&self, object_ids: &[u64]) -> Result<(), LocalPayloadBackendError> {
@@ -2925,6 +3063,81 @@ mod tests {
             LocalPayloadLifecycleState::Dirty
         );
         assert_eq!(backend.dirty_object_ids(), vec![42]);
+    }
+
+    #[test]
+    fn downloaded_fill_preserves_existing_local_payload_ownership() {
+        let temp = studiofs_test_support::workspace_target_tempdir("download-fill-");
+        let layout = LocalPayloadLayout::from_cache_root(temp.path());
+        create_v3_marker(&layout);
+        let backend = LocalPayloadBackendRuntime::open(LocalPayloadBackendConfig {
+            cache_root: temp.path().to_path_buf(),
+            volume_uuid: [0xCD; 16],
+        })
+        .unwrap();
+        backend.put(1, b"scene", false).unwrap();
+        backend.put(2, b"scene", false).unwrap();
+        backend.mark_uploading(2).unwrap();
+        backend
+            .put_scratch_batch(&[LocalPayloadPut {
+                object_id: 3,
+                data: Bytes::from_static(b"scene"),
+                evictable: false,
+            }])
+            .unwrap();
+        backend
+            .put_batch(&[1, 2, 3, 4].map(|object_id| LocalPayloadPut {
+                object_id,
+                data: Bytes::from_static(b"scene"),
+                evictable: true,
+            }))
+            .unwrap();
+        assert_eq!(
+            backend.lifecycle_state(1),
+            LocalPayloadLifecycleState::Dirty
+        );
+        assert_eq!(
+            backend.lifecycle_state(2),
+            LocalPayloadLifecycleState::Uploading
+        );
+        assert_eq!(
+            backend.object_stats(3).unwrap().origin,
+            LocalPayloadOrigin::Scratch
+        );
+        assert!(backend.is_evictable(4));
+        for id in 1..=3 {
+            let before = backend.object_stats(id).unwrap();
+            backend.put_with_checksum(id, b"scene", true, None).unwrap();
+            assert_eq!(backend.object_stats(id).unwrap(), before);
+            assert_eq!(backend.get(id).unwrap().as_ref(), b"scene");
+        }
+    }
+
+    #[test]
+    fn cleanup_unpinned_holds_mutation_gate_during_companion_removal() {
+        let temp = studiofs_test_support::workspace_target_tempdir("cleanup-gate-");
+        let layout = LocalPayloadLayout::from_cache_root(temp.path());
+        create_v3_marker(&layout);
+        let backend = LocalPayloadBackendRuntime::open(LocalPayloadBackendConfig {
+            cache_root: temp.path().to_path_buf(),
+            volume_uuid: [0xCD; 16],
+        })
+        .unwrap();
+        backend.put(1, b"one", true).unwrap();
+        backend.put(2, b"two", true).unwrap();
+        backend.pin(2);
+        let removed = backend
+            .cleanup_unpinned(&[1, 2], PayloadCleanup::Evict, &mut |id| {
+                assert_eq!(id, 1);
+                assert!(backend.payload_mutation_gates[1].try_lock().is_none());
+                assert!(backend.payload_mutation_gates[3].try_lock().is_some());
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(removed, [1]);
+        assert!(!backend.contains(1));
+        assert!(backend.contains(2));
+        backend.unpin(2);
     }
 
     #[test]
@@ -4388,6 +4601,64 @@ mod tests {
         assert!(backend.contains(4));
         assert!(backend.contains(5));
         assert_eq!(backend.index.stats().unwrap().budgeted_bytes(), 24);
+    }
+
+    #[test]
+    fn batch_budget_stage_retry_charges_only_new_writer_outputs() {
+        let temp = studiofs_test_support::workspace_target_tempdir("stage-budget-");
+        let backend = small_budget_backend(temp.path());
+        let entries = [1, 2, 3].map(|object_id| LocalPayloadPut {
+            object_id,
+            data: Bytes::from(vec![object_id as u8; 16]),
+            evictable: false,
+        });
+        assert_eq!(backend.put_writer_batch(&entries[..1]).unwrap(), [1]);
+        backend.pin(1);
+
+        // The original slice plus one new slice fit the 32-byte budget exactly.
+        assert_eq!(backend.put_writer_batch(&entries[..2]).unwrap(), [2]);
+        assert!(backend.put_writer_batch(&entries[..2]).unwrap().is_empty());
+        assert_eq!(backend.low_space_exhausted_wait_count(), 0);
+        assert!(matches!(
+            backend.put_writer_batch(&entries),
+            Err(LocalPayloadBackendError::CapacityExhausted {
+                needed: 16,
+                free: 0
+            })
+        ));
+        assert_eq!(backend.index.stats().unwrap().budgeted_bytes(), 32);
+        assert_eq!(backend.budget_reservations.lock().bytes, 0);
+        assert!(backend.is_runtime_pinned(1));
+        for entry in &entries[..2] {
+            assert_eq!(backend.get_for_upload(entry.object_id).unwrap(), entry.data);
+            assert_eq!(
+                backend.lifecycle_state(entry.object_id),
+                LocalPayloadLifecycleState::Dirty
+            );
+        }
+        assert!(!backend.contains(3));
+        backend.unpin(1);
+    }
+
+    #[test]
+    fn batch_budget_stage_retry_accounts_for_output_reclaimed_during_admission() {
+        let temp = studiofs_test_support::workspace_target_tempdir("stage-reclaim-");
+        let backend = small_budget_backend(temp.path());
+        let entries = writer_pair(1);
+        backend.put_writer_batch(&entries[..1]).unwrap();
+        backend.mark_uploaded(1).unwrap();
+        backend.put(3, &[3; 16], false).unwrap();
+
+        // Reclaiming the uploaded slice makes room for just one of the two writes.
+        assert!(matches!(
+            backend.put_writer_batch(&entries),
+            Err(LocalPayloadBackendError::CapacityExhausted { .. })
+        ));
+        assert!(!backend.contains(1));
+        assert!(!backend.contains(2));
+        assert_eq!(backend.get_for_upload(3).unwrap().as_ref(), &[3; 16]);
+        assert_eq!(backend.index.stats().unwrap().budgeted_bytes(), 16);
+        assert_eq!(backend.budget_reservations.lock().bytes, 0);
     }
 
     #[test]

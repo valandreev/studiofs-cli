@@ -1874,6 +1874,29 @@ mod tests {
     }
 
     #[test]
+    fn no_replace_preserves_source_for_retained_trash_view() {
+        for days in [7, 0] {
+            let tmp = studiofs_test_support::workspace_target_tempdir("retained-collision-");
+            let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retained-collision");
+            let (trash, receipt, view) = retained_source_in_trash(&vfs, &meta, &rt);
+            if days == 0 {
+                meta.compare_and_set_trash_days(1, 0).unwrap().unwrap();
+            }
+            let next = vfs.create(ROOT_INO, b"next", 0, 0, 0o644).unwrap();
+            let result = vfs.rename(ROOT_INO, b"next", trash, view.as_bytes(), false);
+            assert!(
+                matches!(result, Err(VfsError::Meta(MetaError::EntryExists { .. }))),
+                "retention days {days}: {result:?}"
+            );
+            assert_eq!(meta.lookup(ROOT_INO, b"next").unwrap().ino, next.ino);
+            assert_eq!(
+                vfs.trash_view_receipt_for(trash, view.as_bytes()).unwrap(),
+                Some(receipt)
+            );
+        }
+    }
+
+    #[test]
     fn trash_view_restore_moves_entry_back_and_hides_its_view() {
         let tmp = studiofs_test_support::workspace_target_tempdir("retained-trash-restore-");
         let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retained-trash-restore");

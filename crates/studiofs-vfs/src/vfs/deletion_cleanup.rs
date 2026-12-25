@@ -1,6 +1,7 @@
 use super::{DeletedInodeCleanup, Ino, MetaError, StudioVfs, VfsMeta, VfsResult};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use studiofs_cache::{CachedStore, local::PayloadCleanup};
 use studiofs_meta::OrphanInodeFinalization;
 use tracing::{debug, warn};
 
@@ -191,7 +192,6 @@ impl StudioVfs {
             .run_maintenance(|meta| meta.sync_local_metadata())
             .await?;
         let cached_store = self.cached_store.clone();
-        let backend = self.local_payload_backend.clone();
         let state = self.state.clone();
         let ((finished, first_error), _) = run_local_cache_io_blocking(move || {
             #[cfg(test)]
@@ -199,29 +199,28 @@ impl StudioVfs {
             let mut finished = Vec::new();
             let mut first_error = None;
             for (ino, objects, finishes_inode, _session) in removals {
+                let mut removed_count = 0;
                 let removed = objects
                     .chunks(studiofs_cache::PAYLOAD_REMOVAL_CHUNK_OBJECTS)
                     .try_for_each(|batch| -> VfsResult<()> {
-                        cached_store.remove_staged_upload_batch(batch)?;
-                        backend.remove_batch(batch)?;
-                        cached_store.remove_hot_upload_batch(batch);
-                        {
-                            let mut evictions = state.upload.pending_evictions.lock();
-                            for id in batch {
-                                evictions.remove(id);
-                            }
-                        }
-                        cached_store.forget_retired_uploads(ino, batch);
+                        let ids = Self::cleanup_payload_batch(
+                            &cached_store,
+                            &state,
+                            batch,
+                            PayloadCleanup::Discard,
+                        )?;
+                        removed_count += ids.len();
+                        cached_store.forget_retired_uploads(ino, &ids);
                         Ok(())
                     });
                 match removed {
                     Ok(()) => {
                         tracing::info!(
                             ino,
-                            removed_objects = objects.len(),
+                            removed_objects = removed_count,
                             "reclaimed retired local payloads"
                         );
-                        if finishes_inode {
+                        if finishes_inode && removed_count == objects.len() {
                             finished.push(ino);
                         }
                     }
@@ -476,51 +475,67 @@ impl StudioVfs {
         deferred_local_payloads_len
     }
 
+    fn cleanup_payload_batch(
+        store: &CachedStore,
+        state: &super::VfsState,
+        ids: &[u64],
+        mode: PayloadCleanup,
+    ) -> VfsResult<Vec<u64>> {
+        let removed = store.cleanup_payloads(ids, mode)?;
+        let mut pending = state.upload.pending_evictions.lock();
+        for id in &removed {
+            pending.remove(id);
+        }
+        Ok(removed)
+    }
+
+    fn cleanup_inode_payloads(
+        store: &CachedStore,
+        state: &super::VfsState,
+        ino: Ino,
+        ids: &[u64],
+        mode: PayloadCleanup,
+    ) {
+        for batch in ids.chunks(studiofs_cache::PAYLOAD_REMOVAL_CHUNK_OBJECTS) {
+            match Self::cleanup_payload_batch(store, state, batch, mode) {
+                Ok(removed) => debug!(
+                    ino,
+                    removed_objects = removed.len(),
+                    "cleaned up local payloads"
+                ),
+                Err(error) => warn!(ino, %error, "local payload cleanup failed"),
+            }
+        }
+    }
+
+    async fn evict_local_payloads(&self, ino: Ino, ids: Vec<u64>, mode: PayloadCleanup) {
+        let store = self.cached_store.clone();
+        let state = self.state.clone();
+        if let Err(error) = run_local_cache_io_blocking(move || {
+            Self::cleanup_inode_payloads(&store, &state, ino, &ids, mode);
+            Ok(())
+        })
+        .await
+        {
+            warn!(ino, %error, "local payload cleanup task failed");
+        }
+    }
+
     fn schedule_deleted_inode_cache_eviction(&self, ino: Ino, object_ids: Vec<u64>) {
         if object_ids.is_empty() {
             return;
         }
         let cached_store = self.cached_store.clone();
-        let local_payload_backend = self.local_payload_backend.clone();
         let state = self.state.clone();
         let cleanup = move || {
             #[cfg(test)]
             state.upload.pause_deleted_inode_eviction_for_test();
-            let mut forced_pinned = 0;
-            for &object_id in &object_ids {
-                if cached_store.is_pinned(object_id) {
-                    forced_pinned += 1;
-                    cached_store.unpin(object_id);
-                }
-            }
-            {
-                let mut pending_evictions = state.upload.pending_evictions.lock();
-                for object_id in &object_ids {
-                    pending_evictions.remove(object_id);
-                }
-            }
-            cached_store.remove_hot_upload_batch(&object_ids);
-            if let Err(error) = cached_store.remove_staged_upload_batch(&object_ids) {
-                warn!(
-                    ino,
-                    object_count = object_ids.len(),
-                    error = %error,
-                    "deferred deleted inode upload-stage cleanup failed"
-                );
-            }
-            if let Err(error) = local_payload_backend.remove_batch(&object_ids) {
-                warn!(
-                    ino,
-                    object_count = object_ids.len(),
-                    error = %error,
-                    "deferred deleted inode local payload cleanup failed"
-                );
-            }
-            debug!(
-                "deferred deleted inode cache eviction: ino={} evicted {} blocks, forced_pinned={}",
+            Self::cleanup_inode_payloads(
+                &cached_store,
+                &state,
                 ino,
-                object_ids.len(),
-                forced_pinned
+                &object_ids,
+                PayloadCleanup::Discard,
             );
         };
 
@@ -591,7 +606,7 @@ impl StudioVfs {
         Ok(())
     }
 
-    /// Immediately evict **all** blocks for `ino` from every cache tier.
+    /// Immediately reclaim blocks released by `ino` that have no remaining pins.
     ///
     /// Called by `unlink()` so that deleted file data is no longer occupying
     /// disk / RAM space without waiting for the next background GC run.
@@ -615,46 +630,8 @@ impl StudioVfs {
         // for ordinary cache pressure or upload completion.
         self.cancel_pending_uploads_for_inode(ino);
 
-        let mut forced_pinned = 0;
-        for &object_id in object_ids {
-            if self.cached_store.is_pinned(object_id) {
-                forced_pinned += 1;
-                self.cached_store.unpin(object_id);
-            }
-        }
-
-        {
-            let mut pending_evictions = self.state.upload.pending_evictions.lock();
-            for object_id in object_ids {
-                pending_evictions.remove(object_id);
-            }
-        }
-
-        self.upload_hot_remove_batch(object_ids);
-        if let Err(error) = self.upload_stage_remove_batch_async(object_ids).await {
-            warn!(
-                ino,
-                error = %error,
-                evicted_blocks = object_ids.len(),
-                "evict_inode: upload stage batch removal failed"
-            );
-        }
-        if !object_ids.is_empty()
-            && let Err(error) = self.payload_store_remove_batch_async(object_ids).await
-        {
-            warn!(
-                ino,
-                error = %error,
-                evicted_blocks = object_ids.len(),
-                "evict_inode: local backend batch removal failed"
-            );
-        }
-        debug!(
-            "evict_inode: ino={} evicted {} blocks, forced_pinned={}",
-            ino,
-            object_ids.len(),
-            forced_pinned
-        );
+        self.evict_local_payloads(ino, object_ids.to_vec(), PayloadCleanup::Discard)
+            .await;
 
         // Invalidate readahead state for this inode.
         self.readahead.evict(ino);
@@ -680,50 +657,15 @@ impl StudioVfs {
             .filter(|object_id| {
                 !pending_upload_object_ids.contains(object_id)
                     && !live_extent_object_ids.contains(object_id)
+                    && !self.cached_store.is_pinned(*object_id)
             })
             .collect::<Vec<_>>();
         if object_ids.is_empty() {
             return;
         }
 
-        let mut forced_pinned = 0;
-        for &object_id in &object_ids {
-            if self.cached_store.is_pinned(object_id) {
-                forced_pinned += 1;
-                self.cached_store.unpin(object_id);
-            }
-        }
-
-        {
-            let mut pending_evictions = self.state.upload.pending_evictions.lock();
-            for object_id in &object_ids {
-                pending_evictions.remove(object_id);
-            }
-        }
-
-        self.upload_hot_remove_batch(&object_ids);
-        if let Err(error) = self.upload_stage_remove_batch_async(&object_ids).await {
-            warn!(
-                ino,
-                error = %error,
-                evicted_blocks = object_ids.len(),
-                "evict_payload_objects: upload stage batch removal failed"
-            );
-        }
-        if let Err(error) = self.payload_store_remove_batch_async(&object_ids).await {
-            warn!(
-                ino,
-                error = %error,
-                evicted_blocks = object_ids.len(),
-                "evict_payload_objects: local backend batch removal failed"
-            );
-        }
-        debug!(
-            "evict_payload_objects: ino={} evicted {} blocks, forced_pinned={}",
-            ino,
-            object_ids.len(),
-            forced_pinned
-        );
+        self.evict_local_payloads(ino, object_ids, PayloadCleanup::Evict)
+            .await;
 
         self.readahead.evict(ino);
         self.clear_access_tracking(ino);

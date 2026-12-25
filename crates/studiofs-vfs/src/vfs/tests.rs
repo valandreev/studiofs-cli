@@ -7358,6 +7358,37 @@ fn retired_payload_reclamation_skips_busy_inode_without_queueing_on_its_gate() {
 }
 
 #[test]
+fn retired_payload_rechecks_runtime_pin_at_removal_and_retries() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("late-pin-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "late-pin");
+    rt.block_on(async {
+        let attr = vfs.create(ROOT_INO, b"empty", 0, 0, 0o644).unwrap();
+        let id = 991_910;
+        let store = vfs.cached_store();
+        store.put(id, b"scene", false).unwrap();
+        store.link_upload_stage_batch(&[id]).unwrap();
+        store.submit_upload(attr.ino, 0, id, 0);
+        let op = vfs
+            .pending_uploads_snapshot_for_inode(attr.ino)
+            .pop()
+            .unwrap();
+        store.cancel_upload(&op);
+        let backend = vfs.local_payload_backend.clone();
+        *vfs.state.read.before_retired_payload_removal.lock() =
+            Some(Box::new(move || backend.pin(id)));
+        vfs.reclaim_retired_local_payloads().await.unwrap();
+        assert!(store.contains(id));
+        assert!(store.has_staged_upload(id));
+        assert!(store.retired_uploads()[&attr.ino].contains(&id));
+        vfs.local_payload_backend.unpin(id);
+        vfs.reclaim_retired_local_payloads().await.unwrap();
+        assert!(!store.contains(id));
+        assert!(!store.has_staged_upload(id));
+        assert!(store.retired_uploads().is_empty());
+    });
+}
+
+#[test]
 fn retired_payload_reclamation_retries_stage_cleanup_failure() {
     let tmp = studiofs_test_support::workspace_target_tempdir("scrub-retry-");
     let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "retire-retry");
@@ -17983,6 +18014,103 @@ fn payload_evict_does_not_cancel_unpublished_inode_missing_from_snapshot() {
 }
 
 #[test]
+fn metadata_eviction_keeps_unsubmitted_local_writer_bytes() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("writer-retention-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "writer-retention");
+    rt.block_on(async {
+        let store = vfs.cached_store();
+        store.put(8020, b"scene", false).unwrap();
+        store.link_upload_stage_batch(&[8020]).unwrap();
+        vfs.evict_payload_objects_from_caches(42, &[8020]).await;
+        assert!(store.contains(8020));
+        assert!(store.has_staged_upload(8020));
+    });
+}
+
+#[test]
+fn cleanup_keeps_runtime_pins_and_evicts_unowned_neighbors() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("cleanup-pins-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "cleanup-pins");
+    rt.block_on(async {
+        let store = vfs.cached_store();
+        for id in 8010..8016 {
+            store.put(id, b"scene", true).unwrap();
+            store.link_upload_stage_batch(&[id]).unwrap();
+            if id % 2 == 0 {
+                vfs.local_payload_backend.pin(id);
+            }
+        }
+        vfs.evict_payload_objects_from_caches(42, &[8010, 8011])
+            .await;
+        vfs.evict_inode_from_caches(43, &[8012, 8013]).await;
+        vfs.finalize_deleted_inode_runtime_cleanup_deferred_cache_eviction(44, vec![8014, 8015]);
+        let tasks = std::mem::take(&mut *vfs.state.shutdown.background_cleanup_tasks.lock());
+        assert!(!tasks.is_empty());
+        for task in tasks {
+            tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        for id in 8010..8016 {
+            assert_eq!(store.contains(id), id % 2 == 0, "primary {id}");
+            assert_eq!(store.has_staged_upload(id), id % 2 == 0, "stage {id}");
+            if id % 2 == 0 {
+                vfs.local_payload_backend.unpin(id);
+            }
+        }
+    });
+}
+
+#[test]
+fn deleted_inode_cleanup_preserves_other_upload_pins() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("delete-owner-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "delete-owner");
+    rt.block_on(async {
+        let store = vfs.cached_store();
+        for object in [8008, 8009] {
+            store.put(object, b"scene", false).unwrap();
+            store.link_upload_stage_batch(&[object]).unwrap();
+            store.submit_upload(43, 0, object, 1);
+        }
+        vfs.evict_inode_from_caches(42, &[8008]).await;
+        vfs.finalize_deleted_inode_runtime_cleanup_deferred_cache_eviction(44, vec![8009]);
+        let tasks = std::mem::take(&mut *vfs.state.shutdown.background_cleanup_tasks.lock());
+        assert!(!tasks.is_empty());
+        for task in tasks {
+            tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(store.snapshot_pending_uploads_for_ino(43).len(), 2);
+        for object in [8008, 8009] {
+            assert!(store.is_pinned(object));
+            assert!(store.has_staged_upload(object));
+            assert!(store.contains(object));
+        }
+    });
+}
+
+#[test]
+fn metadata_eviction_preserves_payload_pinned_by_current_upload_owner() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("upload-owner-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "upload-owner");
+    rt.block_on(async {
+        let store = vfs.cached_store();
+        let object = 8006;
+        store.put(object, b"scene", false).unwrap();
+        store.link_upload_stage_batch(&[object]).unwrap();
+        store.submit_upload(43, 0, object, 1);
+        vfs.evict_payload_objects_from_caches(42, &[object]).await;
+        assert!(store.is_pinned(object));
+        assert!(store.has_staged_upload(object));
+        assert!(store.contains(object));
+        assert_eq!(store.snapshot_pending_uploads_for_ino(43).len(), 1);
+    });
+}
+
+#[test]
 fn metadata_eviction_keeps_completed_overlay_payload_until_publication() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "completed-overlay-payload-evict");
@@ -20395,7 +20523,7 @@ fn deferred_namespace_drain_abandons_permanent_failure() {
     let (rt, vfs, meta) = make_test_vfs(&tmp, "deferred-namespace-abandons-failure");
     let _guard = rt.enter();
     rt.block_on(async {
-        // A regular-file parent is a failure no conflict handling can contain.
+        // A regular-file parent triggers a permanent admission failure.
         let parent = 9_000_001;
         meta.create_file_with_ino(parent, ROOT_INO, b"file-parent", 0, 0, 0o644)
             .expect("create regular-file parent");
@@ -20481,6 +20609,73 @@ fn deferred_namespace_drain_abandons_permanent_failure() {
             matches!(shutdown_error, VfsError::MetadataPersistenceDegraded),
             "unexpected shutdown error: {shutdown_error:?}"
         );
+    });
+}
+
+#[test]
+fn deferred_namespace_permanent_failure_preserves_independent_creates() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "deferred-independent");
+    let _guard = rt.enter();
+    hold_deferred_namespace_drain(&vfs, true);
+    let parent = meta
+        .create_file(ROOT_INO, b"file-parent", 0, 0, 0o644)
+        .unwrap();
+    let before = vfs
+        .create_with_deferred_metadata_admission(ROOT_INO, b"before", 0, 0, 0o644, rt.handle())
+        .unwrap();
+    let writer = vfs
+        .open_created_file_with_known_attr(&before, OpenFlags::RDWR, false)
+        .unwrap();
+    rt.block_on(vfs.write_fh(writer, before.ino, 0, b"pending"))
+        .unwrap();
+    // Same permanent create failure as deferred_namespace_drain_abandons_permanent_failure.
+    let failed = InodeAttr::new_dir(9_000_002, parent.ino, 0, 0, 0o755);
+    vfs.enqueue_deferred_namespace_op(
+        Some(super::namespace::DeferredNamespaceKey::new(
+            parent.ino, b"dir",
+        )),
+        failed.clone(),
+        super::namespace::DeferredNamespaceOp::CreateDir {
+            attr: failed.clone(),
+            parent: parent.ino,
+            name: b"dir".to_vec(),
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+        },
+    )
+    .unwrap();
+    // Include independent work both in the rolled-back batch and beyond it.
+    let mut independent = vec![(b"before".to_vec(), before.ino)];
+    for i in 0..DEFERRED_NAMESPACE_BATCH_MAX_OPERATIONS {
+        let name = format!("file-{i}").into_bytes();
+        let attr = vfs
+            .create_with_deferred_metadata_admission(ROOT_INO, &name, 0, 0, 0o644, rt.handle())
+            .unwrap();
+        independent.push((name, attr.ino));
+    }
+    hold_deferred_namespace_drain(&vfs, false);
+    rt.block_on(async {
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            vfs.drain_deferred_namespace_metadata_for_barrier(),
+        )
+        .await
+        .expect("degraded drain should settle");
+        assert!(matches!(result, Err(VfsError::MetadataPersistenceDegraded)));
+        assert!(vfs.ensure_no_deferred_namespace_error(failed.ino).is_err());
+        for (name, ino) in independent {
+            assert_eq!(meta.lookup(ROOT_INO, &name).unwrap().ino, ino);
+            vfs.ensure_no_deferred_namespace_error(ino).unwrap();
+        }
+        assert_eq!(
+            vfs.read(before.ino, 0, 7).await.unwrap().as_ref(),
+            b"pending"
+        );
+        let inner = vfs.state.namespace.deferred.inner.lock();
+        assert_eq!(inner.settled_operations, inner.admitted_operations);
+        assert_eq!(inner.backlog_operations, 0);
     });
 }
 
@@ -21047,6 +21242,93 @@ fn rename_over_dir_reports_not_empty_for_pending_deferred_child() {
     assert_eq!(meta.lookup(dir, b"child").expect("child").ino, child.ino);
     vfs.ensure_deferred_namespace_metadata_healthy()
         .expect("mount stays healthy");
+}
+
+#[test]
+fn retained_trash_restore_waits_for_pending_destination_directory() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retained-pending-parent");
+    let _guard = rt.enter();
+    meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+    let trash = meta
+        .create_dir(ROOT_INO, b"$RECYCLE.BIN", 0, 0, 0o755)
+        .unwrap();
+    let file = vfs.create(ROOT_INO, b"file", 0, 0, 0o644).unwrap();
+    vfs.rename(ROOT_INO, b"file", trash.ino, b"$R000001", false)
+        .unwrap();
+    let view = vfs
+        .readdir(trash.ino)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name.starts_with(b"$R"))
+        .unwrap();
+    hold_deferred_namespace_drain(&vfs, true);
+    let dir = vfs
+        .mkdir_with_deferred_metadata_admission(ROOT_INO, b"destination", 0, 0, 0o755, rt.handle())
+        .unwrap();
+    // A later source flush can drain the queue and hide a premature restore.
+    *vfs.retained_restore_hook.lock() = Some(Arc::new(move |vfs, stage| {
+        if stage == RetainedRestoreStage::Entered {
+            assert_eq!(
+                vfs.sync_meta()
+                    .lookup(ROOT_INO, b"destination")
+                    .expect("destination must commit before restore validation")
+                    .ino,
+                dir.ino
+            );
+        }
+        Box::pin(async {})
+    }));
+    rt.block_on(async {
+        let mut restore =
+            std::pin::pin!(vfs.rename_inner(trash.ino, &view.name, dir.ino, b"file", false));
+        assert!(futures::poll!(restore.as_mut()).is_pending());
+        release_deferred_drain(&vfs, &rt);
+        tokio::time::timeout(Duration::from_secs(3), restore)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.lookup(dir.ino, b"file").unwrap().ino, file.ino);
+    });
+}
+
+#[test]
+fn retained_trash_rename_includes_pending_deferred_descendant() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retained-pending-child");
+    let _guard = rt.enter();
+    meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+    let trash = meta
+        .create_dir(ROOT_INO, b"$RECYCLE.BIN", 0, 0, 0o755)
+        .unwrap();
+    let dir = vfs.mkdir(ROOT_INO, b"dir", 0, 0, 0o755).unwrap();
+    let nested = vfs.mkdir(dir.ino, b"nested", 0, 0, 0o755).unwrap();
+    hold_deferred_namespace_drain(&vfs, true);
+    let child = vfs
+        .create_with_deferred_metadata_admission(nested.ino, b"child", 0, 0, 0o644, rt.handle())
+        .unwrap();
+    rt.block_on(async {
+        let mut rename =
+            std::pin::pin!(vfs.rename_inner(ROOT_INO, b"dir", trash.ino, b"$R000001", false));
+        assert!(
+            futures::poll!(rename.as_mut()).is_pending(),
+            "retention must wait for the admitted child"
+        );
+        release_deferred_drain(&vfs, &rt);
+        tokio::time::timeout(Duration::from_secs(3), rename)
+            .await
+            .unwrap()
+            .unwrap();
+        let view = vfs
+            .readdir(trash.ino)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.name.starts_with(b"$R"))
+            .unwrap();
+        let subdir = vfs.lookup(view.ino, b"nested").unwrap();
+        assert!(vfs.lookup(subdir.ino, b"child").is_ok());
+        assert_eq!(meta.lookup(nested.ino, b"child").unwrap().ino, child.ino);
+    });
 }
 
 #[test]

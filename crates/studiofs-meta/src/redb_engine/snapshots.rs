@@ -685,6 +685,22 @@ impl RedbMetaEngine {
             let mut table = txn
                 .open_table(COUNTERS_TABLE)
                 .map_err(|e| MetaError::Storage(e.to_string()))?;
+            // Scratch survives snapshot replacement. Standalone redb shares
+            // this high-water mark between inodes and local payload objects.
+            use redb::ReadableTableMetadata;
+            let scratch_floor = if !txn
+                .open_table(SCRATCH_INODES)
+                .map_err(scratch::storage_error)?
+                .is_empty()?
+                || !txn
+                    .open_table(SCRATCH_ORPHANS)
+                    .map_err(scratch::storage_error)?
+                    .is_empty()?
+            {
+                table.get(counters::NEXT_INODE)?.map(|value| value.value())
+            } else {
+                None
+            };
             table
                 .retain(|name, _| {
                     preserve_local_state
@@ -706,6 +722,13 @@ impl RedbMetaEngine {
                 table
                     .insert(k.as_str(), *v)
                     .map_err(|e| MetaError::Storage(e.to_string()))?;
+            }
+            if let Some(floor) = scratch_floor
+                && table
+                    .get(counters::NEXT_INODE)?
+                    .is_none_or(|value| value.value() < floor)
+            {
+                table.insert(counters::NEXT_INODE, floor)?;
             }
         }
         {

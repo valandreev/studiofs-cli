@@ -21,6 +21,12 @@ use studiofs_meta::engine::NamespaceMutation;
 use studiofs_meta::schema::PayloadRefState;
 use tracing::trace;
 
+struct FailedDeferredCreate {
+    index: usize,
+    invalid_parent: Option<Ino>,
+    degrade: bool,
+}
+
 struct TruncateMutation {
     removed_objects: Vec<(u32, u64)>,
     restore_slices: ChunkSliceBatch,
@@ -881,7 +887,7 @@ impl StudioVfs {
     ///
     /// Returns once committed metadata knows the inode, even while later
     /// queued operations for it (such as attribute updates) remain pending.
-    async fn wait_for_deferred_namespace_create(&self, ino: Ino) -> VfsResult<()> {
+    pub(super) async fn wait_for_deferred_namespace_create(&self, ino: Ino) -> VfsResult<()> {
         // Re-read committed metadata only after this inode's progress moved,
         // not on every settle of an unrelated inode.
         let mut checked = None;
@@ -929,6 +935,11 @@ impl StudioVfs {
             self.wait_for_deferred_namespace_metadata(attr.ino).await?;
         }
         Ok(())
+    }
+
+    fn has_pending_creates(&self) -> bool {
+        let inner = self.state.namespace.deferred.inner.lock();
+        !inner.entries.is_empty()
     }
 
     /// Return whether an acknowledged create under `dir` has not settled yet.
@@ -1289,19 +1300,30 @@ impl StudioVfs {
                         break;
                     }
                     Err(error) => {
-                        if let Some(conflict_index) = Self::namespace_conflict_index(&error, &batch)
+                        if let Some(failure) =
+                            Self::failed_deferred_create(&error, &batch, attempts)
                         {
+                            let conflict_index = failure.index;
+                            if failure.degrade {
+                                self.state
+                                    .namespace
+                                    .deferred
+                                    .degraded
+                                    .store(true, Ordering::Release);
+                                attempts = 0;
+                                error!(error = %error, "deferred create failed permanently; stopping new admissions");
+                            }
                             let conflicting_operation = batch.remove(conflict_index);
                             let conflict_op = conflicting_operation.kind();
-                            // Siblings under a removed parent fail the same way;
+                            // Siblings under an invalid parent fail the same way;
                             // drop them now instead of one rolled-back commit each.
-                            let removed_parent = Self::namespace_conflict_removed_parent(&error);
+                            let invalid_parent = failure.invalid_parent;
                             let mut abandoned_inodes = HashSet::from([conflicting_operation.ino()]);
                             let mut abandoned_operations = vec![conflicting_operation];
                             for op in batch.split_off(conflict_index) {
                                 if Self::deferred_namespace_op_depends_on(&op, &abandoned_inodes)
-                                    || (removed_parent.is_some()
-                                        && op.created_parent() == removed_parent)
+                                    || (invalid_parent.is_some()
+                                        && op.created_parent() == invalid_parent)
                                 {
                                     abandoned_inodes.insert(op.ino());
                                     abandoned_operations.push(op);
@@ -1322,7 +1344,7 @@ impl StudioVfs {
                                 abandoned_operations = batch_abandoned + queued_abandoned,
                                 queued_abandoned_operations = queued_abandoned,
                                 remaining_operations = batch.len(),
-                                "deferred namespace metadata operations lost a concurrent namespace conflict; retrying independent operations without degrading mount"
+                                "deferred create failed; retrying independent operations"
                             );
                             continue;
                         }
@@ -1389,31 +1411,33 @@ impl StudioVfs {
         }
     }
 
-    /// Return the batch position of a create that can never commit: its name was
-    /// taken, or its parent directory is gone. Retrying cannot help, and only
-    /// that create and its dependents are lost.
-    fn namespace_conflict_index(error: &VfsError, batch: &[DeferredNamespaceOp]) -> Option<usize> {
+    /// Name and missing-parent conflicts settle immediately. A non-directory
+    /// parent still exhausts the retry budget and stops new admissions, but
+    /// the failed create and its dependents can be isolated just as precisely.
+    fn failed_deferred_create(
+        error: &VfsError,
+        batch: &[DeferredNamespaceOp],
+        attempts: u8,
+    ) -> Option<FailedDeferredCreate> {
         let VfsError::Meta(MetaError::NamespaceBatchOperation { index, source }) = error else {
             return None;
         };
-        let op = batch.get(*index)?;
-        match source.as_ref() {
-            MetaError::EntryExists { .. } => Some(*index),
-            MetaError::InodeNotFound(missing) if op.created_parent() == Some(*missing) => {
-                Some(*index)
+        let parent = batch.get(*index)?.created_parent()?;
+        let (invalid_parent, degrade) = match source.as_ref() {
+            MetaError::EntryExists { .. } => (None, false),
+            MetaError::InodeNotFound(ino) if parent == *ino => (Some(parent), false),
+            MetaError::NotADirectory(ino)
+                if parent == *ino && attempts + 1 >= DEFERRED_NAMESPACE_MAX_RETRIES =>
+            {
+                (Some(parent), true)
             }
-            _ => None,
-        }
-    }
-
-    fn namespace_conflict_removed_parent(error: &VfsError) -> Option<Ino> {
-        let VfsError::Meta(MetaError::NamespaceBatchOperation { source, .. }) = error else {
-            return None;
+            _ => return None,
         };
-        match source.as_ref() {
-            MetaError::InodeNotFound(missing) => Some(*missing),
-            _ => None,
-        }
+        Some(FailedDeferredCreate {
+            index: *index,
+            invalid_parent,
+            degrade,
+        })
     }
 
     /// Return the inode of a failed `SetAttr` whose own inode no longer exists.
@@ -4790,19 +4814,6 @@ impl StudioVfs {
             }
             return Err(VfsError::OperationNotSupported);
         }
-        // Period zero is a direct delete (the OS "do not use the Recycle Bin"
-        // behavior). A fresh trash name is not a collision; an existing one is.
-        if !replace_if_exists
-            && target_is_trash
-            && !self.trash_retention_enabled()?
-            && if new_parent >= super::FIRST_IGNORED_INO {
-                self.trash_child_attr(new_parent, new_name)?.is_some()
-            } else {
-                meta.lookup(new_parent, new_name).is_ok()
-            }
-        {
-            return self.reject_nontransactional_no_replace(new_parent, new_name);
-        }
         if let Some(source) = source_ignored {
             // Discard entries hold no bytes, so trashing one is a delete; any
             // other move into the ordinary namespace would drop its subtree.
@@ -4945,16 +4956,40 @@ impl StudioVfs {
             || (replace_if_exists
                 && (self.is_posix_trash_move_target_dir(new_parent)?
                     || self.directory_has_probable_trash_ancestor(new_parent)?));
-        if target_is_trash && self.trash_retention_enabled()? {
-            return self.retain_entry_into_trash(
-                &namespace_mutations,
-                parent,
-                name,
-                new_parent,
-                new_name,
-            );
-        }
         if target_is_trash {
+            let retain = self.trash_retention_enabled()?;
+            // The retained view walks committed metadata. Drain the current
+            // cutoff once to include pending descendants at every depth.
+            if retain && source_attr.kind == FileType::Directory && self.has_pending_creates() {
+                self.drain_deferred_namespace_metadata_for_barrier().await?;
+                if meta.lookup(parent, name)?.ino != source_entry.ino {
+                    return Err(MetaError::TargetChanged.into());
+                }
+            }
+            // A projected name can still exist after retention is disabled. Check
+            // the visible namespace before either retaining or deleting the source.
+            if !replace_if_exists {
+                match self.lookup(new_parent, new_name) {
+                    Ok(_) => {
+                        return Err(MetaError::EntryExists {
+                            parent: new_parent,
+                            name: new_name_display.into_owned(),
+                        }
+                        .into());
+                    }
+                    Err(VfsError::Meta(MetaError::EntryNotFound { .. })) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if retain {
+                return self.retain_entry_into_trash(
+                    &namespace_mutations,
+                    parent,
+                    name,
+                    new_parent,
+                    new_name,
+                );
+            }
             debug!(
                 parent,
                 name = %name_display,
