@@ -5531,6 +5531,73 @@ fn startup_replay_cancels_ready_inode_stale_pending_upload() {
 }
 
 #[test]
+fn startup_replay_preserves_bound_upload_until_attributes_reconcile() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "bound-pending");
+    let mut attr = vfs.create(ROOT_INO, b"pending", 0, 0, 0o644).unwrap();
+    attr.size = 4;
+    attr.content_epoch = 1;
+    attr.upload_state = MetaUploadState::Uploading;
+    vfs.local_payload_backend()
+        .put(9102, b"keep", false)
+        .unwrap();
+    vfs.cached_store().submit_upload(attr.ino, 0, 9102, 1);
+    meta.remove_attr(attr.ino).unwrap();
+    let pending = vfs.cached_store().snapshot_pending_uploads();
+    vfs.replay_dirty_uploads_from_local_backend(&pending, &[]);
+    assert!(vfs.local_payload_backend().contains(9102));
+    assert_eq!(vfs.pending_uploads_for_inode(attr.ino), vec![(0, 9102, 1)]);
+
+    meta.set_attr(&attr).unwrap();
+    let pending = vfs.cached_store().snapshot_pending_uploads();
+    vfs.replay_dirty_uploads_from_local_backend(&pending, std::slice::from_ref(&attr));
+    assert_eq!(
+        vfs.live_extent_records_for_inode(attr.ino),
+        vec![(0, 9102, 1)]
+    );
+}
+
+#[test]
+fn startup_replay_preserves_bound_empty_draft_without_writer_intent() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "bound-draft");
+    let mut attr = vfs.create(ROOT_INO, b"draft", 0, 0, 0o644).unwrap();
+    attr.upload_state = MetaUploadState::Uploading;
+    meta.set_attr(&attr).unwrap();
+    vfs.replay_dirty_uploads_after_unclean_shutdown(
+        &[],
+        std::slice::from_ref(&attr),
+        true,
+        Some(HashSet::new()),
+    );
+    assert_eq!(meta.lookup(ROOT_INO, b"draft").unwrap().ino, attr.ino);
+    assert_eq!(meta.get_attr(attr.ino).unwrap().size, 0);
+}
+
+#[test]
+fn startup_replay_preserves_bound_upload_with_stale_link_count() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "bound-upload");
+    let mut attr = vfs.create(ROOT_INO, b"bound", 0, 0, 0o644).unwrap();
+    attr.nlink = 0;
+    attr.size = 4;
+    attr.content_epoch = 1;
+    attr.upload_state = MetaUploadState::Uploading;
+    meta.set_attr(&attr).unwrap();
+    vfs.local_payload_backend()
+        .put(9101, b"keep", false)
+        .unwrap();
+    vfs.cached_store().submit_upload(attr.ino, 0, 9101, 1);
+    let pending = vfs.cached_store().snapshot_pending_uploads();
+    vfs.replay_dirty_uploads_from_local_backend(&pending, std::slice::from_ref(&attr));
+
+    assert_eq!(meta.lookup(ROOT_INO, b"bound").unwrap().ino, attr.ino);
+    assert_eq!(meta.get_attr(attr.ino).unwrap().size, 4);
+    assert_eq!(vfs.pending_uploads_for_inode(attr.ino), vec![(0, 9101, 1)]);
+    assert!(vfs.local_payload_backend().contains(9101));
+}
+
+#[test]
 fn startup_replay_removes_lost_unpublished_upload_inode_without_payload_graph() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "startup-lost-unpublished-upload");
@@ -5538,6 +5605,8 @@ fn startup_replay_removes_lost_unpublished_upload_inode_without_payload_graph() 
     let created = vfs
         .create(1, b"startup-lost-unpublished-upload.bin", 0, 0, 0o644)
         .expect("create test file");
+    meta.remove_entry(ROOT_INO, b"startup-lost-unpublished-upload.bin")
+        .expect("detach orphan name");
     let ino = created.ino;
     let stale_object_id = 7_001;
     let mut attr = meta.get_attr(ino).expect("load test attr");
@@ -5709,6 +5778,8 @@ fn startup_replay_removes_lost_unpublished_upload_inode_after_orphan_payload_cle
     let created = vfs
         .create(1, b"startup-lost-unpublished-orphan.bin", 0, 0, 0o644)
         .expect("create test file");
+    meta.remove_entry(ROOT_INO, b"startup-lost-unpublished-orphan.bin")
+        .expect("detach orphan name");
     let ino = created.ino;
     let orphan_object_id = 7_002;
     let mut attr = meta.get_attr(ino).expect("load test attr");
@@ -5745,7 +5816,7 @@ fn startup_replay_removes_lost_unpublished_upload_inode_after_orphan_payload_cle
             meta.lookup(1, b"startup-lost-unpublished-orphan.bin"),
             Err(MetaError::EntryNotFound { .. })
         ),
-        "startup replay must remove the dentry after the payload was reduced to an orphan"
+        "startup replay must leave the unlinked name absent"
     );
     assert!(
         matches!(meta.get_attr(ino), Err(MetaError::InodeNotFound(_))),

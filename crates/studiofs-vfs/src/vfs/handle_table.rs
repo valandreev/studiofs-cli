@@ -237,14 +237,14 @@ impl HandleTable {
         Some((open_file, remaining, remaining_write, release))
     }
 
-    /// Discard a stale orphan marker only when no handle or final release owns it.
+    /// Only a confirmed orphan with no handle or final release can be retired.
+    /// A metadata miss alone does not authorize discarding pending data.
     pub(super) fn begin_stale_cleanup(&self, ino: Ino) -> bool {
         let handles = self.handles.read();
         if handles.counts.contains_key(&ino) {
             return false;
         }
-        self.take_orphan(ino);
-        true
+        self.take_orphan(ino)
     }
 
     /// Get the number of open handles for an inode.
@@ -441,6 +441,7 @@ mod tests {
                 ht.handles.write().counts.get_mut(&ino).unwrap().releasing = 0;
             }
             drop(release);
+            ht.mark_orphan(ino);
             assert!(ht.begin_stale_cleanup(ino));
         }
     }
@@ -453,6 +454,7 @@ mod tests {
         let release = ht.close_with(file.fh, |_, _| {}).unwrap().3.unwrap();
         assert_eq!(ht.handles.read().counts[&42].releasing, usize::MAX);
         drop(release);
+        ht.mark_orphan(42);
         assert!(!ht.begin_stale_cleanup(42));
     }
 
@@ -469,7 +471,6 @@ mod tests {
         drop(second);
         assert_eq!(ht.open_count(42), 0);
         assert!(!ht.begin_stale_cleanup(42));
-        assert!(ht.take_orphan(42));
         drop(first);
         assert!(ht.begin_stale_cleanup(42));
     }

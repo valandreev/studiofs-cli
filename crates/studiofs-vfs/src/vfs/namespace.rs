@@ -3575,6 +3575,8 @@ mod tests {
             "test setup requires a dentry that still points to the removed inode"
         );
 
+        assert!(vfs.lookup(ROOT_INO, b".Trashes").is_err());
+        assert_eq!(meta.lookup(ROOT_INO, b".Trashes").unwrap().ino, trashes.ino);
         assert!(
             vfs.heal_dangling_entry_if_inode_missing(ROOT_INO, b".Trashes")
                 .expect("heal stale .Trashes"),

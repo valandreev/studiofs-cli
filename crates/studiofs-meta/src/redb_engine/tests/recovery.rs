@@ -666,3 +666,56 @@ fn redb_recovery_process_exit_recovers_metadata_barrier_and_consistent_volatile_
         1
     );
 }
+
+#[test]
+fn recover_undo_logs_keeps_rebound_inode_while_attributes_reconcile() {
+    let engine = temp_engine();
+    let name = b"reconciled";
+    let attr = engine.create_file(ROOT_INO, name, 0, 0, 0o644).unwrap();
+    let entry = engine.lookup(ROOT_INO, name).unwrap();
+    engine.unlink_open_handle(ROOT_INO, name).unwrap();
+    engine.add_entry(ROOT_INO, name, &entry).unwrap();
+    engine.remove_attr(attr.ino).unwrap();
+    let sequence = engine.get_counter(NEXT_EVENT_SEQ).unwrap();
+
+    assert!(engine.recover_undo_logs().unwrap().is_empty());
+    assert_eq!(engine.get_counter(NEXT_EVENT_SEQ).unwrap(), sequence);
+    assert_eq!(
+        engine.finalize_orphan_inode(attr.ino, 0).unwrap(),
+        crate::engine::OrphanInodeFinalization::Live
+    );
+    engine.set_attr(&attr).unwrap();
+    engine.recover_undo_logs().unwrap();
+    assert_eq!(engine.lookup(ROOT_INO, name).unwrap().ino, attr.ino);
+    assert_eq!(engine.get_attr(attr.ino).unwrap().ino, attr.ino);
+    assert!(engine.list_deferred_deletes().unwrap().is_empty());
+}
+
+#[test]
+fn test_recover_pending_create_requires_matching_entry_kind() {
+    let engine = temp_engine();
+    let ino = engine.next_inode().unwrap();
+    let name = b"pending";
+    engine
+        .add_pending_create(&PendingCreateRecord {
+            ino,
+            parent: ROOT_INO,
+            name: name.to_vec(),
+            kind: FileType::RegularFile,
+            created_at: 0,
+        })
+        .unwrap();
+    engine
+        .add_entry(
+            ROOT_INO,
+            name,
+            &DirEntryValue {
+                ino,
+                kind: FileType::Directory,
+            },
+        )
+        .unwrap();
+
+    assert!(engine.recover_pending_creates().unwrap().is_empty());
+    assert_eq!(engine.lookup(ROOT_INO, name).unwrap().ino, ino);
+}

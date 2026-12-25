@@ -2272,6 +2272,17 @@ pub trait MetaNamespace: Send + Sync {
         name: &[u8],
         expected_ino: Ino,
     ) -> MetaResult<Option<DirEntryValue>>;
+
+    /// Repair an exact name only if the expected inode still lacks attributes
+    /// in the same write transaction. Engines without atomic repair skip it.
+    fn remove_dangling_entry_if_matches(
+        &self,
+        _parent: Ino,
+        _name: &[u8],
+        _expected_ino: Ino,
+    ) -> MetaResult<Option<DirEntryValue>> {
+        Ok(None)
+    }
 }
 
 /// High-level filesystem operations built on top of namespace and inode primitives.

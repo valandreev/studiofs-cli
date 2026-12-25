@@ -1024,7 +1024,9 @@ the field remain decodable.
 
 ### Self-healing expectations
 
-- Dentries without live inode attrs are eventually removed by janitor recovery.
+- Lookup leaves names and pending bytes intact when attributes are unavailable.
+  Pending-create replay removes a dangling name only after confirming the intent,
+  exact binding, file type and missing inode in the same local transaction.
 - Deferred open-unlink orphan state is finalized after restart/runtime replay.
 - Undo-log records are lifecycle-managed and post-cleaned to avoid long-term
   accumulation under repeated create-cancel / open-unlink cycles.

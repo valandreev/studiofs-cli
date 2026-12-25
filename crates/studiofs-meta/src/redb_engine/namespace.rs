@@ -1,18 +1,35 @@
 use super::*;
 
+enum Removal {
+    Any,
+    Matching(Ino),
+    Dangling(Ino),
+}
+
 impl RedbMetaEngine {
     fn remove_namespace_entry(
         &self,
         parent: Ino,
         name: &[u8],
-        expected_ino: Option<Ino>,
+        condition: Removal,
     ) -> MetaResult<Option<DirEntryValue>> {
         let txn = self.begin_write_txn()?;
-        let Some(entry) = Self::lookup_merged_in_write_txn(&txn, parent, name)? else {
+        let entry = match condition {
+            Removal::Dangling(_) => Self::lookup_merged_exact_in_write_txn(&txn, parent, name)?,
+            _ => Self::lookup_merged_in_write_txn(&txn, parent, name)?,
+        };
+        let Some(entry) = entry else {
             txn.abort().map_err(|e| MetaError::Storage(e.to_string()))?;
             return Ok(None);
         };
-        if expected_ino.is_some_and(|ino| ino != entry.ino) {
+        let eligible = match condition {
+            Removal::Any => true,
+            Removal::Matching(ino) => entry.ino == ino,
+            Removal::Dangling(ino) => {
+                entry.ino == ino && Self::inode_missing_in_write_txn(&txn, ino)?
+            }
+        };
+        if !eligible {
             txn.abort().map_err(|e| MetaError::Storage(e.to_string()))?;
             return Ok(None);
         }
@@ -244,7 +261,7 @@ impl MetaNamespace for RedbMetaEngine {
     }
 
     fn remove_entry(&self, parent: Ino, name: &[u8]) -> MetaResult<DirEntryValue> {
-        self.remove_namespace_entry(parent, name, None)?
+        self.remove_namespace_entry(parent, name, Removal::Any)?
             .ok_or_else(|| MetaError::EntryNotFound {
                 parent,
                 name: String::from_utf8_lossy(name).into_owned(),
@@ -257,6 +274,15 @@ impl MetaNamespace for RedbMetaEngine {
         name: &[u8],
         expected_ino: Ino,
     ) -> MetaResult<Option<DirEntryValue>> {
-        self.remove_namespace_entry(parent, name, Some(expected_ino))
+        self.remove_namespace_entry(parent, name, Removal::Matching(expected_ino))
+    }
+
+    fn remove_dangling_entry_if_matches(
+        &self,
+        parent: Ino,
+        name: &[u8],
+        expected_ino: Ino,
+    ) -> MetaResult<Option<DirEntryValue>> {
+        self.remove_namespace_entry(parent, name, Removal::Dangling(expected_ino))
     }
 }

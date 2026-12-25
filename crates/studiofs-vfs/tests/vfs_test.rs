@@ -10639,7 +10639,7 @@ async fn test_multiple_handles_open_unlink() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires live S3-backed test env (STUDIOFS_S3_*, endpoint config)"]
-async fn test_dangling_dentry_is_self_healed_on_lookup_and_unlink() {
+async fn test_dangling_dentry_survives_lookup_until_unlink() {
     ensure_bucket().await;
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let vfs = make_vfs(&tmp, "dangling-dentry-heal");
@@ -10653,8 +10653,8 @@ async fn test_dangling_dentry_is_self_healed_on_lookup_and_unlink() {
 
     assert!(vfs.lookup(1, b"dangling.txt").is_err());
     assert!(
-        vfs.meta().lookup(1, b"dangling.txt").is_err(),
-        "lookup should self-heal the dangling dentry"
+        vfs.meta().lookup(1, b"dangling.txt").is_ok(),
+        "lookup must leave the binding intact"
     );
 
     let dangling_unlink = vfs.create(1, b"dangling-unlink.txt", 0, 0, 0o644).unwrap();
@@ -10668,7 +10668,7 @@ async fn test_dangling_dentry_is_self_healed_on_lookup_and_unlink() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires live S3-backed test env (STUDIOFS_S3_*, endpoint config)"]
-async fn test_dangling_dentry_is_self_healed_on_readdir() {
+async fn test_dangling_dentry_survives_readdir_and_lookup() {
     ensure_bucket().await;
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let vfs = make_vfs(&tmp, "dangling-dentry-readdir-heal");
@@ -10693,9 +10693,9 @@ async fn test_dangling_dentry_is_self_healed_on_readdir() {
     );
     assert!(
         vfs.lookup(1, b"dangling-readdir.txt").is_err(),
-        "foreground lookup should trigger lazy dangling-dentry healing"
+        "foreground lookup should report missing attributes"
     );
-    assert!(vfs.meta().lookup(1, b"dangling-readdir.txt").is_err());
+    assert!(vfs.meta().lookup(1, b"dangling-readdir.txt").is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

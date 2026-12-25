@@ -126,17 +126,20 @@ impl ReadDataPlanner {
 
     #[cfg(test)]
     fn claim_resolved_metadata(mut self, resolved: &[ResolvedSliceSpan]) -> Self {
-        self.claim_resolved_metadata_in_place(resolved);
+        self.claim_resolved_metadata_in_place(resolved).unwrap();
         self
     }
 
-    fn claim_resolved_metadata_in_place(&mut self, resolved: &[ResolvedSliceSpan]) {
+    fn claim_resolved_metadata_in_place(
+        &mut self,
+        resolved: &[ResolvedSliceSpan],
+    ) -> VfsResult<()> {
         self.claim_meta_spans(resolved.iter(), ResolvedSliceSource::Overlay, |payload| {
             ReadSegmentSource::Overlay { payload }
-        });
+        })?;
         self.claim_meta_spans(resolved.iter(), ResolvedSliceSource::Base, |payload| {
             ReadSegmentSource::Base { payload }
-        });
+        })
     }
 
     fn claim_meta_spans<'b, I, F>(
@@ -144,7 +147,8 @@ impl ReadDataPlanner {
         resolved: I,
         source_filter: ResolvedSliceSource,
         source_ctor: F,
-    ) where
+    ) -> VfsResult<()>
+    where
         I: Iterator<Item = &'b ResolvedSliceSpan>,
         F: Fn(PayloadRef) -> ReadSegmentSource + Copy,
     {
@@ -155,16 +159,32 @@ impl ReadDataPlanner {
             if span.source != source_filter {
                 continue;
             }
-            let Some(block) = span.payload.as_ref() else {
-                continue;
+            let block = span.payload.as_ref().ok_or_else(|| {
+                VfsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "mapped slice has no payload reference",
+                ))
+            })?;
+            let invalid = || {
+                VfsError::Fetch(crate::fetch::FetchError::CorruptFragment {
+                    object_id: block.object_id,
+                    reason: "invalid committed payload range".into(),
+                })
             };
-            let chunk_base = chunk_start_offset(span.chunk_id, DEFAULT_CHUNK_SIZE);
-            let Some(span_range) = ReadRange::new(
-                chunk_base.saturating_add(span.range.start as u64),
-                chunk_base.saturating_add(span.range.end as u64),
-            ) else {
-                continue;
-            };
+            let chunk_base = span
+                .chunk_id
+                .0
+                .checked_mul(u64::from(DEFAULT_CHUNK_SIZE))
+                .ok_or_else(invalid)?;
+            let span_range = ReadRange::new(
+                chunk_base
+                    .checked_add(u64::from(span.range.start))
+                    .ok_or_else(invalid)?,
+                chunk_base
+                    .checked_add(u64::from(span.range.end))
+                    .ok_or_else(invalid)?,
+            )
+            .ok_or_else(invalid)?;
             let Some(clipped) = span_range.intersection(self.requested) else {
                 continue;
             };
@@ -172,17 +192,20 @@ impl ReadDataPlanner {
             let claim_buffers = &self.claim_buffers;
             let segments = &mut self.segments;
             for overlap in &claim_buffers.claimed {
-                let delta = overlap.start().saturating_sub(span_range.start());
-                let Some(delta_u32) = u32::try_from(delta).ok() else {
-                    continue;
-                };
-                let Some(block_offset) = block.offset.checked_add(delta_u32) else {
-                    continue;
-                };
-                let length = overlap.end().saturating_sub(overlap.start());
-                let Some(block_length) = u32::try_from(length).ok() else {
-                    continue;
-                };
+                // This overlap has already been claimed. Skipping it would
+                // report success with bytes that no source actually filled.
+                let delta =
+                    u32::try_from(overlap.start() - span_range.start()).map_err(|_| invalid())?;
+                let block_length =
+                    u32::try_from(overlap.end() - overlap.start()).map_err(|_| invalid())?;
+                let block_offset = block.offset.checked_add(delta).ok_or_else(invalid)?;
+                if delta
+                    .checked_add(block_length)
+                    .is_none_or(|end| end > block.length)
+                    || block_offset.checked_add(block_length).is_none()
+                {
+                    return Err(invalid());
+                }
                 let mut planned_block = *block;
                 planned_block.offset = block_offset;
                 planned_block.length = block_length;
@@ -192,6 +215,7 @@ impl ReadDataPlanner {
                 });
             }
         }
+        Ok(())
     }
 
     fn finish(mut self) -> Vec<ReadSegment> {
@@ -254,6 +278,11 @@ impl<'a> DataReader<'a> {
     }
 
     async fn read_into(&self, buffer: &mut [u8]) -> VfsResult<usize> {
+        let length = usize::try_from(self.length)
+            .map_err(|_| VfsError::Other("read length does not fit usize".into()))?;
+        let buffer = buffer
+            .get_mut(..length)
+            .ok_or_else(|| VfsError::Other("read exceeds destination buffer".into()))?;
         let writer_stack_claims =
             self.vfs
                 .state
@@ -279,6 +308,12 @@ impl<'a> DataReader<'a> {
             .assemble_into(&segments, buffer)
             .await?
             .max(writer_stack_written);
+        if written != length {
+            return Err(VfsError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "incomplete file read",
+            )));
+        }
         Ok(written)
     }
 
@@ -558,7 +593,7 @@ impl<'a> DataReader<'a> {
 
         if !planner.is_complete() {
             if let Some(resolved) = resolved_regular_file_slices {
-                planner.claim_resolved_metadata_in_place(resolved);
+                planner.claim_resolved_metadata_in_place(resolved)?;
             } else {
                 let is_scratch = vfs.is_scratch_inode(ino)?;
                 let meta = vfs.meta.clone();
@@ -570,7 +605,7 @@ impl<'a> DataReader<'a> {
                     }
                 })
                 .await?;
-                planner.claim_resolved_metadata_in_place(&resolved);
+                planner.claim_resolved_metadata_in_place(&resolved)?;
             }
         }
 
@@ -867,17 +902,6 @@ impl<'a> DataReader<'a> {
                 }
                 Ok::<(), VfsError>(())
             }
-            Err(crate::fetch::FetchError::NotFound { ref key }) => {
-                warn!(
-                    object_id = block.object_id,
-                    key,
-                    block_offset = block.offset,
-                    block_length = block.length,
-                    prefetch,
-                    "populate_missing_remote_blocks: S3 object not found during remote read warmup"
-                );
-                Ok::<(), VfsError>(())
-            }
             Err(error) => {
                 if prefetch {
                     debug!(
@@ -902,12 +926,15 @@ impl<'a> DataReader<'a> {
             Self::read_committed_local_runs_concurrently(vfs, offset, segments, buffer).await;
         while index < segments.len() {
             let segment = &segments[index];
-            let dst_start = segment.range.start().saturating_sub(offset) as usize;
-            let dst_end = segment.range.end().saturating_sub(offset) as usize;
-            if dst_start >= buffer.len() || dst_end > buffer.len() || dst_start >= dst_end {
-                index += 1;
-                continue;
-            }
+            let destination_offset = |position: u64| {
+                position
+                    .checked_sub(offset)
+                    .and_then(|delta| usize::try_from(delta).ok())
+                    .filter(|&delta| delta <= buffer.len())
+                    .ok_or_else(|| VfsError::Other("read segment outside destination".into()))
+            };
+            let dst_start = destination_offset(segment.range.start())?;
+            let dst_end = destination_offset(segment.range.end())?;
             match &segment.source {
                 ReadSegmentSource::Dirty { data, block_offset } => {
                     let dst = &mut buffer[dst_start..dst_end];
@@ -948,26 +975,11 @@ impl<'a> DataReader<'a> {
                                 dst.len(),
                             ));
                         }
-                        Some(read) => {
-                            debug!(
-                                object_id,
-                                file_offset = segment.range.start(),
-                                block_offset,
-                                requested = dst.len(),
-                                read,
-                                "data_reader: short local payload read; padding tail with zeros"
-                            );
-                            dst[read..].fill(0);
-                        }
-                        None => {
-                            warn!(
-                                object_id,
-                                file_offset = segment.range.start(),
-                                block_offset,
-                                requested = dst.len(),
-                                "data_reader: local payload missing from backend, zeroing range"
-                            );
-                            dst.fill(0);
+                        _ => {
+                            return Err(VfsError::Io(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "local payload missing or incomplete",
+                            )));
                         }
                     }
                 }
@@ -1366,55 +1378,19 @@ impl<'a> DataReader<'a> {
                     "scratch payload missing or truncated in local store",
                 )));
             }
-            if self.allow_partial_remote_read {
-                match vfs
+            if self.allow_partial_remote_read
+                && let Some(data) = vfs
                     .fetch_payload_range_for_ref_after_local_miss(payload, dst.len())
                     .await
-                {
-                    Ok(Some(data)) => {
-                        copy_partial_committed_payload_into(data.as_ref(), payload.object_id, dst)?;
-                        return Ok(());
-                    }
-                    Ok(None) => {}
-                    Err(crate::fetch::FetchError::NotFound { key }) => {
-                        warn!(
-                            object_id = payload.object_id,
-                            key,
-                            file_offset,
-                            block_offset = payload.offset,
-                            block_length = payload.length,
-                            "data_reader: S3 object not found during foreground read, zeroing range (upload incomplete or evicted before upload?)"
-                        );
-                        dst.fill(0);
-                        return Ok(());
-                    }
-                    Err(error) => return Err(VfsError::Fetch(error)),
-                }
+                    .map_err(VfsError::Fetch)?
+            {
+                return copy_partial_committed_payload_into(data.as_ref(), payload.object_id, dst);
             }
-            match vfs.fetch_block_for_ref_after_local_miss(payload).await {
-                Ok(data) => {
-                    vfs.copy_committed_payload_into_range(
-                        data.as_ref(),
-                        payload,
-                        file_offset,
-                        dst,
-                    )?;
-                }
-                Err(crate::fetch::FetchError::NotFound { key }) => {
-                    warn!(
-                        object_id = payload.object_id,
-                        key,
-                        file_offset,
-                        block_offset = payload.offset,
-                        block_length = payload.length,
-                        "data_reader: S3 object not found during foreground read, zeroing range (upload incomplete or evicted before upload?)"
-                    );
-                    dst.fill(0);
-                }
-                Err(error) => {
-                    return Err(VfsError::Fetch(error));
-                }
-            }
+            let data = vfs
+                .fetch_block_for_ref_after_local_miss(payload)
+                .await
+                .map_err(VfsError::Fetch)?;
+            vfs.copy_committed_payload_into_range(data.as_ref(), payload, file_offset, dst)?;
         }
         Ok(())
     }
@@ -2690,7 +2666,221 @@ pub(super) mod tests {
             crate::bridge::classify_vfs_error(&error),
             crate::bridge::BridgeVfsErrorKind::DataCorruption
         );
+        assert!(super::copy_partial_committed_payload_into(&[0; 5], 42, &mut dst).is_err());
         assert_eq!(dst, [0xAA; 4]);
+    }
+
+    #[test]
+    fn lookup_preserves_binding_and_pending_bytes_until_attributes_reconcile() {
+        use studiofs_meta::{MetaFsOps, MetaNamespace};
+
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "lookup-reconcile");
+        for cached in [false, true] {
+            let name = if cached { b"warm" } else { b"cold" };
+            let attr = meta.create_file(ROOT_INO, name, 0, 0, 0o644).unwrap();
+            if cached {
+                assert_eq!(vfs.lookup(ROOT_INO, name).unwrap().ino, attr.ino);
+                vfs.invalidate_attr_read_cache([attr.ino]);
+            }
+            seed_pending_read_state(&vfs, attr.ino);
+            meta.remove_attr(attr.ino).unwrap();
+            let resolver = vfs.namespace_resolver(NamespacePathStyle::Posix);
+            let path = std::str::from_utf8(name).unwrap();
+            assert!(matches!(
+                resolver.resolve_path(path),
+                Err(VfsError::Meta(MetaError::InodeNotFound(_)))
+            ));
+            assert_eq!(meta.lookup(ROOT_INO, name).unwrap().ino, attr.ino);
+            assert_eq!(
+                vfs.state.local_dirty.pending_payloads.lock()[&(attr.ino, 0)].data,
+                &b"stale"[..]
+            );
+            meta.set_attr(&attr).unwrap();
+            assert_eq!(resolver.resolve_path(path).unwrap().ino, attr.ino);
+        }
+    }
+
+    #[test]
+    fn healing_one_name_preserves_pending_bytes_for_another_binding() {
+        use studiofs_meta::{MetaFsOps, MetaNamespace};
+
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "pending-alias");
+        let attr = meta.create_file(ROOT_INO, b"first", 0, 0, 0o644).unwrap();
+        meta.link(attr.ino, ROOT_INO, b"second").unwrap();
+        seed_pending_read_state(&vfs, attr.ino);
+        meta.remove_attr(attr.ino).unwrap();
+
+        assert!(
+            vfs.heal_dangling_entry_if_inode_missing(ROOT_INO, b"first")
+                .unwrap()
+        );
+        assert_eq!(meta.lookup(ROOT_INO, b"second").unwrap().ino, attr.ino);
+        assert!(
+            vfs.state
+                .local_dirty
+                .pending_payloads
+                .lock()
+                .contains_key(&(attr.ino, 0))
+        );
+    }
+
+    #[test]
+    fn committed_reader_rejects_missing_objects_in_full_and_partial_reads() {
+        use opendal::{Operator, services::Memory};
+        use studiofs_data::store::DataStore;
+
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, mut vfs, meta) = make_unstarted_test_vfs(&tmp, "missing-committed");
+        let config = VfsConfig::default();
+        let store = DataStore::with_operator_for_test(
+            &DataStoreConfig::from(&test_format_info("missing-committed")),
+            Operator::new(Memory::default()).unwrap(),
+        )
+        .unwrap();
+        Arc::get_mut(&mut vfs).unwrap().fetch_scheduler =
+            Arc::new(crate::fetch::FetchScheduler::new(
+                Arc::new(store),
+                vfs.cached_store.clone(),
+                crate::aimd::AimdConfig::fetch_default(),
+                0,
+                Arc::new(crate::qos::QosController::from_config(&config)),
+                crate::qos::TransitMemoryBudget::new(64 * 1024 * 1024),
+                &config,
+            ));
+        rt.block_on(async {
+            let mut attr = vfs.create(ROOT_INO, b"mapped", 0, 0, 0o644).unwrap();
+            let ino = attr.ino;
+            attr.size = 8;
+            attr.committed_size = 8;
+            attr.upload_state = MetaUploadState::Ready;
+            meta.set_attr(&attr).unwrap();
+            meta.stage_payload_slice(ino, 0, &PayloadRef::new_partial(8009, 4))
+                .unwrap();
+            vfs.invalidate_attr_read_cache([ino]);
+            let mut out = [0xaa; 8];
+            assert_eq!(vfs.read_into(ino, 4, &mut out).await.unwrap(), 4);
+            assert_eq!(out, [0, 0, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa]);
+            let full = vfs.read_into(ino, 0, &mut out).await;
+            let mut reader = DataReader::new(&vfs, ino, 1, 2, None, None);
+            reader.allow_partial_remote_read = true;
+            let partial = reader.read_into(&mut out[..2]).await;
+            assert!(
+                matches!(
+                    full,
+                    Err(VfsError::Fetch(crate::fetch::FetchError::NotFound { .. }))
+                ),
+                "{full:?}"
+            );
+            assert!(
+                matches!(
+                    partial,
+                    Err(VfsError::Fetch(crate::fetch::FetchError::NotFound { .. }))
+                ),
+                "{partial:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn committed_reader_rejects_incomplete_local_extents() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _) = make_unstarted_test_vfs(&tmp, "short-extent");
+        rt.block_on(async {
+            vfs.local_payload_backend().put(23, b"ab", false).unwrap();
+            let reader = DataReader::new(&vfs, ROOT_INO, 0, 4, None, None);
+            for source in [
+                ReadSegmentSource::PendingExtent {
+                    object_id: 23,
+                    block_offset: 0,
+                },
+                ReadSegmentSource::LocalPayload {
+                    object_id: 24,
+                    data_offset: 0,
+                },
+            ] {
+                let segments = [ReadSegment {
+                    range: read_range(0, 4),
+                    source,
+                }];
+                assert!(
+                    reader
+                        .assemble_into(&segments, &mut [0xaa; 4])
+                        .await
+                        .is_err()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn committed_reader_distinguishes_unavailable_reference_from_hole() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _) = make_unstarted_test_vfs(&tmp, "missing-reference");
+        rt.block_on(async {
+            for source in [
+                ResolvedSliceSource::Hole,
+                ResolvedSliceSource::BaseTombstone,
+                ResolvedSliceSource::OverlayTombstone,
+                ResolvedSliceSource::Base,
+                ResolvedSliceSource::Overlay,
+            ] {
+                let spans = [ResolvedSliceSpan {
+                    chunk_id: ChunkId(0),
+                    range: SliceRange::new(0, 4).unwrap(),
+                    source,
+                    slice_id: None,
+                    slice_order: None,
+                    payload: None,
+                }];
+                let mut out = [0xaa; 4];
+                let read = DataReader::new(&vfs, ROOT_INO, 0, 4, None, Some(&spans))
+                    .read_into(&mut out)
+                    .await;
+                if matches!(
+                    source,
+                    ResolvedSliceSource::Base | ResolvedSliceSource::Overlay
+                ) {
+                    assert!(read.is_err(), "mapped range without a reference: {read:?}");
+                } else {
+                    assert_eq!(read.unwrap(), 4);
+                    assert_eq!(out, [0; 4]);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn committed_reader_rejects_unrepresentable_ranges_and_short_buffers() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _) = make_unstarted_test_vfs(&tmp, "read-range");
+        rt.block_on(async {
+            let mut out = [0xaa; 4];
+            let span = ResolvedSliceSpan {
+                chunk_id: ChunkId(0),
+                range: SliceRange::new(0, 4).unwrap(),
+                source: ResolvedSliceSource::Base,
+                slice_id: None,
+                slice_order: None,
+                payload: Some(PayloadRef {
+                    offset: u32::MAX,
+                    ..PayloadRef::new_partial(42, 4)
+                }),
+            };
+            let spans = [span];
+            let reader = DataReader::new(&vfs, ROOT_INO, 1, 4, None, Some(&spans));
+            assert!(reader.read_into(&mut out).await.is_err());
+            let short = DataReader::new(&vfs, ROOT_INO, 0, 5, None, Some(&[]));
+            assert!(short.read_into(&mut out).await.is_err());
+            assert!(ReadDataPlanner::new(u64::MAX, 1).is_none());
+            assert!(ReadDataPlanner::new(u64::MAX - 1, 1).is_some());
+            let invalid = [ReadSegment {
+                range: read_range(1, 6),
+                source: ReadSegmentSource::Zero,
+            }];
+            assert!(reader.assemble_into(&invalid, &mut out).await.is_err());
+        });
     }
 
     #[test]
@@ -5300,6 +5490,8 @@ pub(super) mod tests {
         }
         impl std::task::Wake for CleanupProbe {
             fn wake(self: Arc<Self>) {
+                // Probe ownership with a fresh marker after the release consumed its own.
+                self.vfs.handle_table.mark_orphan(self.ino);
                 let _ = self
                     .result
                     .send(self.vfs.handle_table.begin_stale_cleanup(self.ino));

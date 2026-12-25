@@ -2627,43 +2627,28 @@ impl StudioVfs {
         Ok(())
     }
 
+    pub(super) fn confirmed_unbound(&self, ino: Ino) -> bool {
+        // A stale link count or parent hint cannot establish absence. Keep
+        // local work if even one binding remains possible or the index fails.
+        matches!(self.sync_meta().entry_bindings_for_inode(ino), Ok(bindings) if bindings.is_empty())
+    }
+
     fn heal_orphaned_dentry(&self, parent: Ino, name: &[u8], expected_ino: Ino) -> bool {
-        let removed = match self
-            .sync_meta()
-            .remove_entry_if_matches(parent, name, expected_ino)
-        {
-            Ok(Some(removed)) => {
-                debug!(
-                    parent,
-                    removed_ino = removed.ino,
-                    "healed orphaned dentry after inode-not-found"
-                );
-                Some(removed)
-            }
-            Ok(None) => {
-                debug!(
-                    parent,
-                    "orphaned dentry changed or was already absent during heal"
-                );
-                None
-            }
+        let meta = self.sync_meta();
+        let was_removed = match meta.remove_dangling_entry_if_matches(parent, name, expected_ino) {
+            Ok(entry) => entry.is_some(),
             Err(err) => {
-                warn!(
-                    parent,
-                    name = %String::from_utf8_lossy(name),
-                    error = %err,
-                    "failed to heal orphaned dentry after inode-not-found"
-                );
-                None
+                warn!(parent, expected_ino, error = %err, "failed to repair dangling entry");
+                return false;
             }
         };
 
-        let was_removed = removed.is_some();
-        if was_removed
-            || matches!(
-                self.sync_meta().get_attr(expected_ino),
-                Err(MetaError::InodeNotFound(_))
-            )
+        // Removing one name does not retire another hard link's pending bytes.
+        if matches!(
+            meta.get_attr(expected_ino),
+            Err(MetaError::InodeNotFound(_))
+        ) && self.confirmed_unbound(expected_ino)
+            && self.handle_table.open_count(expected_ino) == 0
         {
             self.clear_pending_payloads_for_inode(expected_ino);
             self.clear_inode_incarnation(expected_ino);
@@ -2737,7 +2722,6 @@ impl StudioVfs {
             return Err(Self::ignored_entry_not_found(parent, name));
         }
         if parent == super::ROOT_INO && super::is_probable_trash_component(name) {
-            self.heal_dangling_entry_if_inode_missing(parent, name)?;
             self.dentry_cache_insert_negative(parent, name);
             return Err(Self::ignored_entry_not_found(parent, name));
         }
@@ -2763,7 +2747,8 @@ impl StudioVfs {
                             return Ok(attr);
                         }
                         Err(VfsError::Meta(MetaError::InodeNotFound(_))) => {
-                            self.heal_orphaned_dentry(parent, name, child_ino);
+                            // Retry the current binding without repairing a stale observation.
+                            self.dentry_cache_invalidate(parent, name);
                         }
                         Err(err) => return Err(err),
                     }
@@ -2814,27 +2799,17 @@ impl StudioVfs {
             }
             Err(err) => return Err(VfsError::Meta(err)),
         };
+        // Missing attributes are not evidence that the name disappeared.
+        // Propagate the inode miss so path resolution cannot cache a negative name.
+        self.enforce_access(entry.ino, AccessLevel::ReadOnly)?;
+        let attr = self.getattr_unchecked(entry.ino)?;
         self.dentry_cache_insert_observed(
             parent,
             name,
             DentryCacheValue::Positive(entry.ino),
             observed,
         );
-        if let Err(err) = self.enforce_access(entry.ino, AccessLevel::ReadOnly) {
-            if matches!(err, VfsError::Meta(MetaError::InodeNotFound(_))) {
-                self.heal_orphaned_dentry(parent, name, entry.ino);
-                return Err(Self::ignored_entry_not_found(parent, name));
-            }
-            return Err(err);
-        }
-        match self.getattr_unchecked(entry.ino) {
-            Ok(attr) => Ok(attr),
-            Err(VfsError::Meta(MetaError::InodeNotFound(_))) => {
-                self.heal_orphaned_dentry(parent, name, entry.ino);
-                Err(Self::ignored_entry_not_found(parent, name))
-            }
-            Err(err) => Err(err),
-        }
+        Ok(attr)
     }
 
     /// Resolve `name` in `parent` using POSIX namespace semantics.
@@ -6281,6 +6256,21 @@ mod tests {
             "allow only one retry after a skipped heal"
         );
         assert!(meta.lookup(parent.ino, b"child").is_ok());
+    }
+
+    #[test]
+    fn healing_preserves_same_binding_after_attribute_reconciliation() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "recovered-binding");
+        let attr = meta.create_file(ROOT_INO, b"file", 0, 0, 0o644).unwrap();
+        meta.remove_attr(attr.ino).unwrap();
+        assert!(matches!(
+            meta.get_attr(attr.ino),
+            Err(MetaError::InodeNotFound(_))
+        ));
+        meta.set_attr(&attr).unwrap();
+        assert!(!vfs.heal_orphaned_dentry(ROOT_INO, b"file", attr.ino));
+        assert_eq!(meta.lookup(ROOT_INO, b"file").unwrap().ino, attr.ino);
     }
 
     #[test]

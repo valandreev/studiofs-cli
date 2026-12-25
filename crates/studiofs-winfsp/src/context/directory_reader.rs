@@ -96,7 +96,7 @@ impl DirectoryReader {
 
         for entry_with_attr in &entries {
             let entry = &entry_with_attr.entry;
-            if maybe_hide_platform_root_entry(&self.vfs, ino, &entry.name)? {
+            if maybe_hide_platform_root_entry(ino, &entry.name) {
                 continue;
             }
             encode_entry_name_utf16_lossy(&entry.name, &mut name_u16);

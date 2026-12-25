@@ -352,6 +352,15 @@ where
     ) -> MetaResult<Option<DirEntryValue>> {
         Err(read_only_error(parent))
     }
+
+    fn remove_dangling_entry_if_matches(
+        &self,
+        parent: Ino,
+        _name: &[u8],
+        _expected_ino: Ino,
+    ) -> MetaResult<Option<DirEntryValue>> {
+        Err(read_only_error(parent))
+    }
 }
 
 impl<M> MetaFsOps for ReadOnlyMetaEngine<M>

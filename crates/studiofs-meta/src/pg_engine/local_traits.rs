@@ -113,6 +113,15 @@ impl MetaNamespace for PgMetaEngine {
     ) -> MetaResult<Option<DirEntryValue>> {
         self.mutate(|local| local.remove_entry_if_matches(parent, name, expected_ino))
     }
+
+    fn remove_dangling_entry_if_matches(
+        &self,
+        parent: Ino,
+        name: &[u8],
+        expected_ino: Ino,
+    ) -> MetaResult<Option<DirEntryValue>> {
+        self.mutate(|local| local.remove_dangling_entry_if_matches(parent, name, expected_ino))
+    }
 }
 
 impl MetaFsOps for PgMetaEngine {

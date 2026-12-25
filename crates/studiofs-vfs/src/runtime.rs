@@ -429,6 +429,15 @@ impl<M: ?Sized + MetaNamespace> MetaNamespace for RuntimeMetaHandle<M> {
             expected_ino: Ino,
         ) -> MetaResult<Option<DirEntryValue>>
     );
+
+    forward_method!(
+        fn remove_dangling_entry_if_matches(
+            &self,
+            parent: Ino,
+            name: &[u8],
+            expected_ino: Ino,
+        ) -> MetaResult<Option<DirEntryValue>>
+    );
 }
 
 impl<M: ?Sized + MetaFsOps> MetaFsOps for RuntimeMetaHandle<M> {

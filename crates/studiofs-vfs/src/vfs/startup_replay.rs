@@ -176,7 +176,7 @@ impl<'a> StartupReplayCoordinator<'a> {
 
     fn should_remove_unpublished_regular_inode(&self, attr: &InodeAttr) -> bool {
         let has_abandoned_writer_intent = Self::is_unpublished_empty_writer_intent(attr);
-        Self::is_lost_unpublished_regular_upload(attr)
+        (Self::is_lost_unpublished_regular_upload(attr) && self.vfs.confirmed_unbound(attr.ino))
             || (self.recovered_after_unclean_shutdown
                 && (Self::is_live_zero_size_unpublished_draft(attr) || has_abandoned_writer_intent)
                 && attr.nlink == 1
@@ -473,8 +473,18 @@ impl StartupReplayCoordinator<'_> {
     }
 
     fn mark_pending_uploads_without_attrs_stale(&mut self) {
+        let mut unbound = HashMap::new();
         for op in self.pending_catalog.ops() {
             if self.seen_replay_inodes.contains(&op.ino) {
+                continue;
+            }
+            if !*unbound
+                .entry(op.ino)
+                .or_insert_with(|| self.vfs.confirmed_unbound(op.ino))
+            {
+                // Keep the upload and its bytes until attributes reconcile.
+                // Do not promote it to a readable extent without an epoch.
+                self.quarantined_object_ids.insert(op.object_id);
                 continue;
             }
             let key = pending_upload_key(op);
@@ -524,43 +534,29 @@ impl StartupReplayCoordinator<'_> {
             if !self.should_remove_unpublished_regular_inode(&attr) {
                 continue;
             }
-            let entries = match meta.readdir(attr.parent) {
-                Ok(entries) => entries,
-                Err(error) => {
-                    warn!(
-                        ino,
-                        parent = attr.parent,
-                        error = %error,
-                        "startup recovery failed to enumerate parent for lost unpublished upload inode"
-                    );
+            if attr.nlink == 1 {
+                // Only the single abandoned writer placeholder may be detached.
+                let Ok(bindings) = meta.entry_bindings_for_inode(*ino) else {
+                    continue;
+                };
+                let [(parent, name)] = bindings.as_slice() else {
+                    continue;
+                };
+                if *parent != attr.parent
+                    || !matches!(
+                        meta.remove_entry_if_matches(*parent, name, *ino),
+                        Ok(Some(_))
+                    )
+                {
                     continue;
                 }
-            };
-            for entry in entries.into_iter().filter(|entry| entry.ino == *ino) {
-                if let Err(error) =
-                    meta.remove_entry_if_matches(attr.parent, &entry.name, entry.ino)
-                {
-                    warn!(
-                        ino,
-                        parent = attr.parent,
-                        name = %String::from_utf8_lossy(&entry.name),
-                        error = %error,
-                        "startup recovery failed to remove lost unpublished upload dentry"
-                    );
-                }
             }
-            if let Err(error) = meta.remove_attr(*ino) {
-                warn!(
-                    ino,
-                    error = %error,
-                    "startup recovery failed to remove lost unpublished upload inode"
-                );
-                continue;
+            // Recheck all bindings in the transaction that retires the inode.
+            if let Err(error) =
+                meta.finalize_orphan_inode(*ino, InodeAttr::now_nanos() / 1_000_000_000)
+            {
+                warn!(ino, error = %error, "startup recovery could not finalize unpublished orphan");
             }
-            info!(
-                ino,
-                "startup recovery removed lost unpublished upload inode without durable payload graph"
-            );
         }
     }
 
