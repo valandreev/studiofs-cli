@@ -25,10 +25,11 @@ use crate::events::decode_event_with_type;
 use crate::schema::FormatInfo;
 use crate::schema::{MetadataBackend, PayloadRefState, RegularFileBaseState};
 use crate::shared_metadata::admin::{
-    AdminFuture, DestroyTarget, RestoreTargetStateKind, SchemaAction, SchemaComponentRecord,
-    SharedAdminError, SharedCounterRecord, SharedEventRecord, SharedMetadataAdminBackend,
-    SharedMetadataStateRecord, SharedSchemaStatus, SharedVolumeExport, SharedVolumeHead,
-    SharedVolumeRecord, SharedVolumeRestore, VolumeDestroyStart, rebind_shared_volume_id,
+    ALLOCATOR_COUNTERS, AdminFuture, DestroyTarget, RestoreTargetStateKind, SchemaAction,
+    SchemaComponentRecord, SharedAdminError, SharedCounterRecord, SharedEventRecord,
+    SharedMetadataAdminBackend, SharedMetadataStateRecord, SharedSchemaStatus, SharedVolumeExport,
+    SharedVolumeHead, SharedVolumeRecord, SharedVolumeRestore, VolumeDestroyStart,
+    rebind_shared_volume_id,
 };
 use crate::shared_metadata::error::{SharedMetadataError, SharedMetadataResult};
 use crate::shared_metadata::lifecycle::crypto::{
@@ -1196,9 +1197,6 @@ const OP_EXPORT: &str = "export volume";
 const OP_RESTORE: &str = "restore volume";
 /// Audit actor of the policy a load installs.
 const RESTORE_ACTOR: &str = "studiofs load";
-/// Allocator counters a dump carries. A dump stores the next value to issue
-/// (the PostgreSQL meaning); Redis stores the last value issued.
-const ALLOCATOR_COUNTERS: [&str; 2] = ["next_client_slot", "next_allocator_namespace"];
 
 fn admin_meta(error: SharedMetadataError) -> SharedAdminError {
     SharedAdminError::Meta(error.into())
@@ -1298,18 +1296,19 @@ async fn export_volume(
         .map_err(admin_meta)?;
     let mut counters = Vec::with_capacity(ALLOCATOR_COUNTERS.len());
     for name in ALLOCATOR_COUNTERS {
-        let last_issued = match stored.get(name.as_bytes()) {
-            None => 0,
-            Some(raw) => std::str::from_utf8(raw)
-                .ok()
-                .and_then(|text| text.parse::<i64>().ok())
-                .ok_or_else(|| {
-                    admin_meta(integrity(OP_EXPORT, "allocator counter is malformed"))
-                })?,
+        // Preserve absence for the shared initial-volume check. Inventing a
+        // next value here could make an incomplete registration look fresh.
+        let Some(raw) = stored.get(name.as_bytes()) else {
+            continue;
         };
+        let last = std::str::from_utf8(raw)
+            .ok()
+            .and_then(|text| text.parse::<i64>().ok())
+            .filter(|last| (0..1 << 53).contains(last))
+            .ok_or_else(|| admin_meta(integrity(OP_EXPORT, "allocator counter is malformed")))?;
         counters.push(SharedCounterRecord {
             name: name.to_owned(),
-            value: last_issued.saturating_add(1),
+            value: last + 1,
         });
     }
     let schema_revisions = recorded_components(adapter, &adapter.global_keys(), &ctx)
@@ -1595,14 +1594,17 @@ fn restore_pages<'a>(
 /// The last value the dump's allocator counter `name` issued: the dump holds
 /// the next value to issue, Redis stores the last issued. A negative counter
 /// is refused, never coerced.
-fn last_issued(restore: &SharedVolumeRestore<'_>, name: &str) -> MetaResult<u64> {
-    let Some(counter) = restore.rows.counters().find(|counter| counter.name == name) else {
-        return Ok(0);
-    };
-    let next = u64::try_from(counter.value).map_err(|_| {
-        MetaError::Storage(format!("the dump's allocator counter {name} is negative"))
-    })?;
-    Ok(next.saturating_sub(1))
+fn last_issued(restore: &SharedVolumeRestore<'_>, name: &'static str) -> MetaResult<u64> {
+    let next = restore.allocator_counter(name)?.unwrap_or(0);
+    let last = next.saturating_sub(1);
+    // Redis Lua accepts unsigned integers strictly below 2^53. Refuse
+    // before registration, while the restore is still entirely local.
+    if last >= 1 << 53 {
+        return Err(MetaError::Storage(
+            "dump allocator exceeds the Redis counter range".into(),
+        ));
+    }
+    Ok(last)
 }
 
 /// Loads a dump into a new Redis volume (`studiofs load`).
@@ -1628,6 +1630,8 @@ async fn restore_volume(
             "a Redis load needs the dump's checkpoint in the baseline encoding".to_owned(),
         )));
     }
+    restore.validated_format()?;
+    restore.validate_allocators()?;
     // Validates the rebound binding before any write; the ID is set later.
     rebind_shared_volume_id(state.format_info, 0, Some(prefix))?;
     let RestoredState {
@@ -1665,11 +1669,6 @@ async fn restore_volume(
     let volume_id = allocate_volume_id(adapter).await?;
     let format_bytes = rebind_shared_volume_id(state.format_info, volume_id, Some(prefix))?;
     let format = crate::decode_format_info(&format_bytes)?;
-    if format.name != restore.name || format.uuid != restore.uuid {
-        return Err(SharedAdminError::Meta(MetaError::Storage(
-            "the dump's format names another volume than its volume record".to_owned(),
-        )));
-    }
     let identity = validate_volume_crypto_provisioning(format.block_size, &format.encryption)
         .map_err(|error| MetaError::Storage(error.to_string()))?;
     let pending = PendingVolumeInit {
@@ -2365,6 +2364,13 @@ mod tests {
     }
 
     #[test]
+    fn recovery_missing_namespace_is_not_a_fresh_allocation() {
+        let protocol = VolumeProtocol::baseline();
+        let restore = restore_of(&protocol, &CounterRows(8), 1);
+        assert!(last_issued(&restore, ALLOCATOR_COUNTERS[1]).is_err());
+    }
+
+    #[test]
     fn a_negative_allocator_counter_is_refused_not_reset() {
         let protocol = VolumeProtocol::baseline();
         let restore_with = |value| {
@@ -2374,6 +2380,7 @@ mod tests {
         };
 
         assert_eq!(restore_with(8), Ok(7));
+        assert!(restore_with((1 << 53) + 1).is_err());
         assert_eq!(restore_with(0), Ok(0));
         let refused = restore_with(-1).unwrap_err();
         assert!(

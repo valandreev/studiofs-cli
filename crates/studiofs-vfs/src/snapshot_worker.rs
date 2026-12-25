@@ -888,6 +888,14 @@ impl SnapshotWorker {
         claim: &SnapshotJobClaim,
         cancel: &CancellationToken,
     ) -> Result<(), SnapshotWorkerError> {
+        // The job projection may have changed between grant and readback.
+        // Never renew, release, or clean up another worker's generation.
+        if claim.lease.owner != self.worker.as_str()
+            || claim.job.owner.as_deref() != Some(self.worker.as_str())
+            || claim.job.fencing_token != claim.lease.fencing_token
+        {
+            return Ok(());
+        }
         let active_claim = match self.renew_claim(claim, cancel).await {
             Ok(claim) => claim,
             Err(SnapshotWorkerError::Cancelled) => {
@@ -1064,7 +1072,16 @@ impl SnapshotWorker {
         claim: &SnapshotJobClaim,
         cancel: &CancellationToken,
     ) -> Result<(), SnapshotWorkerError> {
-        let attempt = u64::from(claim.job.retry_count) + 1;
+        // A takeover gets a fresh fence even when no retry was recorded.
+        let attempt = u64::try_from(claim.lease.fencing_token)
+            .ok()
+            .filter(|token| *token > 0)
+            .ok_or_else(|| {
+                SnapshotWorkerError::Port(SnapshotPortError::permanent(
+                    "stale_lease",
+                    "invalid snapshot creation fence",
+                ))
+            })?;
         let attempt_locator = SnapshotArtifactLocator {
             volume_id: self.volume.volume_id,
             volume_uuid: self.volume.volume_uuid.clone(),
@@ -1083,13 +1100,15 @@ impl SnapshotWorker {
             attempt,
         )?;
         let mut attempt_uploaded = false;
-        let mut final_published = false;
         let mut materializer_created = false;
-        let mut ready_publish_started = false;
         let result = async {
             let catalog =
                 await_port(self.jobs.load_catalog(&claim.job.snapshot_id), cancel).await?;
-            if catalog.volume != self.volume || catalog.cut.volume_id() != self.volume.volume_id {
+            if catalog.volume != self.volume
+                || catalog.cut.volume_id() != self.volume.volume_id
+                || catalog.snapshot_id != claim.job.snapshot_id
+                || catalog.lifecycle != SnapshotLifecycle::Creating
+            {
                 return Err(SnapshotWorkerError::Integrity(
                     SnapshotIntegrityError::CatalogIdentityMismatch,
                 ));
@@ -1129,7 +1148,7 @@ impl SnapshotWorker {
                     SnapshotIntegrityError::ArtifactMetadataMismatch,
                 ));
             }
-            final_published = true;
+            self.renew_claim(claim, cancel).await?;
             let stored_final = await_port(
                 self.artifacts.publish_final(
                     &attempt_locator,
@@ -1169,41 +1188,20 @@ impl SnapshotWorker {
                 )
                 .await?;
             }
-            ready_publish_started = true;
             await_port(self.jobs.publish_ready(claim, &descriptor, &proofs), cancel)
                 .await
                 .map(|_| ())
         }
         .await;
 
-        if result.is_ok() {
-            if attempt_uploaded {
-                self.cleanup_artifact(&attempt_locator).await;
-            }
-            if materializer_created {
-                self.cleanup_materializer(&attempt_root, &claim.job.snapshot_id)
-                    .await;
-            }
-        } else {
-            let preserve_final = ready_publish_started
-                && match &result {
-                    Err(SnapshotWorkerError::Port(SnapshotPortError::Retryable { .. }))
-                    | Err(SnapshotWorkerError::Cancelled) => true,
-                    Err(SnapshotWorkerError::Port(SnapshotPortError::Permanent {
-                        code, ..
-                    })) => code.as_str() == "stale_lease",
-                    _ => false,
-                };
-            if final_published && !preserve_final {
-                self.cleanup_artifact(&final_locator).await;
-            }
-            if attempt_uploaded {
-                self.cleanup_artifact(&attempt_locator).await;
-            }
-            if materializer_created {
-                self.cleanup_materializer(&attempt_root, &claim.job.snapshot_id)
-                    .await;
-            }
+        // Only the fenced Deleting lifecycle owns the shared final artifact.
+        // This claim owns its temporary files regardless of publication outcome.
+        if attempt_uploaded {
+            self.cleanup_artifact(&attempt_locator).await;
+        }
+        if materializer_created {
+            self.cleanup_materializer(&attempt_root, &claim.job.snapshot_id)
+                .await;
         }
         result
     }
@@ -1515,7 +1513,9 @@ impl SnapshotCleanupWorker {
         claim: &SnapshotCleanupClaim,
         cancel: &CancellationToken,
     ) -> Result<(), SnapshotWorkerError> {
-        if claim.catalog.volume != self.volume
+        if claim.lease.owner != self.worker.as_str()
+            || claim.lease.fencing_token <= 0
+            || claim.catalog.volume != self.volume
             || claim.catalog.cut.volume_id() != self.volume.volume_id
             || claim.catalog.lifecycle != SnapshotLifecycle::Deleting
         {
@@ -2008,14 +2008,14 @@ mod tests {
         );
         assert_eq!(descriptor.cut, cut);
         assert!(proofs.is_empty());
-        assert_eq!(artifacts.deletes.load(Ordering::SeqCst), 1);
+        assert_eq!(artifacts.deletes.lock().unwrap().len(), 1);
         assert!(
             !source_dir
                 .path()
                 .join("materializer")
                 .join(snapshot_id.as_str())
                 .join("attempts")
-                .join("1")
+                .join("11")
                 .exists()
         );
     }
@@ -2574,6 +2574,19 @@ mod tests {
                 .iter()
                 .any(|locator| locator == &final_artifact)
         );
+
+        let other = b"another reconstruction";
+        tokio::fs::write(&source, other).await.unwrap();
+        assert!(
+            adapter
+                .publish_final(&attempt, &final_artifact, &source, &digest(other))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            adapter.get(&final_artifact).await.unwrap().bytes,
+            b"snapshot metadata"
+        );
     }
 
     #[tokio::test]
@@ -2782,7 +2795,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(artifacts.final_publishes.load(Ordering::SeqCst), 1);
-        assert_eq!(artifacts.deletes.load(Ordering::SeqCst), 1);
+        assert_eq!(artifacts.deletes.lock().unwrap().len(), 1);
         assert_eq!(jobs.release_count.load(Ordering::SeqCst), 1);
         assert!(
             !source_dir
@@ -2790,7 +2803,7 @@ mod tests {
                 .join("materializer")
                 .join(snapshot_id.as_str())
                 .join("attempts")
-                .join("1")
+                .join("11")
                 .exists()
         );
         assert!(
@@ -2805,6 +2818,59 @@ mod tests {
             .cleanup_materializer(&materializer_root.join("attempts").join("1"), &snapshot_id)
             .await;
         assert!(materializer_root.exists());
+    }
+
+    #[tokio::test]
+    async fn recovery_creation_cleans_only_its_fenced_attempt() {
+        let (volume, catalog, claim, descriptor, now) = test_snapshot_state();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.redb");
+        studiofs_meta::RedbMetaEngine::open(&path).unwrap();
+        let jobs = Arc::new(TestJobStore::new(claim.clone(), catalog));
+        let artifacts = Arc::new(TestArtifactStore::new());
+        let worker = SnapshotWorker::new(
+            volume,
+            SnapshotWorkerId::new("worker-a").unwrap(),
+            jobs.clone(),
+            Arc::new(TestSourceReader { descriptor, path }),
+            Arc::new(TestPayloadReader::empty()),
+            artifacts.clone(),
+            Arc::new(TestClock { now }),
+            SnapshotWorkerConfig::new(dir.path().join("materializer")),
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let mut foreign = claim.clone();
+        foreign.lease.owner = "worker-b".into();
+        foreign.job.owner = Some(foreign.lease.owner.clone());
+        worker.process_claim(&foreign, &cancel).await.unwrap();
+        assert_eq!(jobs.renew_count.load(Ordering::SeqCst), 0);
+        assert!(artifacts.deletes.lock().unwrap().is_empty());
+
+        *jobs.publish_ready_error.lock().unwrap() = Some(SnapshotPortError::permanent(
+            "publication_refused",
+            "not creating",
+        ));
+        assert!(worker.materialize_claim(&claim, &cancel).await.is_err());
+        assert_eq!(artifacts.final_publishes.load(Ordering::SeqCst), 1);
+        {
+            let deleted = artifacts.deletes.lock().unwrap();
+            assert_eq!(deleted.len(), 1);
+            assert_eq!(deleted[0].kind, SnapshotArtifactKind::Attempt);
+            assert_eq!(deleted[0].attempt, Some(11));
+        }
+
+        // A takeover can keep the retry count unchanged.
+        let mut next = claim;
+        next.lease.fencing_token += 1;
+        next.job.fencing_token += 1;
+        *jobs.renewal_error.lock().unwrap() =
+            Some(SnapshotPortError::permanent("stale_lease", "claim changed"));
+        assert!(worker.materialize_claim(&next, &cancel).await.is_err());
+        assert_eq!(artifacts.final_publishes.load(Ordering::SeqCst), 1);
+        let deleted = artifacts.deletes.lock().unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert_eq!(deleted[1].attempt, Some(12));
     }
 
     #[tokio::test]
@@ -2841,7 +2907,7 @@ mod tests {
         cancel.cancel();
         assert!(task.await.expect("worker join").is_ok());
         assert_eq!(artifacts.final_publishes.load(Ordering::SeqCst), 1);
-        assert_eq!(artifacts.deletes.load(Ordering::SeqCst), 1);
+        assert_eq!(artifacts.deletes.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -2965,6 +3031,34 @@ mod tests {
         assert_eq!(artifacts.deleted.lock().expect("deleted lock").len(), 2);
         assert_eq!(cleanup.finalized.load(Ordering::SeqCst), 1);
         assert_eq!(cleanup.renewed.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn recovery_cleanup_requires_own_deleting_claim() {
+        let (volume, mut catalog, _, _, now) = test_snapshot_state();
+        catalog.lifecycle = SnapshotLifecycle::Deleting;
+        let claim = SnapshotCleanupClaim {
+            catalog,
+            lease: SnapshotCleanupLease {
+                owner: "cleanup-a".to_string(),
+                expires_at: now + jiff::SignedDuration::from_mins(1),
+                fencing_token: 3,
+            },
+        };
+        let cleanup = Arc::new(CleanupTestStore::new(claim.clone()));
+        let artifacts = Arc::new(CleanupArtifactStore::new(Vec::new()));
+        let worker = SnapshotCleanupWorker::new(
+            volume,
+            SnapshotWorkerId::new("cleanup-b").unwrap(),
+            cleanup.clone(),
+            artifacts.clone(),
+            Arc::new(ImmediateSnapshotClock { now }),
+        );
+        let cancel = CancellationToken::new();
+        assert!(worker.process_claim(&claim, &cancel).await.is_err());
+        assert_eq!(cleanup.renewed.load(Ordering::SeqCst), 0);
+        assert_eq!(artifacts.list_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(cleanup.finalized.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -3616,14 +3710,14 @@ mod tests {
 
     struct TestArtifactStore {
         final_publishes: AtomicUsize,
-        deletes: AtomicUsize,
+        deletes: Mutex<Vec<SnapshotArtifactLocator>>,
     }
 
     impl TestArtifactStore {
         fn new() -> Self {
             Self {
                 final_publishes: AtomicUsize::new(0),
-                deletes: AtomicUsize::new(0),
+                deletes: Mutex::new(Vec::new()),
             }
         }
     }
@@ -3674,10 +3768,10 @@ mod tests {
 
         fn delete<'a>(
             &'a self,
-            _locator: &'a SnapshotArtifactLocator,
+            locator: &'a SnapshotArtifactLocator,
         ) -> SnapshotPortFuture<'a, ()> {
             Box::pin(async move {
-                self.deletes.fetch_add(1, Ordering::SeqCst);
+                self.deletes.lock().unwrap().push(locator.clone());
                 Ok(())
             })
         }

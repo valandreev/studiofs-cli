@@ -11,6 +11,8 @@
 //! As required by ADR 0019 §4, no method has a default body: an adapter that
 //! forgets an operation fails to compile instead of silently skipping it.
 
+mod recovery;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -216,6 +218,9 @@ pub struct SharedCounterRecord {
     /// Counter value.
     pub value: i64,
 }
+
+/// Portable counters store the next slot and the next namespace to issue.
+pub(crate) const ALLOCATOR_COUNTERS: [&str; 2] = ["next_client_slot", "next_allocator_namespace"];
 
 /// One borrowed shared counter to install during a restore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1197,14 +1197,46 @@ impl DataStore {
         self.put_by_key_with_stats(key, data).await.map(|_| ())
     }
 
-    /// Upload bytes under a validated Snapshot v2 artifact key.
+    /// Upload an attempt or create an immutable final Snapshot v2 artifact.
+    /// A repeated final write succeeds only for the same plaintext.
     pub async fn put_snapshot_artifact(
         &self,
         key: &SnapshotArtifactKey,
         data: impl Into<Buffer>,
     ) -> DataResult<()> {
         self.validate_volume_key(key.as_str())?;
-        self.put_by_key(key.as_str(), data).await
+        if key.locator().kind == studiofs_meta::snapshot_ports::SnapshotArtifactKind::Attempt {
+            return self.put_by_key(key.as_str(), data).await;
+        }
+
+        // A creation lease can change while the PUT is in flight. Never replace
+        // the shared key, even if the previous publication was interrupted.
+        let data = data.into();
+        let prepared = self.prepare_raw_payload(key.as_str(), data.clone()).await?;
+        self.acquire_upload_budget(&prepared).await?;
+        match self
+            .op
+            .write_with(key.as_str(), prepared.encrypted)
+            .if_not_exists(true)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    opendal::ErrorKind::ConditionNotMatch
+                        | opendal::ErrorKind::AlreadyExists
+                        | opendal::ErrorKind::Conflict
+                ) =>
+            {
+                if self.get_snapshot_artifact(key).await?.to_bytes() == data.to_bytes() {
+                    Ok(())
+                } else {
+                    Err(error.into())
+                }
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Upload bytes to an already-formatted storage key and return crypto-safe byte counters.
