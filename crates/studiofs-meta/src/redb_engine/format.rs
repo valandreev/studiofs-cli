@@ -46,6 +46,24 @@ pub(super) fn local_header(info: &FormatInfo, previous: Option<&[u8]>) -> MetaRe
 }
 
 impl RedbMetaEngine {
+    /// Compare a read-only snapshot with a reconstruction of the catalog cut.
+    /// Connection settings and local index markers are not part of the cut.
+    pub fn matches_snapshot_reconstruction(&self, rebuilt: &Self) -> MetaResult<bool> {
+        verify_shared_header(&self.get_format_info()?, &rebuilt.get_format_info()?)?;
+        let rows = |engine: &Self| -> MetaResult<RedbSnapshot> {
+            let mut snapshot = engine.export_snapshot()?;
+            snapshot.settings.retain(|(key, _)| {
+                matches!(
+                    key.as_str(),
+                    super::volume_settings::VOLUME_SETTINGS_KEY
+                        | super::volume_settings::BASE_VOLUME_SETTINGS_KEY
+                )
+            });
+            Ok(snapshot)
+        };
+        Ok(rows(self)? == rows(rebuilt)?)
+    }
+
     /// Read the last writable mount's local association under the stopped-cache lock.
     pub fn last_payload_root(&self) -> MetaResult<Option<String>> {
         Self::last_payload_root_from_read_txn(&self.begin_read_txn()?)

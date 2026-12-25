@@ -5,6 +5,7 @@ use crate::allocator_state::{COUNTER_BITS, MAX_NAMESPACE};
 use crate::events::{MetaEvent, decode_event_with_type};
 use crate::schema::{DirEntryValue, FormatInfo, InodeAttr, RegularFileBaseState, SliceRecord};
 use crate::snapshot::ServingCheckpoint;
+use crate::trash::{RETAINED_RECEIPT_XATTR, RetainedEntryState, decode_retained_entry};
 use crate::{MetaError, MetaResult};
 
 impl SharedVolumeRestore<'_> {
@@ -25,16 +26,17 @@ impl SharedVolumeRestore<'_> {
         Ok(format)
     }
 
-    /// PostgreSQL creates the counters lazily. Only an initial checkpoint
-    /// with neither counter can precede the first registration.
+    /// PostgreSQL reserves the slot before the first namespace grant, in
+    /// separate transactions. The reverse order is never a fresh registration.
     pub(crate) fn allocator_counter(&self, name: &'static str) -> MetaResult<Option<u64>> {
         let mut rows = self.rows.counters().filter(|row| row.name == name);
         let Some(row) = rows.next() else {
             if self.state.checkpoint_version == 0
-                && self
-                    .rows
-                    .counters()
-                    .all(|row| !ALLOCATOR_COUNTERS.contains(&row.name))
+                && (name == ALLOCATOR_COUNTERS[1]
+                    || self
+                        .rows
+                        .counters()
+                        .all(|row| row.name != ALLOCATOR_COUNTERS[1]))
             {
                 return Ok(None);
             }
@@ -63,7 +65,7 @@ impl SharedVolumeRestore<'_> {
     /// including references removed later. Gaps are reservations, never reusable.
     pub fn validate_allocators(&self) -> MetaResult<()> {
         let slot = self.allocator_counter(ALLOCATOR_COUNTERS[0])?;
-        let namespace = self.allocator_counter(ALLOCATOR_COUNTERS[1])?.unwrap_or(1);
+        let namespace = self.allocator_counter(ALLOCATOR_COUNTERS[1])?;
         let checkpoint = ServingCheckpoint::decode(self.state.checkpoint)
             .map_err(|_| MetaError::Serialization("invalid restore checkpoint".into()))?;
         let mut highest = checkpoint_max_id(checkpoint)?;
@@ -77,12 +79,12 @@ impl SharedVolumeRestore<'_> {
             }
             let event = decode_event_with_type(row.event_type, row.event_payload)?;
             // Initialization can publish settings before the first mount.
-            if slot.is_none() && !matches!(event, MetaEvent::SetVolumeSettings { .. }) {
+            if namespace.is_none() && !matches!(event, MetaEvent::SetVolumeSettings { .. }) {
                 return Err(MetaError::Storage("missing dump allocator counters".into()));
             }
-            highest = highest.max(event_max_id(&event));
+            highest = highest.max(event_max_id(&event)?);
         }
-        if highest >> COUNTER_BITS >= namespace {
+        if highest >> COUNTER_BITS >= namespace.unwrap_or(1) {
             return Err(MetaError::Storage(
                 "dump allocator does not cover stored IDs".into(),
             ));
@@ -126,28 +128,41 @@ fn checkpoint_max_id(checkpoint: ServingCheckpoint) -> MetaResult<u64> {
     for (ino, _) in checkpoint.symlinks {
         highest = highest.max(ino);
     }
-    for key in checkpoint
-        .xattrs
-        .iter()
-        .map(|(k, _)| k)
-        .chain(checkpoint.acl_rules.iter().map(|(k, _)| k))
-    {
-        highest = highest.max(crate::redb_engine::layout::decode_dentry_key(key)?.0);
+    for (key, value) in checkpoint.xattrs {
+        let (ino, name) = crate::redb_engine::layout::decode_dentry_key(&key)?;
+        highest = highest.max(xattr_max_id(ino, name, &value)?);
+    }
+    for (key, _) in checkpoint.acl_rules {
+        highest = highest.max(crate::redb_engine::layout::decode_dentry_key(&key)?.0);
     }
     Ok(highest)
 }
 
-fn event_max_id(event: &MetaEvent) -> u64 {
-    match event {
+fn xattr_max_id(ino: u64, name: &[u8], value: &[u8]) -> MetaResult<u64> {
+    if name != RETAINED_RECEIPT_XATTR {
+        return Ok(ino);
+    }
+    let entry = decode_retained_entry(ino, value)?;
+    let highest = ino.max(entry.inode).max(entry.original_parent);
+    Ok(match entry.state {
+        RetainedEntryState::Restored { parent, .. } => highest.max(parent),
+        _ => highest,
+    })
+}
+
+fn event_max_id(event: &MetaEvent) -> MetaResult<u64> {
+    Ok(match event {
         MetaEvent::SetVolumeSettings { .. } => 0,
         MetaEvent::SetAttr { attr } => attr.ino.max(attr.parent),
         MetaEvent::RemoveAttr { ino }
         | MetaEvent::RemoveRegularFileGraph { ino }
         | MetaEvent::SetSymlinkTarget { ino, .. }
-        | MetaEvent::SetXattr { ino, .. }
         | MetaEvent::RemoveXattr { ino, .. }
         | MetaEvent::SetAclRule { ino, .. }
         | MetaEvent::RemoveAclRule { ino, .. } => *ino,
+        MetaEvent::SetXattr {
+            ino, name, value, ..
+        } => xattr_max_id(*ino, name, value)?,
         MetaEvent::RemoveEntry { parent, .. } | MetaEvent::RemoveLocalEntry { parent, .. } => {
             *parent
         }
@@ -184,5 +199,5 @@ fn event_max_id(event: &MetaEvent) -> u64 {
         )),
         MetaEvent::AddPendingDeletion { object_id, .. }
         | MetaEvent::RemovePendingDeletion { object_id } => *object_id,
-    }
+    })
 }

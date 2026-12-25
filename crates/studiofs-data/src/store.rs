@@ -1209,10 +1209,33 @@ impl DataStore {
             return self.put_by_key(key.as_str(), data).await;
         }
 
-        // A creation lease can change while the PUT is in flight. Never replace
-        // the shared key, even if the previous publication was interrupted.
         let data = data.into();
-        let prepared = self.prepare_raw_payload(key.as_str(), data.clone()).await?;
+        if let Some(existing) = self.create_snapshot_metadata(key, data.clone()).await?
+            && existing.to_bytes() != data.to_bytes()
+        {
+            return Err(opendal::Error::new(
+                opendal::ErrorKind::AlreadyExists,
+                "snapshot metadata already exists",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Conditionally create a final image. On conflict return the authenticated
+    /// plaintext for the materializer to compare with its reconstruction.
+    pub async fn create_snapshot_metadata(
+        &self,
+        key: &SnapshotArtifactKey,
+        data: impl Into<Buffer>,
+    ) -> DataResult<Option<Buffer>> {
+        self.validate_volume_key(key.as_str())?;
+        if key.locator().kind != studiofs_meta::snapshot_ports::SnapshotArtifactKind::Metadata {
+            return Err(DataError::InvalidObjectKey(
+                "expected final snapshot key".into(),
+            ));
+        }
+        let prepared = self.prepare_raw_payload(key.as_str(), data.into()).await?;
         self.acquire_upload_budget(&prepared).await?;
         match self
             .op
@@ -1220,7 +1243,7 @@ impl DataStore {
             .if_not_exists(true)
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(None),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -1229,11 +1252,7 @@ impl DataStore {
                         | opendal::ErrorKind::Conflict
                 ) =>
             {
-                if self.get_snapshot_artifact(key).await?.to_bytes() == data.to_bytes() {
-                    Ok(())
-                } else {
-                    Err(error.into())
-                }
+                self.get_snapshot_artifact(key).await.map(Some)
             }
             Err(error) => Err(error.into()),
         }

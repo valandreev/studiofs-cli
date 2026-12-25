@@ -1439,6 +1439,72 @@ mod tests {
     }
 
     #[test]
+    fn recovery_allows_client_reservation_before_the_first_namespace_pair() {
+        let mut dump = recovery_dump();
+        dump.metadata_state_version = 0;
+        dump.metadata_state_checkpoint_version = 0;
+        dump.counters.pop();
+        dump.counters[0].value = 1;
+        validate_dump(&dump).unwrap();
+        let settings = studiofs_meta::MetaEvent::SetVolumeSettings {
+            settings: studiofs_meta::trash::VolumeSettings::default(),
+        };
+        let mut row = test_event(1);
+        row.event_type = settings.kind().into();
+        row.event_payload = studiofs_meta::events::encode_event(&settings).unwrap();
+        row.client_id = Some("client-slot:0".into());
+        dump.event_log.push(row);
+        dump.metadata_state_version = 1;
+        validate_dump(&dump).unwrap();
+        dump.event_log[0].client_id = Some("client-slot:1".into());
+        assert!(validate_dump(&dump).is_err());
+        let removal = studiofs_meta::MetaEvent::RemoveAttr { ino: 2 };
+        dump.event_log[0].client_id = Some("client-slot:0".into());
+        dump.event_log[0].event_type = removal.kind().into();
+        dump.event_log[0].event_payload = studiofs_meta::events::encode_event(&removal).unwrap();
+        assert!(validate_dump(&dump).is_err());
+    }
+
+    #[test]
+    fn recovery_retained_receipts_reserve_referenced_namespaces() {
+        use studiofs_meta::trash::{RetainedEntry, RetainedEntryState};
+        for (inode, original_parent, parent) in [(5 << 39, 1, 1), (2, 5 << 39, 1), (2, 1, 5 << 39)]
+        {
+            let entry = RetainedEntry {
+                version: 1,
+                revision: 1,
+                receipt: 3,
+                inode,
+                original_parent,
+                original_name: b"file".to_vec(),
+                deleted_at_unix_secs: 1,
+                state: RetainedEntryState::Restored {
+                    parent,
+                    name: b"file".to_vec(),
+                },
+            };
+            let event = studiofs_meta::MetaEvent::SetXattr {
+                ino: entry.receipt,
+                name: b"system.studiofs.retained.v1".to_vec(),
+                value: serde_json::to_vec(&entry).unwrap(),
+                flags: 0,
+            };
+            let mut tail = recovery_dump();
+            tail.metadata_state_version = 2;
+            let mut row = test_event(2);
+            row.event_type = event.kind().into();
+            row.event_payload = studiofs_meta::events::encode_event(&event).unwrap();
+            tail.event_log.push(row);
+            refresh_manifest(&mut tail);
+            for mut dump in [tail, recovery_checkpoint(&[event])] {
+                assert!(validate_dump(&dump).is_err());
+                dump.counters[1].value = 7;
+                validate_dump(&dump).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn recovery_counters_cover_tail_namespaces_and_client_slots() {
         let mut dump = recovery_dump();
         dump.metadata_state_version = 2;

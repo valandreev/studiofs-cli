@@ -751,6 +751,8 @@ pub trait SnapshotArtifactStore: Send + Sync {
         source: &'a Path,
     ) -> SnapshotPortFuture<'a, SnapshotStoredArtifact>;
     /// Verifies and publishes an immutable final artifact from the local reconstruction.
+    /// An existing image may be reused only after verifying the same logical
+    /// metadata. Return the checksum and length of the actual final object.
     fn publish_final<'a>(
         &'a self,
         attempt: &'a SnapshotArtifactLocator,
