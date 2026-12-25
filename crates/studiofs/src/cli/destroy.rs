@@ -9,10 +9,10 @@ use studiofs_cache::runtime::{LocalPayloadRuntimeDetection, detect_cache_backend
 use studiofs_data::{
     DataStore, DataStoreConfig, VolumeMarkerBackend, VolumeMarkerClaim, store::DataError,
 };
-use studiofs_meta::engine::MetaError;
 use studiofs_meta::shared_metadata::admin::{
     DestroyTarget, SharedMetadataAdminBackend, VolumeDestroyStart,
 };
+use studiofs_meta::{MetaError, MetaFormat};
 use thiserror::Error;
 use tracing::warn;
 
@@ -48,13 +48,14 @@ pub enum DestroyError {
     #[error("object store operation failed: {0}")]
     ObjectStore(#[from] opendal::Error),
 
-    /// A Redis volume whose S3 data prefix is not its canonical `<name>/objects/`
-    /// lies outside the `<name>/` root its bucket ownership marker guards, so a
-    /// full destroy refuses before writing anything.
+    /// Only the canonical payload prefix is covered by full destroy.
     #[error(
-        "the Redis volume's S3 data prefix {prefix:?} is not its canonical prefix {expected:?}; refusing a full destroy. Run `studiofs destroy --local` and remove its objects from the bucket manually"
+        "the volume's S3 data prefix does not match its canonical prefix {expected:?}; refusing a full destroy. Run `studiofs destroy --local` and remove its objects from the bucket manually"
     )]
-    RedisPrefixNotCanonical { prefix: String, expected: String },
+    PrefixNotCanonical { expected: String },
+
+    #[error("volume identity changed since confirmation; rerun destroy")]
+    IdentityChanged,
 
     /// The bucket ownership marker at `<name>/.studiofs-volume` belongs to a
     /// different volume UUID, so full destroy refuses before deleting any object.
@@ -133,6 +134,29 @@ fn prompt_and_read_line(prompt: &str) -> DestroyResult<String> {
     Ok(input.trim().to_string())
 }
 
+fn acquire_local_owner(
+    db_path: &Path,
+    name: &str,
+    confirmed: Option<&studiofs_meta::FormatInfo>,
+) -> DestroyResult<studiofs_meta::RedbMetaEngine> {
+    let owner = studiofs_meta::RedbMetaEngine::open(db_path).inspect_err(|_| {
+        eprintln!(
+            "Failed to open the local metadata database for exclusive use (see the error below). If another local process is using this database, unmount the volume or close that process before retrying."
+        );
+    })?;
+    // A local-only recovery may first have a readable header after this open.
+    let current = owner.get_format_info()?;
+    super::utils::validate_local_volume(name, &current)?;
+    if let Some(previous) = confirmed
+        && (previous.uuid != current.uuid
+            || previous.metadata.backend != current.metadata.backend
+            || previous.metadata.shared_volume_id() != current.metadata.shared_volume_id())
+    {
+        return Err(DestroyError::IdentityChanged);
+    }
+    Ok(owner)
+}
+
 pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> {
     // 1. Check if volume exists (metadata DB)
     let db_path = meta_dir.join(format!("{name}.db"));
@@ -149,7 +173,10 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
     let format_info = match mode {
         DestroyMode::LocalOnly => {
             match studiofs_meta::RedbMetaEngine::read_format_info_readonly(&db_path) {
-                Ok(info) => Some(info),
+                Ok(info) => {
+                    super::utils::validate_local_volume(name, &info)?;
+                    Some(info)
+                }
                 Err(err) => {
                     warn!(
                         error = %err,
@@ -168,6 +195,7 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
             if let Ok(info) = studiofs_meta::RedbMetaEngine::read_format_info_readonly(&db_path)
                 && info.metadata.backend == studiofs_meta::MetadataBackend::RedisCompatible
             {
+                super::utils::validate_local_volume(name, &info)?;
                 match crate::runtime_bridge::block_on(read_redis_target(&info)) {
                     Err(DestroyError::Postgres(MetaError::UuidMismatch { local, remote })) => {
                         print_uuid_mismatch_advice(name, &local, &remote);
@@ -182,6 +210,8 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
                     ..Default::default()
                 };
                 let live_meta = studiofs_meta::open_meta_engine_with_options(&db_path, options)?;
+                let info = live_meta.get_format_info()?;
+                super::utils::validate_local_volume(name, &info)?;
                 if let Err(e) = live_meta.check_consistency() {
                     let cleanup = super::utils::format_cleanup_command(name);
                     match e {
@@ -201,7 +231,8 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
                         }
                     }
                 }
-                Some(live_meta.get_format_info()?)
+                verify_payload_prefix(name, &DataStoreConfig::from(&info).data_prefix)?;
+                Some(info)
             }
         }
     };
@@ -311,11 +342,7 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
     println!("Acquiring exclusive local metadata ownership; remote peers are not stopped.");
     // Hold the same-database mount exclusion through remote cleanup. Only
     // local-only mode defers its writable open (and any redb repair) until here.
-    let local_meta_owner = studiofs_meta::RedbMetaEngine::open(&db_path).inspect_err(|_| {
-        eprintln!(
-            "Failed to open the local metadata database for exclusive use (see the error below). If another local process is using this database, unmount the volume or close that process before retrying."
-        );
-    })?;
+    let local_meta_owner = acquire_local_owner(&db_path, name, format_info.as_ref())?;
 
     if mode.should_remove_remote() {
         let format_info = format_info.as_ref().ok_or(MetaError::NotFormatted)?;
@@ -375,22 +402,24 @@ struct RedisPayload {
     prefix: String,
 }
 
+fn verify_payload_prefix(name: &str, prefix: &str) -> DestroyResult<()> {
+    let expected = studiofs_data::canonical_data_prefix(name);
+    if prefix != expected {
+        return Err(DestroyError::PrefixNotCanonical { expected });
+    }
+    Ok(())
+}
+
 /// Checks that the data prefix is the canonical one and builds the data store
 /// from the confirmed format. Writes nothing anywhere.
 fn prepare_redis_payload(target: DestroyTarget) -> DestroyResult<RedisPayload> {
     let config = DataStoreConfig::from(target.format());
-    let expected = studiofs_data::canonical_data_prefix(&config.volume_name);
-    if config.data_prefix != expected {
-        return Err(DestroyError::RedisPrefixNotCanonical {
-            prefix: config.data_prefix,
-            expected,
-        });
-    }
+    verify_payload_prefix(&config.volume_name, &config.data_prefix)?;
     let store = DataStore::new(&config)?;
     Ok(RedisPayload {
         target,
         store,
-        prefix: expected,
+        prefix: config.data_prefix,
     })
 }
 
@@ -485,6 +514,10 @@ async fn verify_or_claim_destroy_marker(
     format_info: &studiofs_meta::FormatInfo,
     backend: VolumeMarkerBackend,
 ) -> DestroyResult<()> {
+    verify_payload_prefix(&format_info.name, store.data_prefix())?;
+    if store.volume_uuid() != format_info.uuid {
+        return Err(DestroyError::IdentityChanged);
+    }
     match store.ensure_volume_marker(backend).await? {
         VolumeMarkerClaim::Claimed(_) | VolumeMarkerClaim::AlreadyOurs(_) => Ok(()),
         VolumeMarkerClaim::Foreign(existing) => Err(DestroyError::ForeignVolumeMarker {
@@ -499,7 +532,7 @@ async fn verify_or_claim_destroy_marker(
 /// Deletes a volume's S3 data the same way for every metadata backend: verify
 /// or claim `<name>/.studiofs-volume`, delete the data prefix, then the marker.
 ///
-/// The marker is matched by UUID only, so a volume loaded from a PostgreSQL
+/// The marker is matched by name and UUID, so a volume loaded from a PostgreSQL
 /// dump into Redis keeps owning its PostgreSQL-era marker. An absent marker is
 /// claimed, on every backend: volumes from before the
 /// marker have none, and the conditional create either proves no other volume
@@ -761,6 +794,27 @@ mod tests {
     }
 
     #[test]
+    fn destroy_rechecks_confirmed_local_identity_under_exclusive_ownership() {
+        use studiofs_meta::RedbMetaEngine;
+
+        let tmp = studiofs_test_support::workspace_target_tempdir("owner-");
+        let path = tmp.path().join("vol.db");
+        let current = volume("de305d54-75b4-431b-adb2-eb6b9e546014");
+        let confirmed = volume("11111111-2222-4333-8444-555555555555");
+        let db = RedbMetaEngine::open(&path).unwrap();
+        db.set_format_info(&current).unwrap();
+        drop(db);
+
+        assert!(acquire_local_owner(&path, "vol", Some(&confirmed)).is_err());
+        assert!(acquire_local_owner(&path, "archive", None).is_err());
+        let owner = acquire_local_owner(&path, "vol", Some(&current)).unwrap();
+        assert_eq!(owner.get_format_info().unwrap().uuid, current.uuid);
+        drop(owner);
+        // Local recovery can first learn the header after the exclusive open.
+        assert!(acquire_local_owner(&path, "vol", None).is_ok());
+    }
+
+    #[test]
     fn destroy_confirmation_shows_the_shared_binding_and_canonical_prefix_without_credentials() {
         let local = sample_format("local-bucket", "https://local.example");
         let mut shared = sample_format("shared-bucket", "https://shared.example");
@@ -799,7 +853,7 @@ mod tests {
                 .err()
                 .expect("a non-canonical prefix must refuse");
             assert!(
-                matches!(&error, DestroyError::RedisPrefixNotCanonical { .. }),
+                matches!(&error, DestroyError::PrefixNotCanonical { .. }),
                 "{prefix:?}: {error}"
             );
             let rendered = error.to_string();
@@ -867,6 +921,24 @@ mod tests {
 
     fn store_for(format: &studiofs_meta::FormatInfo, raw: &opendal::Operator) -> DataStore {
         DataStore::with_operator_for_test(&DataStoreConfig::from(format), raw.clone()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn destroy_checks_payload_ownership_before_claiming_a_marker() {
+        let raw = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let format = volume("11111111-2222-4333-8444-555555555555");
+        let mut other_prefix = format.clone();
+        other_prefix.data_prefix = studiofs_data::canonical_data_prefix("Archive");
+        let other_volume = volume("de305d54-75b4-431b-adb2-eb6b9e546014");
+        for stored in [other_prefix, other_volume] {
+            let store = store_for(&stored, &raw);
+            assert!(
+                verify_or_claim_destroy_marker(&store, &format, VolumeMarkerBackend::Postgres)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(store.read_volume_marker().await.unwrap(), None);
+        }
     }
 
     async fn assert_neighbours_kept(raw: &opendal::Operator) {

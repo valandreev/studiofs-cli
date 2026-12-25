@@ -838,6 +838,7 @@ fn run(request: JanitorRunRequest) -> anyhow::Result<()> {
     let metadata_open_started = Instant::now();
     let mut metadata = JanitorMetadataSession::open(&db_path)?;
     let format_info = metadata.format_info().clone();
+    super::utils::validate_local_volume(&name, &format_info)?;
     let metadata_open_elapsed = metadata_open_started.elapsed();
     eprintln!(
         "janitor phase=metadata_open completed duration_ms={}",

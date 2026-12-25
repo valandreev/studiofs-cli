@@ -115,7 +115,9 @@ const MAX_VOLUME_MARKER_BYTES: u64 = 4096;
 const MAX_VOLUME_MARKER_UUID_BYTES: usize = 128;
 const MAX_VOLUME_MARKER_NAME_BYTES: usize = 255;
 
-fn is_valid_volume_marker_uuid(uuid: &str) -> bool {
+/// The bounded, single-component ID accepted by volume ownership markers.
+#[must_use]
+pub fn is_valid_volume_marker_uuid(uuid: &str) -> bool {
     !uuid.is_empty()
         && uuid.len() <= MAX_VOLUME_MARKER_UUID_BYTES
         && uuid
@@ -1847,7 +1849,7 @@ impl DataStore {
                 "{key}: invalid volume uuid"
             )));
         }
-        if !is_valid_volume_marker_name(&marker.name) {
+        if !is_valid_volume_marker_name(&marker.name) || marker.name != self.volume_name {
             return Err(DataError::InvalidVolumeMarker(format!(
                 "{key}: invalid volume name"
             )));
@@ -4234,6 +4236,38 @@ mod tests {
             raw.exists("unit-volume/objects/aa/bb/payload")
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn volume_marker_name_matches_its_bucket_entry() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let config = encrypted_test_config();
+        let store = DataStore::with_operator_for_test(&config, raw.clone()).unwrap();
+        let mut marker = VolumeMarker {
+            uuid: config.volume_uuid.clone(),
+            name: "Archive".into(),
+            backend: VolumeMarkerBackend::Postgres,
+        };
+        let key = store.volume_marker_key().unwrap();
+        raw.write(&key, serde_json::to_vec(&marker).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.read_volume_marker().await,
+            Err(DataError::InvalidVolumeMarker(_))
+        ));
+
+        marker.name.clone_from(&config.volume_name);
+        raw.write(&key, serde_json::to_vec(&marker).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .ensure_volume_marker(VolumeMarkerBackend::Redis)
+                .await
+                .unwrap(),
+            VolumeMarkerClaim::AlreadyOurs(marker)
         );
     }
 

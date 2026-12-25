@@ -180,15 +180,26 @@ pub(crate) fn parse_duration_secs(raw: &str) -> Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("duration `{raw}` overflows u64 seconds"))
 }
 
-fn open_offline_meta(db_path: &Path) -> Result<std::sync::Arc<dyn studiofs_meta::MetaEngine>> {
-    open_meta_engine_with_options(
+fn open_offline_meta(
+    db_path: &Path,
+) -> Result<(
+    std::sync::Arc<dyn studiofs_meta::MetaEngine>,
+    studiofs_meta::FormatInfo,
+)> {
+    let meta = open_meta_engine_with_options(
         db_path,
         MetaOpenOptions {
             background_poll: false,
             ..Default::default()
         },
-    )
-    .map_err(anyhow::Error::from)
+    )?;
+    let name = db_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .context("Invalid volume database name")?;
+    let format = meta.get_format_info()?;
+    super::utils::validate_local_volume(name, &format)?;
+    Ok((meta, format))
 }
 
 fn run_list(args: ListArgs) -> Result<()> {
@@ -287,7 +298,7 @@ fn execute_list(target: &ScratchTarget) -> Result<Vec<ScratchListEntry>> {
             relative_path,
             ..
         } => {
-            let meta = open_offline_meta(db_path)?;
+            let (meta, _) = open_offline_meta(db_path)?;
             studiofs_vfs::list_scratch_entries_offline(meta.as_ref(), relative_path.as_deref())
                 .map_err(anyhow::Error::from)
         }
@@ -311,7 +322,7 @@ fn execute_list_orphans(target: &ScratchTarget) -> Result<Vec<ScratchOrphanSumma
             relative_path,
             ..
         } => {
-            let meta = open_offline_meta(db_path)?;
+            let (meta, _) = open_offline_meta(db_path)?;
             studiofs_vfs::list_scratch_orphans_offline(meta.as_ref(), relative_path.as_deref())
                 .map_err(anyhow::Error::from)
         }
@@ -341,8 +352,7 @@ fn execute_clean(
             db_path,
             relative_path,
         } => {
-            let meta = open_offline_meta(db_path)?;
-            let format_info = meta.get_format_info()?;
+            let (meta, format_info) = open_offline_meta(db_path)?;
             let outcome = studiofs_vfs::clean_scratch_offline(
                 meta.as_ref(),
                 relative_path.as_deref(),
@@ -405,8 +415,7 @@ fn execute_promote(
                     "scratch promote path must name a file or directory inside the volume"
                 )
             })?;
-            let meta = open_offline_meta(db_path)?;
-            let format_info = meta.get_format_info()?;
+            let (meta, format_info) = open_offline_meta(db_path)?;
             let (outcome, payload_objects) =
                 studiofs_vfs::promote_scratch_path_offline(meta.as_ref(), rel)?;
             if !payload_objects.is_empty() {
@@ -450,11 +459,9 @@ fn execute_restore(
         ScratchTarget::Offline {
             meta_dir, db_path, ..
         } => {
-            let meta = open_offline_meta(db_path)?;
-            if let Ok(format_info) = meta.get_format_info() {
-                let cache_path = local_cache_path(meta_dir, cache_dir, &format_info.uuid);
-                let _ = meta.set_scratch_cache_dir(cache_path);
-            }
+            let (meta, format_info) = open_offline_meta(db_path)?;
+            let cache_path = local_cache_path(meta_dir, cache_dir, &format_info.uuid);
+            let _ = meta.set_scratch_cache_dir(cache_path);
             studiofs_vfs::restore_scratch_orphan_offline(meta.as_ref(), orphan, to)
                 .map_err(anyhow::Error::from)
         }

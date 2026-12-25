@@ -146,6 +146,9 @@ pub(super) fn selected_cache_root(
     cache_dir: Option<&Path>,
     uuid: &str,
 ) -> anyhow::Result<std::path::PathBuf> {
+    if !studiofs_data::store::is_valid_volume_marker_uuid(uuid) {
+        bail!("Invalid volume ID for the local cache.");
+    }
     let settings = super::settings::load_studiofs_config()?;
     Ok(
         super::mount::resolve_cache_dir_for_mount(&settings, cache_dir)

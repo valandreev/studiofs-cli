@@ -24004,6 +24004,36 @@ fn test_validate_name_too_long() {
 }
 
 #[test]
+fn namespace_operations_require_a_nonempty_component() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "component");
+    let name = "План робіт".as_bytes();
+    let file = vfs.create(ROOT_INO, name, 0, 0, 0o644).unwrap();
+    let empty = b"";
+    assert!(matches!(
+        vfs.lookup(ROOT_INO, empty),
+        Err(VfsError::InvalidName(_))
+    ));
+    assert!(matches!(
+        vfs.unlink(ROOT_INO, empty),
+        Err(VfsError::InvalidName(_))
+    ));
+    assert!(matches!(
+        vfs.rmdir(ROOT_INO, empty),
+        Err(VfsError::InvalidName(_))
+    ));
+    assert!(matches!(
+        vfs.rename(ROOT_INO, empty, ROOT_INO, name, true),
+        Err(VfsError::InvalidName(_))
+    ));
+    assert!(matches!(
+        vfs.rename(ROOT_INO, name, ROOT_INO, empty, true),
+        Err(VfsError::InvalidName(_))
+    ));
+    assert_eq!(vfs.lookup(ROOT_INO, name).unwrap().ino, file.ino);
+}
+
+#[test]
 fn namespace_operations_reject_over_long_components_as_name_too_long() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "name-too-long");

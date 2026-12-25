@@ -182,12 +182,8 @@ impl MupdateArgs {
             println!("{message}");
             return Ok(());
         }
-        let settings = super::settings::load_studiofs_config()?;
-        let cache_dir =
-            super::mount::resolve_cache_dir_for_mount(&settings, self.cache_dir.as_deref())
-                .unwrap_or_else(|| path.with_file_name("cache"));
         let layout = studiofs_cache::runtime::LocalPayloadLayout::from_cache_root(
-            cache_dir.join(&format.uuid),
+            compatibility::selected_cache_root(&path, self.cache_dir.as_deref(), &format.uuid)?,
         );
         let uuid = &format.uuid;
         let repair_schema = self.repair_schema;
