@@ -2937,8 +2937,9 @@ impl RedbMetaEngine {
         Ok(())
     }
 
-    pub(super) fn restore_scratch_orphan_entry(
+    pub(crate) fn restore_scratch_orphan_entry(
         &self,
+        shared_allocator: Option<&dyn MetaInodes>,
         timestamp_unix_ms: u64,
         root_old_path: &[u8],
         target_parent: Option<Ino>,
@@ -2949,7 +2950,7 @@ impl RedbMetaEngine {
             .lock()
             .map_err(|_| storage_error("scratch mutation lock poisoned"))?;
         let orphan_key = encode_scratch_orphan_key(timestamp_unix_ms, root_old_path);
-        let txn = self.begin_immediate_write_txn()?;
+        let mut txn = self.begin_immediate_write_txn()?;
 
         let record: ScratchOrphanRecord = {
             let orphans = txn.open_table(SCRATCH_ORPHANS).map_err(storage_error)?;
@@ -2964,6 +2965,46 @@ impl RedbMetaEngine {
         if record.entries.is_empty() {
             return Err(storage_error("scratch orphan record has no entries"));
         }
+
+        // Refilling the shared allocator persists its own redb transaction. Release
+        // the writer first, then revalidate the orphan and namespace before use.
+        let mut reserved = if let Some(allocator) = shared_allocator {
+            let mut count = if target_parent.is_none() {
+                root_old_path.iter().filter(|&&byte| byte == b'/').count()
+            } else {
+                0
+            };
+            for entry in &record.entries {
+                if scratch_restore_inode_occupied(&txn, entry.ino)? {
+                    count += 1;
+                }
+            }
+            let count =
+                u32::try_from(count).map_err(|_| storage_error("scratch restore too large"))?;
+            drop(txn);
+            let ids = allocator.next_inode_ids(count)?;
+            txn = self.begin_immediate_write_txn()?;
+            let orphans = txn.open_table(SCRATCH_ORPHANS).map_err(storage_error)?;
+            let row = orphans
+                .get(orphan_key.as_slice())?
+                .ok_or(MetaError::TargetChanged)?;
+            if decode::<ScratchOrphanRecord>(row.value())? != record {
+                return Err(MetaError::TargetChanged);
+            }
+            Some(ids.into_iter())
+        } else {
+            None
+        };
+        let mut allocate = || {
+            let ino = match &mut reserved {
+                Some(ids) => ids.next().ok_or(MetaError::TargetChanged)?,
+                None => allocate_next_inode_in_txn(&txn)?,
+            };
+            if scratch_restore_inode_occupied(&txn, ino)? {
+                return Err(MetaError::TargetChanged);
+            }
+            Ok(ino)
+        };
 
         let mut created_index_entries: Vec<(Ino, Ino)> = Vec::new();
         let (dest_parent, dest_name) = match (target_parent, target_name) {
@@ -3031,7 +3072,7 @@ impl RedbMetaEngine {
                         parent_is_scratch = true;
                         continue;
                     }
-                    let new_dir_ino = allocate_next_inode_in_txn(&txn)?;
+                    let new_dir_ino = allocate()?;
                     let dir_attr = InodeAttr::new_dir(
                         new_dir_ino,
                         cur_parent,
@@ -3082,15 +3123,8 @@ impl RedbMetaEngine {
         // Map original orphan inodes to themselves unless already occupied in the namespace.
         let mut ino_remap = HashMap::new();
         for entry in &record.entries {
-            let occupied = {
-                let inodes = txn.open_table(SCRATCH_INODES).map_err(storage_error)?;
-                inodes.get(entry.ino).map_err(storage_error)?.is_some()
-            } || !matches!(
-                Self::get_attr_merged_in_write_txn(&txn, entry.ino),
-                Err(MetaError::InodeNotFound(_))
-            );
-            let final_ino = if occupied {
-                allocate_next_inode_in_txn(&txn)?
+            let final_ino = if scratch_restore_inode_occupied(&txn, entry.ino)? {
+                allocate()?
             } else {
                 entry.ino
             };
@@ -4158,6 +4192,22 @@ fn lookup_merged_exact_without_remote_filter_in_txn(
     Ok(entry)
 }
 
+fn scratch_restore_inode_occupied(txn: &redb::WriteTransaction, ino: Ino) -> MetaResult<bool> {
+    if txn
+        .open_table(SCRATCH_INODES)
+        .map_err(storage_error)?
+        .get(ino)?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    match RedbMetaEngine::get_attr_merged_in_write_txn(txn, ino) {
+        Ok(_) => Ok(true),
+        Err(MetaError::InodeNotFound(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn allocate_next_inode_in_txn(txn: &redb::WriteTransaction) -> MetaResult<Ino> {
     let mut table = txn.open_table(COUNTERS_TABLE).map_err(storage_error)?;
     let ino = match table.get(counters::NEXT_INODE).map_err(storage_error)? {
@@ -5079,6 +5129,32 @@ mod tests {
         );
         assert!(meta.list_scratch_orphans().unwrap().is_empty());
         assert!(!disk_app.exists());
+    }
+
+    #[test]
+    fn scratch_restore_keeps_standalone_allocation_ahead_of_local_identities() {
+        let temp = studiofs_test_support::workspace_target_tempdir("scratch-restore-");
+        let meta = RedbMetaEngine::open(temp.path().join("meta.redb")).unwrap();
+        meta.init_root(0, 0).unwrap();
+        let snapshot = meta.export_snapshot().unwrap();
+        let ino = meta.next_inode().unwrap();
+        meta.create_scratch_entry(
+            ROOT_INO,
+            b"draft.tmp",
+            &InodeAttr::new_file(ino, ROOT_INO, 0, 0, 0o644),
+        )
+        .unwrap();
+        let object = meta.next_object_id().unwrap();
+        meta.commit_scratch_overlay(ino, &[(ChunkId(0), vec![slice(object, 0, 4)])])
+            .unwrap();
+
+        meta.import_snapshot(&snapshot).unwrap();
+        assert_eq!(
+            meta.lookup_scratch_entry(ROOT_INO, b"draft.tmp").unwrap(),
+            Some(ino)
+        );
+        assert!(meta.next_inode().unwrap() > object);
+        assert!(meta.next_object_id().unwrap() > object);
     }
 
     #[test]

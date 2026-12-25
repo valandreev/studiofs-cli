@@ -1852,6 +1852,7 @@ impl MetaEngineCore for RedbMetaEngine {
         target_name: Option<&[u8]>,
     ) -> MetaResult<InodeAttr> {
         self.restore_scratch_orphan_entry(
+            None,
             timestamp_unix_ms,
             root_old_path,
             target_parent,

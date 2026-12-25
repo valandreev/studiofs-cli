@@ -213,7 +213,8 @@ impl MetaEngineCore for PgMetaEngine {
         target_parent: Option<Ino>,
         target_name: Option<&[u8]>,
     ) -> MetaResult<InodeAttr> {
-        self.local.restore_scratch_orphan(
+        self.local.restore_scratch_orphan_entry(
+            Some(self),
             timestamp_unix_ms,
             root_old_path,
             target_parent,
