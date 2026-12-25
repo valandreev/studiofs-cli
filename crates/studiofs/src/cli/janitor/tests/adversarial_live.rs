@@ -198,10 +198,10 @@ fn parse_events(output: &Output) -> anyhow::Result<Vec<serde_json::Value>> {
         .collect::<Result<_, _>>()?)
 }
 
-fn cli_args(dry_run: bool, max_deletes: u64) -> Vec<String> {
+fn cli_args(name: &str, dry_run: bool, max_deletes: u64) -> Vec<String> {
     let mut args = vec![
         "janitor".to_string(),
-        "janitor-live".to_string(),
+        name.to_owned(),
         "--output".to_string(),
         "jsonl".to_string(),
         "--full-scan".to_string(),
@@ -245,11 +245,10 @@ async fn live_cli_maintenance_refusal_preserves_object_and_cursor() -> anyhow::R
     let id = object_id(0)?;
     let prefix = format!("janitor-maintenance/{id:016x}/objects/");
     seed_live_object(&stack, &prefix, id).await?;
-    let meta_dir = stack.root.join("meta/janitor-live");
-    let (volume, _, _) = create_live_postgres_janitor_fixture(
+    let (volume, _, format_info) = create_live_postgres_janitor_fixture(
         stack.postgres.dsn(),
         &stack.s3(&prefix),
-        &meta_dir,
+        &stack.root,
         id,
     )
     .await?;
@@ -285,7 +284,7 @@ async fn live_cli_maintenance_refusal_preserves_object_and_cursor() -> anyhow::R
         tx.commit().await?;
     }
 
-    let output = stack.cli(&cli_args(false, 1), &stack.root)?;
+    let output = stack.cli(&cli_args(&format_info.name, false, 1), &stack.root)?;
     assert!(!output.status.success());
     assert!(
         [&output.stderr, &output.stdout]
@@ -396,9 +395,8 @@ async fn live_cli_disposable_adversarial_protection_cleanup_dry_run_and_budget()
         seed_live_object(&stack, &prefix, base + offset).await?;
     }
     let client_root = stack.root.join("matrix");
-    let meta_dir = client_root.join("meta/janitor-live");
-    let (volume_id, db_path, _) =
-        create_live_postgres_janitor_fixture(stack.postgres.dsn(), &s3, &meta_dir, base).await?;
+    let (volume_id, db_path, format_info) =
+        create_live_postgres_janitor_fixture(stack.postgres.dsn(), &s3, &client_root, base).await?;
     let engine = RedbMetaEngine::open(&db_path)?;
     engine.set_counter("pgLastAppliedBatchVersion", 6)?;
     drop(engine);
@@ -415,7 +413,7 @@ async fn live_cli_disposable_adversarial_protection_cleanup_dry_run_and_budget()
     let (before_client, before_task) = connection(&stack).await?;
     let state_before = durable_janitor_state(&before_client, volume_id).await?;
 
-    let dry = stack.cli(&cli_args(true, 1), &client_root)?;
+    let dry = stack.cli(&cli_args(&format_info.name, true, 1), &client_root)?;
     anyhow::ensure!(
         dry.status.code() == Some(2),
         "dry-run delete cap should return partial status"
@@ -445,7 +443,7 @@ async fn live_cli_disposable_adversarial_protection_cleanup_dry_run_and_budget()
     }
     before_task.abort();
 
-    let capped = stack.cli(&cli_args(false, 1), &client_root)?;
+    let capped = stack.cli(&cli_args(&format_info.name, false, 1), &client_root)?;
     anyhow::ensure!(
         capped.status.code() == Some(2),
         "delete cap should return partial status"
@@ -478,7 +476,7 @@ async fn live_cli_disposable_adversarial_protection_cleanup_dry_run_and_budget()
         "real delete budget must remove exactly one payload"
     );
 
-    let completed = stack.cli(&cli_args(false, 10), &client_root)?;
+    let completed = stack.cli(&cli_args(&format_info.name, false, 10), &client_root)?;
     anyhow::ensure!(
         completed.status.success(),
         "remaining eligible work should complete"
@@ -541,9 +539,8 @@ async fn live_cli_disposable_retires_abandoned_upload_but_protects_delayed_publi
     seed_live_object(&stack, &prefix, waiting_publication).await?;
     let writer_root = stack.root.join("abandoned-upload-writer");
     let janitor_root = stack.root.join("abandoned-upload-janitor");
-    let meta_dir = writer_root.join("meta/janitor-live");
-    let (volume_id, db_path, _) =
-        create_live_postgres_janitor_fixture(stack.postgres.dsn(), &s3, &meta_dir, abandoned)
+    let (volume_id, db_path, format_info) =
+        create_live_postgres_janitor_fixture(stack.postgres.dsn(), &s3, &writer_root, abandoned)
             .await?;
     let (client, task) = connection(&stack).await?;
     client
@@ -609,7 +606,7 @@ async fn live_cli_disposable_retires_abandoned_upload_but_protects_delayed_publi
     drop(engine);
 
     // The janitor client stays caught up while the writer has a local event tail.
-    let janitor_db_path = janitor_root.join("meta/janitor-live/janitor-live.db");
+    let janitor_db_path = janitor_root.join(db_path.strip_prefix(&writer_root)?);
     std::fs::create_dir_all(
         janitor_db_path
             .parent()
@@ -656,7 +653,7 @@ async fn live_cli_disposable_retires_abandoned_upload_but_protects_delayed_publi
         "delayed publication fixture was not publishable"
     );
 
-    let first_sweep = stack.cli(&cli_args(false, 10), &janitor_root)?;
+    let first_sweep = stack.cli(&cli_args(&format_info.name, false, 10), &janitor_root)?;
     anyhow::ensure!(
         first_sweep.status.success(),
         "janitor should finish after retiring the abandoned upload"
@@ -723,7 +720,7 @@ async fn live_cli_disposable_retires_abandoned_upload_but_protects_delayed_publi
     engine.flush_local_metadata()?;
     drop(engine);
     std::fs::copy(&db_path, &janitor_db_path)?;
-    let second_sweep = stack.cli(&cli_args(false, 10), &janitor_root)?;
+    let second_sweep = stack.cli(&cli_args(&format_info.name, false, 10), &janitor_root)?;
     anyhow::ensure!(
         second_sweep.status.success(),
         "janitor should complete with the published object protected"

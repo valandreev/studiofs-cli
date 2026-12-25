@@ -67,10 +67,10 @@ async fn live_cli_disposable_kill_restart_and_signal_drain() -> anyhow::Result<(
         let prefix = format!("janitor-process/{id:016x}/objects/");
         seed_live_object(&stack, &prefix, id).await?;
         let client_root = stack.root.join(format!("process-{graceful}"));
-        let (volume_id, _, _) = create_live_postgres_janitor_fixture(
+        let (volume_id, _, format_info) = create_live_postgres_janitor_fixture(
             stack.postgres.dsn(),
             &stack.s3(&prefix),
-            &client_root.join("meta/janitor-live"),
+            &client_root,
             id,
         )
         .await?;
@@ -83,7 +83,7 @@ async fn live_cli_disposable_kill_restart_and_signal_drain() -> anyhow::Result<(
         )
         .await?;
         let (observer, observer_task) = connection(&stack).await?;
-        let args = cli_args(false, 10);
+        let args = cli_args(&format_info.name, false, 10);
         let stdout_path = stack
             .artifact_root
             .join(format!("process-{graceful}.stdout"));
@@ -204,10 +204,10 @@ async fn live_cli_disposable_concurrent_snapshot_cuts_wait_for_janitor() -> anyh
         seed_live_object(&stack, &prefix, id).await?;
     }
     let client_root = stack.root.join("snapshot-cuts");
-    let (volume_id, db_path, _) = create_live_postgres_janitor_fixture(
+    let (volume_id, db_path, format_info) = create_live_postgres_janitor_fixture(
         stack.postgres.dsn(),
         &stack.s3(&prefix),
-        &client_root.join("meta/janitor-live"),
+        &client_root,
         orphan,
     )
     .await?;
@@ -242,7 +242,7 @@ async fn live_cli_disposable_concurrent_snapshot_cuts_wait_for_janitor() -> anyh
         &[&volume_id],
     )
     .await?;
-    let args = cli_args(false, 10);
+    let args = cli_args(&format_info.name, false, 10);
     let mut command = stack.command(&args, &client_root)?;
     command.stdout(std::fs::File::create(
         stack.artifact_root.join("snapshot-cli.stdout"),
@@ -329,10 +329,10 @@ async fn live_cli_disposable_scan_budget_resumes_checkpoint_across_processes() -
     let base = object_id(0)?;
     let prefix = format!("janitor-resume/{base:016x}/objects/");
     let client_root = stack.root.join("resume");
-    let (volume_id, _, _) = create_live_postgres_janitor_fixture(
+    let (volume_id, _, format_info) = create_live_postgres_janitor_fixture(
         stack.postgres.dsn(),
         &stack.s3(&prefix),
-        &client_root.join("meta/janitor-live"),
+        &client_root,
         base,
     )
     .await?;
@@ -347,7 +347,7 @@ async fn live_cli_disposable_scan_budget_resumes_checkpoint_across_processes() -
     for id in base..base + 3 {
         seed_live_object(&stack, &prefix, id).await?;
     }
-    let mut args = cli_args(false, 10);
+    let mut args = cli_args(&format_info.name, false, 10);
     args.retain(|arg| arg != "--full-scan");
     args.extend(["--max-scan-entries".to_string(), "1".to_string()]);
     let mut complete = false;

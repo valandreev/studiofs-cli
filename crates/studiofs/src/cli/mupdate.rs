@@ -1049,7 +1049,7 @@ mod tests {
         let path = dir.path().join("volume.db");
         let engine = RedbMetaEngine::open(&path).unwrap();
         let info = studiofs_meta::schema::FormatInfo::new(
-            "test".into(),
+            "volume".into(),
             uuid::Uuid::new_v4().to_string(),
             studiofs_meta::schema::FormatInfoDataStore {
                 endpoint: "http://localhost".into(),
