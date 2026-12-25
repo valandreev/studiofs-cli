@@ -17983,6 +17983,54 @@ fn payload_evict_does_not_cancel_unpublished_inode_missing_from_snapshot() {
 }
 
 #[test]
+fn deleted_inode_cleanup_preserves_other_upload_pins() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("delete-owner-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "delete-owner");
+    rt.block_on(async {
+        let store = vfs.cached_store();
+        for object in [8008, 8009] {
+            store.put(object, b"scene", false).unwrap();
+            store.link_upload_stage_batch(&[object]).unwrap();
+            store.submit_upload(43, 0, object, 1);
+        }
+        vfs.evict_inode_from_caches(42, &[8008]).await;
+        vfs.finalize_deleted_inode_runtime_cleanup_deferred_cache_eviction(44, vec![8009]);
+        let tasks = std::mem::take(&mut *vfs.state.shutdown.background_cleanup_tasks.lock());
+        assert!(!tasks.is_empty());
+        for task in tasks {
+            tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(store.snapshot_pending_uploads_for_ino(43).len(), 2);
+        for object in [8008, 8009] {
+            assert!(store.is_pinned(object));
+            assert!(store.has_staged_upload(object));
+            assert!(store.contains(object));
+        }
+    });
+}
+
+#[test]
+fn metadata_eviction_preserves_payload_pinned_by_current_upload_owner() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("upload-owner-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "upload-owner");
+    rt.block_on(async {
+        let store = vfs.cached_store();
+        let object = 8006;
+        store.put(object, b"scene", false).unwrap();
+        store.link_upload_stage_batch(&[object]).unwrap();
+        store.submit_upload(43, 0, object, 1);
+        vfs.evict_payload_objects_from_caches(42, &[object]).await;
+        assert!(store.is_pinned(object));
+        assert!(store.has_staged_upload(object));
+        assert!(store.contains(object));
+        assert_eq!(store.snapshot_pending_uploads_for_ino(43).len(), 1);
+    });
+}
+
+#[test]
 fn metadata_eviction_keeps_completed_overlay_payload_until_publication() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "completed-overlay-payload-evict");

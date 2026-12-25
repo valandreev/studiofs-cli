@@ -740,6 +740,31 @@ impl CachedStore {
         self.persist_writer_slices(entries, false)
     }
 
+    // A batch retry can include objects already accepted for upload. Only
+    // roll back unowned outputs, keeping the pin transition serialized.
+    fn rollback_staging(&self, object_ids: &[ObjectId], remove_stage: bool) {
+        for &object_id in object_ids {
+            let pinned = self.pin_stripe(object_id).lock();
+            if pinned.contains(object_id) {
+                continue;
+            }
+            if remove_stage && let Err(error) = self.upload_stage_store.remove(object_id) {
+                warn!(
+                    object_id,
+                    ?error,
+                    "failed to clean up upload stage after linking failure"
+                );
+            }
+            if let Err(error) = self.local_payload_backend.remove(object_id) {
+                warn!(
+                    object_id,
+                    ?error,
+                    "failed to clean up local payload after staging failure"
+                );
+            }
+        }
+    }
+
     /// Persists writer slices using local-only storage for scratch inodes.
     pub fn persist_writer_slices(
         &self,
@@ -769,34 +794,15 @@ impl CachedStore {
         } else {
             self.local_payload_backend.put_batch(&puts)
         };
-        if let Err(source) = result {
-            if let Err(cleanup_error) = self.local_payload_backend.remove_batch(&object_ids) {
-                warn!(
-                    object_count = object_ids.len(),
-                    error = ?cleanup_error,
-                    "failed to clean up local payloads after staging failure"
-                );
-            }
-            return Err(CachedStoreWriterError::LocalPayload {
-                object_id: first_object_id,
-                source,
-            });
-        }
+        // Only the backend knows which writes committed. Its recovery intent
+        // owns partial outputs. A retry can also include previously indexed
+        // slices that have not reached upload submission yet.
+        result.map_err(|source| CachedStoreWriterError::LocalPayload {
+            object_id: first_object_id,
+            source,
+        })?;
         if !scratch && let Err(source) = self.upload_stage_store.link_payload_batch(&object_ids) {
-            if let Err(cleanup_error) = self.upload_stage_store.remove_batch(&object_ids) {
-                warn!(
-                    object_count = object_ids.len(),
-                    error = ?cleanup_error,
-                    "failed to clean up upload stages after linking failure"
-                );
-            }
-            if let Err(cleanup_error) = self.local_payload_backend.remove_batch(&object_ids) {
-                warn!(
-                    object_count = object_ids.len(),
-                    error = ?cleanup_error,
-                    "failed to clean up local payloads after linking failure"
-                );
-            }
+            self.rollback_staging(&object_ids, true);
             return Err(CachedStoreWriterError::UploadStage {
                 object_id: first_object_id,
                 source,
@@ -1569,14 +1575,7 @@ impl CachedStoreWriterSlice {
         }
         if let Err(source) = self.store.upload_stage_store.link_payload(object_id) {
             self.restore_staged_prefix(payload);
-            // This writer still owns the object id: upload submission follows linking.
-            if let Err(cleanup_error) = self.store.local_payload_backend.remove(object_id) {
-                warn!(
-                    object_id,
-                    error = ?cleanup_error,
-                    "failed to clean up local payload after linking failure"
-                );
-            }
+            self.store.rollback_staging(&[object_id], false);
             return Err(CachedStoreWriterError::UploadStage { object_id, source });
         }
         self.cache_hot_upload_if_enabled(object_id, payload, can_reuse_hot_payload);
@@ -2328,6 +2327,41 @@ mod tests {
         assert_eq!(op.object_id, staged[0].object_id);
         assert_eq!(op.ino, 7);
         assert_eq!(op.offset, 0);
+    }
+
+    #[test]
+    fn detached_persist_retry_keeps_existing_payload_after_batch_error() {
+        for submit_upload in [true, false] {
+            assert_retry_keeps_existing_payload(submit_upload);
+        }
+    }
+
+    fn assert_retry_keeps_existing_payload(submit_upload: bool) {
+        let dir = studiofs_test_support::workspace_target_tempdir("pending-retry-");
+        let inner = open_local_payload_backend(dir.path(), "00000000-0000-0000-0000-000000000001")
+            .unwrap()
+            .backend;
+        let backend = Arc::new(RecordingOwnedPayloadBackend::new(inner));
+        let (store, _rx) =
+            CachedStore::open(CachedStoreConfig::new(dir.path()), backend.clone()).unwrap();
+        let mut config = writer_config();
+        config.submit_upload = submit_upload;
+        let mut writer = store.open_writer_slice(config);
+        writer.write_at(0, b"abcdefgh").unwrap();
+        let detached = writer.detach_completed_blocks(1).unwrap();
+        store
+            .persist_detached_staged_slices(detached.clone())
+            .unwrap();
+        let object = detached[0].staged.object_id;
+        backend.fail_next_owned_put.store(true, Ordering::SeqCst);
+        assert!(store.persist_detached_staged_slices(detached).is_err());
+        assert_eq!(
+            store.get_for_upload(object).as_deref(),
+            Some(b"abcdefgh".as_slice())
+        );
+        assert_eq!(store.is_pinned(object), submit_upload);
+        assert!(store.has_staged_upload(object));
+        assert_eq!(store.pending_upload_count(), usize::from(submit_upload));
     }
 
     #[test]

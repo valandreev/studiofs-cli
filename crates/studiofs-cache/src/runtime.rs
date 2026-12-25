@@ -1394,6 +1394,18 @@ impl LocalPayloadBackendRuntime {
         self.put_payload(object_id, data, true, xxh64, true)
     }
 
+    // A read fill is optional. Recheck after budget admission under the same
+    // mutation gate as writer puts, upload transitions and runtime pins.
+    fn download_would_replace_protected_payload(
+        &self,
+        object_id: u64,
+    ) -> Result<bool, LocalPayloadBackendError> {
+        Ok(self
+            .index
+            .get_entry(object_id)?
+            .is_some_and(|entry| !self.can_evict_locked(&entry)))
+    }
+
     fn put_payload(
         &self,
         object_id: u64,
@@ -1424,6 +1436,9 @@ impl LocalPayloadBackendRuntime {
                 return Ok(());
             }
         } else {
+            if evictable && self.download_would_replace_protected_payload(object_id)? {
+                return Ok(());
+            }
             // The file may be replaced before the new index row commits.
             self.index.clear_checksums_before_put(&[object_id])?;
         }
@@ -1631,11 +1646,27 @@ impl LocalPayloadBackendRuntime {
             return Ok(());
         }
 
-        let written_object_ids = persisted_entries
+        let mut written_object_ids = persisted_entries
             .iter()
             .map(|entry| entry.object_id)
             .collect::<Vec<_>>();
         let _mutations = self.lock_payload_mutations(&written_object_ids);
+        let mut protected = HashSet::new();
+        for update in &updates {
+            if update.evictable
+                && self.download_would_replace_protected_payload(update.object_id)?
+            {
+                protected.insert(update.object_id);
+            }
+        }
+        if !protected.is_empty() {
+            updates.retain(|entry| !protected.contains(&entry.object_id));
+            persisted_entries.retain(|entry| !protected.contains(&entry.object_id));
+            written_object_ids.retain(|id| !protected.contains(id));
+            if updates.is_empty() {
+                return Ok(());
+            }
+        }
         self.index.clear_checksums_before_put(&written_object_ids)?;
 
         let batch_commit = self
@@ -2925,6 +2956,54 @@ mod tests {
             LocalPayloadLifecycleState::Dirty
         );
         assert_eq!(backend.dirty_object_ids(), vec![42]);
+    }
+
+    #[test]
+    fn downloaded_fill_preserves_existing_local_payload_ownership() {
+        let temp = studiofs_test_support::workspace_target_tempdir("download-fill-");
+        let layout = LocalPayloadLayout::from_cache_root(temp.path());
+        create_v3_marker(&layout);
+        let backend = LocalPayloadBackendRuntime::open(LocalPayloadBackendConfig {
+            cache_root: temp.path().to_path_buf(),
+            volume_uuid: [0xCD; 16],
+        })
+        .unwrap();
+        backend.put(1, b"scene", false).unwrap();
+        backend.put(2, b"scene", false).unwrap();
+        backend.mark_uploading(2).unwrap();
+        backend
+            .put_scratch_batch(&[LocalPayloadPut {
+                object_id: 3,
+                data: Bytes::from_static(b"scene"),
+                evictable: false,
+            }])
+            .unwrap();
+        backend
+            .put_batch(&[1, 2, 3, 4].map(|object_id| LocalPayloadPut {
+                object_id,
+                data: Bytes::from_static(b"scene"),
+                evictable: true,
+            }))
+            .unwrap();
+        assert_eq!(
+            backend.lifecycle_state(1),
+            LocalPayloadLifecycleState::Dirty
+        );
+        assert_eq!(
+            backend.lifecycle_state(2),
+            LocalPayloadLifecycleState::Uploading
+        );
+        assert_eq!(
+            backend.object_stats(3).unwrap().origin,
+            LocalPayloadOrigin::Scratch
+        );
+        assert!(backend.is_evictable(4));
+        for id in 1..=3 {
+            let before = backend.object_stats(id).unwrap();
+            backend.put_with_checksum(id, b"scene", true, None).unwrap();
+            assert_eq!(backend.object_stats(id).unwrap(), before);
+            assert_eq!(backend.get(id).unwrap().as_ref(), b"scene");
+        }
     }
 
     #[test]

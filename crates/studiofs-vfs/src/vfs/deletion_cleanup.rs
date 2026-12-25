@@ -486,13 +486,10 @@ impl StudioVfs {
         let cleanup = move || {
             #[cfg(test)]
             state.upload.pause_deleted_inode_eviction_for_test();
-            let mut forced_pinned = 0;
-            for &object_id in &object_ids {
-                if cached_store.is_pinned(object_id) {
-                    forced_pinned += 1;
-                    cached_store.unpin(object_id);
-                }
-            }
+            // Cancellation released only this inode's queue pins. Any remaining
+            // pin belongs to another owner, including uploads accepted since scheduling.
+            let mut object_ids = object_ids;
+            object_ids.retain(|id| !cached_store.is_pinned(*id));
             {
                 let mut pending_evictions = state.upload.pending_evictions.lock();
                 for object_id in &object_ids {
@@ -517,10 +514,9 @@ impl StudioVfs {
                 );
             }
             debug!(
-                "deferred deleted inode cache eviction: ino={} evicted {} blocks, forced_pinned={}",
+                "deferred deleted inode cache eviction: ino={} evicted {} blocks",
                 ino,
-                object_ids.len(),
-                forced_pinned
+                object_ids.len()
             );
         };
 
@@ -615,13 +611,12 @@ impl StudioVfs {
         // for ordinary cache pressure or upload completion.
         self.cancel_pending_uploads_for_inode(ino);
 
-        let mut forced_pinned = 0;
-        for &object_id in object_ids {
-            if self.cached_store.is_pinned(object_id) {
-                forced_pinned += 1;
-                self.cached_store.unpin(object_id);
-            }
-        }
+        let unpinned: Vec<_> = object_ids
+            .iter()
+            .copied()
+            .filter(|id| !self.cached_store.is_pinned(*id))
+            .collect();
+        let object_ids = unpinned.as_slice();
 
         {
             let mut pending_evictions = self.state.upload.pending_evictions.lock();
@@ -650,10 +645,9 @@ impl StudioVfs {
             );
         }
         debug!(
-            "evict_inode: ino={} evicted {} blocks, forced_pinned={}",
+            "evict_inode: ino={} evicted {} blocks",
             ino,
-            object_ids.len(),
-            forced_pinned
+            object_ids.len()
         );
 
         // Invalidate readahead state for this inode.
@@ -680,18 +674,11 @@ impl StudioVfs {
             .filter(|object_id| {
                 !pending_upload_object_ids.contains(object_id)
                     && !live_extent_object_ids.contains(object_id)
+                    && !self.cached_store.is_pinned(*object_id)
             })
             .collect::<Vec<_>>();
         if object_ids.is_empty() {
             return;
-        }
-
-        let mut forced_pinned = 0;
-        for &object_id in &object_ids {
-            if self.cached_store.is_pinned(object_id) {
-                forced_pinned += 1;
-                self.cached_store.unpin(object_id);
-            }
         }
 
         {
@@ -719,10 +706,9 @@ impl StudioVfs {
             );
         }
         debug!(
-            "evict_payload_objects: ino={} evicted {} blocks, forced_pinned={}",
+            "evict_payload_objects: ino={} evicted {} blocks",
             ino,
-            object_ids.len(),
-            forced_pinned
+            object_ids.len()
         );
 
         self.readahead.evict(ino);

@@ -1341,9 +1341,12 @@ impl<'a> DataReader<'a> {
                     block_offset = payload.offset,
                     requested = dst.len(),
                     read,
-                    "data_reader: short local backend read for committed payload object; evicting and refetching"
+                    "data_reader: short local backend read for committed payload object; checking download"
                 );
-                if let Err(evict_error) = vfs.payload_store_remove_async(payload.object_id).await {
+                if let Err(evict_error) = vfs
+                    .evict_short_download(payload.object_id, block_offset, dst.len())
+                    .await
+                {
                     warn!(
                         object_id = payload.object_id,
                         error = %evict_error,
@@ -1981,6 +1984,25 @@ impl<'a> ReadMetadataResolver<'a> {
 }
 
 impl StudioVfs {
+    // A short read alone does not give the reader ownership of local data.
+    // Recheck the current file, lifecycle and pins under the backend mutation gate.
+    async fn evict_short_download(
+        &self,
+        object_id: u64,
+        offset: usize,
+        len: usize,
+    ) -> VfsResult<()> {
+        let backend = self.local_payload_backend.clone();
+        let required_len = offset.saturating_add(len) as u64;
+        let ((), timing) = super::run_local_cache_io_blocking(move || {
+            backend.evict_truncated_download(object_id, required_len)?;
+            Ok(())
+        })
+        .await?;
+        self.record_local_cache_io_timing(timing);
+        Ok(())
+    }
+
     pub(super) async fn read_metadata_block_from_slice_graph_async(
         &self,
         ino: Ino,
@@ -3888,6 +3910,83 @@ pub(super) mod tests {
                 .expect("pending extent read should resolve the staged payload");
 
             assert_eq!(out, data);
+        });
+    }
+
+    #[test]
+    fn committed_scratch_read_preserves_local_payload_for_retry() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("scratch-read-");
+        let (rt, mut vfs, _meta) = make_unstarted_test_vfs(&tmp, "scratch-read");
+        let backend = Arc::new(CountingLocalPayloadBackend::new(
+            vfs.local_payload_backend.clone(),
+        ));
+        Arc::get_mut(&mut vfs).unwrap().local_payload_backend = backend.clone();
+        rt.block_on(async {
+            let file = vfs
+                .store_scratch_entry(b"draft.tmp", InodeAttr::new_file(0, ROOT_INO, 0, 0, 0o644))
+                .unwrap();
+            let object = 8007;
+            vfs.cached_store()
+                .local_payload_backend()
+                .put_scratch_batch(&[studiofs_cache::local::LocalPayloadPut {
+                    object_id: object,
+                    data: Bytes::from_static(b"scene"),
+                    evictable: false,
+                }])
+                .unwrap();
+            let mut out = [0; 5];
+            let reader = DataReader::new(&vfs, file.ino, 0, 5, None, None);
+            let payload = PayloadRef::new_full(object, 5);
+            backend.set_force_short_read(true);
+            assert!(
+                reader
+                    .assemble_committed_payload_into(&payload, 0, &mut out)
+                    .await
+                    .is_err()
+            );
+            backend.set_force_short_read(false);
+            reader
+                .assemble_committed_payload_into(&payload, 0, &mut out)
+                .await
+                .unwrap();
+            assert_eq!(&out, b"scene");
+        });
+    }
+
+    #[test]
+    fn committed_staged_read_preserves_pending_payload_ownership() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("staged-read-");
+        let (rt, mut vfs, _meta) = make_unstarted_test_vfs(&tmp, "staged-read");
+        let backend = Arc::new(CountingLocalPayloadBackend::new(
+            vfs.local_payload_backend.clone(),
+        ));
+        Arc::get_mut(&mut vfs).unwrap().local_payload_backend = backend.clone();
+        rt.block_on(async {
+            let object = 8005;
+            let data = b"pending bytes";
+            let store = vfs.cached_store();
+            store.put(object, data, false).unwrap();
+            store.link_upload_stage_batch(&[object]).unwrap();
+            store.submit_upload(42, 0, object, 1);
+            backend.set_force_short_read(true);
+
+            let mut out = [0; 7];
+            let reader = DataReader::new(&vfs, 42, 0, out.len() as u64, None, None);
+            reader
+                .assemble_committed_payload_into(
+                    &PayloadRef::new_full(object, data.len() as u32),
+                    0,
+                    &mut out,
+                )
+                .await
+                .unwrap();
+            assert_eq!(&out, b"pending");
+            assert_eq!(
+                store.get_for_upload(object).as_deref(),
+                Some(data.as_slice())
+            );
+            assert!(store.is_pinned(object));
+            assert_eq!(store.pending_upload_count(), 1);
         });
     }
 
