@@ -1578,6 +1578,20 @@ fn check_scrub_payload(
 }
 
 impl LocalPayloadBackendRuntime {
+    // Only an indexed object with a primary file can be reused without a write.
+    fn existing_stage_objects(
+        &self,
+        ids: &[u64],
+    ) -> Result<HashSet<u64>, LocalPayloadBackendError> {
+        let mut existing = HashSet::new();
+        for entry in self.index.get_entries(ids)?.into_iter().flatten() {
+            if self.payload_store.payload_path_exists(entry.object_id)? {
+                existing.insert(entry.object_id);
+            }
+        }
+        Ok(existing)
+    }
+
     fn put_batch_with_mode(
         &self,
         entries: &[LocalPayloadPut],
@@ -1591,10 +1605,20 @@ impl LocalPayloadBackendRuntime {
         // Reserve the entire writer set before any optional downloads, while
         // preserving the original order for file and index publication.
         let mut reservation = self.put_reservation();
+        let mut unreserved = HashSet::new();
         if !scratch && self.budget_governor.budget_bytes().is_some() {
+            if mode == BatchPutMode::Stage {
+                // Reused writer outputs are already in the committed byte count.
+                let ids: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| !entry.evictable)
+                    .map(|entry| entry.object_id)
+                    .collect();
+                unreserved = self.existing_stage_objects(&ids)?;
+            }
             let writer_bytes = entries
                 .iter()
-                .filter(|entry| !entry.evictable)
+                .filter(|entry| !entry.evictable && !unreserved.contains(&entry.object_id))
                 .fold(0_u64, |total, entry| {
                     total.saturating_add(entry.data.len() as u64)
                 });
@@ -1665,22 +1689,34 @@ impl LocalPayloadBackendRuntime {
             .iter()
             .map(|entry| entry.object_id)
             .collect::<Vec<_>>();
-        let _mutations = self.lock_payload_mutations(&written_object_ids);
-        let mut protected = HashSet::new();
-        // A retry must not overwrite an existing object or acquire rollback
-        // ownership of its bytes. A missing file still needs materialization.
-        if mode == BatchPutMode::Stage {
-            for entry in self
-                .index
-                .get_entries(&written_object_ids)?
-                .into_iter()
-                .flatten()
-            {
-                if self.payload_store.payload_path_exists(entry.object_id)? {
-                    protected.insert(entry.object_id);
-                }
+        let (_mutations, mut protected) = loop {
+            let mutations = self.lock_payload_mutations(&written_object_ids);
+            if mode != BatchPutMode::Stage {
+                break (mutations, HashSet::new());
             }
-        }
+            let existing = self.existing_stage_objects(&written_object_ids)?;
+            if unreserved.is_subset(&existing) {
+                break (mutations, existing);
+            }
+
+            // Admission can reclaim a previously uploaded output. Reserve its
+            // replacement outside the gates, then recheck ownership. Each pass
+            // removes at least one ID from the original exemption set.
+            drop(mutations);
+            let extra = updates
+                .iter()
+                .filter(|entry| {
+                    !entry.evictable
+                        && unreserved.contains(&entry.object_id)
+                        && !existing.contains(&entry.object_id)
+                })
+                .fold(0_u64, |total, entry| {
+                    total.saturating_add(entry.payload_len)
+                });
+            unreserved.retain(|id| existing.contains(id));
+            reservation.committed = None;
+            reservation.admit(extra, None)?;
+        };
         for update in &updates {
             if update.evictable
                 && self.download_would_replace_protected_payload(update.object_id)?
@@ -4565,6 +4601,64 @@ mod tests {
         assert!(backend.contains(4));
         assert!(backend.contains(5));
         assert_eq!(backend.index.stats().unwrap().budgeted_bytes(), 24);
+    }
+
+    #[test]
+    fn batch_budget_stage_retry_charges_only_new_writer_outputs() {
+        let temp = studiofs_test_support::workspace_target_tempdir("stage-budget-");
+        let backend = small_budget_backend(temp.path());
+        let entries = [1, 2, 3].map(|object_id| LocalPayloadPut {
+            object_id,
+            data: Bytes::from(vec![object_id as u8; 16]),
+            evictable: false,
+        });
+        assert_eq!(backend.put_writer_batch(&entries[..1]).unwrap(), [1]);
+        backend.pin(1);
+
+        // The original slice plus one new slice fit the 32-byte budget exactly.
+        assert_eq!(backend.put_writer_batch(&entries[..2]).unwrap(), [2]);
+        assert!(backend.put_writer_batch(&entries[..2]).unwrap().is_empty());
+        assert_eq!(backend.low_space_exhausted_wait_count(), 0);
+        assert!(matches!(
+            backend.put_writer_batch(&entries),
+            Err(LocalPayloadBackendError::CapacityExhausted {
+                needed: 16,
+                free: 0
+            })
+        ));
+        assert_eq!(backend.index.stats().unwrap().budgeted_bytes(), 32);
+        assert_eq!(backend.budget_reservations.lock().bytes, 0);
+        assert!(backend.is_runtime_pinned(1));
+        for entry in &entries[..2] {
+            assert_eq!(backend.get_for_upload(entry.object_id).unwrap(), entry.data);
+            assert_eq!(
+                backend.lifecycle_state(entry.object_id),
+                LocalPayloadLifecycleState::Dirty
+            );
+        }
+        assert!(!backend.contains(3));
+        backend.unpin(1);
+    }
+
+    #[test]
+    fn batch_budget_stage_retry_accounts_for_output_reclaimed_during_admission() {
+        let temp = studiofs_test_support::workspace_target_tempdir("stage-reclaim-");
+        let backend = small_budget_backend(temp.path());
+        let entries = writer_pair(1);
+        backend.put_writer_batch(&entries[..1]).unwrap();
+        backend.mark_uploaded(1).unwrap();
+        backend.put(3, &[3; 16], false).unwrap();
+
+        // Reclaiming the uploaded slice makes room for just one of the two writes.
+        assert!(matches!(
+            backend.put_writer_batch(&entries),
+            Err(LocalPayloadBackendError::CapacityExhausted { .. })
+        ));
+        assert!(!backend.contains(1));
+        assert!(!backend.contains(2));
+        assert_eq!(backend.get_for_upload(3).unwrap().as_ref(), &[3; 16]);
+        assert_eq!(backend.index.stats().unwrap().budgeted_bytes(), 16);
+        assert_eq!(backend.budget_reservations.lock().bytes, 0);
     }
 
     #[test]
