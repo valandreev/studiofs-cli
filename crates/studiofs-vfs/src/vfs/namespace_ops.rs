@@ -887,7 +887,7 @@ impl StudioVfs {
     ///
     /// Returns once committed metadata knows the inode, even while later
     /// queued operations for it (such as attribute updates) remain pending.
-    async fn wait_for_deferred_namespace_create(&self, ino: Ino) -> VfsResult<()> {
+    pub(super) async fn wait_for_deferred_namespace_create(&self, ino: Ino) -> VfsResult<()> {
         // Re-read committed metadata only after this inode's progress moved,
         // not on every settle of an unrelated inode.
         let mut checked = None;

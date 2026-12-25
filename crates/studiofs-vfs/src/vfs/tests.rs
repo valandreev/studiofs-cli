@@ -21262,9 +21262,28 @@ fn retained_trash_restore_waits_for_pending_destination_directory() {
         .into_iter()
         .find(|entry| entry.name.starts_with(b"$R"))
         .unwrap();
-    let dir = admit_held_deferred_create(&rt, &vfs, true, b"destination");
+    hold_deferred_namespace_drain(&vfs, true);
+    let dir = vfs
+        .mkdir_with_deferred_metadata_admission(ROOT_INO, b"destination", 0, 0, 0o755, rt.handle())
+        .unwrap();
+    // A later source flush can drain the queue and hide a premature restore.
+    *vfs.retained_restore_hook.lock() = Some(Arc::new(move |vfs, stage| {
+        if stage == RetainedRestoreStage::Entered {
+            assert_eq!(
+                vfs.sync_meta()
+                    .lookup(ROOT_INO, b"destination")
+                    .expect("destination must commit before restore validation")
+                    .ino,
+                dir.ino
+            );
+        }
+        Box::pin(async {})
+    }));
     rt.block_on(async {
-        let restore = vfs.rename_inner(trash.ino, &view.name, dir.ino, b"file", false);
+        let mut restore =
+            std::pin::pin!(vfs.rename_inner(trash.ino, &view.name, dir.ino, b"file", false));
+        assert!(futures::poll!(restore.as_mut()).is_pending());
+        release_deferred_drain(&vfs, &rt);
         tokio::time::timeout(Duration::from_secs(3), restore)
             .await
             .unwrap()
