@@ -21,6 +21,12 @@ use studiofs_meta::engine::NamespaceMutation;
 use studiofs_meta::schema::PayloadRefState;
 use tracing::trace;
 
+struct FailedDeferredCreate {
+    index: usize,
+    invalid_parent: Option<Ino>,
+    degrade: bool,
+}
+
 struct TruncateMutation {
     removed_objects: Vec<(u32, u64)>,
     restore_slices: ChunkSliceBatch,
@@ -1289,19 +1295,30 @@ impl StudioVfs {
                         break;
                     }
                     Err(error) => {
-                        if let Some(conflict_index) = Self::namespace_conflict_index(&error, &batch)
+                        if let Some(failure) =
+                            Self::failed_deferred_create(&error, &batch, attempts)
                         {
+                            let conflict_index = failure.index;
+                            if failure.degrade {
+                                self.state
+                                    .namespace
+                                    .deferred
+                                    .degraded
+                                    .store(true, Ordering::Release);
+                                attempts = 0;
+                                error!(error = %error, "deferred create failed permanently; stopping new admissions");
+                            }
                             let conflicting_operation = batch.remove(conflict_index);
                             let conflict_op = conflicting_operation.kind();
-                            // Siblings under a removed parent fail the same way;
+                            // Siblings under an invalid parent fail the same way;
                             // drop them now instead of one rolled-back commit each.
-                            let removed_parent = Self::namespace_conflict_removed_parent(&error);
+                            let invalid_parent = failure.invalid_parent;
                             let mut abandoned_inodes = HashSet::from([conflicting_operation.ino()]);
                             let mut abandoned_operations = vec![conflicting_operation];
                             for op in batch.split_off(conflict_index) {
                                 if Self::deferred_namespace_op_depends_on(&op, &abandoned_inodes)
-                                    || (removed_parent.is_some()
-                                        && op.created_parent() == removed_parent)
+                                    || (invalid_parent.is_some()
+                                        && op.created_parent() == invalid_parent)
                                 {
                                     abandoned_inodes.insert(op.ino());
                                     abandoned_operations.push(op);
@@ -1322,7 +1339,7 @@ impl StudioVfs {
                                 abandoned_operations = batch_abandoned + queued_abandoned,
                                 queued_abandoned_operations = queued_abandoned,
                                 remaining_operations = batch.len(),
-                                "deferred namespace metadata operations lost a concurrent namespace conflict; retrying independent operations without degrading mount"
+                                "deferred create failed; retrying independent operations"
                             );
                             continue;
                         }
@@ -1389,31 +1406,33 @@ impl StudioVfs {
         }
     }
 
-    /// Return the batch position of a create that can never commit: its name was
-    /// taken, or its parent directory is gone. Retrying cannot help, and only
-    /// that create and its dependents are lost.
-    fn namespace_conflict_index(error: &VfsError, batch: &[DeferredNamespaceOp]) -> Option<usize> {
+    /// Name and missing-parent conflicts settle immediately. A non-directory
+    /// parent still exhausts the retry budget and stops new admissions, but
+    /// the failed create and its dependents can be isolated just as precisely.
+    fn failed_deferred_create(
+        error: &VfsError,
+        batch: &[DeferredNamespaceOp],
+        attempts: u8,
+    ) -> Option<FailedDeferredCreate> {
         let VfsError::Meta(MetaError::NamespaceBatchOperation { index, source }) = error else {
             return None;
         };
-        let op = batch.get(*index)?;
-        match source.as_ref() {
-            MetaError::EntryExists { .. } => Some(*index),
-            MetaError::InodeNotFound(missing) if op.created_parent() == Some(*missing) => {
-                Some(*index)
+        let parent = batch.get(*index)?.created_parent()?;
+        let (invalid_parent, degrade) = match source.as_ref() {
+            MetaError::EntryExists { .. } => (None, false),
+            MetaError::InodeNotFound(ino) if parent == *ino => (Some(parent), false),
+            MetaError::NotADirectory(ino)
+                if parent == *ino && attempts + 1 >= DEFERRED_NAMESPACE_MAX_RETRIES =>
+            {
+                (Some(parent), true)
             }
-            _ => None,
-        }
-    }
-
-    fn namespace_conflict_removed_parent(error: &VfsError) -> Option<Ino> {
-        let VfsError::Meta(MetaError::NamespaceBatchOperation { source, .. }) = error else {
-            return None;
+            _ => return None,
         };
-        match source.as_ref() {
-            MetaError::InodeNotFound(missing) => Some(*missing),
-            _ => None,
-        }
+        Some(FailedDeferredCreate {
+            index: *index,
+            invalid_parent,
+            degrade,
+        })
     }
 
     /// Return the inode of a failed `SetAttr` whose own inode no longer exists.

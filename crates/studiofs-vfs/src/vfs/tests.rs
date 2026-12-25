@@ -20523,7 +20523,7 @@ fn deferred_namespace_drain_abandons_permanent_failure() {
     let (rt, vfs, meta) = make_test_vfs(&tmp, "deferred-namespace-abandons-failure");
     let _guard = rt.enter();
     rt.block_on(async {
-        // A regular-file parent is a failure no conflict handling can contain.
+        // A regular-file parent triggers a permanent admission failure.
         let parent = 9_000_001;
         meta.create_file_with_ino(parent, ROOT_INO, b"file-parent", 0, 0, 0o644)
             .expect("create regular-file parent");
@@ -20609,6 +20609,73 @@ fn deferred_namespace_drain_abandons_permanent_failure() {
             matches!(shutdown_error, VfsError::MetadataPersistenceDegraded),
             "unexpected shutdown error: {shutdown_error:?}"
         );
+    });
+}
+
+#[test]
+fn deferred_namespace_permanent_failure_preserves_independent_creates() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "deferred-independent");
+    let _guard = rt.enter();
+    hold_deferred_namespace_drain(&vfs, true);
+    let parent = meta
+        .create_file(ROOT_INO, b"file-parent", 0, 0, 0o644)
+        .unwrap();
+    let before = vfs
+        .create_with_deferred_metadata_admission(ROOT_INO, b"before", 0, 0, 0o644, rt.handle())
+        .unwrap();
+    let writer = vfs
+        .open_created_file_with_known_attr(&before, OpenFlags::RDWR, false)
+        .unwrap();
+    rt.block_on(vfs.write_fh(writer, before.ino, 0, b"pending"))
+        .unwrap();
+    // Same permanent create failure as deferred_namespace_drain_abandons_permanent_failure.
+    let failed = InodeAttr::new_dir(9_000_002, parent.ino, 0, 0, 0o755);
+    vfs.enqueue_deferred_namespace_op(
+        Some(super::namespace::DeferredNamespaceKey::new(
+            parent.ino, b"dir",
+        )),
+        failed.clone(),
+        super::namespace::DeferredNamespaceOp::CreateDir {
+            attr: failed.clone(),
+            parent: parent.ino,
+            name: b"dir".to_vec(),
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+        },
+    )
+    .unwrap();
+    // Include independent work both in the rolled-back batch and beyond it.
+    let mut independent = vec![(b"before".to_vec(), before.ino)];
+    for i in 0..DEFERRED_NAMESPACE_BATCH_MAX_OPERATIONS {
+        let name = format!("file-{i}").into_bytes();
+        let attr = vfs
+            .create_with_deferred_metadata_admission(ROOT_INO, &name, 0, 0, 0o644, rt.handle())
+            .unwrap();
+        independent.push((name, attr.ino));
+    }
+    hold_deferred_namespace_drain(&vfs, false);
+    rt.block_on(async {
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            vfs.drain_deferred_namespace_metadata_for_barrier(),
+        )
+        .await
+        .expect("degraded drain should settle");
+        assert!(matches!(result, Err(VfsError::MetadataPersistenceDegraded)));
+        assert!(vfs.ensure_no_deferred_namespace_error(failed.ino).is_err());
+        for (name, ino) in independent {
+            assert_eq!(meta.lookup(ROOT_INO, &name).unwrap().ino, ino);
+            vfs.ensure_no_deferred_namespace_error(ino).unwrap();
+        }
+        assert_eq!(
+            vfs.read(before.ino, 0, 7).await.unwrap().as_ref(),
+            b"pending"
+        );
+        let inner = vfs.state.namespace.deferred.inner.lock();
+        assert_eq!(inner.settled_operations, inner.admitted_operations);
+        assert_eq!(inner.backlog_operations, 0);
     });
 }
 
