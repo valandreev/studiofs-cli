@@ -94,14 +94,12 @@ and Windows peers share the same volume namespace:
   reports `STATUS_OBJECT_NAME_INVALID`. This applies to create, mkdir, symlink,
   link, rename (source and target), unlink, rmdir, and lookup, so lookup-based
   calls such as `stat` or `chmod` do not report a missing entry.
-- Empty names, `.`, `..`, `/`, and the Windows-reserved characters
-  `< > : " | \ ? *` return `VfsError::InvalidName` (`EINVAL` on POSIX,
-  `STATUS_INVALID_PARAMETER` on WinFSP).
-
-Rejecting the Windows-reserved characters on Linux and macOS is unsupported by
-design: a WinFSP peer could not represent such a name. Linux trees that contain
-them, for example `12:00.log`, cannot be copied onto a StudioFS mount until the
-WinFSP view gains an escaping scheme.
+- Empty components, `.`, `..`, and names containing `/` or NUL return
+  `VfsError::InvalidName` (`EINVAL` on POSIX, `STATUS_INVALID_PARAMETER` on WinFSP).
+- Creation and rename destinations also reject the Windows-reserved characters
+  `< > : " | \ ? *` so WinFSP peers can represent new entries. Lookup, unlink,
+  rmdir and rename sources follow normal access and existence checks. For
+  example, a POSIX lookup of a missing `12:00.log` returns `ENOENT`.
 
 WinFSP rename forwards `ReplaceIfExists` to the local metadata write
 transaction. With replacement disabled, an existing file or directory returns

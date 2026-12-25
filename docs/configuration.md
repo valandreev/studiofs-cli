@@ -738,7 +738,8 @@ studiofs destroy <name> --local
 Notes:
 - `destroy` removes StudioFS local metadata files for the volume.
 - After confirmation, both modes acquire exclusive ownership of this client's local metadata database. If a local mount holds it (already active, or acquired during confirmation), destroy fails before deleting remote objects or shared metadata. Full destroy retains ownership throughout remote cleanup and releases it immediately before removing the local metadata directory.
-- Under exclusive ownership, both modes check the local volume name and ID again. If the header was readable before confirmation, its UUID, backend and shared volume ID must still match. Local recovery can read the header after opening the database for repair.
+- Both modes recheck the selected directory and any confirmed local identity and storage binding under exclusive ownership. `--local` can clean up an interrupted initialization or unreadable header offline. It removes only the selected local directory and refuses if redb cannot acquire ownership.
+- PostgreSQL-backed full destroy shows the shared S3 binding. If the registered volume has no published format yet, it shows the local binding. After confirmation, PostgreSQL locks the matching name, ID, UUID and exact format (including an empty format) through payload cleanup and metadata deletion.
 - Full destroy requires the effective payload prefix `<name>/objects/` on both backends. For a custom prefix, use `studiofs destroy <name> --local` and manage the objects separately.
 - This excludes mounts using the same local database; it does not stop remote peers. Unmount other clients before full destroy.
 - Known limit: a partitioned peer whose session lease already expired is not seen as live, so it can still upload objects after full destroy has listed the S3 prefix. Those objects leak. PostgreSQL-backed destroy has the same limit.

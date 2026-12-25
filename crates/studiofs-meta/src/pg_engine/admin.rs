@@ -120,6 +120,7 @@ fn integer_range(what: &str) -> crate::MetaError {
 pub(crate) struct PgMetadataAdminBackend {
     client: tokio_postgres::Client,
     connection_task: AdminConnectionTask,
+    destroy: Option<(i64, String)>,
 }
 
 impl PgMetadataAdminBackend {
@@ -134,6 +135,7 @@ impl PgMetadataAdminBackend {
         Ok(Self {
             client,
             connection_task,
+            destroy: None,
         })
     }
 }
@@ -146,10 +148,8 @@ impl Drop for AdminConnectionTask {
     }
 }
 
-fn redis_only_destroy_step() -> MetaError {
-    MetaError::Storage(
-        "the destroy fence is Redis-only; PostgreSQL destroy verifies identity through the mounted engine".to_owned(),
-    )
+fn changed_destroy_target() -> MetaError {
+    MetaError::Storage("volume identity or storage binding changed; rerun destroy".into())
 }
 
 /// Refuses when `volume` is absent or holds a volume other than `expected`.
@@ -414,31 +414,92 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
         })
     }
 
-    /// PostgreSQL destroy checks identity through the mounted engine and deletes
-    /// its rows in one statement; there is no fence, so this refuses rather than
-    /// report a payload owner it never verified.
     fn read_volume_destroy_target<'a>(
         &'a mut self,
-        _volume_id: i64,
-        _uuid: &'a str,
+        volume_id: i64,
+        uuid: &'a str,
     ) -> AdminFuture<'a, MetaResult<Option<DestroyTarget>>> {
-        Box::pin(async { Err(redis_only_destroy_step()) })
+        Box::pin(async move {
+            let row = self.client.query_opt(
+                "SELECT v.name, v.uuid, m.format_info FROM volumes v JOIN metadata_state m USING (vol) WHERE v.vol = $1",
+                &[&volume_id],
+            ).await.map_err(|e| classify_postgres_admin_error("read destroy target", e))?
+                .ok_or(MetaError::NotFormatted)?;
+            let remote: String = row.try_get(1).map_err(|_| changed_destroy_target())?;
+            if remote != uuid {
+                return Err(MetaError::UuidMismatch {
+                    local: uuid.to_owned(),
+                    remote,
+                });
+            }
+            let bytes: Vec<u8> = row.try_get(2).map_err(|_| changed_destroy_target())?;
+            if bytes.is_empty() {
+                // The first shared format has not been published yet.
+                return Ok(None);
+            }
+            let target = DestroyTarget::from_stored(bytes)?;
+            let name: String = row.try_get(0).map_err(|_| changed_destroy_target())?;
+            if target.format().name != name || target.format().uuid != uuid {
+                return Err(changed_destroy_target());
+            }
+            Ok(Some(target))
+        })
     }
 
     fn begin_volume_destroy<'a>(
         &'a mut self,
-        _volume_id: i64,
-        _target: &'a DestroyTarget,
+        volume_id: i64,
+        target: &'a DestroyTarget,
     ) -> AdminFuture<'a, MetaResult<VolumeDestroyStart>> {
-        Box::pin(async { Err(redis_only_destroy_step()) })
+        Box::pin(async move {
+            if self.destroy.is_some() {
+                return Err(changed_destroy_target());
+            }
+            // The dedicated admin session owns both rows through payload cleanup.
+            // Closing it on any error rolls back and releases the locks.
+            let failed = |e| classify_postgres_admin_error("lock destroy target", e);
+            self.client.batch_execute("BEGIN").await.map_err(failed)?;
+            let format = target.format();
+            self.client
+                .query_opt(
+                    "SELECT 1 FROM volumes v JOIN metadata_state m USING (vol)
+                 WHERE v.vol = $1 AND v.name = $2 AND v.uuid = $3 AND m.format_info = $4
+                 FOR UPDATE OF v, m NOWAIT",
+                    &[
+                        &volume_id,
+                        &format.name,
+                        &format.uuid,
+                        &target.stored_bytes(),
+                    ],
+                )
+                .await
+                .map_err(failed)?
+                .ok_or_else(changed_destroy_target)?;
+            self.destroy = Some((volume_id, format.uuid.clone()));
+            Ok(VolumeDestroyStart::OwnsPayload)
+        })
     }
 
     fn delete_volume(&mut self, volume_id: i64) -> AdminFuture<'_, MetaResult<u64>> {
         Box::pin(async move {
-            self.client
-                .execute("DELETE FROM volumes WHERE vol = $1", &[&volume_id])
+            let (locked, uuid) = self.destroy.take().ok_or_else(changed_destroy_target)?;
+            if locked != volume_id {
+                return Err(changed_destroy_target());
+            }
+            let failed = |e| classify_postgres_admin_error("delete volume rows", e);
+            let deleted = self
+                .client
+                .execute(
+                    "DELETE FROM volumes WHERE vol = $1 AND uuid = $2",
+                    &[&volume_id, &uuid],
+                )
                 .await
-                .map_err(|error| classify_postgres_admin_error("delete volume rows", error))
+                .map_err(failed)?;
+            if deleted != 1 {
+                return Err(changed_destroy_target());
+            }
+            self.client.batch_execute("COMMIT").await.map_err(failed)?;
+            Ok(deleted)
         })
     }
 
@@ -610,6 +671,7 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
         let Self {
             client,
             mut connection_task,
+            ..
         } = *self;
         drop(client);
         Box::pin(async move {

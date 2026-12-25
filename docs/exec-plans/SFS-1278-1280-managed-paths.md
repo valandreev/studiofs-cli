@@ -67,3 +67,12 @@ The current lock could not resolve ruzstd for pyroscope 2.2.0 with the
 environment's offline setting. Tests, check and Clippy stopped before
 compilation. No post-change runtime result is available. No live mount or
 service-backed scenario was run.
+
+2026-12-25 review follow-up to 73fb6f4. Separate structural component checks
+from destination portability rules. Preserve offline local recovery under
+exclusive redb ownership. Recheck the confirmed directory and volume binding
+and retain the PostgreSQL row locks or Redis fence through managed cleanup.
+Check CLI volume identity before deriving paths or selecting a storage target.
+Added ordinary fixture assertions for POSIX probes and unformatted recovery.
+Compilation, tests and Clippy remain UNVERIFIED. Only formatting and diff
+checks are in scope for this revision.

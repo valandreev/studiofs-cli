@@ -133,6 +133,12 @@ fn load_remote_discovery_state(name: &str, meta_dsn: &str) -> DiscoveryResult<Di
         &binding_dsn,
         descriptor.volume_id,
     )?;
+    super::utils::validate_local_volume(name, &format_info)?;
+    if format_info.uuid != descriptor.volume_uuid {
+        return Err(DiscoveryError::Message(
+            "Checkpoint volume identity mismatch".into(),
+        ));
+    }
 
     Ok(DiscoveredState {
         volume_id: descriptor.volume_id,

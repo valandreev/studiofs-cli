@@ -492,6 +492,16 @@ pub struct DestroyTarget {
 }
 
 impl DestroyTarget {
+    /// PostgreSQL can have a registered volume before its first format publication.
+    /// The row lock must still match the empty shared bytes and registered identity.
+    #[must_use]
+    pub fn unpublished_postgres(format: FormatInfo) -> Self {
+        Self {
+            format,
+            stored: Vec::new(),
+        }
+    }
+
     /// Decodes the stored `format_info` bytes, so the binding shown and deleted
     /// under can never differ from the bytes the fence compares.
     ///
@@ -603,25 +613,23 @@ pub trait SharedMetadataAdminBackend: Send {
     ) -> AdminFuture<'a, Result<BootstrapCheckpointDescriptor, SharedAdminError>>;
 
     /// Reads, without writing, the stored shared format of `volume_id` for the
-    /// destroy confirmation: `MetaError::UuidMismatch` when it is not the volume
-    /// `uuid`, `Ok(None)` when a destroy of `uuid` already finished remotely.
+    /// destroy confirmation. A different UUID yields `MetaError::UuidMismatch`.
+    /// Redis returns `None` when a destroy already finished remotely.
     ///
-    /// Only Redis implements it; the PostgreSQL backend refuses.
+    /// PostgreSQL returns `None` only for an unpublished format on a registered
+    /// volume. A missing PostgreSQL row is an error.
     fn read_volume_destroy_target<'a>(
         &'a mut self,
         volume_id: i64,
         uuid: &'a str,
     ) -> AdminFuture<'a, MetaResult<Option<DestroyTarget>>>;
 
-    /// Prepares a full destroy before any payload object is deleted: verifies
-    /// that `volume_id` still stores exactly the `target` format (a changed S3
-    /// binding refuses) and fences it so no new writer acquires authority.
-    /// Refuses while a client session is live. Repeatable, so a retry resumes an
-    /// interrupted destroy.
+    /// Verify that `volume_id` still stores the confirmed format before deleting
+    /// any payload object. Keep this session open through `delete_volume`.
     ///
-    /// Only Redis implements it. PostgreSQL destroy verifies the identity through
-    /// the mounted engine and deletes its rows in one statement, so its backend
-    /// refuses this call instead of answering for a fence it does not run.
+    /// Redis fences new writers and refuses live sessions.
+    /// PostgreSQL locks the registered identity
+    /// and format rows until deletion or admin connection close.
     fn begin_volume_destroy<'a>(
         &'a mut self,
         volume_id: i64,

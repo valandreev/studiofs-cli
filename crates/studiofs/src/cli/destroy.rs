@@ -12,9 +12,8 @@ use studiofs_data::{
 use studiofs_meta::shared_metadata::admin::{
     DestroyTarget, SharedMetadataAdminBackend, VolumeDestroyStart,
 };
-use studiofs_meta::{MetaError, MetaFormat};
+use studiofs_meta::{MetaError, redb_engine::LocalCleanupOwner};
 use thiserror::Error;
-use tracing::warn;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DestroyMode {
@@ -44,9 +43,6 @@ pub enum DestroyError {
 
     #[error(transparent)]
     PostgresConnection(MetaError),
-
-    #[error("object store operation failed: {0}")]
-    ObjectStore(#[from] opendal::Error),
 
     /// Only the canonical payload prefix is covered by full destroy.
     #[error(
@@ -134,23 +130,60 @@ fn prompt_and_read_line(prompt: &str) -> DestroyResult<String> {
     Ok(input.trim().to_string())
 }
 
+fn managed_directory(meta_dir: &Path, db_path: &Path) -> DestroyResult<same_file::Handle> {
+    let directory = meta_dir.symlink_metadata()?;
+    if !directory.is_dir() {
+        return Err(DestroyError::IdentityChanged);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if directory.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(DestroyError::IdentityChanged);
+        }
+    }
+    match db_path.symlink_metadata() {
+        Ok(file) if !file.is_file() => return Err(DestroyError::IdentityChanged),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    Ok(same_file::Handle::from_path(meta_dir)?)
+}
+
 fn acquire_local_owner(
     db_path: &Path,
     name: &str,
     confirmed: Option<&studiofs_meta::FormatInfo>,
-) -> DestroyResult<studiofs_meta::RedbMetaEngine> {
-    let owner = studiofs_meta::RedbMetaEngine::open(db_path).inspect_err(|_| {
+) -> DestroyResult<LocalCleanupOwner> {
+    let owner = LocalCleanupOwner::open(db_path, confirmed.is_none()).inspect_err(|_| {
         eprintln!(
             "Failed to open the local metadata database for exclusive use (see the error below). If another local process is using this database, unmount the volume or close that process before retrying."
         );
     })?;
-    // A local-only recovery may first have a readable header after this open.
-    let current = owner.get_format_info()?;
-    super::utils::validate_local_volume(name, &current)?;
-    if let Some(previous) = confirmed
-        && (previous.uuid != current.uuid
+    // With no confirmed header, only local cleanup is permitted. Exclusive
+    // ownership is still required, even for a database interrupted during init.
+    let current = match owner.get_format_info() {
+        Err(_) if confirmed.is_none() => return Ok(owner),
+        result => result?,
+    };
+    if let Some(previous) = confirmed {
+        super::utils::validate_local_volume(name, &current)?;
+        if previous.uuid != current.uuid
             || previous.metadata.backend != current.metadata.backend
-            || previous.metadata.shared_volume_id() != current.metadata.shared_volume_id())
+            || previous.metadata.shared_volume_id() != current.metadata.shared_volume_id()
+            || previous.metadata.shared_metadata_url() != current.metadata.shared_metadata_url()
+            || previous.metadata.redis.as_ref().map(|r| &r.key_prefix)
+                != current.metadata.redis.as_ref().map(|r| &r.key_prefix)
+            || previous.endpoint != current.endpoint
+            || previous.region != current.region
+            || previous.bucket != current.bucket
+            || previous.data_prefix != current.data_prefix
+        {
+            return Err(DestroyError::IdentityChanged);
+        }
+    } else if current.name != name
+        && super::utils::validate_local_volume(&current.name, &current).is_ok()
     {
         return Err(DestroyError::IdentityChanged);
     }
@@ -158,82 +191,35 @@ fn acquire_local_owner(
 }
 
 pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> {
-    // 1. Check if volume exists (metadata DB)
+    super::utils::validate_volume_name(name).map_err(|_| DestroyError::IdentityChanged)?;
     let db_path = meta_dir.join(format!("{name}.db"));
-    if !db_path.exists() {
-        warn!("volume metadata not found at {:?}", db_path);
+    if !db_path.try_exists()? && (mode.should_remove_remote() || !meta_dir.is_dir()) {
         return Err(DestroyError::MetadataMissing {
             path: db_path.display().to_string(),
         });
     }
 
-    // 2. Read the format locally.  Local-only cleanup must not open a
-    // PostgreSQL-backed metadata engine or touch remote services.
-    let mut redis_target = RedisTarget::NotRedis;
-    let format_info = match mode {
+    let directory = managed_directory(meta_dir, &db_path)?;
+    let header = studiofs_meta::RedbMetaEngine::read_format_info_readonly(&db_path);
+    let (format_info, target) = match mode {
         DestroyMode::LocalOnly => {
-            match studiofs_meta::RedbMetaEngine::read_format_info_readonly(&db_path) {
-                Ok(info) => {
-                    super::utils::validate_local_volume(name, &info)?;
-                    Some(info)
-                }
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        "local metadata format is unavailable; repair or cleanup will wait for confirmation"
-                    );
-                    None
-                }
-            }
+            // A damaged header must never select a cache or a remote target.
+            let verified = header
+                .ok()
+                .filter(|info| super::utils::validate_local_volume(name, info).is_ok());
+            (verified, None)
         }
         DestroyMode::Full => {
-            // A Redis volume is not opened as a mounted engine here: its writer
-            // session lease would block the fence, and a retry must work on a
-            // volume an interrupted destroy already fenced. Its shared format is
-            // read (without writing) before confirmation, so the operator confirms
-            // the S3 binding that is deleted; the fence re-verifies it.
-            if let Ok(info) = studiofs_meta::RedbMetaEngine::read_format_info_readonly(&db_path)
-                && info.metadata.backend == studiofs_meta::MetadataBackend::RedisCompatible
-            {
-                super::utils::validate_local_volume(name, &info)?;
-                match crate::runtime_bridge::block_on(read_redis_target(&info)) {
-                    Err(DestroyError::Postgres(MetaError::UuidMismatch { local, remote })) => {
-                        print_uuid_mismatch_advice(name, &local, &remote);
-                        return Ok(());
-                    }
-                    result => redis_target = result?,
+            let info = header?;
+            super::utils::validate_local_volume(name, &info)?;
+            let target = match crate::runtime_bridge::block_on(read_destroy_target(&info)) {
+                Err(DestroyError::Postgres(MetaError::UuidMismatch { local, remote })) => {
+                    print_uuid_mismatch_advice(name, &local, &remote);
+                    return Ok(());
                 }
-                Some(info)
-            } else {
-                let options = studiofs_meta::MetaOpenOptions {
-                    background_poll: false,
-                    ..Default::default()
-                };
-                let live_meta = studiofs_meta::open_meta_engine_with_options(&db_path, options)?;
-                let info = live_meta.get_format_info()?;
-                super::utils::validate_local_volume(name, &info)?;
-                if let Err(e) = live_meta.check_consistency() {
-                    let cleanup = super::utils::format_cleanup_command(name);
-                    match e {
-                        studiofs_meta::engine::MetaError::UuidMismatch { local, remote } => {
-                            print_uuid_mismatch_advice(name, &local, &remote);
-                            return Ok(());
-                        }
-                        _ => {
-                            println!(
-                                "Warning: Could not verify disk identity (remote database is unreachable)."
-                            );
-                            println!(
-                                "If you want to remove the local configuration and metadata only, use the --local flag."
-                            );
-                            println!("Suggested command: {cleanup}");
-                            return Ok(());
-                        }
-                    }
-                }
-                verify_payload_prefix(name, &DataStoreConfig::from(&info).data_prefix)?;
-                Some(info)
-            }
+                result => result?,
+            };
+            (Some(info), target)
         }
     };
     let default_cache_root = format_info
@@ -260,23 +246,16 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
         println!("  1. Local metadata files at {:?}", meta_dir);
         println!("Remote data and remote metadata will be kept.");
     } else {
-        let format_info = format_info.as_ref().ok_or(MetaError::NotFormatted)?;
         println!("This will permanently delete:");
-        match &redis_target {
-            // The shared format, not the local copy: `studiofs umeta` changes it.
-            RedisTarget::Present(payload) => {
-                println!(
-                    "  1. {}",
-                    describe_payload_scope(payload.target.format(), &payload.prefix)
-                );
-            }
-            RedisTarget::Gone => println!(
+        if let Some(payload) = &target {
+            println!(
+                "  1. {}",
+                describe_payload_scope(payload.target.format(), &payload.prefix)
+            );
+        } else {
+            println!(
                 "  1. Nothing remote: the Redis volume is already gone (an earlier destroy finished)."
-            ),
-            RedisTarget::NotRedis => {
-                let prefix = DataStoreConfig::from(format_info).data_prefix;
-                println!("  1. {}", describe_payload_scope(format_info, &prefix));
-            }
+            );
         }
         println!("  2. Local metadata files at {:?}", meta_dir);
     }
@@ -340,17 +319,18 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
     }
 
     println!("Acquiring exclusive local metadata ownership; remote peers are not stopped.");
-    // Hold the same-database mount exclusion through remote cleanup. Only
-    // local-only mode defers its writable open (and any redb repair) until here.
+    // Defer writable open and any redb repair until confirmation, then retain
+    // the same-database mount exclusion through remote cleanup.
+    if directory != managed_directory(meta_dir, &db_path)? {
+        return Err(DestroyError::IdentityChanged);
+    }
     let local_meta_owner = acquire_local_owner(&db_path, name, format_info.as_ref())?;
 
-    if mode.should_remove_remote() {
-        let format_info = format_info.as_ref().ok_or(MetaError::NotFormatted)?;
+    if let Some(payload) = target {
+        let info = format_info.as_ref().ok_or(MetaError::NotFormatted)?;
         println!("Deleting data from S3 and metadata backends...");
-        let redis = format_info.metadata.redis.is_some();
-        match crate::runtime_bridge::block_on(delete_remote_state(format_info, &redis_target)) {
-            // Only the Redis fence verifies identity before deleting S3 data.
-            Err(DestroyError::Postgres(MetaError::UuidMismatch { local, remote })) if redis => {
+        match crate::runtime_bridge::block_on(delete_remote_state(info, &payload)) {
+            Err(DestroyError::Postgres(MetaError::UuidMismatch { local, remote })) => {
                 print_uuid_mismatch_advice(name, &local, &remote);
                 return Ok(());
             }
@@ -361,10 +341,12 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
 
     // 5. Delete metadata directory
     println!("Deleting local metadata files...");
-    if meta_dir.exists() {
-        drop(local_meta_owner);
-        std::fs::remove_dir_all(meta_dir)?;
+    if directory != managed_directory(meta_dir, &db_path)? {
+        return Err(DestroyError::IdentityChanged);
     }
+    drop(local_meta_owner);
+    drop(directory);
+    std::fs::remove_dir_all(meta_dir)?;
 
     println!("✓ Local metadata files deleted.");
     if let Some(format_info) = format_info.as_ref() {
@@ -382,23 +364,10 @@ pub fn run(name: &str, meta_dir: &Path, mode: DestroyMode) -> DestroyResult<()> 
     Ok(())
 }
 
-/// The shared Redis format a full destroy showed for confirmation.
-enum RedisTarget {
-    /// Not a Redis volume (or `--local`): nothing was read remotely.
-    NotRedis,
-    /// The stored shared format; the payload is deleted under exactly this.
-    Present(Box<RedisPayload>),
-    /// An earlier destroy already finished remotely; only local cleanup is left.
-    Gone,
-}
-
-/// Everything a Redis full destroy needs to delete the payload, prepared from
-/// the confirmed format before the fence, so nothing that can still fail
-/// (S3 settings, the prefix check) runs after the volume is fenced.
-struct RedisPayload {
+/// Prepared only from the storage binding shown for confirmation.
+struct DestroyPayload {
     target: DestroyTarget,
     store: DataStore,
-    /// The volume's canonical `<name>/objects/`: the only prefix deleted.
     prefix: String,
 }
 
@@ -412,11 +381,11 @@ fn verify_payload_prefix(name: &str, prefix: &str) -> DestroyResult<()> {
 
 /// Checks that the data prefix is the canonical one and builds the data store
 /// from the confirmed format. Writes nothing anywhere.
-fn prepare_redis_payload(target: DestroyTarget) -> DestroyResult<RedisPayload> {
+fn prepare_payload(target: DestroyTarget) -> DestroyResult<DestroyPayload> {
     let config = DataStoreConfig::from(target.format());
     verify_payload_prefix(&config.volume_name, &config.data_prefix)?;
     let store = DataStore::new(&config)?;
-    Ok(RedisPayload {
+    Ok(DestroyPayload {
         target,
         store,
         prefix: config.data_prefix,
@@ -437,44 +406,68 @@ fn describe_payload_scope(format: &studiofs_meta::FormatInfo, prefix: &str) -> S
     )
 }
 
-/// Reads the stored shared format of a Redis volume, writing nothing, and
-/// checks that it names this volume.
-async fn read_redis_target(format_info: &studiofs_meta::FormatInfo) -> DestroyResult<RedisTarget> {
-    let Some(redis) = &format_info.metadata.redis else {
-        return Ok(RedisTarget::NotRedis);
-    };
-    let mut admin = studiofs_meta::open_redis_volume_admin(redis)
-        .await
-        .map_err(DestroyError::PostgresConnection)?;
+async fn open_destroy_admin(
+    info: &studiofs_meta::FormatInfo,
+) -> DestroyResult<Box<dyn SharedMetadataAdminBackend>> {
+    use studiofs_meta::{MetadataBackend, schema::is_redis_meta_url};
+    let metadata = &info.metadata;
+    match (metadata.backend, &metadata.postgres, &metadata.redis) {
+        (MetadataBackend::Postgres, Some(pg), None)
+            if pg.volume_id > 0 && !pg.url.trim().is_empty() && !is_redis_meta_url(&pg.url) =>
+        {
+            studiofs_meta::open_shared_metadata_admin(&pg.url).await
+        }
+        (MetadataBackend::RedisCompatible, None, Some(redis))
+            if redis.volume_id > 0 && is_redis_meta_url(&redis.url) =>
+        {
+            studiofs_meta::open_redis_volume_admin(redis).await
+        }
+        _ => return Err(DestroyError::IdentityChanged),
+    }
+    .map_err(DestroyError::PostgresConnection)
+}
+
+async fn read_destroy_target(
+    info: &studiofs_meta::FormatInfo,
+) -> DestroyResult<Option<DestroyPayload>> {
+    let id = info
+        .metadata
+        .shared_volume_id()
+        .ok_or(DestroyError::IdentityChanged)?;
+    let mut admin = open_destroy_admin(info).await?;
     let read = admin
-        .read_volume_destroy_target(redis.volume_id, &format_info.uuid)
+        .read_volume_destroy_target(id, &info.uuid)
         .await
         .map_err(DestroyError::Postgres);
-    let closed = close_redis_admin(admin).await;
+    let closed = close_destroy_admin(admin).await;
     let target = match read? {
         Some(target) => target,
+        None if info.metadata.backend == studiofs_meta::MetadataBackend::Postgres => {
+            DestroyTarget::unpublished_postgres(info.clone())
+        }
         None => {
             closed?;
-            return Ok(RedisTarget::Gone);
+            return Ok(None);
         }
     };
     closed?;
-    if target.format().name != format_info.name {
-        return Err(DestroyError::Postgres(MetaError::Storage(format!(
-            "shared format names volume {:?}, not {:?}; refusing to delete",
-            target.format().name,
-            format_info.name
-        ))));
+    let shared = target.format();
+    if shared.name != info.name
+        || shared.uuid != info.uuid
+        || shared.metadata.backend != info.metadata.backend
+        || shared.metadata.shared_volume_id() != Some(id)
+    {
+        return Err(DestroyError::IdentityChanged);
     }
-    let payload = prepare_redis_payload(target)?;
+    let payload = prepare_payload(target)?;
     check_foreign_marker_readonly(&payload.store, payload.target.format()).await?;
-    Ok(RedisTarget::Present(Box::new(payload)))
+    Ok(Some(payload))
 }
 
-async fn close_redis_admin(admin: Box<dyn SharedMetadataAdminBackend>) -> DestroyResult<()> {
+async fn close_destroy_admin(admin: Box<dyn SharedMetadataAdminBackend>) -> DestroyResult<()> {
     tokio::time::timeout(Duration::from_secs(30), admin.close())
         .await
-        .map_err(|_| MetaError::Timeout("close redis connection timed out after 30s".to_owned()))
+        .map_err(|_| MetaError::Timeout("close metadata connection timed out after 30s".to_owned()))
         .and_then(|result| result)
         .map_err(DestroyError::Postgres)
 }
@@ -548,58 +541,19 @@ async fn delete_volume_payload_and_marker(
     Ok(())
 }
 
-async fn delete_volume_data(format_info: &studiofs_meta::FormatInfo) -> DestroyResult<()> {
-    let ds = DataStore::new(&DataStoreConfig::from(format_info))?;
-    delete_volume_payload_and_marker(&ds, format_info, VolumeMarkerBackend::Postgres).await?;
-    println!("✓ S3 data deleted.");
-    Ok(())
-}
-
+/// Keep the same admin session from target verification through metadata deletion.
 async fn delete_remote_state(
-    format_info: &studiofs_meta::FormatInfo,
-    redis_target: &RedisTarget,
+    info: &studiofs_meta::FormatInfo,
+    payload: &DestroyPayload,
 ) -> DestroyResult<()> {
-    if let Some(redis) = &format_info.metadata.redis {
-        return match redis_target {
-            RedisTarget::Present(payload) => delete_redis_volume(payload, redis).await,
-            RedisTarget::Gone => {
-                println!("The remote Redis volume is already gone; nothing remote to delete.");
-                Ok(())
-            }
-            RedisTarget::NotRedis => Err(DestroyError::Postgres(MetaError::NotFormatted)),
-        };
-    }
-    delete_volume_data(format_info).await?;
-
-    if let Some(pg) = &format_info.metadata.postgres {
-        println!("Deleting PostgreSQL metadata...");
-        delete_postgres_metadata(&pg.url, pg.volume_id).await?;
-        println!("✓ PostgreSQL metadata deleted.");
-    }
-
-    if let Some(remote) = &format_info.metadata.remote {
-        delete_remote_manifests(remote, &format_info.name, &format_info.uuid).await?;
-    }
-
-    Ok(())
-}
-
-/// Fences the Redis volume (verifying that its stored format is still the
-/// confirmed one and refusing a live session) before any S3 object is deleted,
-/// deletes only the volume's `<name>/objects/` prefix and marker, then its
-/// metadata keys. Every step repeats safely, so rerunning an interrupted
-/// destroy resumes it.
-async fn delete_redis_volume(
-    payload: &RedisPayload,
-    redis: &studiofs_meta::schema::RedisConfig,
-) -> DestroyResult<()> {
-    let mut admin = studiofs_meta::open_redis_volume_admin(redis)
-        .await
-        .map_err(DestroyError::PostgresConnection)?;
+    let id = info
+        .metadata
+        .shared_volume_id()
+        .ok_or(DestroyError::IdentityChanged)?;
+    let mut admin = open_destroy_admin(info).await?;
     let result = async {
-        println!("Fencing Redis metadata against new writers...");
         let start = admin
-            .begin_volume_destroy(redis.volume_id, &payload.target)
+            .begin_volume_destroy(id, &payload.target)
             .await
             .map_err(DestroyError::Postgres)?;
         match start {
@@ -607,105 +561,37 @@ async fn delete_redis_volume(
                 delete_volume_payload_and_marker(
                     &payload.store,
                     payload.target.format(),
-                    VolumeMarkerBackend::Redis,
+                    VolumeMarkerBackend::from(info.metadata.backend),
                 )
                 .await?;
                 println!("✓ S3 data under '{}' deleted.", payload.prefix);
             }
-            // The registry no longer names this volume: an earlier run released
-            // it after deleting the S3 data.
             VolumeDestroyStart::PayloadNotOwned => {
                 println!("S3 prefix is not owned by this volume any more; skipped.");
             }
-            VolumeDestroyStart::RemoteGone => {
-                println!("The remote Redis volume is already gone; nothing remote to delete.");
-                return Ok(());
-            }
+            VolumeDestroyStart::RemoteGone => return Ok(()),
         }
-        println!("Deleting Redis metadata...");
-        match admin.delete_volume(redis.volume_id).await {
-            Ok(_) => println!("✓ Redis metadata deleted."),
-            // A concurrent destroy of the same UUID finished the unlink first;
-            // NotFormatted is returned only once that is verified.
-            Err(MetaError::NotFormatted) => {
-                println!("✓ Redis metadata was already deleted by a concurrent destroy.");
+        match admin.delete_volume(id).await {
+            Ok(1) => Ok(()),
+            Ok(_) => Err(DestroyError::IdentityChanged),
+            Err(MetaError::NotFormatted)
+                if info.metadata.backend == studiofs_meta::MetadataBackend::RedisCompatible =>
+            {
+                Ok(())
             }
-            Err(error) => return Err(DestroyError::Postgres(error)),
+            Err(error) => Err(DestroyError::Postgres(error)),
         }
-        Ok(())
     }
     .await;
-    let closed = close_redis_admin(admin).await;
+    let closed = close_destroy_admin(admin).await;
     result.and(closed)
-}
-
-async fn delete_postgres_metadata(pg_url: &str, volume_id: i64) -> DestroyResult<()> {
-    let mut admin = studiofs_meta::open_shared_metadata_admin(pg_url)
-        .await
-        .map_err(DestroyError::PostgresConnection)?;
-    let deleted = admin
-        .delete_volume(volume_id)
-        .await
-        .map_err(DestroyError::Postgres)?;
-    tokio::time::timeout(std::time::Duration::from_secs(30), admin.close())
-        .await
-        .map_err(|_| MetaError::Timeout("close postgres connection timed out after 30s".to_owned()))
-        .and_then(|result| result)
-        .map_err(DestroyError::Postgres)?;
-
-    tracing::debug!("Deleted postgres rows: {deleted}");
-
-    Ok(())
-}
-
-async fn delete_remote_manifests(
-    remote: &studiofs_meta::RemoteStoreConfig,
-    volume_name: &str,
-    volume_uuid: &str,
-) -> DestroyResult<()> {
-    let mut builder =
-        studiofs_data::http::s3_static_builder(&remote.access_key, &remote.secret_key)
-            .endpoint(&remote.endpoint)
-            .bucket(&remote.bucket);
-
-    if !remote.region.is_empty() {
-        builder = builder.region(&remote.region);
-    } else {
-        builder = builder.region("us-east-1");
-    }
-
-    let op = studiofs_data::http::s3_operator(builder)?;
-    let prefix = if remote.prefix.ends_with('/') {
-        remote.prefix.clone()
-    } else {
-        format!("{}/", remote.prefix)
-    };
-
-    let primary_manifest_path = format!("{}manifest.json", prefix);
-    delete_optional_manifest(&op, &primary_manifest_path).await;
-
-    let legacy_manifest_by_name = format!("{}{}.manifest.json", prefix, volume_name);
-    delete_optional_manifest(&op, &legacy_manifest_by_name).await;
-
-    if !volume_uuid.is_empty() && volume_uuid != volume_name {
-        let legacy_manifest_by_uuid = format!("{}{}.manifest.json", prefix, volume_uuid);
-        delete_optional_manifest(&op, &legacy_manifest_by_uuid).await;
-    }
-
-    Ok(())
-}
-
-async fn delete_optional_manifest(operator: &opendal::Operator, path: &str) {
-    if let Err(error) = operator.delete(path).await {
-        warn!(%path, "failed to delete optional remote manifest (ignored)");
-        warn!("{error}");
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use studiofs_cache::runtime::LocalPayloadLayout;
+    use studiofs_meta::MetaFormat;
 
     fn detection(has_layout: bool) -> LocalPayloadRuntimeDetection {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");
@@ -794,6 +680,19 @@ mod tests {
     }
 
     #[test]
+    fn local_recovery_can_own_an_unformatted_database_without_a_remote_target() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("owner-");
+        let path = tmp.path().join("vol.db");
+        let owner = acquire_local_owner(&path, "vol", None).unwrap();
+        assert!(matches!(
+            owner.get_format_info(),
+            Err(MetaError::NotFormatted)
+        ));
+        drop(owner);
+        assert!(acquire_local_owner(&path, "vol", Some(&volume("uuid"))).is_err());
+    }
+
+    #[test]
     fn destroy_rechecks_confirmed_local_identity_under_exclusive_ownership() {
         use studiofs_meta::RedbMetaEngine;
 
@@ -806,6 +705,9 @@ mod tests {
         drop(db);
 
         assert!(acquire_local_owner(&path, "vol", Some(&confirmed)).is_err());
+        let mut changed = current.clone();
+        changed.bucket = "archive".into();
+        assert!(acquire_local_owner(&path, "vol", Some(&changed)).is_err());
         assert!(acquire_local_owner(&path, "archive", None).is_err());
         let owner = acquire_local_owner(&path, "vol", Some(&current)).unwrap();
         assert_eq!(owner.get_format_info().unwrap().uuid, current.uuid);
@@ -819,7 +721,7 @@ mod tests {
         let local = sample_format("local-bucket", "https://local.example");
         let mut shared = sample_format("shared-bucket", "https://shared.example");
         shared.data_prefix = "vol/objects/".to_owned();
-        let payload = prepare_redis_payload(target_of(&shared)).unwrap();
+        let payload = prepare_payload(target_of(&shared)).unwrap();
 
         let shown = describe_payload_scope(payload.target.format(), &payload.prefix);
 
@@ -849,7 +751,7 @@ mod tests {
         ] {
             let mut format = sample_format("b", "https://s3.example");
             format.data_prefix = prefix.to_owned();
-            let error = prepare_redis_payload(target_of(&format))
+            let error = prepare_payload(target_of(&format))
                 .err()
                 .expect("a non-canonical prefix must refuse");
             assert!(
@@ -865,7 +767,7 @@ mod tests {
         for prefix in ["vol/objects/", "vol/objects", ""] {
             let mut format = sample_format("b", "https://s3.example");
             format.data_prefix = prefix.to_owned();
-            let payload = prepare_redis_payload(target_of(&format)).unwrap();
+            let payload = prepare_payload(target_of(&format)).unwrap();
             assert_eq!(payload.prefix, "vol/objects/", "{prefix:?}");
         }
     }
@@ -874,7 +776,7 @@ mod tests {
     fn redis_destroy_refuses_invalid_s3_settings_before_the_fence() {
         let mut format = sample_format("b", "not a valid endpoint://");
         format.data_prefix = "vol/objects/".to_owned();
-        let error = prepare_redis_payload(target_of(&format))
+        let error = prepare_payload(target_of(&format))
             .err()
             .expect("invalid S3 settings must refuse before the fence");
         assert!(matches!(error, DestroyError::DataStore(_)), "{error}");

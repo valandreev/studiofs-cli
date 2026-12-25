@@ -24004,6 +24004,29 @@ fn test_validate_name_too_long() {
 }
 
 #[test]
+fn posix_probe_keeps_missing_entry_semantics_for_time_stamped_names() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "probe");
+    let name = b"12:00.log";
+    assert!(matches!(
+        vfs.lookup(ROOT_INO, name),
+        Err(VfsError::Meta(MetaError::EntryNotFound { .. }))
+    ));
+    assert!(matches!(
+        vfs.unlink(ROOT_INO, name),
+        Err(VfsError::Meta(MetaError::EntryNotFound { .. }))
+    ));
+    assert!(matches!(
+        vfs.rename(ROOT_INO, name, ROOT_INO, b"noon.log", true),
+        Err(VfsError::Meta(MetaError::EntryNotFound { .. }))
+    ));
+    assert!(matches!(
+        vfs.create(ROOT_INO, name, 0, 0, 0o644),
+        Err(VfsError::InvalidName(_))
+    ));
+}
+
+#[test]
 fn namespace_operations_require_a_nonempty_component() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "component");

@@ -132,7 +132,11 @@ impl MupdateArgs {
         let runtime = tokio::runtime::Runtime::new()?;
         if self.dry_run {
             // Read-only: the exclusive open below creates missing tables and commits.
-            let local = compatibility::read_local_facts(&path, self.cache_dir.as_deref())?;
+            let local = compatibility::read_volume_facts(
+                Some(&self.name),
+                &path,
+                self.cache_dir.as_deref(),
+            )?;
             let binding = shared_binding(&local.format, &self.name)?;
             let report = runtime
                 .block_on(async {
@@ -224,6 +228,7 @@ impl MupdateArgs {
         let stopped = RedbMetaEngine::open_read_only(path)
             .context("Cannot inspect the stopped local metadata. Nothing was changed")?;
         let (format, state) = stopped.upgrade_and_cutover_state()?;
+        super::utils::validate_local_volume(&self.name, &format)?;
         let (format, local_state, unsafe_cache) = if matches!(
             phase,
             CutoverPhase::Activate | CutoverPhase::Contract

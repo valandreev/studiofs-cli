@@ -95,6 +95,7 @@ impl UmetaArgs {
             bail!("provide at least one setting to update");
         }
 
+        super::utils::validate_volume_name(&name)?;
         let local_authority = if self.disk.is_some() {
             let format = super::trash::local_format_info(&name)?;
             let volume_id = format
@@ -168,6 +169,7 @@ impl UmetaArgs {
                 };
                 let verified_target = if patch.endpoint.is_some() || patch.bucket.is_some() {
                     let current_format = session.read_verified_format_info(volume, &uuid).await?;
+                    super::utils::validate_local_volume(lookup_name, &current_format)?;
                     let target_format =
                         apply_shared_s3_settings_patch(current_format, &uuid, &patch)
                             .map_err(|_| anyhow::anyhow!("shared volume identity mismatch"))?;

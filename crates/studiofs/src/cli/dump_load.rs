@@ -472,7 +472,9 @@ pub fn dump(
             db_path.display()
         )));
     }
-    let metadata = RedbMetaEngine::read_format_info_readonly(&db_path)?.metadata;
+    let local = RedbMetaEngine::read_format_info_readonly(&db_path)?;
+    super::utils::validate_local_volume(name, &local)?;
+    let metadata = local.metadata;
     let source = match metadata.backend {
         MetadataBackend::Postgres => {
             // Flush local pending mutations to PostgreSQL before dumping from it.
@@ -520,6 +522,11 @@ pub fn dump(
         )
         .await
     })?;
+    if dump.volume.name != name || dump.volume.uuid != local.uuid {
+        return Err(DumpLoadError::Message(
+            "Shared volume identity does not match the local volume".into(),
+        ));
+    }
     validate_dump(&dump)?;
     validate_manifest(&dump, false)?;
 

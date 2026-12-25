@@ -15,7 +15,7 @@ pub(super) fn local_format_info(name: &str) -> anyhow::Result<FormatInfo> {
         None => RedbMetaEngine::read_format_info_readonly(&path)
             .context("Local volume metadata is unreadable or needs migration; check with `studiofs mupdate <volume> --dry-run`")?,
     };
-    if format.name != name {
+    if super::utils::validate_local_volume(name, &format).is_err() {
         bail!("Local volume name does not match its header; nothing was changed.");
     }
     Ok(format)
