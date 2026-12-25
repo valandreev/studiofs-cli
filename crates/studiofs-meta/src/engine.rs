@@ -2255,6 +2255,12 @@ pub trait MetaNamespace: Send + Sync {
     /// is only a hint (hardlinks and cross-directory renames do not update it).
     fn entry_bindings_for_inode(&self, ino: Ino) -> MetaResult<Vec<(Ino, Vec<u8>)>>;
 
+    /// Check exact namespace ownership before retiring local data. Engines
+    /// without a merged view conservatively keep all index candidates.
+    fn has_authoritative_binding(&self, ino: Ino) -> MetaResult<bool> {
+        Ok(!self.entry_bindings_for_inode(ino)?.is_empty())
+    }
+
     /// Add a directory entry. Returns error if it already exists.
     fn add_entry(&self, parent: Ino, name: &[u8], entry: &DirEntryValue) -> MetaResult<()>;
 
@@ -2272,6 +2278,17 @@ pub trait MetaNamespace: Send + Sync {
         name: &[u8],
         expected_ino: Ino,
     ) -> MetaResult<Option<DirEntryValue>>;
+
+    /// Repair an exact name only if the expected inode still lacks attributes
+    /// in the same write transaction. Engines without atomic repair skip it.
+    fn remove_dangling_entry_if_matches(
+        &self,
+        _parent: Ino,
+        _name: &[u8],
+        _expected_ino: Ino,
+    ) -> MetaResult<Option<DirEntryValue>> {
+        Ok(None)
+    }
 }
 
 /// High-level filesystem operations built on top of namespace and inode primitives.

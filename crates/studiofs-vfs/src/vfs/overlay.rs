@@ -164,20 +164,7 @@ impl StudioVfs {
         .await
     }
 
-    pub(super) fn pending_content_epoch_for_inode(&self, ino: Ino) -> Option<u64> {
-        self.state
-            .incarnation
-            .inode_incarnations
-            .lock()
-            .get(&ino)
-            .and_then(|state| {
-                state
-                    .pending_incarnation
-                    .as_ref()
-                    .map(|pending| pending.content_epoch)
-            })
-    }
-
+    #[cfg(test)]
     pub(super) fn snapshot_pending_upload_index(&self) -> PendingUploadCatalog {
         PendingUploadCatalog::from_ops(self.pending_uploads_snapshot())
     }
@@ -292,35 +279,13 @@ impl StudioVfs {
         ) {
             return false;
         }
-        let Some(block) = span.payload.as_ref() else {
+        let Ok((range, block)) = super::read_path::validated_mapping(span) else {
             return false;
         };
-        block.object_id == extent.object_id
+        range.start() == block_start
+            && block.object_id == extent.object_id
             && block.offset == 0
             && block.length as usize == logical_len
-    }
-
-    pub(super) async fn read_pending_overlay_block_async(
-        &self,
-        ino: Ino,
-        block_index: u32,
-        pending_content_epoch: Option<u64>,
-        pending_upload_index: Option<&PendingUploadCatalog>,
-    ) -> VfsResult<Option<Bytes>> {
-        let Some(source) = self.pending_overlay_block_source(
-            ino,
-            block_index,
-            pending_content_epoch,
-            pending_upload_index,
-        ) else {
-            return Ok(None);
-        };
-        match source {
-            PendingOverlayBlockSource::Pending(data) => Ok(Some(data)),
-            PendingOverlayBlockSource::Extent(object_id) => {
-                self.payload_store_get_async(object_id).await
-            }
-        }
     }
 
     pub(super) fn inode_has_local_overlay(&self, ino: Ino) -> bool {

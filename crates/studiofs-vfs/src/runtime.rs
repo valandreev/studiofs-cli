@@ -411,6 +411,7 @@ impl<M: ?Sized + MetaInodes> MetaInodes for RuntimeMetaHandle<M> {
 impl<M: ?Sized + MetaNamespace> MetaNamespace for RuntimeMetaHandle<M> {
     forward_method!(fn lookup(&self, parent: Ino, name: &[u8]) -> MetaResult<DirEntryValue>);
     forward_method!(fn readdir(&self, parent: Ino) -> MetaResult<Vec<DirEntry>>);
+    forward_method!(fn has_authoritative_binding(&self, ino: Ino) -> MetaResult<bool>);
     forward_method!(fn entry_bindings_for_inode(&self, ino: Ino) -> MetaResult<Vec<(Ino, Vec<u8>)>>);
     forward_method!(
         fn add_entry(
@@ -423,6 +424,15 @@ impl<M: ?Sized + MetaNamespace> MetaNamespace for RuntimeMetaHandle<M> {
     forward_method!(fn remove_entry(&self, parent: Ino, name: &[u8]) -> MetaResult<DirEntryValue>);
     forward_method!(
         fn remove_entry_if_matches(
+            &self,
+            parent: Ino,
+            name: &[u8],
+            expected_ino: Ino,
+        ) -> MetaResult<Option<DirEntryValue>>
+    );
+
+    forward_method!(
+        fn remove_dangling_entry_if_matches(
             &self,
             parent: Ino,
             name: &[u8],

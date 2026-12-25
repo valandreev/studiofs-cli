@@ -314,6 +314,8 @@ Read rules:
 
 - Same-mount reads observe accepted writes immediately.
 - Reads never consult PostgreSQL directly.
+- Only holes and tombstones supply sparse zeros. If a mapped payload cannot
+  supply its entire requested range, the read returns an error.
 - The selected slice view uses per-byte latest-write precedence.
 - Readahead and prefetch operate on the effective slice view.
 - Cached reads should avoid extra bridge-level copies where the platform API

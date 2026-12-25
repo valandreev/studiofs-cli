@@ -60,6 +60,17 @@ impl RedbMetaEngine {
         Ok(out)
     }
 
+    pub(super) fn inode_missing_in_write_txn(
+        txn: &redb::WriteTransaction,
+        ino: Ino,
+    ) -> MetaResult<bool> {
+        match Self::get_attr_merged_in_write_txn(txn, ino) {
+            Ok(_) => Ok(false),
+            Err(MetaError::InodeNotFound(missing)) if missing == ino => Ok(true),
+            Err(err) => Err(err),
+        }
+    }
+
     pub(super) fn recover_pending_create_intents(&self) -> MetaResult<Vec<Ino>> {
         let intents = self.list_pending_create_intents()?;
         if intents.is_empty() {
@@ -70,20 +81,39 @@ impl RedbMetaEngine {
         let mut healed = 0u64;
         let mut touched_parents: HashSet<Ino> = HashSet::new();
         for intent in intents {
+            // The initial scan can race completion or replacement of an intent.
+            let current = txn
+                .open_table(PENDING_CREATES_TABLE)
+                .map_err(|e| MetaError::Storage(e.to_string()))?
+                .get(intent.ino)?
+                .map(|row| decode::<PendingCreateRecord>(row.value()))
+                .transpose()?;
+            if current.as_ref() != Some(&intent) {
+                continue;
+            }
             Self::set_undo_log_phase_for_in_txn(
                 &txn,
                 UndoLogKind::PendingCreate,
                 intent.ino,
                 UndoLogPhase::Replaying,
             )?;
-            let entry = Self::lookup_merged_in_write_txn(&txn, intent.parent, &intent.name)?;
-            let inode_exists = Self::get_attr_merged_in_write_txn(&txn, intent.ino).is_ok();
+            let entry = Self::lookup_merged_exact_in_write_txn(&txn, intent.parent, &intent.name)?;
 
             if let Some(entry) = entry
                 && entry.ino == intent.ino
-                && !inode_exists
+                && entry.kind == intent.kind
+                && Self::inode_missing_in_write_txn(&txn, intent.ino)?
+                && Self::lookup_exact_in_write_table(
+                    &txn,
+                    BASE_DENTRIES_TABLE,
+                    intent.parent,
+                    &intent.name,
+                )?
+                .is_none_or(|base| base.ino != intent.ino)
             {
-                Self::remove_dentry_overlay_in_txn(&txn, intent.parent, &intent.name)?;
+                // Discard only the stale local row. A tombstone would also
+                // hide a different imported binding at this exact name.
+                Self::remove_dentry_mirror_in_txn(&txn, intent.parent, &intent.name)?;
                 healed = healed.saturating_add(1);
                 touched_parents.insert(intent.parent);
             }

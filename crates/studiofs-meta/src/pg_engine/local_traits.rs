@@ -93,6 +93,10 @@ impl MetaNamespace for PgMetaEngine {
         self.local.readdir(parent)
     }
 
+    fn has_authoritative_binding(&self, ino: Ino) -> MetaResult<bool> {
+        self.local.has_authoritative_binding(ino)
+    }
+
     fn entry_bindings_for_inode(&self, ino: Ino) -> MetaResult<Vec<(Ino, Vec<u8>)>> {
         self.local.entry_bindings_for_inode(ino)
     }
@@ -112,6 +116,15 @@ impl MetaNamespace for PgMetaEngine {
         expected_ino: Ino,
     ) -> MetaResult<Option<DirEntryValue>> {
         self.mutate(|local| local.remove_entry_if_matches(parent, name, expected_ino))
+    }
+
+    fn remove_dangling_entry_if_matches(
+        &self,
+        parent: Ino,
+        name: &[u8],
+        expected_ino: Ino,
+    ) -> MetaResult<Option<DirEntryValue>> {
+        self.mutate(|local| local.remove_dangling_entry_if_matches(parent, name, expected_ino))
     }
 }
 

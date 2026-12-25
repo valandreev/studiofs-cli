@@ -332,6 +332,10 @@ where
         self.inner.readdir(parent)
     }
 
+    fn has_authoritative_binding(&self, ino: Ino) -> MetaResult<bool> {
+        self.inner.has_authoritative_binding(ino)
+    }
+
     fn entry_bindings_for_inode(&self, ino: Ino) -> MetaResult<Vec<(Ino, Vec<u8>)>> {
         self.inner.entry_bindings_for_inode(ino)
     }
@@ -345,6 +349,15 @@ where
     }
 
     fn remove_entry_if_matches(
+        &self,
+        parent: Ino,
+        _name: &[u8],
+        _expected_ino: Ino,
+    ) -> MetaResult<Option<DirEntryValue>> {
+        Err(read_only_error(parent))
+    }
+
+    fn remove_dangling_entry_if_matches(
         &self,
         parent: Ino,
         _name: &[u8],

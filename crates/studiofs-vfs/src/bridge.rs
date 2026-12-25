@@ -10,7 +10,7 @@ use crate::{VfsError, fetch::FetchError};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Categories of VFS-facing errors mapped from internal `VfsError` values.
 pub enum BridgeVfsErrorKind {
-    /// Target object or entry was not found.
+    /// Target pathname or inode was not found.
     NotFound,
     /// Operation failed because the resource already exists.
     AlreadyExists,
@@ -165,7 +165,7 @@ fn classify_meta_error(error: &MetaError) -> BridgeVfsErrorKind {
 
 fn classify_fetch_error(error: &FetchError) -> BridgeVfsErrorKind {
     match error {
-        FetchError::NotFound { .. } => BridgeVfsErrorKind::NotFound,
+        FetchError::NotFound { .. } => BridgeVfsErrorKind::DataCorruption,
         FetchError::Exhausted { source, .. } => match source {
             DataError::InvalidRange { .. } => BridgeVfsErrorKind::InvalidInput,
             DataError::Crypto(_) | DataError::InvalidCryptoConfig(_) | DataError::Object(_) => {
@@ -190,7 +190,8 @@ fn classify_io_error(kind: ErrorKind) -> BridgeVfsErrorKind {
         ErrorKind::AlreadyExists => BridgeVfsErrorKind::AlreadyExists,
         ErrorKind::WouldBlock => BridgeVfsErrorKind::Retryable,
         ErrorKind::TimedOut => BridgeVfsErrorKind::TimedOut,
-        ErrorKind::InvalidInput | ErrorKind::InvalidData => BridgeVfsErrorKind::InvalidInput,
+        ErrorKind::InvalidInput => BridgeVfsErrorKind::InvalidInput,
+        ErrorKind::InvalidData | ErrorKind::UnexpectedEof => BridgeVfsErrorKind::DataCorruption,
         _ => BridgeVfsErrorKind::GenericFailure,
     }
 }

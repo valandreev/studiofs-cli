@@ -1203,27 +1203,25 @@ impl RedbMetaEngine {
             .get(ino)?
             .map(|value| decode::<DeferredDeleteRecord>(value.value()))
             .transpose()?;
-        // Liveness is a visible namespace binding, never `nlink`: a flush through
+        // Liveness is an exact namespace binding, never `nlink`: a flush through
         // an unlinked open handle rewrites its stale `nlink=1` snapshot.
-        let live = match Self::get_attr_merged_in_write_txn(&txn, ino) {
-            Ok(_) => Self::has_visible_binding_in_write_txn(&txn, ino)?,
-            // Already finalized (a sweep and a last close may both try).
-            Err(MetaError::InodeNotFound(_)) if deferred.is_none() => {
-                return Ok(OrphanInodeFinalization::Removed {
-                    removed_ids: Vec::new(),
-                    freed_bytes: 0,
-                });
-            }
-            Err(MetaError::InodeNotFound(_)) => false,
-            Err(error) => return Err(error),
-        };
-        if live {
+        let missing = Self::inode_missing_in_write_txn(&txn, ino)?;
+        // A binding may reconcile before its attributes, including on a
+        // repeated finalization after a previous pass retired the journal.
+        if Self::has_authoritative_binding_in_write_txn(&txn, ino)? {
             if deferred.is_some() {
                 Self::remove_deferred_delete_in_txn(&txn, ino)?;
                 txn.commit()
                     .map_err(|e| MetaError::Storage(e.to_string()))?;
             }
             return Ok(OrphanInodeFinalization::Live);
+        }
+        if missing && deferred.is_none() {
+            // Already finalized (a sweep and a last close may both try).
+            return Ok(OrphanInodeFinalization::Removed {
+                removed_ids: Vec::new(),
+                freed_bytes: 0,
+            });
         }
         if let Some(unacked) = defer_unacknowledged_retained_purge
             && deferred.is_some()
@@ -1278,15 +1276,30 @@ impl RedbMetaEngine {
 
     /// The by-inode indexes can hold a base candidate the overlay replaced, so
     /// each candidate is confirmed by an exact merged lookup.
-    fn has_visible_binding_in_write_txn(
+    fn has_authoritative_binding_in_write_txn(
         txn: &redb::WriteTransaction,
         ino: Ino,
     ) -> MetaResult<bool> {
+        // Display filtering can hide imported files until attributes arrive.
+        let base = txn
+            .open_table(BASE_DENTRIES_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let current = txn
+            .open_table(DENTRIES_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let tombstones = txn
+            .open_table(DENTRY_TOMBSTONES_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
         for index in [DENTRIES_BY_INODE_TABLE, BASE_DENTRIES_BY_INODE_TABLE] {
             for key in Self::dentry_keys_for_inode_in_write_index(txn, index, ino)? {
-                let (parent, name) = decode_dentry_key(&key)?;
-                if Self::lookup_merged_exact_in_write_txn(txn, parent, name)?
-                    .is_some_and(|entry| entry.ino == ino)
+                if Self::lookup_merged_exact_key_from_opened_tables(
+                    &base,
+                    &current,
+                    &tombstones,
+                    &key,
+                )?
+                .0
+                .is_some_and(|entry| entry.ino == ino)
                 {
                     return Ok(true);
                 }

@@ -1,4 +1,4 @@
-use super::overlay::{ObjectUploadGeometry, PendingUploadCatalog};
+use super::overlay::ObjectUploadGeometry;
 use super::*;
 use crate::utils::{IntervalRange, trim_range_to_available_len};
 use crate::{LockTier, OrderedMutex};
@@ -1924,7 +1924,6 @@ impl StudioVfs {
         writes: &[(u64, Bytes)],
         visible_size: u64,
     ) -> VfsResult<Vec<DirtyWriteSnapshot>> {
-        let pending_upload_index = self.snapshot_pending_upload_index();
         let fully_overwritten_blocks =
             self.fully_overwritten_block_indexes_for_buffered_writes(writes, visible_size);
         let direct_snapshots = self.direct_full_block_snapshots_for_buffered_writes(
@@ -1959,10 +1958,7 @@ impl StudioVfs {
                     let existing_data = if fully_overwritten_blocks.contains(&block_index) {
                         Bytes::new()
                     } else {
-                        match self
-                            .read_block_if_exists(ino, block_index, Some(&pending_upload_index))
-                            .await?
-                        {
+                        match self.read_block_if_exists(ino, block_index).await? {
                             Some(data) => {
                                 let logical_len = self.logical_block_len(visible_size, block_index);
                                 if data.len() > logical_len {
@@ -3750,19 +3746,31 @@ impl StudioVfs {
         &self,
         ino: Ino,
         block_index: u32,
-        pending_upload_index: Option<&PendingUploadCatalog>,
     ) -> VfsResult<Option<Bytes>> {
-        let pending_content_epoch = self.pending_content_epoch_for_inode(ino);
-        if let Some(data) = self
-            .read_pending_overlay_block_async(
-                ino,
-                block_index,
-                pending_content_epoch,
-                pending_upload_index,
-            )
-            .await?
-        {
-            return Ok(Some(data));
+        // Only uncommitted local state can bypass the resolved metadata view.
+        let pending = self
+            .state
+            .local_dirty
+            .pending_payloads
+            .lock()
+            .get(&(ino, block_index))
+            .cloned();
+        if let Some(payload) = pending {
+            let Some(object_id) = payload.local_extent_id() else {
+                return Ok(Some(payload.data));
+            };
+            let mut data = vec![0; payload.logical_len()];
+            if self
+                .payload_store_read_into_async(object_id, 0, &mut data)
+                .await?
+                != Some(data.len())
+            {
+                return Err(VfsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "local payload missing or incomplete",
+                )));
+            }
+            return Ok(Some(Bytes::from(data)));
         }
 
         let visible_size = if let Some(attr) = self.state.namespace.dirty_attrs.lock().get(&ino) {

@@ -409,8 +409,7 @@ impl StudioVfs {
 
     /// Copy a committed payload span into `dst` by exact byte range.
     ///
-    /// Returns `VfsError::Other` on invalid ranges or when the source payload is shorter
-    /// than the requested destination span.
+    /// Incomplete objects and invalid source ranges are data errors.
     pub(super) fn copy_committed_payload_into_range(
         &self,
         data: &[u8],
@@ -418,20 +417,18 @@ impl StudioVfs {
         file_offset: u64,
         dst: &mut [u8],
     ) -> VfsResult<()> {
-        let src_start = usize::try_from(block.offset).map_err(|_| {
-            VfsError::Other(format!(
-                "committed payload object offset does not fit usize: object_id={}, offset={}",
-                block.object_id, block.offset
-            ))
-        })?;
-        let Some(src_end) = src_start.checked_add(dst.len()) else {
-            return Err(VfsError::Other(format!(
-                "committed payload object copy range overflow: object_id={}, offset={}, dst_len={}",
-                block.object_id,
-                block.offset,
-                dst.len()
-            )));
+        let invalid = |reason: &str| {
+            VfsError::Fetch(crate::fetch::FetchError::CorruptFragment {
+                object_id: block.object_id,
+                reason: reason.into(),
+            })
         };
+        let src_start = usize::try_from(block.offset)
+            .map_err(|_| invalid("invalid committed payload offset"))?;
+        let src_end = src_start
+            .checked_add(dst.len())
+            .filter(|_| dst.len() <= block.length as usize)
+            .ok_or_else(|| invalid("invalid committed payload range"))?;
         if src_end > data.len() {
             error!(
                 object_id = block.object_id,
@@ -442,12 +439,7 @@ impl StudioVfs {
                 requested = dst.len(),
                 "committed payload object shorter than requested span"
             );
-            return Err(VfsError::Other(format!(
-                "committed payload object too short: object_id={}, payload_len={}, required_end={}",
-                block.object_id,
-                data.len(),
-                src_end
-            )));
+            return Err(invalid("committed payload object too short"));
         }
         dst.copy_from_slice(&data[src_start..src_end]);
         Ok(())

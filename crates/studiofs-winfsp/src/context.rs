@@ -822,37 +822,22 @@ fn hidden_platform_root_path_component(path: &str) -> Option<&'static [u8]> {
     }
 }
 
-fn maybe_hide_platform_root_path(vfs: &StudioVfs, path: &U16CStr) -> winfsp::Result<bool> {
+fn maybe_hide_platform_root_path(path: &U16CStr) -> bool {
     let first_component = path
         .as_slice()
         .iter()
         .copied()
         .find(|&unit| unit != b'\\' as u16 && unit != b'/' as u16);
     if first_component != Some(b'.' as u16) {
-        return Ok(false);
+        return false;
     }
-
-    with_lossy_utf16_path(path, |display_path| {
-        let Some(name) = hidden_platform_root_path_component(display_path) else {
-            return Ok(false);
-        };
-        vfs.heal_dangling_entry_if_inode_missing(ROOT_INO, name)
-            .map_err(vfs_to_winfsp_err)?;
-        Ok(true)
+    with_lossy_utf16_path(path, |path| {
+        hidden_platform_root_path_component(path).is_some()
     })
 }
 
-fn maybe_hide_platform_root_entry(
-    vfs: &StudioVfs,
-    parent: Ino,
-    name: &[u8],
-) -> winfsp::Result<bool> {
-    if parent != ROOT_INO || !is_hidden_platform_root_metadata_name(name) {
-        return Ok(false);
-    }
-    vfs.heal_dangling_entry_if_inode_missing(parent, name)
-        .map_err(vfs_to_winfsp_err)?;
-    Ok(true)
+fn maybe_hide_platform_root_entry(parent: Ino, name: &[u8]) -> bool {
+    parent == ROOT_INO && is_hidden_platform_root_metadata_name(name)
 }
 
 /// Encode a symlink target as a Windows REPARSE_DATA_BUFFER (IO_REPARSE_TAG_SYMLINK).
@@ -1797,7 +1782,7 @@ impl FileSystemContext for StudioFsContext {
         resolve_reparse_points: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> winfsp::Result<FileSecurity> {
         trace!(target: "studiofs_winfsp::metadata_baseline::get_security_by_name", "callback entry");
-        if maybe_hide_platform_root_path(&self.vfs, file_name)? {
+        if maybe_hide_platform_root_path(file_name) {
             return Err(winfsp::FspError::from(STATUS_OBJECT_NAME_NOT_FOUND));
         }
         if let Some(security) = resolve_reparse_points(file_name) {
@@ -1838,7 +1823,7 @@ impl FileSystemContext for StudioFsContext {
         if self.read_only && (open_flags.write_access_requested() || trunc) {
             return Err(winfsp::FspError::from(STATUS_ACCESS_DENIED));
         }
-        if maybe_hide_platform_root_path(&self.vfs, file_name)? {
+        if maybe_hide_platform_root_path(file_name) {
             return Err(winfsp::FspError::from(STATUS_OBJECT_NAME_NOT_FOUND));
         }
         let attr = resolve_path(&self.vfs, file_name)?;
@@ -1956,7 +1941,7 @@ impl FileSystemContext for StudioFsContext {
             set_current_winfsp_open_disable_cache(true);
             return Ok(handle);
         }
-        if maybe_hide_platform_root_path(&self.vfs, file_name)? {
+        if maybe_hide_platform_root_path(file_name) {
             return Err(winfsp::FspError::from(STATUS_OBJECT_NAME_NOT_FOUND));
         }
         let plan = self.resolve_create_callback_plan(
@@ -2305,8 +2290,8 @@ impl FileSystemContext for StudioFsContext {
             thread_id = ?std::thread::current().id(),
             "WinFSP rename callback started"
         );
-        let hidden_path = maybe_hide_platform_root_path(&self.vfs, file_name)?
-            || maybe_hide_platform_root_path(&self.vfs, new_file_name)?;
+        let hidden_path = maybe_hide_platform_root_path(file_name)
+            || maybe_hide_platform_root_path(new_file_name);
         if hidden_path {
             tracing::debug!(
                 old_path = %file_name.to_string_lossy(),
@@ -5368,18 +5353,17 @@ mod tests {
 
     #[test]
     fn maybe_hide_platform_root_path_filters_by_first_utf16_component() {
-        let (_tmp, vfs, _ctx, _queue) = make_test_context("hidden-root-path-filter");
         for path in [r"\visible", r"/visible", r"\", r""] {
             let path = U16CString::from_str(path).expect("u16 path");
-            assert!(!maybe_hide_platform_root_path(&vfs, path.as_ucstr()).expect("check path"));
+            assert!(!maybe_hide_platform_root_path(path.as_ucstr()));
         }
 
         let hidden = U16CString::from_str(r"\.Trashes\501").expect("u16 hidden path");
-        assert!(maybe_hide_platform_root_path(&vfs, hidden.as_ucstr()).expect("hide path"));
+        assert!(maybe_hide_platform_root_path(hidden.as_ucstr()));
     }
 
     #[test]
-    fn hidden_non_macos_root_entry_heals_stale_root_trashes_dentry() {
+    fn hidden_non_macos_root_entry_preserves_stale_root_trashes_dentry() {
         let (_tmp, vfs, _ctx, _queue) = make_test_context("hidden-root-trashes-heal");
         let trashes = vfs
             .meta()
@@ -5390,11 +5374,13 @@ mod tests {
             .expect("remove .Trashes attr to simulate stale entry");
 
         assert!(
-            maybe_hide_platform_root_entry(&vfs, ROOT_INO, b".Trashes")
-                .expect("hide stale .Trashes"),
+            maybe_hide_platform_root_entry(ROOT_INO, b".Trashes"),
             "hidden root metadata helper should match .Trashes"
         );
-        assert!(vfs.meta().lookup(ROOT_INO, b".Trashes").is_err());
+        assert_eq!(
+            vfs.meta().lookup(ROOT_INO, b".Trashes").unwrap().ino,
+            trashes.ino
+        );
     }
 
     #[test]
@@ -5406,8 +5392,7 @@ mod tests {
             .expect("seed .Trashes");
 
         assert!(
-            maybe_hide_platform_root_entry(&vfs, ROOT_INO, b".Trashes")
-                .expect("hide healthy .Trashes"),
+            maybe_hide_platform_root_entry(ROOT_INO, b".Trashes"),
             "hidden root metadata helper should still hide healthy .Trashes"
         );
         assert_eq!(
