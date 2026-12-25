@@ -2667,20 +2667,23 @@ impl StudioVfs {
             }
         };
 
-        // Removing one name does not retire another hard link's pending bytes.
         if matches!(
             meta.get_attr(expected_ino),
             Err(MetaError::InodeNotFound(_))
-        ) && self.confirmed_unbound(expected_ino)
-            && !self.handle_table.has_open_handle_or_release(expected_ino)
-        {
-            self.clear_pending_payloads_for_inode(expected_ino);
-            self.clear_inode_incarnation(expected_ino);
-            self.state
-                .namespace
-                .dirty_attrs
-                .lock()
-                .remove(&expected_ino);
+        ) {
+            // Other links and open handles retain pending data, but the cached
+            // attributes are stale whenever the authoritative inode is missing.
+            if self.confirmed_unbound(expected_ino)
+                && !self.handle_table.has_open_handle_or_release(expected_ino)
+            {
+                self.clear_pending_payloads_for_inode(expected_ino);
+                self.clear_inode_incarnation(expected_ino);
+                self.state
+                    .namespace
+                    .dirty_attrs
+                    .lock()
+                    .remove(&expected_ino);
+            }
             self.invalidate_attr_read_cache([expected_ino]);
         }
 
