@@ -1,9 +1,5 @@
 //! PostgreSQL implementation of the backend-neutral CLI administration port
 //! [`crate::shared_metadata::admin::SharedMetadataAdminBackend`].
-//!
-//! The SQL text here moved verbatim from `crates/studiofs/src/cli/{init,
-//! discovery,destroy,dump_load}.rs`; statement order and transaction
-//! boundaries are unchanged.
 
 use std::time::Instant;
 
@@ -18,11 +14,11 @@ use crate::engine::{BootstrapCheckpointDescriptor, MetaError, MetaResult};
 use crate::pg_transport::classify_postgres_admin_error;
 use crate::schema::{CURRENT_FORMAT_VERSION, FormatInfo};
 use crate::shared_metadata::admin::{
-    AdminFuture, DestroyTarget, RestoreTargetStateKind, SchemaComponentRecord, SharedAdminError,
-    SharedAdminOperationFailure, SharedCounterRecord, SharedEventRecord, SharedEventView,
-    SharedMetadataAdminBackend, SharedMetadataStateRecord, SharedSchemaStatus, SharedVolumeExport,
-    SharedVolumeHead, SharedVolumeRecord, SharedVolumeRestore, VolumeDestroyStart,
-    rebind_shared_volume_id,
+    ALLOCATOR_COUNTERS, AdminFuture, DestroyTarget, RestoreTargetStateKind, SchemaComponentRecord,
+    SharedAdminError, SharedAdminOperationFailure, SharedCounterRecord, SharedEventRecord,
+    SharedEventView, SharedMetadataAdminBackend, SharedMetadataStateRecord, SharedSchemaStatus,
+    SharedVolumeExport, SharedVolumeHead, SharedVolumeRecord, SharedVolumeRestore,
+    VolumeDestroyStart, rebind_shared_volume_id,
 };
 use crate::shared_metadata::lifecycle::crypto::{
     VolumeIdentityProvisioning, validate_volume_crypto_provisioning,
@@ -40,8 +36,7 @@ pub(super) const FETCH_REMOTE_VOLUME_ID_QUERY: &str = r#"
     FROM volumes v
     INNER JOIN metadata_state ms ON ms.vol = v.vol
     WHERE v.name = $1
-    ORDER BY v.vol DESC
-    LIMIT 1
+    LIMIT 2
     "#;
 
 /// Snapshot v2 tables whose rows describe snapshots of the load target.
@@ -69,25 +64,21 @@ pub(super) const ACCOUNTING_TABLES: [&str; 8] = [
 pub(super) const TRASH_AUTHORITY_TABLES: [&str; 2] =
     ["trash_entry_authority", "trash_publication_receipts"];
 
+// Both callers hold SCHEMA_ADVISORY_LOCK through commit. Check the name
+// here as well as in the CLI preflight. Only load ($7) can reuse a UUID.
+// Keep the registration intact and leave the FK fence to FOR UPDATE below.
 pub(super) fn init_pg_volume_upsert_sql() -> &'static str {
     r#"
-                INSERT INTO volumes (
-                    name,
-                    uuid,
-                    block_size,
-                    encryption_enabled,
-                    encryption_format_version,
-                    active_crypto_key_id
-                )
-                VALUES ($1, $2, $3, $4, $5, $6)
-                ON CONFLICT (uuid) DO UPDATE
-                SET name = EXCLUDED.name,
-                    block_size = EXCLUDED.block_size,
-                    encryption_enabled = EXCLUDED.encryption_enabled,
-                    encryption_format_version = EXCLUDED.encryption_format_version,
-                    active_crypto_key_id = EXCLUDED.active_crypto_key_id
-                RETURNING vol
-                "#
+    INSERT INTO volumes (name, uuid, block_size, encryption_enabled,
+                         encryption_format_version, active_crypto_key_id)
+    SELECT $1, $2, $3, $4, $5, $6
+    WHERE NOT EXISTS (SELECT 1 FROM volumes WHERE name = $1 AND uuid <> $2)
+    ON CONFLICT (uuid) DO UPDATE SET name = volumes.name
+    WHERE $7
+    RETURNING vol, name = $1 AND block_size = $3 AND encryption_enabled = $4
+                   AND encryption_format_version = $5 AND active_crypto_key_id = $6
+                   AS registration_matches
+    "#
 }
 
 pub(super) fn init_pg_crypto_key_insert_sql() -> &'static str {
@@ -129,6 +120,7 @@ fn integer_range(what: &str) -> crate::MetaError {
 pub(crate) struct PgMetadataAdminBackend {
     client: tokio_postgres::Client,
     connection_task: AdminConnectionTask,
+    destroy: Option<(i64, String)>,
 }
 
 impl PgMetadataAdminBackend {
@@ -143,6 +135,7 @@ impl PgMetadataAdminBackend {
         Ok(Self {
             client,
             connection_task,
+            destroy: None,
         })
     }
 }
@@ -155,10 +148,8 @@ impl Drop for AdminConnectionTask {
     }
 }
 
-fn redis_only_destroy_step() -> MetaError {
-    MetaError::Storage(
-        "the destroy fence is Redis-only; PostgreSQL destroy verifies identity through the mounted engine".to_owned(),
-    )
+fn changed_destroy_target() -> MetaError {
+    MetaError::Storage("volume identity or storage binding changed; rerun destroy".into())
 }
 
 /// Refuses when `volume` is absent or holds a volume other than `expected`.
@@ -271,7 +262,7 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
             super::schema::ensure_studiofs_pg_schema(&tx).await?;
 
             let row = tx
-                .query_one(
+                .query_opt(
                     init_pg_volume_upsert_sql(),
                     &[
                         &name,
@@ -280,10 +271,12 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
                         &encryption_enabled,
                         &encryption_format_version_i16,
                         &active_key_id_i32,
+                        &false,
                     ],
                 )
                 .await
-                .map_err(failed)?;
+                .map_err(failed)?
+                .ok_or_else(|| MetaError::Storage("volume name or UUID already exists".into()))?;
             let volume_id: i64 = row
                 .try_get(0)
                 .map_err(|_| MetaError::Storage("decode created volume ID failed".to_owned()))?;
@@ -396,13 +389,19 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
                 .await
                 .map_err(failed("start discovery transaction"))?;
             super::PgMetaEngine::validate_mount_components(&tx).await?;
-            let row = tx
-                .query_opt(FETCH_REMOTE_VOLUME_ID_QUERY, &[&name])
+            let rows = tx
+                .query(FETCH_REMOTE_VOLUME_ID_QUERY, &[&name])
                 .await
                 .map_err(failed("query discovery volume"))?;
-            let row = row.ok_or_else(|| SharedAdminError::VolumeNameNotFound {
-                name: name.to_owned(),
-            })?;
+            let row = match rows.as_slice() {
+                [row] => row,
+                [] => {
+                    return Err(SharedAdminError::VolumeNameNotFound {
+                        name: name.to_owned(),
+                    });
+                }
+                _ => return Err(MetaError::Storage("ambiguous shared volume name".into()).into()),
+            };
             let volume_id: i64 = row
                 .try_get("vol")
                 .map_err(failed("decode discovery volume"))?;
@@ -415,31 +414,92 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
         })
     }
 
-    /// PostgreSQL destroy checks identity through the mounted engine and deletes
-    /// its rows in one statement; there is no fence, so this refuses rather than
-    /// report a payload owner it never verified.
     fn read_volume_destroy_target<'a>(
         &'a mut self,
-        _volume_id: i64,
-        _uuid: &'a str,
+        volume_id: i64,
+        uuid: &'a str,
     ) -> AdminFuture<'a, MetaResult<Option<DestroyTarget>>> {
-        Box::pin(async { Err(redis_only_destroy_step()) })
+        Box::pin(async move {
+            let row = self.client.query_opt(
+                "SELECT v.name, v.uuid, m.format_info FROM volumes v JOIN metadata_state m USING (vol) WHERE v.vol = $1",
+                &[&volume_id],
+            ).await.map_err(|e| classify_postgres_admin_error("read destroy target", e))?
+                .ok_or(MetaError::NotFormatted)?;
+            let remote: String = row.try_get(1).map_err(|_| changed_destroy_target())?;
+            if remote != uuid {
+                return Err(MetaError::UuidMismatch {
+                    local: uuid.to_owned(),
+                    remote,
+                });
+            }
+            let bytes: Vec<u8> = row.try_get(2).map_err(|_| changed_destroy_target())?;
+            if bytes.is_empty() {
+                // The first shared format has not been published yet.
+                return Ok(None);
+            }
+            let target = DestroyTarget::from_stored(bytes)?;
+            let name: String = row.try_get(0).map_err(|_| changed_destroy_target())?;
+            if target.format().name != name || target.format().uuid != uuid {
+                return Err(changed_destroy_target());
+            }
+            Ok(Some(target))
+        })
     }
 
     fn begin_volume_destroy<'a>(
         &'a mut self,
-        _volume_id: i64,
-        _target: &'a DestroyTarget,
+        volume_id: i64,
+        target: &'a DestroyTarget,
     ) -> AdminFuture<'a, MetaResult<VolumeDestroyStart>> {
-        Box::pin(async { Err(redis_only_destroy_step()) })
+        Box::pin(async move {
+            if self.destroy.is_some() {
+                return Err(changed_destroy_target());
+            }
+            // The dedicated admin session owns both rows through payload cleanup.
+            // Closing it on any error rolls back and releases the locks.
+            let failed = |e| classify_postgres_admin_error("lock destroy target", e);
+            self.client.batch_execute("BEGIN").await.map_err(failed)?;
+            let format = target.format();
+            self.client
+                .query_opt(
+                    "SELECT 1 FROM volumes v JOIN metadata_state m USING (vol)
+                 WHERE v.vol = $1 AND v.name = $2 AND v.uuid = $3 AND m.format_info = $4
+                 FOR UPDATE OF v, m NOWAIT",
+                    &[
+                        &volume_id,
+                        &format.name,
+                        &format.uuid,
+                        &target.stored_bytes(),
+                    ],
+                )
+                .await
+                .map_err(failed)?
+                .ok_or_else(changed_destroy_target)?;
+            self.destroy = Some((volume_id, format.uuid.clone()));
+            Ok(VolumeDestroyStart::OwnsPayload)
+        })
     }
 
     fn delete_volume(&mut self, volume_id: i64) -> AdminFuture<'_, MetaResult<u64>> {
         Box::pin(async move {
-            self.client
-                .execute("DELETE FROM volumes WHERE vol = $1", &[&volume_id])
+            let (locked, uuid) = self.destroy.take().ok_or_else(changed_destroy_target)?;
+            if locked != volume_id {
+                return Err(changed_destroy_target());
+            }
+            let failed = |e| classify_postgres_admin_error("delete volume rows", e);
+            let deleted = self
+                .client
+                .execute(
+                    "DELETE FROM volumes WHERE vol = $1 AND uuid = $2",
+                    &[&volume_id, &uuid],
+                )
                 .await
-                .map_err(|error| classify_postgres_admin_error("delete volume rows", error))
+                .map_err(failed)?;
+            if deleted != 1 {
+                return Err(changed_destroy_target());
+            }
+            self.client.batch_execute("COMMIT").await.map_err(failed)?;
+            Ok(deleted)
         })
     }
 
@@ -611,6 +671,7 @@ impl SharedMetadataAdminBackend for PgMetadataAdminBackend {
         let Self {
             client,
             mut connection_task,
+            ..
         } = *self;
         drop(client);
         Box::pin(async move {
@@ -761,10 +822,21 @@ async fn export_volume(
     })
 }
 
+fn restore_counter_sql(name: &str) -> &'static str {
+    if ALLOCATOR_COUNTERS.contains(&name) {
+        "INSERT INTO counters (vol, name, value) VALUES ($1, $2, $3)
+         ON CONFLICT (vol, name) DO UPDATE SET value = GREATEST(counters.value, EXCLUDED.value)"
+    } else {
+        "INSERT INTO counters (vol, name, value) VALUES ($1, $2, $3)"
+    }
+}
+
 async fn restore_volume(
     client: &mut tokio_postgres::Client,
     restore: SharedVolumeRestore<'_>,
 ) -> Result<i64, SharedAdminError> {
+    let format = restore.validated_format()?;
+    restore.validate_allocators()?;
     // Short schema transaction: DDL table locks must not span the load.
     let schema_tx = client
         .transaction()
@@ -784,7 +856,6 @@ async fn restore_volume(
         .map_err(|source| operation_failure("acquire load advisory lock", &source))?;
 
     // The crypto key row and the volume's active key, as `init` writes them.
-    let format = crate::decode_format_info(restore.state.format_info)?;
     let identity = validate_volume_crypto_provisioning(format.block_size, &format.encryption)
         .map_err(|error| MetaError::Storage(error.to_string()))?;
     let active_key = &identity.active_key;
@@ -793,7 +864,7 @@ async fn restore_volume(
     let encryption_format_version = i16::try_from(identity.encryption_format_version)
         .map_err(|_| MetaError::Storage("encryption format version is out of range".to_owned()))?;
     let row = tx
-        .query_one(
+        .query_opt(
             init_pg_volume_upsert_sql(),
             &[
                 &restore.name,
@@ -802,10 +873,14 @@ async fn restore_volume(
                 &identity.encryption_enabled,
                 &encryption_format_version,
                 &active_key_id,
+                &true,
             ],
         )
         .await
-        .map_err(|source| operation_failure("upsert volume", &source))?;
+        .map_err(|source| operation_failure("upsert volume", &source))?
+        .ok_or_else(|| {
+            MetaError::Storage("restore conflicts with an existing volume registration".into())
+        })?;
     let target_vol: i64 = row
         .try_get(0)
         .map_err(|source| operation_failure("decode upserted volume row", &source))?;
@@ -895,6 +970,17 @@ async fn restore_volume(
         }
     }
 
+    // Preserve the more specific state refusals above. A UUID match alone
+    // never authorizes a rename or a change of block size or encryption.
+    let registration_matches: bool = row
+        .try_get("registration_matches")
+        .map_err(|source| operation_failure("decode volume registration", &source))?;
+    if !registration_matches {
+        return Err(MetaError::Storage(
+            "restore conflicts with the registered volume identity".into(),
+        )
+        .into());
+    }
     if previous_state.is_none() {
         super::insert_restored_volume_protocol(&tx, target_vol, protocol, "studiofs load").await?;
     } else {
@@ -904,9 +990,14 @@ async fn restore_volume(
     let mut session = PublicationSession::begin(&tx, target_vol).await?;
     // The volume row lock blocks new FK-backed rows, so the guarded
     // snapshot and accounting tables stay empty until commit.
-    tx.execute("DELETE FROM counters WHERE vol = $1", &[&target_vol])
-        .await
-        .map_err(|source| operation_failure("clear counters", &source))?;
+    // The target may have issued more IDs since this dump was taken. Keep
+    // both high-water marks, even when restoring an initial empty volume.
+    tx.execute(
+        "DELETE FROM counters WHERE vol = $1 AND name NOT IN ($2, $3)",
+        &[&target_vol, &ALLOCATOR_COUNTERS[0], &ALLOCATOR_COUNTERS[1]],
+    )
+    .await
+    .map_err(|source| operation_failure("clear counters", &source))?;
     tx.execute("DELETE FROM event_log WHERE vol = $1", &[&target_vol])
         .await
         .map_err(|source| operation_failure("clear event log", &source))?;
@@ -945,7 +1036,7 @@ async fn restore_volume(
 
     for counter in restore.rows.counters() {
         tx.execute(
-            "INSERT INTO counters (vol, name, value) VALUES ($1, $2, $3)",
+            restore_counter_sql(counter.name),
             &[&target_vol, &counter.name, &counter.value],
         )
         .await
@@ -1080,9 +1171,33 @@ mod tests {
     }
 
     #[test]
+    fn recovery_replacement_preserves_both_allocator_high_water_marks() {
+        for name in [
+            super::super::PG_NEXT_CLIENT_SLOT_COUNTER,
+            super::super::PG_NEXT_ALLOCATOR_NAMESPACE_COUNTER,
+        ] {
+            assert!(restore_counter_sql(name).contains("GREATEST(counters.value, EXCLUDED.value)"));
+        }
+        assert!(!restore_counter_sql("used_space").contains("ON CONFLICT"));
+    }
+
+    #[test]
+    fn recovery_registration_refuses_ambiguous_names_and_identity_changes() {
+        assert!(FETCH_REMOTE_VOLUME_ID_QUERY.contains("LIMIT 2"));
+        let sql = init_pg_volume_upsert_sql();
+        assert!(sql.contains("NOT EXISTS"));
+        assert!(!sql.contains("SET name = EXCLUDED.name"));
+        // Leave the FK-blocking lock to the explicit FOR UPDATE. Return the
+        // identity result so the existing accounting rejection retains priority.
+        assert!(!sql.contains("SET uuid ="));
+        assert!(sql.contains("WHERE $7"));
+        assert!(sql.contains("RETURNING vol, name = $1 AND block_size = $3"));
+    }
+
+    #[test]
     fn volume_upsert_sql_parameterizes_encryption_enabled() {
         let sql = init_pg_volume_upsert_sql();
-        assert!(sql.contains("VALUES ($1, $2, $3, $4, $5, $6)"));
+        assert!(sql.contains("SELECT $1, $2, $3, $4, $5, $6"));
         assert!(!sql.contains("VALUES ($1, $2, $3, TRUE, $4, $5)"));
     }
 

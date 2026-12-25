@@ -2715,7 +2715,7 @@ impl StudioVfs {
 
     pub(super) fn lookup_component_impl(&self, parent: Ino, name: &[u8]) -> VfsResult<InodeAttr> {
         self.enforce_access(parent, AccessLevel::ReadOnly)?;
-        super::validate_name_len(name)?;
+        super::validate_component(name)?;
         self.reject_private_store_path(parent, name)?;
         if parent == super::ROOT_INO
             && let Some(attr) = self.visible_trash_root(name)?
@@ -4093,6 +4093,7 @@ impl StudioVfs {
         name: &[u8],
     ) -> VfsResult<Option<InodeAttr>> {
         if let Some(receipt) = self.trash_purge_receipt_for(parent, name)? {
+            super::validate_component(name)?;
             if let Some(view_attr) = self.trash_child_attr(parent, name)?
                 && view_attr.kind == FileType::Directory
             {
@@ -4106,7 +4107,7 @@ impl StudioVfs {
         self.reject_private_store_path(parent, name)?;
         let namespace_mutations = self.namespace_mutations();
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
-        super::validate_name_len(name)?;
+        super::validate_component(name)?;
         self.reject_runtime_stats_entry_mutation(parent, name)?;
         if parent >= super::FIRST_IGNORED_INO && self.trash_subtree_unlink(parent, name).await? {
             namespace_mutations.record_removal(parent, name, std::iter::empty());
@@ -4261,7 +4262,7 @@ impl StudioVfs {
         name: &[u8],
     ) -> VfsResult<Option<InodeAttr>> {
         let namespace_mutations = self.namespace_mutations();
-        super::validate_name_len(name)?;
+        super::validate_component(name)?;
         self.reject_runtime_stats_entry_mutation(parent, name)?;
         if let Some(receipt) = self.trash_view_receipt_for(parent, name)? {
             let Some(view_attr) = self.trash_child_attr(parent, name)? else {
@@ -4587,7 +4588,7 @@ impl StudioVfs {
         );
         let namespace_mutations = self.namespace_mutations();
         let meta = self.sync_meta();
-        super::validate_name_len(name)?;
+        super::validate_component(name)?;
         let target_is_ignored_trash_root = new_parent == super::ROOT_INO
             && super::is_probable_trash_component(new_name)
             && self
@@ -4596,6 +4597,7 @@ impl StudioVfs {
         if let Some(receipt) = self.trash_view_receipt_for(parent, name)? {
             self.reject_private_store_path(new_parent, new_name)?;
             self.enforce_access(new_parent, AccessLevel::ReadWrite)?;
+            validate_name(new_name)?;
             // GVFS delete/Empty Trash: `files/<entry>` -> `.Trash-<uid>/expunged/<n>`.
             if matches!(
                 self.trash_container_role(new_parent)?,

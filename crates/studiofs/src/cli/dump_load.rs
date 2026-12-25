@@ -472,7 +472,9 @@ pub fn dump(
             db_path.display()
         )));
     }
-    let metadata = RedbMetaEngine::read_format_info_readonly(&db_path)?.metadata;
+    let local = RedbMetaEngine::read_format_info_readonly(&db_path)?;
+    super::utils::validate_local_volume(name, &local)?;
+    let metadata = local.metadata;
     let source = match metadata.backend {
         MetadataBackend::Postgres => {
             // Flush local pending mutations to PostgreSQL before dumping from it.
@@ -520,6 +522,11 @@ pub fn dump(
         )
         .await
     })?;
+    if dump.volume.name != name || dump.volume.uuid != local.uuid {
+        return Err(DumpLoadError::Message(
+            "Shared volume identity does not match the local volume".into(),
+        ));
+    }
     validate_dump(&dump)?;
     validate_manifest(&dump, false)?;
 
@@ -749,7 +756,18 @@ fn validate_manifest(dump: &MetadataDump, for_restore: bool) -> DumpLoadResult<(
 
 fn validate_dump(dump: &MetadataDump) -> DumpLoadResult<()> {
     check_pg_volume_format(Some(dump.metadata_state_format_version))?;
-    decode_format_info(&dump.metadata_state_format_info)?;
+    let restore = dump.restore_view();
+    let format = restore.validated_format()?;
+    super::utils::validate_volume_name(&dump.volume.name)
+        .map_err(|err| DumpLoadError::Message(err.to_string()))?;
+    if dump.volume.vol <= 0
+        || format.metadata.shared_volume_id() != Some(dump.volume.vol)
+        || format.metadata.backend != dump.source_backend()?
+    {
+        return Err(DumpLoadError::Message(
+            "dump source binding disagrees with the volume record".into(),
+        ));
+    }
     validate_checkpoint_descriptor(
         &dump.metadata_state_snapshot,
         Some(&dump.metadata_state_checkpoint_sha256),
@@ -829,6 +847,7 @@ fn validate_dump(dump: &MetadataDump) -> DumpLoadResult<()> {
         }
         .into());
     }
+    restore.validate_allocators()?;
     Ok(())
 }
 
@@ -1017,7 +1036,10 @@ mod tests {
 
     fn test_dump() -> MetadataDump {
         // An empty serving checkpoint: six empty postcard sequences.
-        let snapshot = vec![0; 6];
+        test_dump_with_checkpoint(vec![0; 6])
+    }
+
+    fn test_dump_with_checkpoint(snapshot: Vec<u8>) -> MetadataDump {
         let mut format_info = studiofs_meta::FormatInfo::new(
             "test".to_string(),
             "test".to_string(),
@@ -1053,7 +1075,7 @@ mod tests {
                 vol: 1,
                 name: "test".to_string(),
                 uuid: "test".to_string(),
-                block_size: 4096,
+                block_size: i32::try_from(format_info.block_size).unwrap(),
             },
             metadata_state_format_version: studiofs_meta::schema::CURRENT_FORMAT_VERSION as i16,
             metadata_state_version: 1,
@@ -1063,7 +1085,16 @@ mod tests {
             metadata_state_format_info: serde_json::to_vec(&format_info).unwrap(),
             metadata_state_publication_state: "published".to_string(),
             metadata_state_generation: 1,
-            counters: Vec::new(),
+            counters: vec![
+                DumpCounter {
+                    name: "next_client_slot".into(),
+                    value: 2,
+                },
+                DumpCounter {
+                    name: "next_allocator_namespace".into(),
+                    value: 5,
+                },
+            ],
             event_log: Vec::new(),
         };
         refresh_manifest(&mut dump);
@@ -1287,6 +1318,215 @@ mod tests {
                 reason: studiofs_meta::CheckpointDescriptorFailure::PublicationState
             })
         ));
+    }
+
+    fn recovery_dump() -> MetadataDump {
+        let dump = recovery_checkpoint(&[]);
+        validate_dump(&dump).unwrap();
+        dump
+    }
+
+    fn recovery_checkpoint(events: &[studiofs_meta::MetaEvent]) -> MetadataDump {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = RedbMetaEngine::open(dir.path().join("metadata.redb")).unwrap();
+        engine.apply_replica_events_to_base(events).unwrap();
+        test_dump_with_checkpoint(engine.export_serving_checkpoint_bytes().unwrap())
+    }
+
+    #[test]
+    fn recovery_checkpoint_covers_inode_and_payload_namespaces() {
+        use studiofs_meta::schema::{
+            ChunkId, InodeAttr, PayloadRef, PayloadRefState, SliceId, SliceOrder, SliceRange,
+            SliceRecord,
+        };
+        let ino = 5 << 39;
+        let mut dump = recovery_checkpoint(&[
+            studiofs_meta::MetaEvent::SetAttr {
+                attr: InodeAttr::new_file(ino, 1, 0, 0, 0o600),
+            },
+            studiofs_meta::MetaEvent::PublishRegularFileBaseSlices {
+                ino,
+                chunk_slices: vec![(
+                    ChunkId(0),
+                    vec![SliceRecord {
+                        slice_id: SliceId(1),
+                        order: SliceOrder(1),
+                        range: SliceRange { start: 0, end: 4 },
+                        payload: Some(PayloadRef::new_full(8 << 39, 4)),
+                        payload_state: PayloadRefState::Published,
+                    }],
+                )],
+            },
+        ]);
+        assert!(validate_dump(&dump).is_err());
+        dump.counters[1].value = 7;
+        assert!(validate_dump(&dump).is_err());
+        dump.counters[1].value = 9;
+        validate_dump(&dump).unwrap();
+    }
+
+    #[test]
+    fn recovery_source_identity_must_agree_before_rebinding() {
+        let dump = recovery_dump();
+        for change in [
+            |d: &mut MetadataDump| d.volume.name.push('x'),
+            |d: &mut MetadataDump| d.volume.uuid.push('x'),
+            |d: &mut MetadataDump| d.volume.vol += 1,
+            |d: &mut MetadataDump| d.volume.block_size *= 2,
+            |d: &mut MetadataDump| {
+                d.manifest.source_backend = Some(MetadataBackend::RedisCompatible)
+            },
+        ] {
+            let mut changed = dump.clone();
+            change(&mut changed);
+            assert!(validate_dump(&changed).is_err());
+        }
+    }
+
+    #[test]
+    fn recovery_current_sources_rebind_without_changing_allocations() {
+        for (source, target) in [
+            ("postgres://localhost", "redis://localhost"),
+            ("redis://localhost", "postgres://localhost"),
+        ] {
+            let mut dump = recovery_dump();
+            let mut format = decode_format_info(&dump.metadata_state_format_info).unwrap();
+            format.metadata =
+                studiofs_meta::schema::shared_metadata_config(source, dump.volume.vol);
+            dump.manifest.source_backend = Some(format.metadata.backend);
+            if format.metadata.backend == MetadataBackend::RedisCompatible {
+                dump.manifest.schema_revisions = redis_layout_revisions();
+            }
+            dump.metadata_state_format_info = serde_json::to_vec(&format).unwrap();
+            validate_manifest(&dump, true).unwrap();
+            validate_dump(&dump).unwrap();
+            rebind_dump_target(&mut dump, target).unwrap();
+            let restore = dump.restore_view();
+            let rebound = restore.validated_format().unwrap();
+            assert_ne!(rebound.metadata.backend, format.metadata.backend);
+            assert_eq!(rebound.metadata.shared_volume_id(), Some(0));
+            restore.validate_allocators().unwrap();
+        }
+    }
+
+    #[test]
+    fn recovery_requires_unambiguous_allocator_counters() {
+        let dump = recovery_dump();
+        for index in 0..2 {
+            let mut missing = dump.clone();
+            missing.counters.remove(index);
+            assert!(validate_dump(&missing).is_err());
+            let mut duplicate = dump.clone();
+            duplicate.counters.push(dump.counters[index].clone());
+            assert!(validate_dump(&duplicate).is_err());
+            let mut negative = dump.clone();
+            negative.counters[index].value = -1;
+            assert!(validate_dump(&negative).is_err());
+        }
+        for invalid in [0, 2, 1 << 24, i64::MAX] {
+            let mut changed = dump.clone();
+            changed.counters[1].value = invalid;
+            assert!(validate_dump(&changed).is_err());
+        }
+        let mut empty = dump;
+        empty.counters.clear();
+        assert!(validate_dump(&empty).is_err());
+        empty.metadata_state_version = 0;
+        empty.metadata_state_checkpoint_version = 0;
+        validate_dump(&empty).unwrap();
+        let event = studiofs_meta::MetaEvent::SetVolumeSettings {
+            settings: studiofs_meta::trash::VolumeSettings::default(),
+        };
+        let mut row = test_event(1);
+        row.event_type = event.kind().into();
+        row.event_payload = studiofs_meta::events::encode_event(&event).unwrap();
+        empty.event_log.push(row);
+        empty.metadata_state_version = 1;
+        validate_dump(&empty).unwrap();
+    }
+
+    #[test]
+    fn recovery_allows_client_reservation_before_the_first_namespace_pair() {
+        let mut dump = recovery_dump();
+        dump.metadata_state_version = 0;
+        dump.metadata_state_checkpoint_version = 0;
+        dump.counters.pop();
+        dump.counters[0].value = 1;
+        validate_dump(&dump).unwrap();
+        let settings = studiofs_meta::MetaEvent::SetVolumeSettings {
+            settings: studiofs_meta::trash::VolumeSettings::default(),
+        };
+        let mut row = test_event(1);
+        row.event_type = settings.kind().into();
+        row.event_payload = studiofs_meta::events::encode_event(&settings).unwrap();
+        row.client_id = Some("client-slot:0".into());
+        dump.event_log.push(row);
+        dump.metadata_state_version = 1;
+        validate_dump(&dump).unwrap();
+        dump.event_log[0].client_id = Some("client-slot:1".into());
+        assert!(validate_dump(&dump).is_err());
+        let removal = studiofs_meta::MetaEvent::RemoveAttr { ino: 2 };
+        dump.event_log[0].client_id = Some("client-slot:0".into());
+        dump.event_log[0].event_type = removal.kind().into();
+        dump.event_log[0].event_payload = studiofs_meta::events::encode_event(&removal).unwrap();
+        assert!(validate_dump(&dump).is_err());
+    }
+
+    #[test]
+    fn recovery_retained_receipts_reserve_referenced_namespaces() {
+        use studiofs_meta::trash::{RetainedEntry, RetainedEntryState};
+        for (inode, original_parent, parent) in [(5 << 39, 1, 1), (2, 5 << 39, 1), (2, 1, 5 << 39)]
+        {
+            let entry = RetainedEntry {
+                version: 1,
+                revision: 1,
+                receipt: 3,
+                inode,
+                original_parent,
+                original_name: b"file".to_vec(),
+                deleted_at_unix_secs: 1,
+                state: RetainedEntryState::Restored {
+                    parent,
+                    name: b"file".to_vec(),
+                },
+            };
+            let event = studiofs_meta::MetaEvent::SetXattr {
+                ino: entry.receipt,
+                name: b"system.studiofs.retained.v1".to_vec(),
+                value: serde_json::to_vec(&entry).unwrap(),
+                flags: 0,
+            };
+            let mut tail = recovery_dump();
+            tail.metadata_state_version = 2;
+            let mut row = test_event(2);
+            row.event_type = event.kind().into();
+            row.event_payload = studiofs_meta::events::encode_event(&event).unwrap();
+            tail.event_log.push(row);
+            refresh_manifest(&mut tail);
+            for mut dump in [tail, recovery_checkpoint(&[event])] {
+                assert!(validate_dump(&dump).is_err());
+                dump.counters[1].value = 7;
+                validate_dump(&dump).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_counters_cover_tail_namespaces_and_client_slots() {
+        let mut dump = recovery_dump();
+        dump.metadata_state_version = 2;
+        let mut row = test_event(2);
+        let event = studiofs_meta::MetaEvent::RemoveAttr { ino: 5 << 39 };
+        row.event_type = event.kind().to_owned();
+        row.event_payload = studiofs_meta::events::encode_event(&event).unwrap();
+        row.client_id = Some("client-slot:1".into());
+        dump.event_log.push(row);
+        refresh_manifest(&mut dump);
+        assert!(validate_dump(&dump).is_err());
+        dump.counters[1].value = 7;
+        validate_dump(&dump).unwrap();
+        dump.counters[0].value = 1;
+        assert!(validate_dump(&dump).is_err());
     }
 
     #[test]
@@ -1694,13 +1934,13 @@ mod tests {
         let mut dump = test_dump();
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("dump.json");
-        dump.counters = vec![
+        dump.counters.extend(vec![
             DumpCounter {
                 name: "duplicate".into(),
                 value: 1
             };
             2
-        ];
+        ]);
         write_dump_output(&input, &dump).unwrap();
         assert!(
             matches!(load(&input, schema.dsn()), Err(DumpLoadError::PostgresOperation { operation, .. }) if operation == "insert counter 'duplicate'")
@@ -1956,6 +2196,7 @@ mod tests {
         dump.event_log = vec![test_event(99), test_event(101)];
         let mut format_info =
             decode_format_info(&dump.metadata_state_format_info).expect("test format info");
+        format_info.name.clone_from(&dump.volume.name);
         format_info.uuid.clone_from(&dump.volume.uuid);
         format_info.metadata.backend = studiofs_meta::MetadataBackend::Postgres;
         format_info.metadata.postgres = Some(studiofs_meta::PostgresConfig {
@@ -2135,6 +2376,7 @@ mod tests {
         dump.volume.name = format!("trash-load-{id}");
         dump.volume.uuid = id;
         let mut format_info = decode_format_info(&dump.metadata_state_format_info).unwrap();
+        format_info.name.clone_from(&dump.volume.name);
         format_info.uuid.clone_from(&dump.volume.uuid);
         format_info.metadata.backend = studiofs_meta::MetadataBackend::Postgres;
         format_info.metadata.postgres = Some(studiofs_meta::PostgresConfig {
@@ -2226,6 +2468,9 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         dump.volume.name = format!("trash-load-{id}");
         dump.volume.uuid = id;
+        format_info.name.clone_from(&dump.volume.name);
+        format_info.uuid.clone_from(&dump.volume.uuid);
+        dump.metadata_state_format_info = serde_json::to_vec(&format_info).unwrap();
         dump.metadata_state_version = 3;
         dump.event_log.push(DumpEvent {
             batch_version: 3,
@@ -2311,22 +2556,25 @@ mod tests {
         }
     }
 
+    fn redis_layout_revisions() -> BTreeMap<String, i32> {
+        studiofs_meta::redis_engine::keyspace::RedisLayoutComponent::ALL
+            .iter()
+            .map(|component| {
+                (
+                    component.as_str().to_owned(),
+                    i32::try_from(component.expected_version()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn redis_dump_validates_against_the_redis_layout_registry() {
         let mut dump = test_dump();
         dump.manifest.source_backend = Some(MetadataBackend::RedisCompatible);
         // PostgreSQL migration names are not Redis layout components.
         assert!(validate_manifest(&dump, true).is_err());
-        dump.manifest.schema_revisions =
-            studiofs_meta::redis_engine::keyspace::RedisLayoutComponent::ALL
-                .iter()
-                .map(|component| {
-                    (
-                        component.as_str().to_owned(),
-                        i32::try_from(component.expected_version()).unwrap(),
-                    )
-                })
-                .collect();
+        dump.manifest.schema_revisions = redis_layout_revisions();
         validate_manifest(&dump, true).unwrap();
     }
 

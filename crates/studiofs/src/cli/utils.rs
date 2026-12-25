@@ -84,6 +84,22 @@ pub(crate) fn validate_volume_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Check the local header before using its name or ID as a managed path component.
+pub(super) fn validate_local_volume(
+    name: &str,
+    format: &studiofs_meta::FormatInfo,
+) -> Result<(), studiofs_meta::MetaError> {
+    if format.name != name
+        || validate_volume_name(name).is_err()
+        || !studiofs_data::store::is_valid_volume_marker_uuid(&format.uuid)
+    {
+        return Err(studiofs_meta::MetaError::Storage(
+            "local volume identity is invalid or does not match the requested volume".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn default_meta_dir_in_client_root(
     client_root: &Path,
     volume_name: &str,

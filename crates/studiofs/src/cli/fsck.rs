@@ -952,6 +952,7 @@ where
         },
     )?;
     let format_info = meta.get_format_info()?;
+    super::utils::validate_local_volume(name, &format_info)?;
     let cache_path = cache_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| meta_dir.join("cache"))

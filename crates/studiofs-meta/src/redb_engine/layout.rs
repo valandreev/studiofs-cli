@@ -217,7 +217,7 @@ pub(super) const DENTRY_BY_INODE_INDEX_VERSION_SETTING: &str = "dentry_by_inode_
 pub(super) const CURRENT_DENTRY_BY_INODE_INDEX_VERSION: &[u8] = b"2";
 
 /// Serializable full snapshot of redb metadata state.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 pub struct RedbSnapshot {
     /// Settings table rows as `(key, raw_value)` pairs.
     pub settings: Vec<(String, Vec<u8>)>,

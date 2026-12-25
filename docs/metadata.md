@@ -199,7 +199,7 @@ To prevent accidental data corruption or inconsistent states when a volume is de
 - **Mount**: `open_meta_engine_for_mount` requires a bounded read of the shared
   volume UUID before starting replication workers. A mismatch refuses the mount.
   Remote replay and write authority remain separate from this admission check.
-- **Destroy**: Before performing a remote destruction of S3 data and shared metadata, the UUID is verified. PostgreSQL volumes check it through the metadata engine before confirmation. Redis volumes check it when they read the shared format shown for confirmation, and again in the destroy fence before any deletion. If a mismatch is detected, the command deletes nothing and suggests using `--local` to only clean up the stale local metadata.
+- Full `destroy` verifies the registered UUID before confirmation and checks the confirmed identity and storage binding again before deleting any objects. PostgreSQL locks the volume and metadata rows during cleanup. Redis uses its destroy fence. A UUID mismatch stops cleanup and suggests `--local` for the stale local copy.
 
 ### Offline Behavior
 

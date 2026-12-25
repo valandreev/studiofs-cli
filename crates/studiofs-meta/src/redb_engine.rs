@@ -157,6 +157,30 @@ pub(crate) struct LocalEventLogPruneBatch {
     pub(crate) skipped_busy: bool,
 }
 
+/// Exclusive redb ownership for confirmed cleanup, without mount initialization.
+pub struct LocalCleanupOwner(Database);
+
+impl LocalCleanupOwner {
+    /// Local recovery may need to lock an empty or missing database after interrupted init.
+    pub fn open(path: &Path, local_recovery: bool) -> MetaResult<Self> {
+        let db = if local_recovery {
+            RedbMetaEngine::create_database(path)
+        } else {
+            Database::open(path)
+        };
+        db.map(Self).map_err(format::redb_open_error)
+    }
+
+    /// Read the current header while retaining exclusive ownership.
+    pub fn get_format_info(&self) -> MetaResult<crate::FormatInfo> {
+        let txn = self
+            .0
+            .begin_read()
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        RedbMetaEngine::read_format_info_from_read_txn(&txn)
+    }
+}
+
 /// Metadata engine backed by redb.
 pub struct RedbMetaEngine {
     db: Option<Arc<RwLock<Database>>>,

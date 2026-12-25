@@ -726,13 +726,16 @@ enum WinfspBarrierType {
 /// Maximum length of one directory entry name in bytes (`NAME_MAX`).
 pub(crate) const MAX_NAME_BYTES: usize = 255;
 
-/// Reject a path component longer than [`MAX_NAME_BYTES`].
-///
-/// Lookup-based operations use this alone so an over-long name reports
-/// `ENAMETOOLONG` instead of a cacheable miss.
-fn validate_name_len(name: &[u8]) -> VfsResult<()> {
+/// POSIX probes and removal of existing entries need only a single component.
+fn validate_component(name: &[u8]) -> VfsResult<()> {
     if name.len() > MAX_NAME_BYTES {
         return Err(VfsError::NameTooLong(name.len()));
+    }
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0)
+    {
+        return Err(VfsError::InvalidName(
+            "expected one directory entry name".into(),
+        ));
     }
     Ok(())
 }
@@ -749,13 +752,9 @@ fn validate_name_len(name: &[u8]) -> VfsResult<()> {
 /// The Windows-invalid characters are rejected on every platform: the
 /// namespace is shared with WinFSP peers, which cannot represent them.
 fn validate_name(name: &[u8]) -> VfsResult<()> {
-    if name.is_empty() {
-        return Err(VfsError::InvalidName("name is empty".into()));
-    }
-    validate_name_len(name)?;
+    validate_component(name)?;
 
-    // Check for Unix path separator and Windows-invalid characters
-    let invalid_chars = b"/<>:\"|\\?*";
+    let invalid_chars = b"<>:\"|\\?*";
     if let Some(pos) = name.iter().position(|&b| invalid_chars.contains(&b)) {
         let char_display = name[pos] as char;
         return Err(VfsError::InvalidName(format!(
@@ -764,9 +763,6 @@ fn validate_name(name: &[u8]) -> VfsResult<()> {
         )));
     }
 
-    if name == b"." || name == b".." {
-        return Err(VfsError::InvalidName("name is '.' or '..'".into()));
-    }
     Ok(())
 }
 

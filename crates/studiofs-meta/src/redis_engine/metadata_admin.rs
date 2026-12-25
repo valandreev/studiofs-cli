@@ -25,10 +25,11 @@ use crate::events::decode_event_with_type;
 use crate::schema::FormatInfo;
 use crate::schema::{MetadataBackend, PayloadRefState, RegularFileBaseState};
 use crate::shared_metadata::admin::{
-    AdminFuture, DestroyTarget, RestoreTargetStateKind, SchemaAction, SchemaComponentRecord,
-    SharedAdminError, SharedCounterRecord, SharedEventRecord, SharedMetadataAdminBackend,
-    SharedMetadataStateRecord, SharedSchemaStatus, SharedVolumeExport, SharedVolumeHead,
-    SharedVolumeRecord, SharedVolumeRestore, VolumeDestroyStart, rebind_shared_volume_id,
+    ALLOCATOR_COUNTERS, AdminFuture, DestroyTarget, RestoreTargetStateKind, SchemaAction,
+    SchemaComponentRecord, SharedAdminError, SharedCounterRecord, SharedEventRecord,
+    SharedMetadataAdminBackend, SharedMetadataStateRecord, SharedSchemaStatus, SharedVolumeExport,
+    SharedVolumeHead, SharedVolumeRecord, SharedVolumeRestore, VolumeDestroyStart,
+    rebind_shared_volume_id,
 };
 use crate::shared_metadata::error::{SharedMetadataError, SharedMetadataResult};
 use crate::shared_metadata::lifecycle::crypto::{
@@ -79,7 +80,9 @@ use super::settings::{
 use super::shared_adapter::RedisEventLogAdapter;
 use super::transport::{RedisCommandTransport, query_typed};
 use super::volume_admin::{AdminSession, RedisVolumeAdminBackend};
-use super::wire_bytes::{MAX_EVENTS_PER_PUBLISHED_BATCH, MAX_PUBLISH_BATCH_BYTES};
+use super::wire_bytes::{
+    MAX_CLIENT_ID_BYTES, MAX_EVENTS_PER_PUBLISHED_BATCH, MAX_PUBLISH_BATCH_BYTES,
+};
 
 /// Bound on one admin round trip; the CLI enforces its own overall deadline.
 const ADMIN_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1196,9 +1199,6 @@ const OP_EXPORT: &str = "export volume";
 const OP_RESTORE: &str = "restore volume";
 /// Audit actor of the policy a load installs.
 const RESTORE_ACTOR: &str = "studiofs load";
-/// Allocator counters a dump carries. A dump stores the next value to issue
-/// (the PostgreSQL meaning); Redis stores the last value issued.
-const ALLOCATOR_COUNTERS: [&str; 2] = ["next_client_slot", "next_allocator_namespace"];
 
 fn admin_meta(error: SharedMetadataError) -> SharedAdminError {
     SharedAdminError::Meta(error.into())
@@ -1298,18 +1298,19 @@ async fn export_volume(
         .map_err(admin_meta)?;
     let mut counters = Vec::with_capacity(ALLOCATOR_COUNTERS.len());
     for name in ALLOCATOR_COUNTERS {
-        let last_issued = match stored.get(name.as_bytes()) {
-            None => 0,
-            Some(raw) => std::str::from_utf8(raw)
-                .ok()
-                .and_then(|text| text.parse::<i64>().ok())
-                .ok_or_else(|| {
-                    admin_meta(integrity(OP_EXPORT, "allocator counter is malformed"))
-                })?,
+        // Preserve absence for the shared initial-volume check. Inventing a
+        // next value here could make an incomplete registration look fresh.
+        let Some(raw) = stored.get(name.as_bytes()) else {
+            continue;
         };
+        let last = std::str::from_utf8(raw)
+            .ok()
+            .and_then(|text| text.parse::<i64>().ok())
+            .filter(|last| (0..1 << 53).contains(last))
+            .ok_or_else(|| admin_meta(integrity(OP_EXPORT, "allocator counter is malformed")))?;
         counters.push(SharedCounterRecord {
             name: name.to_owned(),
-            value: last_issued.saturating_add(1),
+            value: last + 1,
         });
     }
     let schema_revisions = recorded_components(adapter, &adapter.global_keys(), &ctx)
@@ -1563,6 +1564,13 @@ fn restore_pages<'a>(
         if event.batch_version <= restore.state.checkpoint_version {
             continue;
         }
+        let client_id = event.client_id.unwrap_or_default();
+        if client_id.len() > MAX_CLIENT_ID_BYTES {
+            return Err(MetaError::Storage(format!(
+                "Redis restore client ID exceeds {MAX_CLIENT_ID_BYTES} bytes at batch version {}",
+                event.batch_version
+            )));
+        }
         let batch_version = u64::try_from(event.batch_version)
             .map_err(|_| MetaError::Storage("negative event batch version".to_owned()))?;
         if batch
@@ -1579,7 +1587,7 @@ fn restore_pages<'a>(
             batch_version,
             event_type,
             payload: event.event_payload,
-            client_id: event.client_id.unwrap_or_default(),
+            client_id,
             client_timestamp_ms: event
                 .client_timestamp
                 .and_then(|timestamp| u64::try_from(timestamp).ok())
@@ -1595,14 +1603,17 @@ fn restore_pages<'a>(
 /// The last value the dump's allocator counter `name` issued: the dump holds
 /// the next value to issue, Redis stores the last issued. A negative counter
 /// is refused, never coerced.
-fn last_issued(restore: &SharedVolumeRestore<'_>, name: &str) -> MetaResult<u64> {
-    let Some(counter) = restore.rows.counters().find(|counter| counter.name == name) else {
-        return Ok(0);
-    };
-    let next = u64::try_from(counter.value).map_err(|_| {
-        MetaError::Storage(format!("the dump's allocator counter {name} is negative"))
-    })?;
-    Ok(next.saturating_sub(1))
+fn last_issued(restore: &SharedVolumeRestore<'_>, name: &'static str) -> MetaResult<u64> {
+    let next = restore.allocator_counter(name)?.unwrap_or(0);
+    let last = next.saturating_sub(1);
+    // Redis Lua accepts unsigned integers strictly below 2^53. Refuse
+    // before registration, while the restore is still entirely local.
+    if last >= 1 << 53 {
+        return Err(MetaError::Storage(
+            "dump allocator exceeds the Redis counter range".into(),
+        ));
+    }
+    Ok(last)
 }
 
 /// Loads a dump into a new Redis volume (`studiofs load`).
@@ -1628,6 +1639,8 @@ async fn restore_volume(
             "a Redis load needs the dump's checkpoint in the baseline encoding".to_owned(),
         )));
     }
+    restore.validated_format()?;
+    restore.validate_allocators()?;
     // Validates the rebound binding before any write; the ID is set later.
     rebind_shared_volume_id(state.format_info, 0, Some(prefix))?;
     let RestoredState {
@@ -1665,11 +1678,6 @@ async fn restore_volume(
     let volume_id = allocate_volume_id(adapter).await?;
     let format_bytes = rebind_shared_volume_id(state.format_info, volume_id, Some(prefix))?;
     let format = crate::decode_format_info(&format_bytes)?;
-    if format.name != restore.name || format.uuid != restore.uuid {
-        return Err(SharedAdminError::Meta(MetaError::Storage(
-            "the dump's format names another volume than its volume record".to_owned(),
-        )));
-    }
     let identity = validate_volume_crypto_provisioning(format.block_size, &format.encryption)
         .map_err(|error| MetaError::Storage(error.to_string()))?;
     let pending = PendingVolumeInit {
@@ -2240,9 +2248,9 @@ mod tests {
     }
 
     /// Events as `(batch_version, kind, payload)`.
-    struct EventRows(Vec<(i64, &'static str, Vec<u8>)>);
+    struct EventRows<'a>(Vec<(i64, &'static str, Vec<u8>)>, Option<&'a str>);
 
-    impl SharedVolumeRestoreRows for EventRows {
+    impl SharedVolumeRestoreRows for EventRows<'_> {
         fn counters(&self) -> Box<dyn ExactSizeIterator<Item = SharedCounterView<'_>> + Send + '_> {
             Box::new(std::iter::empty())
         }
@@ -2255,7 +2263,7 @@ mod tests {
                         batch_version: *batch_version,
                         event_type: kind,
                         event_payload: payload,
-                        client_id: None,
+                        client_id: self.1,
                         client_timestamp: None,
                     }),
             )
@@ -2301,6 +2309,31 @@ mod tests {
     }
 
     #[test]
+    fn restore_pages_check_client_id_bytes_only_for_replayed_events() {
+        let protocol = VolumeProtocol::baseline();
+        let event = crate::events::MetaEvent::SetVolumeSettings {
+            settings: VolumeSettings::default(),
+        };
+        let payload = crate::events::encode_event(&event).unwrap();
+        let id = "é".repeat(MAX_CLIENT_ID_BYTES / 2);
+        let rows = EventRows(vec![(1, event.kind(), payload.clone())], Some(&id));
+        let pages = restore_pages(&restore_of(&protocol, &rows, 0)).unwrap();
+        assert_eq!(pages[0][0].client_id, id);
+
+        let longer = format!("{id}a");
+        let rows = EventRows(vec![(1, event.kind(), payload)], Some(&longer));
+        assert!(
+            restore_pages(&restore_of(&protocol, &rows, 1))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            restore_pages(&restore_of(&protocol, &rows, 0)),
+            Err(MetaError::Storage(message)) if message.contains("client ID") && !message.contains(&longer)
+        ));
+    }
+
+    #[test]
     fn restore_pages_skip_the_checkpoint_and_keep_batches_whole() {
         let event = crate::events::MetaEvent::SetVolumeSettings {
             settings: VolumeSettings::default(),
@@ -2310,7 +2343,7 @@ mod tests {
         let mut rows = vec![(1, kind, payload.clone())];
         rows.extend((0..3_000).map(|_| (2, kind, payload.clone())));
         rows.extend((0..2_000).map(|_| (3, kind, payload.clone())));
-        let rows = EventRows(rows);
+        let rows = EventRows(rows, None);
         let protocol = VolumeProtocol::baseline();
 
         let pages = restore_pages(&restore_of(&protocol, &rows, 1)).unwrap();
@@ -2339,7 +2372,7 @@ mod tests {
         let kind = event.kind();
         let mut rows = vec![(1, kind, payload.clone())];
         rows.extend((0..=MAX_EVENTS_PER_PUBLISHED_BATCH).map(|_| (2, kind, payload.clone())));
-        let rows = EventRows(rows);
+        let rows = EventRows(rows, None);
         let protocol = VolumeProtocol::baseline();
 
         let error = restore_pages(&restore_of(&protocol, &rows, 0)).unwrap_err();
@@ -2365,6 +2398,13 @@ mod tests {
     }
 
     #[test]
+    fn recovery_missing_namespace_is_not_a_fresh_allocation() {
+        let protocol = VolumeProtocol::baseline();
+        let restore = restore_of(&protocol, &CounterRows(8), 1);
+        assert!(last_issued(&restore, ALLOCATOR_COUNTERS[1]).is_err());
+    }
+
+    #[test]
     fn a_negative_allocator_counter_is_refused_not_reset() {
         let protocol = VolumeProtocol::baseline();
         let restore_with = |value| {
@@ -2374,6 +2414,7 @@ mod tests {
         };
 
         assert_eq!(restore_with(8), Ok(7));
+        assert!(restore_with((1 << 53) + 1).is_err());
         assert_eq!(restore_with(0), Ok(0));
         let refused = restore_with(-1).unwrap_err();
         assert!(
@@ -2451,7 +2492,7 @@ mod tests {
                 crate::events::encode_event(event).unwrap(),
             ));
         }
-        let rows = EventRows(rows);
+        let rows = EventRows(rows, None);
         let protocol = VolumeProtocol::baseline();
         let restore = restore_of(&protocol, &rows, 1);
         let restore = SharedVolumeRestore {

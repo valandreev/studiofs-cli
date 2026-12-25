@@ -2467,9 +2467,11 @@ fn read_live_mount_format_info<M: ?Sized + MetaFormat>(
     name: &str,
     live_meta: &M,
 ) -> anyhow::Result<FormatInfo> {
-    live_meta.get_format_info().with_context(|| {
+    let format = live_meta.get_format_info().with_context(|| {
         format!("failed to read format information from local metadata for volume '{name}'")
-    })
+    })?;
+    utils::validate_local_volume(name, &format)?;
+    Ok(format)
 }
 
 const CONTROLLER_UNAVAILABLE: &str = "metadata controller unavailable; mount refused";
@@ -3117,7 +3119,10 @@ fn daemon_log_stem(name: &str, meta_dir: &Path) -> anyhow::Result<String> {
     // The child owns admission and recovery. Selecting a log file must not start
     // a second engine or contact the controller before the child opens the root.
     match studiofs_meta::RedbMetaEngine::read_format_info_readonly(&db_path) {
-        Ok(info) => Ok(compose_daemon_log_stem(name, &info.uuid)),
+        Ok(info) => {
+            utils::validate_local_volume(name, &info)?;
+            Ok(compose_daemon_log_stem(name, &info.uuid))
+        }
         Err(error) if error.is_redb_repair_needed() => Ok(sanitize_log_component(name)),
         Err(error) => Err(error.into()),
     }
@@ -3246,6 +3251,16 @@ mod tests {
             super::storage_principal_fingerprint("example"),
             "a6734423a1cf98f4f224b02bc69f488f7d43cd6fd17315bfa66054866cd88150"
         );
+    }
+
+    #[test]
+    fn read_live_mount_format_info_requires_the_requested_volume_and_cache_id() {
+        let mut meta = LocalFormatMeta {
+            format_info: postgres_format_info("demo"),
+        };
+        assert!(read_live_mount_format_info("archive", &meta).is_err());
+        meta.format_info.uuid.clear();
+        assert!(read_live_mount_format_info("demo", &meta).is_err());
     }
 
     #[test]

@@ -115,7 +115,9 @@ const MAX_VOLUME_MARKER_BYTES: u64 = 4096;
 const MAX_VOLUME_MARKER_UUID_BYTES: usize = 128;
 const MAX_VOLUME_MARKER_NAME_BYTES: usize = 255;
 
-fn is_valid_volume_marker_uuid(uuid: &str) -> bool {
+/// The bounded, single-component ID accepted by volume ownership markers.
+#[must_use]
+pub fn is_valid_volume_marker_uuid(uuid: &str) -> bool {
     !uuid.is_empty()
         && uuid.len() <= MAX_VOLUME_MARKER_UUID_BYTES
         && uuid
@@ -1197,14 +1199,65 @@ impl DataStore {
         self.put_by_key_with_stats(key, data).await.map(|_| ())
     }
 
-    /// Upload bytes under a validated Snapshot v2 artifact key.
+    /// Upload an attempt or create an immutable final Snapshot v2 artifact.
+    /// A repeated final write succeeds only for the same plaintext.
     pub async fn put_snapshot_artifact(
         &self,
         key: &SnapshotArtifactKey,
         data: impl Into<Buffer>,
     ) -> DataResult<()> {
         self.validate_volume_key(key.as_str())?;
-        self.put_by_key(key.as_str(), data).await
+        if key.locator().kind == studiofs_meta::snapshot_ports::SnapshotArtifactKind::Attempt {
+            return self.put_by_key(key.as_str(), data).await;
+        }
+
+        let data = data.into();
+        if let Some(existing) = self.create_snapshot_metadata(key, data.clone()).await?
+            && existing.to_bytes() != data.to_bytes()
+        {
+            return Err(opendal::Error::new(
+                opendal::ErrorKind::AlreadyExists,
+                "snapshot metadata already exists",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Conditionally create a final image. On conflict return the authenticated
+    /// plaintext for the materializer to compare with its reconstruction.
+    pub async fn create_snapshot_metadata(
+        &self,
+        key: &SnapshotArtifactKey,
+        data: impl Into<Buffer>,
+    ) -> DataResult<Option<Buffer>> {
+        self.validate_volume_key(key.as_str())?;
+        if key.locator().kind != studiofs_meta::snapshot_ports::SnapshotArtifactKind::Metadata {
+            return Err(DataError::InvalidObjectKey(
+                "expected final snapshot key".into(),
+            ));
+        }
+        let prepared = self.prepare_raw_payload(key.as_str(), data.into()).await?;
+        self.acquire_upload_budget(&prepared).await?;
+        match self
+            .op
+            .write_with(key.as_str(), prepared.encrypted)
+            .if_not_exists(true)
+            .await
+        {
+            Ok(_) => Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    opendal::ErrorKind::ConditionNotMatch
+                        | opendal::ErrorKind::AlreadyExists
+                        | opendal::ErrorKind::Conflict
+                ) =>
+            {
+                self.get_snapshot_artifact(key).await.map(Some)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Upload bytes to an already-formatted storage key and return crypto-safe byte counters.
@@ -1796,7 +1849,7 @@ impl DataStore {
                 "{key}: invalid volume uuid"
             )));
         }
-        if !is_valid_volume_marker_name(&marker.name) {
+        if !is_valid_volume_marker_name(&marker.name) || marker.name != self.volume_name {
             return Err(DataError::InvalidVolumeMarker(format!(
                 "{key}: invalid volume name"
             )));
@@ -4183,6 +4236,38 @@ mod tests {
             raw.exists("unit-volume/objects/aa/bb/payload")
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn volume_marker_name_matches_its_bucket_entry() {
+        let raw = Operator::new(Memory::default()).unwrap();
+        let config = encrypted_test_config();
+        let store = DataStore::with_operator_for_test(&config, raw.clone()).unwrap();
+        let mut marker = VolumeMarker {
+            uuid: config.volume_uuid.clone(),
+            name: "Archive".into(),
+            backend: VolumeMarkerBackend::Postgres,
+        };
+        let key = store.volume_marker_key().unwrap();
+        raw.write(&key, serde_json::to_vec(&marker).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.read_volume_marker().await,
+            Err(DataError::InvalidVolumeMarker(_))
+        ));
+
+        marker.name.clone_from(&config.volume_name);
+        raw.write(&key, serde_json::to_vec(&marker).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .ensure_volume_marker(VolumeMarkerBackend::Redis)
+                .await
+                .unwrap(),
+            VolumeMarkerClaim::AlreadyOurs(marker)
         );
     }
 

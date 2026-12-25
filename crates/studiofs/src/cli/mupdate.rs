@@ -132,7 +132,11 @@ impl MupdateArgs {
         let runtime = tokio::runtime::Runtime::new()?;
         if self.dry_run {
             // Read-only: the exclusive open below creates missing tables and commits.
-            let local = compatibility::read_local_facts(&path, self.cache_dir.as_deref())?;
+            let local = compatibility::read_volume_facts(
+                Some(&self.name),
+                &path,
+                self.cache_dir.as_deref(),
+            )?;
             let binding = shared_binding(&local.format, &self.name)?;
             let report = runtime
                 .block_on(async {
@@ -182,12 +186,8 @@ impl MupdateArgs {
             println!("{message}");
             return Ok(());
         }
-        let settings = super::settings::load_studiofs_config()?;
-        let cache_dir =
-            super::mount::resolve_cache_dir_for_mount(&settings, self.cache_dir.as_deref())
-                .unwrap_or_else(|| path.with_file_name("cache"));
         let layout = studiofs_cache::runtime::LocalPayloadLayout::from_cache_root(
-            cache_dir.join(&format.uuid),
+            compatibility::selected_cache_root(&path, self.cache_dir.as_deref(), &format.uuid)?,
         );
         let uuid = &format.uuid;
         let repair_schema = self.repair_schema;
@@ -228,6 +228,7 @@ impl MupdateArgs {
         let stopped = RedbMetaEngine::open_read_only(path)
             .context("Cannot inspect the stopped local metadata. Nothing was changed")?;
         let (format, state) = stopped.upgrade_and_cutover_state()?;
+        super::utils::validate_local_volume(&self.name, &format)?;
         let (format, local_state, unsafe_cache) = if matches!(
             phase,
             CutoverPhase::Activate | CutoverPhase::Contract
@@ -1048,7 +1049,7 @@ mod tests {
         let path = dir.path().join("volume.db");
         let engine = RedbMetaEngine::open(&path).unwrap();
         let info = studiofs_meta::schema::FormatInfo::new(
-            "test".into(),
+            "volume".into(),
             uuid::Uuid::new_v4().to_string(),
             studiofs_meta::schema::FormatInfoDataStore {
                 endpoint: "http://localhost".into(),

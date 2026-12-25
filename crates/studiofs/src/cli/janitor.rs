@@ -838,6 +838,7 @@ fn run(request: JanitorRunRequest) -> anyhow::Result<()> {
     let metadata_open_started = Instant::now();
     let mut metadata = JanitorMetadataSession::open(&db_path)?;
     let format_info = metadata.format_info().clone();
+    super::utils::validate_local_volume(&name, &format_info)?;
     let metadata_open_elapsed = metadata_open_started.elapsed();
     eprintln!(
         "janitor phase=metadata_open completed duration_ms={}",
@@ -4931,7 +4932,7 @@ mod tests {
     async fn create_live_postgres_janitor_fixture(
         postgres_url: &str,
         s3: &LiveS3Config<'_>,
-        meta_dir: &std::path::Path,
+        client_root: &std::path::Path,
         object_id: u64,
     ) -> anyhow::Result<(i64, PathBuf, studiofs_meta::schema::FormatInfo)> {
         use studiofs_meta::schema::{
@@ -5008,8 +5009,11 @@ mod tests {
             .await?;
         connection_task.abort();
 
-        std::fs::create_dir_all(meta_dir)?;
-        let db_path = meta_dir.join("janitor-live.db");
+        // The generated volume name also isolates the bucket ownership marker.
+        let meta_dir =
+            crate::cli::utils::default_meta_dir_in_client_root(client_root, &format_info.name)?;
+        std::fs::create_dir_all(&meta_dir)?;
+        let db_path = meta_dir.join(format!("{}.db", format_info.name));
         let engine = RedbMetaEngine::open(&db_path)?;
         engine.set_format_info(&format_info)?;
         engine.init_root(0, 0)?;
@@ -5064,9 +5068,9 @@ mod tests {
 
         let temp = studiofs_test_support::workspace_target_tempdir("janitor-dry-run-");
         let client_root = temp.path().join("client");
-        let meta_dir = client_root.join("meta/janitor-live");
-        let (volume_id, _db_path, _) =
-            create_live_postgres_janitor_fixture(postgres_url, &s3, &meta_dir, object_id).await?;
+        let (volume_id, _db_path, format_info) =
+            create_live_postgres_janitor_fixture(postgres_url, &s3, &client_root, object_id)
+                .await?;
         let (client, connection) =
             tokio_postgres::connect(postgres_url, tokio_postgres::NoTls).await?;
         let connection_task = tokio::spawn(connection);
@@ -5090,7 +5094,7 @@ mod tests {
         let output = std::process::Command::new(&binary)
             .args([
                 "janitor",
-                "janitor-live",
+                &format_info.name,
                 "--dry-run",
                 "--output",
                 "jsonl",
@@ -5128,7 +5132,7 @@ mod tests {
         let partial = std::process::Command::new(&binary)
             .args([
                 "janitor",
-                "janitor-live",
+                &format_info.name,
                 "--dry-run",
                 "--output",
                 "jsonl",
@@ -5239,13 +5243,8 @@ mod tests {
         wait_until_s3_keys_are_past(&writer, std::slice::from_ref(&key)).await?;
 
         let temp = studiofs_test_support::workspace_target_tempdir("janitor-live-");
-        let (volume_id, db_path, format_info) = create_live_postgres_janitor_fixture(
-            postgres_url,
-            &s3,
-            &temp.path().join("meta"),
-            object_id,
-        )
-        .await?;
+        let (volume_id, db_path, format_info) =
+            create_live_postgres_janitor_fixture(postgres_url, &s3, temp.path(), object_id).await?;
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let gated_store = GatedDeleteStore {

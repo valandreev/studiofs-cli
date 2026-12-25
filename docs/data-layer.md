@@ -38,8 +38,9 @@ replace SFEC and SFEC does not replace TLS.
 - Writable `studiofs mount`, live `studiofs janitor`, `studiofs destroy`, and
   `studiofs umeta --endpoint/--bucket` verify the marker at startup (or claim a
   missing marker automatically for legacy volumes); read-only mounts only read
-  the marker and never refuse when it is missing. A foreign UUID or malformed
-  marker always refuses the operation.
+  the marker and never refuse when it is missing. The marker name must match
+  its bucket entry and the UUID must match the volume. A malformed marker
+  stops the operation. A backend migration can retain the original backend label.
 - After `studiofs init` or a mount successfully verifies or claims the marker, it
   atomically writes a local `<volume>.marker-verified.json` record
   (`{"uuid","endpoint","bucket","principal_fingerprint"}`, where
@@ -51,9 +52,9 @@ replace SFEC and SFEC does not replace TLS.
   `uuid`+`endpoint`+`bucket`+`principal_fingerprint` warn and continue
   local-first; writable mounts without a matching local record refuse until S3
   is reachable.
-- Full `studiofs destroy` deletes the volume's payload prefix first
-  (`<volume>/objects/`, the same for every metadata backend) and
-  removes `<volume>/.studiofs-volume` last.
+- Full `studiofs destroy` requires the effective payload prefix to be
+  `<volume>/objects/` on every metadata backend. It deletes that prefix first
+  and removes `<volume>/.studiofs-volume` last.
 
 Known limit: two concurrent full destroys of the same volume, with a new
 same-name volume initialized between them, can remove the new volume's marker

@@ -297,10 +297,10 @@ pub(super) fn local_snapshot_identity(
             )
         })?,
     };
-    if info.name != volume_name {
+    if super::utils::validate_local_volume(volume_name, &info).is_err() {
         return Err(snapshot_context_error(
             path,
-            "local volume identity does not match the requested volume name",
+            "local volume identity does not match the requested volume name or has an invalid ID",
         ));
     }
     Ok((info, preserve_mounted_endpoint))

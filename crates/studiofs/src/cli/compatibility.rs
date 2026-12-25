@@ -116,12 +116,19 @@ fn upload_stage_clear(root: &Path, budget: usize) -> bool {
     visit(root, 2, &mut remaining).unwrap_or(false)
 }
 
-pub(crate) fn read_local_facts(
+#[cfg(test)]
+fn read_local_facts(path: &Path, cache_dir: Option<&Path>) -> anyhow::Result<LocalFacts> {
+    read_volume_facts(None, path, cache_dir)
+}
+
+pub(super) fn read_volume_facts(
+    name: Option<&str>,
     path: &Path,
     cache_dir: Option<&Path>,
 ) -> anyhow::Result<LocalFacts> {
     let (format, state) = RedbMetaEngine::read_upgrade_and_cutover_state_readonly(path)
         .context("Cannot read local metadata. Nothing was changed")?;
+    super::utils::validate_local_volume(name.unwrap_or(&format.name), &format)?;
     // The layout reader decodes strictly and refuses formats 5/6; their
     // report comes from the volume format instead.
     let stores = if format.format_version == CURRENT_FORMAT_VERSION {
@@ -146,6 +153,9 @@ pub(super) fn selected_cache_root(
     cache_dir: Option<&Path>,
     uuid: &str,
 ) -> anyhow::Result<std::path::PathBuf> {
+    if !studiofs_data::store::is_valid_volume_marker_uuid(uuid) {
+        bail!("Invalid volume ID for the local cache.");
+    }
     let settings = super::settings::load_studiofs_config()?;
     Ok(
         super::mount::resolve_cache_dir_for_mount(&settings, cache_dir)
@@ -973,7 +983,7 @@ impl CompatibilityArgs {
         if super::utils::active_mount_record_for_volume(&self.name)?.is_some() {
             bail!(MOUNTED_HERE);
         }
-        let local = read_local_facts(&path, self.cache_dir.as_deref())?;
+        let local = read_volume_facts(Some(&self.name), &path, self.cache_dir.as_deref())?;
         let binding = super::mupdate::shared_binding(&local.format, &self.name)?;
         let local = &local;
         let runtime = tokio::runtime::Runtime::new()?;
