@@ -12,7 +12,7 @@ use studiofs_data::{
 use studiofs_meta::shared_metadata::admin::{
     DestroyTarget, SharedMetadataAdminBackend, VolumeDestroyStart,
 };
-use studiofs_meta::{MetaError, redb_engine::LocalCleanupOwner};
+use studiofs_meta::{MetaError, MetaResult, MetadataBackend, redb_engine::LocalCleanupOwner};
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -406,16 +406,72 @@ fn describe_payload_scope(format: &studiofs_meta::FormatInfo, prefix: &str) -> S
     )
 }
 
+const ADMIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug)]
+enum DestroyAdminStep {
+    Connect,
+    Lookup,
+    Lock,
+    Delete,
+}
+
+impl DestroyAdminStep {
+    async fn run<T>(
+        self,
+        backend: MetadataBackend,
+        limit: Duration,
+        request: impl Future<Output = MetaResult<T>>,
+    ) -> MetaResult<T> {
+        // Redis already bounds individual requests during its multi-batch cleanup.
+        if backend != MetadataBackend::Postgres {
+            return request.await;
+        }
+        let operation = match self {
+            Self::Connect => "connection",
+            Self::Lookup => "destroy target lookup",
+            Self::Lock => "destroy target lock",
+            Self::Delete => "metadata deletion",
+        };
+        let result = tokio::time::timeout(limit, request)
+            .await
+            .unwrap_or_else(|_| {
+                Err(MetaError::Timeout(format!(
+                    "PostgreSQL {operation} timed out"
+                )))
+            });
+        // COMMIT may have reached the server even if we lost its reply.
+        // Keep the local copy and never automatically repeat the deletion.
+        const UNKNOWN: &str =
+            "Deletion outcome is unknown. Verify the remote volume before retrying.";
+        match (self, result) {
+            (Self::Delete, Err(MetaError::Timeout(detail))) => {
+                Err(MetaError::Timeout(format!("{detail}. {UNKNOWN}")))
+            }
+            (Self::Delete, Err(MetaError::RemoteUnavailable(detail))) => {
+                Err(MetaError::RemoteUnavailable(format!("{detail}. {UNKNOWN}")))
+            }
+            (_, result) => result,
+        }
+    }
+}
+
 async fn open_destroy_admin(
     info: &studiofs_meta::FormatInfo,
 ) -> DestroyResult<Box<dyn SharedMetadataAdminBackend>> {
-    use studiofs_meta::{MetadataBackend, schema::is_redis_meta_url};
+    use studiofs_meta::schema::is_redis_meta_url;
     let metadata = &info.metadata;
     match (metadata.backend, &metadata.postgres, &metadata.redis) {
         (MetadataBackend::Postgres, Some(pg), None)
             if pg.volume_id > 0 && !pg.url.trim().is_empty() && !is_redis_meta_url(&pg.url) =>
         {
-            studiofs_meta::open_shared_metadata_admin(&pg.url).await
+            DestroyAdminStep::Connect
+                .run(
+                    metadata.backend,
+                    ADMIN_TIMEOUT,
+                    studiofs_meta::open_shared_metadata_admin(&pg.url),
+                )
+                .await
         }
         (MetadataBackend::RedisCompatible, None, Some(redis))
             if redis.volume_id > 0 && is_redis_meta_url(&redis.url) =>
@@ -435,22 +491,21 @@ async fn read_destroy_target(
         .shared_volume_id()
         .ok_or(DestroyError::IdentityChanged)?;
     let mut admin = open_destroy_admin(info).await?;
-    let read = admin
-        .read_volume_destroy_target(id, &info.uuid)
+    let read = DestroyAdminStep::Lookup
+        .run(
+            info.metadata.backend,
+            ADMIN_TIMEOUT,
+            admin.read_volume_destroy_target(id, &info.uuid),
+        )
         .await
         .map_err(DestroyError::Postgres);
-    let closed = close_destroy_admin(admin).await;
-    let target = match read? {
+    let target = match finish_destroy_admin(admin, read).await? {
         Some(target) => target,
-        None if info.metadata.backend == studiofs_meta::MetadataBackend::Postgres => {
+        None if info.metadata.backend == MetadataBackend::Postgres => {
             DestroyTarget::unpublished_postgres(info.clone())
         }
-        None => {
-            closed?;
-            return Ok(None);
-        }
+        None => return Ok(None),
     };
-    closed?;
     let shared = target.format();
     if shared.name != info.name
         || shared.uuid != info.uuid
@@ -464,12 +519,22 @@ async fn read_destroy_target(
     Ok(Some(payload))
 }
 
-async fn close_destroy_admin(admin: Box<dyn SharedMetadataAdminBackend>) -> DestroyResult<()> {
-    tokio::time::timeout(Duration::from_secs(30), admin.close())
+async fn finish_destroy_admin<T>(
+    admin: Box<dyn SharedMetadataAdminBackend>,
+    result: DestroyResult<T>,
+) -> DestroyResult<T> {
+    // A dropped query future can still have a pending request on the connection.
+    // Stop and join the dedicated driver instead of waiting on that request.
+    if result.is_err() {
+        let _ = tokio::time::timeout(ADMIN_TIMEOUT, admin.abort()).await;
+        return result;
+    }
+    tokio::time::timeout(ADMIN_TIMEOUT, admin.close())
         .await
         .map_err(|_| MetaError::Timeout("close metadata connection timed out after 30s".to_owned()))
         .and_then(|result| result)
-        .map_err(DestroyError::Postgres)
+        .map_err(DestroyError::Postgres)?;
+    result
 }
 
 fn print_uuid_mismatch_advice(name: &str, local: &str, remote: &str) {
@@ -552,8 +617,12 @@ async fn delete_remote_state(
         .ok_or(DestroyError::IdentityChanged)?;
     let mut admin = open_destroy_admin(info).await?;
     let result = async {
-        let start = admin
-            .begin_volume_destroy(id, &payload.target)
+        let start = DestroyAdminStep::Lock
+            .run(
+                info.metadata.backend,
+                ADMIN_TIMEOUT,
+                admin.begin_volume_destroy(id, &payload.target),
+            )
             .await
             .map_err(DestroyError::Postgres)?;
         match start {
@@ -571,11 +640,18 @@ async fn delete_remote_state(
             }
             VolumeDestroyStart::RemoteGone => return Ok(()),
         }
-        match admin.delete_volume(id).await {
+        match DestroyAdminStep::Delete
+            .run(
+                info.metadata.backend,
+                ADMIN_TIMEOUT,
+                admin.delete_volume(id),
+            )
+            .await
+        {
             Ok(1) => Ok(()),
             Ok(_) => Err(DestroyError::IdentityChanged),
             Err(MetaError::NotFormatted)
-                if info.metadata.backend == studiofs_meta::MetadataBackend::RedisCompatible =>
+                if info.metadata.backend == MetadataBackend::RedisCompatible =>
             {
                 Ok(())
             }
@@ -583,8 +659,7 @@ async fn delete_remote_state(
         }
     }
     .await;
-    let closed = close_destroy_admin(admin).await;
-    result.and(closed)
+    finish_destroy_admin(admin, result).await
 }
 
 #[cfg(test)]
@@ -592,6 +667,53 @@ mod tests {
     use super::*;
     use studiofs_cache::runtime::LocalPayloadLayout;
     use studiofs_meta::MetaFormat;
+
+    #[tokio::test]
+    async fn destroy_postgres_admin_steps_stop_at_their_deadline() {
+        use DestroyAdminStep::{Connect, Delete, Lock, Lookup};
+        for step in [Lookup, Connect, Lock, Delete] {
+            let call = step.run(
+                MetadataBackend::Postgres,
+                Duration::ZERO,
+                std::future::pending::<MetaResult<()>>(),
+            );
+            let result = tokio::time::timeout(Duration::from_secs(1), call).await;
+            let Ok(Err(MetaError::Timeout(detail))) = result else {
+                panic!("{step:?} did not report its own deadline");
+            };
+            assert_eq!(
+                detail.contains("outcome is unknown"),
+                matches!(step, Delete)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn destroy_postgres_delete_reports_an_unconfirmed_commit() {
+        let result = DestroyAdminStep::Delete
+            .run(MetadataBackend::Postgres, ADMIN_TIMEOUT, async {
+                Err::<u64, _>(MetaError::RemoteUnavailable("connection closed".into()))
+            })
+            .await;
+        assert!(
+            matches!(result, Err(MetaError::RemoteUnavailable(detail)) if detail.contains("outcome is unknown"))
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_admin_preserves_completed_results() {
+        for backend in [MetadataBackend::Postgres, MetadataBackend::RedisCompatible] {
+            let delete = |result: MetaResult<u64>| {
+                DestroyAdminStep::Delete.run(backend, ADMIN_TIMEOUT, std::future::ready(result))
+            };
+            assert_eq!(delete(Ok(1)).await.unwrap(), 1);
+            assert_eq!(delete(Ok(0)).await.unwrap(), 0);
+            assert!(matches!(
+                delete(Err(MetaError::NotFormatted)).await,
+                Err(MetaError::NotFormatted)
+            ));
+        }
+    }
 
     fn detection(has_layout: bool) -> LocalPayloadRuntimeDetection {
         let temp = studiofs_test_support::workspace_target_tempdir("test-");

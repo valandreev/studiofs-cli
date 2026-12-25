@@ -740,6 +740,7 @@ Notes:
 - After confirmation, both modes acquire exclusive ownership of this client's local metadata database. If a local mount holds it (already active, or acquired during confirmation), destroy fails before deleting remote objects or shared metadata. Full destroy retains ownership throughout remote cleanup and releases it immediately before removing the local metadata directory.
 - Both modes recheck the selected directory and any confirmed local identity and storage binding under exclusive ownership. `--local` can clean up an interrupted initialization or unreadable header offline. It removes only the selected local directory and refuses if redb cannot acquire ownership.
 - PostgreSQL-backed full destroy shows the shared S3 binding. If the registered volume has no published format yet, it shows the local binding. After confirmation, PostgreSQL locks the matching name, ID, UUID and exact format (including an empty format) through payload cleanup and metadata deletion.
+- PostgreSQL connection, lookup, locking and metadata deletion each have a 30-second timeout. If the deletion reply is lost, the transaction may have committed. The command keeps the local metadata and reports the uncertainty. Check the remote volume before retrying. The timeout does not cover S3 cleanup.
 - Full destroy requires the effective payload prefix `<name>/objects/` on both backends. For a custom prefix, use `studiofs destroy <name> --local` and manage the objects separately.
 - This excludes mounts using the same local database; it does not stop remote peers. Unmount other clients before full destroy.
 - Known limit: a partitioned peer whose session lease already expired is not seen as live, so it can still upload objects after full destroy has listed the S3 prefix. Those objects leak. PostgreSQL-backed destroy has the same limit.
@@ -798,8 +799,9 @@ What it does:
   store and encryption,
 - PostgreSQL: restores the volume record (matched by UUID) and replaces
   `metadata_state`, `counters`, and `event_log` in one transaction,
-- Redis: creates a new volume, refusing a target that already has the dumped
-  name or UUID, and publishes its checkpoint last.
+- Redis checks the 128-byte limit on optional client IDs in events to replay
+  before creating a volume. It refuses an existing name or UUID and publishes
+  the checkpoint last.
 
 To move a volume between metadata servers or backends:
 

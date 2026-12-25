@@ -80,7 +80,9 @@ use super::settings::{
 use super::shared_adapter::RedisEventLogAdapter;
 use super::transport::{RedisCommandTransport, query_typed};
 use super::volume_admin::{AdminSession, RedisVolumeAdminBackend};
-use super::wire_bytes::{MAX_EVENTS_PER_PUBLISHED_BATCH, MAX_PUBLISH_BATCH_BYTES};
+use super::wire_bytes::{
+    MAX_CLIENT_ID_BYTES, MAX_EVENTS_PER_PUBLISHED_BATCH, MAX_PUBLISH_BATCH_BYTES,
+};
 
 /// Bound on one admin round trip; the CLI enforces its own overall deadline.
 const ADMIN_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1562,6 +1564,13 @@ fn restore_pages<'a>(
         if event.batch_version <= restore.state.checkpoint_version {
             continue;
         }
+        let client_id = event.client_id.unwrap_or_default();
+        if client_id.len() > MAX_CLIENT_ID_BYTES {
+            return Err(MetaError::Storage(format!(
+                "Redis restore client ID exceeds {MAX_CLIENT_ID_BYTES} bytes at batch version {}",
+                event.batch_version
+            )));
+        }
         let batch_version = u64::try_from(event.batch_version)
             .map_err(|_| MetaError::Storage("negative event batch version".to_owned()))?;
         if batch
@@ -1578,7 +1587,7 @@ fn restore_pages<'a>(
             batch_version,
             event_type,
             payload: event.event_payload,
-            client_id: event.client_id.unwrap_or_default(),
+            client_id,
             client_timestamp_ms: event
                 .client_timestamp
                 .and_then(|timestamp| u64::try_from(timestamp).ok())
@@ -2239,9 +2248,9 @@ mod tests {
     }
 
     /// Events as `(batch_version, kind, payload)`.
-    struct EventRows(Vec<(i64, &'static str, Vec<u8>)>);
+    struct EventRows<'a>(Vec<(i64, &'static str, Vec<u8>)>, Option<&'a str>);
 
-    impl SharedVolumeRestoreRows for EventRows {
+    impl SharedVolumeRestoreRows for EventRows<'_> {
         fn counters(&self) -> Box<dyn ExactSizeIterator<Item = SharedCounterView<'_>> + Send + '_> {
             Box::new(std::iter::empty())
         }
@@ -2254,7 +2263,7 @@ mod tests {
                         batch_version: *batch_version,
                         event_type: kind,
                         event_payload: payload,
-                        client_id: None,
+                        client_id: self.1,
                         client_timestamp: None,
                     }),
             )
@@ -2300,6 +2309,31 @@ mod tests {
     }
 
     #[test]
+    fn restore_pages_check_client_id_bytes_only_for_replayed_events() {
+        let protocol = VolumeProtocol::baseline();
+        let event = crate::events::MetaEvent::SetVolumeSettings {
+            settings: VolumeSettings::default(),
+        };
+        let payload = crate::events::encode_event(&event).unwrap();
+        let id = "é".repeat(MAX_CLIENT_ID_BYTES / 2);
+        let rows = EventRows(vec![(1, event.kind(), payload.clone())], Some(&id));
+        let pages = restore_pages(&restore_of(&protocol, &rows, 0)).unwrap();
+        assert_eq!(pages[0][0].client_id, id);
+
+        let longer = format!("{id}a");
+        let rows = EventRows(vec![(1, event.kind(), payload)], Some(&longer));
+        assert!(
+            restore_pages(&restore_of(&protocol, &rows, 1))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            restore_pages(&restore_of(&protocol, &rows, 0)),
+            Err(MetaError::Storage(message)) if message.contains("client ID") && !message.contains(&longer)
+        ));
+    }
+
+    #[test]
     fn restore_pages_skip_the_checkpoint_and_keep_batches_whole() {
         let event = crate::events::MetaEvent::SetVolumeSettings {
             settings: VolumeSettings::default(),
@@ -2309,7 +2343,7 @@ mod tests {
         let mut rows = vec![(1, kind, payload.clone())];
         rows.extend((0..3_000).map(|_| (2, kind, payload.clone())));
         rows.extend((0..2_000).map(|_| (3, kind, payload.clone())));
-        let rows = EventRows(rows);
+        let rows = EventRows(rows, None);
         let protocol = VolumeProtocol::baseline();
 
         let pages = restore_pages(&restore_of(&protocol, &rows, 1)).unwrap();
@@ -2338,7 +2372,7 @@ mod tests {
         let kind = event.kind();
         let mut rows = vec![(1, kind, payload.clone())];
         rows.extend((0..=MAX_EVENTS_PER_PUBLISHED_BATCH).map(|_| (2, kind, payload.clone())));
-        let rows = EventRows(rows);
+        let rows = EventRows(rows, None);
         let protocol = VolumeProtocol::baseline();
 
         let error = restore_pages(&restore_of(&protocol, &rows, 0)).unwrap_err();
@@ -2458,7 +2492,7 @@ mod tests {
                 crate::events::encode_event(event).unwrap(),
             ));
         }
-        let rows = EventRows(rows);
+        let rows = EventRows(rows, None);
         let protocol = VolumeProtocol::baseline();
         let restore = restore_of(&protocol, &rows, 1);
         let restore = SharedVolumeRestore {
