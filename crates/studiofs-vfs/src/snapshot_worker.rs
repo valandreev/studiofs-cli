@@ -1165,10 +1165,7 @@ impl SnapshotWorker {
         let result = async {
             let catalog =
                 await_port(self.jobs.load_catalog(&claim.job.snapshot_id), cancel).await?;
-            if catalog.volume != self.volume
-                || catalog.cut.volume_id() != self.volume.volume_id
-                || catalog.snapshot_id != claim.job.snapshot_id
-                || catalog.lifecycle != SnapshotLifecycle::Creating
+            if catalog.lifecycle != SnapshotLifecycle::Creating
                 || catalog.creation_state != SnapshotCreationState::Running
                 || catalog.artifact.is_some()
             {
@@ -1176,6 +1173,14 @@ impl SnapshotWorker {
                     "stale_lease",
                     "snapshot creation claim was superseded",
                 )));
+            }
+            if catalog.volume != self.volume
+                || catalog.cut.volume_id() != self.volume.volume_id
+                || catalog.snapshot_id != claim.job.snapshot_id
+            {
+                return Err(SnapshotWorkerError::Integrity(
+                    SnapshotIntegrityError::CatalogIdentityMismatch,
+                ));
             }
 
             let source_descriptor =
@@ -3085,11 +3090,11 @@ mod tests {
         assert!(artifacts.deletes.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn recovery_superseded_catalog_skips_creation() {
+    async fn process_ineligible_catalog(
+        change: impl FnOnce(&mut SnapshotCatalogEntry),
+    ) -> Arc<TestJobStore> {
         let (volume, mut catalog, claim, descriptor, now) = test_snapshot_state();
-        catalog.lifecycle = SnapshotLifecycle::Ready;
-        catalog.creation_state = SnapshotCreationState::Completed;
+        change(&mut catalog);
         let dir = tempfile::tempdir().unwrap();
         let jobs = Arc::new(TestJobStore::new(claim.clone(), catalog));
         let artifacts = Arc::new(TestArtifactStore::new());
@@ -3111,9 +3116,43 @@ mod tests {
             .process_claim(&claim, &CancellationToken::new())
             .await
             .unwrap();
-        assert!(jobs.failed_catalog.lock().unwrap().is_none());
         assert_eq!(jobs.release_count.load(Ordering::SeqCst), 0);
+        assert!(jobs.retry_job.lock().unwrap().is_none());
+        assert_eq!(artifacts.final_publishes.load(Ordering::SeqCst), 0);
         assert!(artifacts.deletes.lock().unwrap().is_empty());
+        jobs
+    }
+
+    #[tokio::test]
+    async fn recovery_superseded_catalog_skips_creation() {
+        let jobs = process_ineligible_catalog(|catalog| {
+            catalog.lifecycle = SnapshotLifecycle::Ready;
+            catalog.creation_state = SnapshotCreationState::Completed;
+        })
+        .await;
+        assert!(jobs.failed_catalog.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn recovery_active_catalog_identity_mismatch_marks_creation_failed() {
+        let volume = process_ineligible_catalog(|catalog| catalog.volume.volume_id = 8).await;
+        let cut = process_ineligible_catalog(|catalog| {
+            catalog.cut = SnapshotCut::new(8, 4, catalog.cut.captured_at()).unwrap();
+        })
+        .await;
+        let snapshot = process_ineligible_catalog(|catalog| {
+            catalog.snapshot_id =
+                SnapshotId::from_cut("otherfs", catalog.cut.captured_at()).unwrap();
+        })
+        .await;
+        for (field, jobs) in [("volume", volume), ("cut", cut), ("snapshot ID", snapshot)] {
+            let failed = jobs.failed_catalog.lock().unwrap();
+            assert_eq!(
+                failed.as_ref().map(|catalog| catalog.lifecycle),
+                Some(SnapshotLifecycle::Failed),
+                "{field}"
+            );
+        }
     }
 
     #[test]
