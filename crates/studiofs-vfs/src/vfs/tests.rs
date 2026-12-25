@@ -21245,6 +21245,74 @@ fn rename_over_dir_reports_not_empty_for_pending_deferred_child() {
 }
 
 #[test]
+fn retained_trash_restore_waits_for_pending_destination_directory() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retained-pending-parent");
+    let _guard = rt.enter();
+    meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+    let trash = meta
+        .create_dir(ROOT_INO, b"$RECYCLE.BIN", 0, 0, 0o755)
+        .unwrap();
+    let file = vfs.create(ROOT_INO, b"file", 0, 0, 0o644).unwrap();
+    vfs.rename(ROOT_INO, b"file", trash.ino, b"$R000001", false)
+        .unwrap();
+    let view = vfs
+        .readdir(trash.ino)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name.starts_with(b"$R"))
+        .unwrap();
+    let dir = admit_held_deferred_create(&rt, &vfs, true, b"destination");
+    rt.block_on(async {
+        let restore = vfs.rename_inner(trash.ino, &view.name, dir.ino, b"file", false);
+        tokio::time::timeout(Duration::from_secs(3), restore)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.lookup(dir.ino, b"file").unwrap().ino, file.ino);
+    });
+}
+
+#[test]
+fn retained_trash_rename_includes_pending_deferred_descendant() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retained-pending-child");
+    let _guard = rt.enter();
+    meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+    let trash = meta
+        .create_dir(ROOT_INO, b"$RECYCLE.BIN", 0, 0, 0o755)
+        .unwrap();
+    let dir = vfs.mkdir(ROOT_INO, b"dir", 0, 0, 0o755).unwrap();
+    let nested = vfs.mkdir(dir.ino, b"nested", 0, 0, 0o755).unwrap();
+    hold_deferred_namespace_drain(&vfs, true);
+    let child = vfs
+        .create_with_deferred_metadata_admission(nested.ino, b"child", 0, 0, 0o644, rt.handle())
+        .unwrap();
+    rt.block_on(async {
+        let mut rename =
+            std::pin::pin!(vfs.rename_inner(ROOT_INO, b"dir", trash.ino, b"$R000001", false));
+        assert!(
+            futures::poll!(rename.as_mut()).is_pending(),
+            "retention must wait for the admitted child"
+        );
+        release_deferred_drain(&vfs, &rt);
+        tokio::time::timeout(Duration::from_secs(3), rename)
+            .await
+            .unwrap()
+            .unwrap();
+        let view = vfs
+            .readdir(trash.ino)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.name.starts_with(b"$R"))
+            .unwrap();
+        let subdir = vfs.lookup(view.ino, b"nested").unwrap();
+        assert!(vfs.lookup(subdir.ino, b"child").is_ok());
+        assert_eq!(meta.lookup(nested.ino, b"child").unwrap().ino, child.ino);
+    });
+}
+
+#[test]
 fn trash_rename_deletes_pending_deferred_child_of_source_tree() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "trash-rename-pending-child");

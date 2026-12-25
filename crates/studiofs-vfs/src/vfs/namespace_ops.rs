@@ -937,6 +937,11 @@ impl StudioVfs {
         Ok(())
     }
 
+    fn has_pending_creates(&self) -> bool {
+        let inner = self.state.namespace.deferred.inner.lock();
+        !inner.entries.is_empty()
+    }
+
     /// Return whether an acknowledged create under `dir` has not settled yet.
     ///
     /// Metadata emptiness checks cannot see such a child, so `dir` is not empty.
@@ -4809,19 +4814,6 @@ impl StudioVfs {
             }
             return Err(VfsError::OperationNotSupported);
         }
-        // Period zero is a direct delete (the OS "do not use the Recycle Bin"
-        // behavior). A fresh trash name is not a collision; an existing one is.
-        if !replace_if_exists
-            && target_is_trash
-            && !self.trash_retention_enabled()?
-            && if new_parent >= super::FIRST_IGNORED_INO {
-                self.trash_child_attr(new_parent, new_name)?.is_some()
-            } else {
-                meta.lookup(new_parent, new_name).is_ok()
-            }
-        {
-            return self.reject_nontransactional_no_replace(new_parent, new_name);
-        }
         if let Some(source) = source_ignored {
             // Discard entries hold no bytes, so trashing one is a delete; any
             // other move into the ordinary namespace would drop its subtree.
@@ -4964,16 +4956,40 @@ impl StudioVfs {
             || (replace_if_exists
                 && (self.is_posix_trash_move_target_dir(new_parent)?
                     || self.directory_has_probable_trash_ancestor(new_parent)?));
-        if target_is_trash && self.trash_retention_enabled()? {
-            return self.retain_entry_into_trash(
-                &namespace_mutations,
-                parent,
-                name,
-                new_parent,
-                new_name,
-            );
-        }
         if target_is_trash {
+            let retain = self.trash_retention_enabled()?;
+            // The retained view walks committed metadata. Drain the current
+            // cutoff once to include pending descendants at every depth.
+            if retain && source_attr.kind == FileType::Directory && self.has_pending_creates() {
+                self.drain_deferred_namespace_metadata_for_barrier().await?;
+                if meta.lookup(parent, name)?.ino != source_entry.ino {
+                    return Err(MetaError::TargetChanged.into());
+                }
+            }
+            // A projected name can still exist after retention is disabled. Check
+            // the visible namespace before either retaining or deleting the source.
+            if !replace_if_exists {
+                match self.lookup(new_parent, new_name) {
+                    Ok(_) => {
+                        return Err(MetaError::EntryExists {
+                            parent: new_parent,
+                            name: new_name_display.into_owned(),
+                        }
+                        .into());
+                    }
+                    Err(VfsError::Meta(MetaError::EntryNotFound { .. })) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if retain {
+                return self.retain_entry_into_trash(
+                    &namespace_mutations,
+                    parent,
+                    name,
+                    new_parent,
+                    new_name,
+                );
+            }
             debug!(
                 parent,
                 name = %name_display,
