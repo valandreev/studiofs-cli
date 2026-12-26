@@ -1,14 +1,6 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug)]
-struct ActiveMount {
-    pid: u32,
-    mount_point: PathBuf,
-    volume: String,
-    cache_path: Option<PathBuf>,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct MountedRuntimeInfo {
     pub(crate) pid: u32,
@@ -93,12 +85,12 @@ fn is_path_under_mount(target: &Path, mount_point: &Path) -> bool {
             .is_some_and(|tail| tail.starts_with('\\') || tail.starts_with('/'))
 }
 
-fn active_mounts() -> Result<Vec<ActiveMount>> {
+fn active_mounts() -> Result<Vec<MountedRuntimeInfo>> {
     let mounts_dir = super::utils::get_mounts_dir()?;
     active_mounts_in(&mounts_dir, super::utils::mount_is_active)
 }
 
-fn active_mounts_in<F>(mounts_dir: &Path, is_mount_active: F) -> Result<Vec<ActiveMount>>
+fn active_mounts_in<F>(mounts_dir: &Path, is_mount_active: F) -> Result<Vec<MountedRuntimeInfo>>
 where
     F: Fn(&str) -> Result<bool>,
 {
@@ -135,7 +127,7 @@ where
         if !is_mount_active(mount_point)? {
             continue;
         }
-        mounts.push(ActiveMount {
+        mounts.push(MountedRuntimeInfo {
             pid: pid as u32,
             mount_point: PathBuf::from(mount_point),
             volume: volume.to_string(),
@@ -147,8 +139,17 @@ where
 
 pub(crate) fn resolve_mounted_runtime(target: &Path) -> Result<Option<MountedRuntimeInfo>> {
     cleanup_stale_mounts()?;
-    let mut best: Option<ActiveMount> = None;
-    for mount in active_mounts()? {
+    Ok(resolve_mounted_runtime_in(target, active_mounts()?))
+}
+
+/// Shared longest-prefix selection, also used by read-only diagnostics without
+/// creating lock files or cleaning up stale records.
+pub(super) fn resolve_mounted_runtime_in(
+    target: &Path,
+    mounts: Vec<MountedRuntimeInfo>,
+) -> Option<MountedRuntimeInfo> {
+    let mut best: Option<MountedRuntimeInfo> = None;
+    for mount in mounts {
         if is_path_under_mount(target, &mount.mount_point) {
             let keep = best.as_ref().is_none_or(|existing| {
                 mount.mount_point.components().count() > existing.mount_point.components().count()
@@ -159,12 +160,7 @@ pub(crate) fn resolve_mounted_runtime(target: &Path) -> Result<Option<MountedRun
         }
     }
 
-    Ok(best.map(|active| MountedRuntimeInfo {
-        pid: active.pid,
-        volume: active.volume,
-        mount_point: active.mount_point,
-        cache_path: active.cache_path,
-    }))
+    best
 }
 
 #[cfg(test)]

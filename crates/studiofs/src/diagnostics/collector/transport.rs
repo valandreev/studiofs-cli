@@ -47,6 +47,16 @@ impl LocalEvidenceReader {
         .flatten()
     }
 
+    /// Bootstrap a path query without opening the local metadata database.
+    /// The caller pins the returned UUID and confirms the record with select.
+    pub(crate) async fn path_session(
+        root: &Path,
+        volume: &str,
+    ) -> Option<LocalDiagnosticsDiscovery> {
+        let reader = Self::new(root, volume, "", None);
+        Some(reader.select_record(None, None).await?.0)
+    }
+
     /// Select a single active owner record for a pinned volume. The path
     /// client checks the authenticated identity again on each connection.
     pub(crate) async fn select(&self) -> Option<LocalDiagnosticsDiscovery> {

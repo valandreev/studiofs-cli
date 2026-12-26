@@ -743,10 +743,6 @@ impl LocalDiagnosticsClient {
 }
 
 /// A continuation always resumes the original scope and node budget.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "IPC client for the upcoming path CLI")
-)]
 pub(crate) enum PathTarget<'a> {
     Start {
         path: &'a str,
@@ -755,10 +751,6 @@ pub(crate) enum PathTarget<'a> {
     Resume(&'a str),
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "IPC client for the upcoming path CLI")
-)]
 impl LocalDiagnosticsClient {
     pub(crate) async fn path_status(
         &self,
