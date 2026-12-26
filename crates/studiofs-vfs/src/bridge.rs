@@ -85,6 +85,7 @@ pub fn classify_vfs_error(error: &VfsError) -> BridgeVfsErrorKind {
         }
         VfsError::WouldBlock | VfsError::RemoteContentPending => BridgeVfsErrorKind::Retryable,
         VfsError::OperationNotSupported => BridgeVfsErrorKind::OperationNotSupported,
+        VfsError::ReservedXattr => BridgeVfsErrorKind::PermissionDenied,
         VfsError::CrossDevice => BridgeVfsErrorKind::CrossDevice,
         VfsError::InvalidName(_) => BridgeVfsErrorKind::InvalidInput,
         VfsError::NameTooLong(_) => BridgeVfsErrorKind::NameTooLong,

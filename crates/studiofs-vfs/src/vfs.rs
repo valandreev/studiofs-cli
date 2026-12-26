@@ -582,6 +582,10 @@ pub enum VfsError {
     #[error("operation is not supported")]
     OperationNotSupported,
 
+    /// The requested extended attribute belongs to the read-only StudioFS namespace.
+    #[error("reserved extended attribute")]
+    ReservedXattr,
+
     /// Operation crosses incompatible filesystem classes (`EXDEV`).
     #[error("cross-device link or rename is not supported")]
     CrossDevice,
@@ -1505,6 +1509,8 @@ pub struct AttributeObservation {
 #[derive(Debug)]
 struct AttrReadCache {
     inner: TwoTierCache<Ino, InodeAttr, AttrReadCachePolicy>,
+    /// One short-lived byte snapshot per inode for FUSE xattr probes and reads.
+    xattr_bytes: LruCache<Ino, (Instant, PathByteCounts)>,
     /// Mount-wide epoch used only by conservative Reset invalidation.
     observation_generation: u64,
     /// Targeted retirement stamps keep unrelated in-flight reads admissible.
@@ -1516,6 +1522,7 @@ impl AttrReadCache {
     fn new(entry_budget: usize, byte_budget: usize) -> Self {
         Self {
             inner: TwoTierCache::new(entry_budget, byte_budget, AttrReadCachePolicy),
+            xattr_bytes: LruCache::new(NonZeroUsize::new(1024).expect("nonzero xattr capacity")),
             observation_generation: 0,
             inode_observation_generations: HashMap::new(),
             retirement_sequence: 0,
@@ -1593,6 +1600,7 @@ impl AttrReadCache {
     }
 
     fn retire_inode_observation(&mut self, ino: Ino) {
+        self.xattr_bytes.pop(&ino);
         if self.retirement_sequence == u64::MAX
             || !self.inode_observation_generations.contains_key(&ino)
                 && self.inode_observation_generations.len() >= self.inner.entry_budget.max(1)
@@ -1622,6 +1630,7 @@ impl AttrReadCache {
     }
 
     fn retire_observations(&mut self) {
+        self.xattr_bytes.clear();
         self.observation_generation = self.observation_generation.saturating_add(1);
         self.inode_observation_generations.clear();
         self.retirement_sequence = 0;

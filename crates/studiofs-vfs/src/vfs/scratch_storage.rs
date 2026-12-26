@@ -854,11 +854,11 @@ mod tests {
             assert!(vfs.list_xattrs(attr.ino).unwrap().is_empty());
             assert!(matches!(
                 vfs.set_xattr(attr.ino, super::SCRATCH_XATTR_NAME, b"0", 0),
-                Err(VfsError::Meta(MetaError::AccessDenied { .. }))
+                Err(VfsError::ReservedXattr)
             ));
             assert!(matches!(
                 vfs.remove_xattr(attr.ino, super::SCRATCH_XATTR_NAME),
-                Err(VfsError::Meta(MetaError::AccessDenied { .. }))
+                Err(VfsError::ReservedXattr)
             ));
             assert_eq!(
                 vfs.get_xattr(dir.ino, super::SCRATCH_XATTR_NAME).unwrap(),
@@ -866,7 +866,7 @@ mod tests {
             );
             assert!(matches!(
                 vfs.set_xattr(dir.ino, super::SCRATCH_XATTR_NAME, b"1", 0),
-                Err(VfsError::Meta(MetaError::AccessDenied { .. }))
+                Err(VfsError::ReservedXattr)
             ));
 
             // Ordinary xattrs work with create/replace flags.

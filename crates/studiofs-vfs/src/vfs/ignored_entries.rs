@@ -710,7 +710,15 @@ impl StudioVfs {
         let mut registry = self.state.metrics.ignored_entries.lock();
         let ignored = registry.by_ino.get_mut(&ino)?;
         update(&mut ignored.attr);
-        Some(ignored.attr.clone())
+        let attr = ignored.attr.clone();
+        drop(registry);
+        // Synthetic writes and truncates bypass normal attribute invalidation.
+        self.state
+            .namespace
+            .attr_read_cache
+            .lock()
+            .retire_inode_observation(ino);
+        Some(attr)
     }
 
     pub(super) fn clear_trash_view_ignored_entries(&self) {

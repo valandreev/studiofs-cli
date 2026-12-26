@@ -58,6 +58,30 @@ Path walks are centralized in VFS `NamespaceResolver`:
 - macFUSE uses VFS component lookup (`lookup`) which is routed through the same resolver logic.
 - Bridge-local namespace traversal should not bypass VFS runtime filtering.
 
+## Per-inode status on Linux FUSE and macFUSE
+
+Request these read-only extended attributes by name. Both bridges return
+ASCII without a trailing newline. For example, use
+`getfattr --only-values -n user.studiofs.sync_state PATH` on Linux or
+`xattr -p user.studiofs.sync_state PATH` on macOS.
+
+| Name | Value on this mount |
+|---|---|
+| `user.studiofs.sync_state` | Fresh outbound state of this inode only, one of `local`, `synced`, `error` or `unknown`. |
+| `user.studiofs.logical_bytes` | Locally visible file length. |
+| `user.studiofs.cached_bytes` | Resident payload bytes, counting each referenced object in full even when shared. |
+| `user.studiofs.pending_bytes` | Payload bytes awaiting publication. Metadata can still be pending at zero. |
+
+Counts are decimal or `unknown` when unavailable. Directories and symlinks
+report zero bytes. Directory state excludes children. The VFS reuses byte
+counts for up to one second between size probes and reads, subject to inode
+invalidation and eviction. See [ADR 0016](adr/0016-per-path-sync-status-and-barrier.md)
+for the publication rules.
+
+The entire `user.studiofs.` prefix, including the scratch marker, is hidden
+from `listxattr`. Existing stored names under that prefix are shadowed.
+On writable mounts, setting or removing a reserved name returns `EPERM`.
+
 ## Linux access time
 
 The [canonical access-time contract](local-first-rust-contract.md#linux-access-time-contract)
