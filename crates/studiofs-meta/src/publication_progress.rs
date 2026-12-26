@@ -1,6 +1,6 @@
 //! Short-lived publication receipts for local generation barriers.
 use crate::Ino;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{
     Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicU64, Ordering},
@@ -65,25 +65,6 @@ impl PublicationProgress {
             objects,
         });
         self.deliver(|watch| {
-            if !removal.objects.is_empty() {
-                if watch
-                    .targets
-                    .get()
-                    .is_some_and(|c| !c.pending.contains_key(&ino))
-                {
-                    return;
-                }
-                // Reserve the entire list before buffering even an early receipt.
-                // Dropping an oversized proof must never waive a subset of its IDs.
-                let mut cleanup = watch
-                    .cleanup
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if removal.objects.len() > PublicationWatch::CAPTURE_LIMIT - cleanup.required {
-                    return;
-                }
-                cleanup.required += removal.objects.len();
-            }
             watch.record(Receipt {
                 ino,
                 epoch,
@@ -101,10 +82,9 @@ impl PublicationProgress {
                 .cleanup
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(previous) = cleanup.completed.get_mut(&object_id) {
-                *previous = (*previous).max(end);
-            } else if cleanup.completed.len() < PublicationWatch::CAPTURE_LIMIT {
-                cleanup.completed.insert(object_id, end);
+            let capture = watch.targets.get();
+            if capture.is_none_or(|c| end > c.initial) {
+                cleanup.complete(object_id, end, capture.is_some());
             }
         });
     }
@@ -135,8 +115,51 @@ struct Receipt {
 
 #[derive(Default)]
 struct Cleanup {
+    during_capture: Vec<Receipt>,
+    overflow: bool,
     required: usize,
-    completed: HashMap<u64, u64>,
+    // Known object IDs have a reserved position, even before their first ack.
+    tracked: HashMap<u64, u64>,
+    // Rolling window for acknowledgements that may precede a removal notice.
+    recent: HashMap<u64, u64>,
+    order: VecDeque<u64>,
+}
+
+impl Cleanup {
+    fn complete(&mut self, id: u64, end: u64, sealed: bool) {
+        if let Some(position) = self.tracked.get_mut(&id) {
+            *position = (*position).max(end);
+            if sealed {
+                return;
+            }
+            // A tentative owner may fall out of scope at seal while a second
+            // owner of the same packed object has yet to deliver its removal.
+        }
+        if let Some(position) = self.recent.get_mut(&id) {
+            *position = (*position).max(end);
+            return;
+        }
+        if self.order.len() == PublicationWatch::CAPTURE_LIMIT
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.recent.remove(&oldest);
+        }
+        self.order.push_back(id);
+        self.recent.insert(id, end);
+    }
+
+    fn reserve(&mut self, objects: &[u64]) -> bool {
+        if objects.len() > PublicationWatch::CAPTURE_LIMIT - self.required {
+            return false;
+        }
+        self.required += objects.len();
+        for id in objects {
+            self.tracked
+                .entry(*id)
+                .or_insert_with(|| self.recent.get(id).copied().unwrap_or(0));
+        }
+        true
+    }
 }
 
 struct Removal {
@@ -156,7 +179,6 @@ struct PendingEpoch {
 /// number of concurrent receipts, then retain one position per pending inode.
 #[derive(Default)]
 pub struct PublicationWatch {
-    during_capture: Mutex<Vec<Receipt>>,
     targets: OnceLock<CapturedEpochs>,
     cleanup: Mutex<Cleanup>,
 }
@@ -166,29 +188,18 @@ struct CapturedEpochs {
     pending: HashMap<Ino, PendingEpoch>,
 }
 
-impl PublicationWatch {
-    pub(crate) const CAPTURE_LIMIT: usize = 65_536;
-
-    fn record(&self, receipt: Receipt) {
-        if self.targets.get().is_none() {
-            let mut early = self
-                .during_capture
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.targets.get().is_none() {
-                if early.len() <= Self::CAPTURE_LIMIT {
-                    early.push(receipt);
-                }
-                return;
-            }
-        }
-        if let Some(capture) = self.targets.get()
-            && receipt.end > capture.initial
-            && let Some(target) = capture.pending.get(&receipt.ino)
+impl CapturedEpochs {
+    fn record(&self, receipt: Receipt, cleanup: &mut Cleanup) {
+        if receipt.end > self.initial
+            && let Some(target) = self.pending.get(&receipt.ino)
             && receipt.epoch >= target.epoch
         {
             match receipt.removal {
-                Some(removal) if removal.published == 0 || removal.published < target.epoch => {
+                Some(removal)
+                    if (removal.published == 0 || removal.published < target.epoch)
+                        && target.deleted.get().is_none()
+                        && cleanup.reserve(&removal.objects) =>
+                {
                     let _ = target.deleted.set(removal);
                 }
                 None if receipt.epoch != 0 => {
@@ -197,6 +208,33 @@ impl PublicationWatch {
                         .fetch_min(receipt.end, Ordering::Release);
                 }
                 _ => {}
+            }
+        }
+    }
+}
+
+impl PublicationWatch {
+    pub(crate) const CAPTURE_LIMIT: usize = 65_536;
+
+    fn record(&self, receipt: Receipt) {
+        let mut cleanup = self
+            .cleanup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(capture) = self.targets.get() {
+            capture.record(receipt, &mut cleanup);
+        } else if !cleanup.overflow {
+            // Protect tentative matches while walking. An incomplete early
+            // buffer invalidates the capture so no proof is silently lost.
+            if cleanup.during_capture.len() == Self::CAPTURE_LIMIT
+                || receipt
+                    .removal
+                    .as_ref()
+                    .is_some_and(|r| !cleanup.reserve(&r.objects))
+            {
+                cleanup.overflow = true;
+            } else {
+                cleanup.during_capture.push(receipt);
             }
         }
     }
@@ -216,28 +254,30 @@ impl PublicationWatch {
                 )
             })
             .collect();
-        let early = {
-            let mut early = self
-                .during_capture
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if early.len() > Self::CAPTURE_LIMIT
-                || self
-                    .targets
-                    .set(CapturedEpochs {
-                        initial,
-                        pending: targets,
-                    })
-                    .is_err()
-            {
-                return false;
-            }
-            std::mem::take(&mut *early)
-        };
-        for receipt in early {
-            self.record(receipt);
+        let mut cleanup = self
+            .cleanup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cleanup.overflow || self.targets.get().is_some() {
+            return false;
         }
-        true
+        // Replay under the same lock as incoming receipts. Only eligible
+        // removals keep their reservation and any already observed positions.
+        let capture = CapturedEpochs {
+            initial,
+            pending: targets,
+        };
+        let tentative = std::mem::take(&mut cleanup.tracked);
+        cleanup.required = 0;
+        for receipt in std::mem::take(&mut cleanup.during_capture) {
+            capture.record(receipt, &mut cleanup);
+        }
+        for (id, end) in &mut cleanup.tracked {
+            if let Some(previous) = tentative.get(id) {
+                *end = (*end).max(*previous);
+            }
+        }
+        self.targets.set(capture).is_ok()
     }
 
     /// Positive proof of guarded removal for this captured unpublished epoch.
@@ -259,7 +299,7 @@ impl PublicationWatch {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         removal.objects.iter().all(|id| {
             cleanup
-                .completed
+                .tracked
                 .get(id)
                 .is_some_and(|&end| end > removal.end)
         })
@@ -339,6 +379,72 @@ mod tests {
         progress.orphan_removed(2, 1, 0, 12, vec![99]);
         progress.cleanup_completed(99, 13);
         assert!(!watch.deleted_before_publish(1));
+        assert!(!watch.deleted_before_publish(2));
+    }
+
+    #[test]
+    fn path_snapshot_cleanup_budget_is_scoped_when_capture_seals() {
+        let progress = PublicationProgress::default();
+        let watch = progress.subscribe();
+        let limit = PublicationWatch::CAPTURE_LIMIT as u64;
+        progress.orphan_removed(90, 1, 0, 11, (0..limit).collect());
+        assert!(watch.seal(10, [(1, 2), (2, 1)].into_iter()));
+        // Neither delayed, stale nor already published generations can charge the scope.
+        progress.orphan_removed(1, 2, 0, 10, vec![11]);
+        progress.orphan_removed(1, 1, 0, 12, vec![12]);
+        progress.orphan_removed(1, 3, 2, 13, vec![13]);
+        progress.orphan_removed(2, 1, 0, 14, vec![20]);
+        progress.cleanup_completed(20, 15);
+        assert!(watch.deleted_before_publish(2));
+        assert!(!watch.deleted_before_publish(1));
+        assert_eq!(watch.cleanup.lock().unwrap().required, 1);
+    }
+
+    #[test]
+    fn path_snapshot_cleanup_budget_protects_acknowledgements_during_churn() {
+        let progress = PublicationProgress::default();
+        let watch = progress.subscribe();
+        let still_walking = progress.subscribe();
+        progress.orphan_removed(1, 1, 0, 11, vec![1, 2]);
+        progress.cleanup_completed(1, 12);
+        assert!(watch.seal(10, [(1, 1), (2, 1)].into_iter()));
+        // Only integer notifications, no files, payloads or worker activity.
+        let end = PublicationWatch::CAPTURE_LIMIT as u64 + 100;
+        for id in 100..end {
+            progress.cleanup_completed(id, id);
+        }
+        assert!(still_walking.seal(10, [(1, 1)].into_iter()));
+        assert!(!watch.deleted_before_publish(1));
+        assert!(!still_walking.deleted_before_publish(1));
+        progress.cleanup_completed(2, end);
+        assert!(watch.deleted_before_publish(1));
+        assert!(still_walking.deleted_before_publish(1));
+        // A committed acknowledgement can overtake its removal notification.
+        progress.cleanup_completed(3, end + 2);
+        progress.orphan_removed(2, 1, 0, end + 1, vec![3]);
+        assert!(watch.deleted_before_publish(2));
+    }
+
+    #[test]
+    fn path_snapshot_cleanup_budget_keeps_early_ack_for_shared_object() {
+        let progress = PublicationProgress::default();
+        let watch = progress.subscribe();
+        // Only the second inode sharing this packed object is in scope.
+        progress.orphan_removed(90, 1, 0, 11, vec![5]);
+        progress.cleanup_completed(5, 13);
+        assert!(watch.seal(10, [(1, 1)].into_iter()));
+        progress.orphan_removed(1, 1, 0, 12, vec![5]);
+        assert!(watch.deleted_before_publish(1));
+    }
+
+    #[test]
+    fn path_snapshot_cleanup_budget_rejects_incomplete_early_capture() {
+        let progress = PublicationProgress::default();
+        let watch = progress.subscribe();
+        let limit = PublicationWatch::CAPTURE_LIMIT as u64;
+        progress.orphan_removed(1, 1, 0, 11, (0..limit).collect());
+        progress.orphan_removed(2, 1, 0, 12, vec![limit]);
+        assert!(!watch.seal(10, [(1, 1), (2, 1)].into_iter()));
         assert!(!watch.deleted_before_publish(2));
     }
 

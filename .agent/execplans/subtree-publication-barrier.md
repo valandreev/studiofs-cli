@@ -286,3 +286,38 @@ and Redis OSS tests. Check, strict all-target Clippy, formatting and diff
 checks passed. No live services or mounted scenarios were used.
 
 Eighth revision records the guarded orphan GC acknowledgement regression.
+
+## Cleanup budget review on 7f4702405
+
+Two watch-level tests reproduced the warnings with synthetic integer IDs.
+An unrelated removal during capture could leave no budget for a later
+captured removal. A full map of unrelated GC acknowledgements could lose
+a captured acknowledgement. Both failures kept the barrier pending. The
+worker processes at most 1,000 pending objects per ten-minute cycle, so
+65,536 acknowledgements during an ordinary five-minute token are unlikely.
+One large concurrent removal can consume the early budget during a walk.
+
+    cargo test --offline -p studiofs-meta --features redis --lib -- path_snapshot_cleanup_budget
+
+Both regressions passed on the first fix. A further test exposed a packed
+object whose first owner fell out of scope before the captured owner's
+removal notification arrived. Its early acknowledgement now stays available
+in the rolling buffer. All four budget tests passed in the metadata rerun.
+
+The watch reserves temporary positions while walking. Sealing and receipt
+delivery share a per-watch mutex. Sealing rebuilds reservations using only
+eligible removal receipts and carries over already observed positions.
+The 65,536 required-ID limit still applies to whole lists. An incomplete
+early buffer rejects the capture with Capacity. A separate bounded FIFO
+holds up to 65,536 distinct IDs for acknowledgements that can arrive before
+removal notices. Eviction cannot discard a tracked position. A notice that
+arrives after its unmatched acknowledgement has aged out still needs proof.
+The ordering check requires a committed acknowledgement later than removal.
+There are no changes to the worker, durable records, public APIs or expiry.
+
+Reran the three crate test commands and static checks listed in the eighth
+revision. All 116 VFS, 48 metadata and four cache tests passed, including
+all 164 prior controls by name. Check, strict all-target Clippy, formatting
+and diff checks passed. All data was synthetic. No mounted or live tests ran.
+
+Ninth revision records the two bounded receipt fixes and four regressions.
