@@ -314,7 +314,7 @@ and retain evidence for each platform and backend.
 | Registered scenario | Runner tests | Pending native evidence |
 |---|---|---|
 | Stage 1 · 64 · `mounted-path-sync` | `path_sync_uses_the_shared_backend_matrix`, `upload_and_late_ack_require_distinct_progress_on_the_same_capture`, `evidence_requires_capture_and_accepts_restoration_after_mount_loss` | Linux FUSE and WinFSP with disposable PostgreSQL and Valkey, each with S3, plus macFUSE smoke. Check outage and recovery, recursive status, late acknowledgement, separate peer bytes and EOF, rename, later writes and mount loss. |
-| Stage 2 · 65 · `mounted-sync-xattrs` | `path_sync_xattrs_are_registered_for_mounted_runs`, `listing_needs_a_control_and_hides_the_whole_prefix` | Linux FUSE and macFUSE with PostgreSQL. Check direct reads, listing, mutation denial and ordinary attributes through `cp -a` and `rsync -aX`. Compare the Linux xfstests xattr subset separately. Windows uses the CLI. Count FSKit only if shipped. |
+| Stage 2 · 65 · `mounted-sync-xattrs` | `path_sync_xattrs_are_registered_for_mounted_runs`, `listing_needs_a_control_and_hides_the_whole_prefix`, `rsync_accepts_openrsync_extended_attributes` | Linux FUSE and macFUSE with PostgreSQL. Check direct reads, listing, mutation denial and ordinary attributes through `cp -a` and `rsync -aX` (Apple openrsync uses `-a --extended-attributes`). Compare the Linux xfstests xattr subset separately. Windows uses the CLI. Count FSKit only if shipped. |
 
 Keep these checks in the qualification plan alongside the named tests.
 
