@@ -399,6 +399,7 @@ impl<M: ?Sized + MetaInodes> MetaInodes for RuntimeMetaHandle<M> {
     forward_method!(fn next_inode(&self) -> MetaResult<Ino>);
     forward_method!(fn next_inode_ids(&self, count: u32) -> MetaResult<Vec<Ino>>);
     forward_method!(fn get_attr(&self, ino: Ino) -> MetaResult<InodeAttr>);
+    forward_method!(fn inode_sync_evidence(&self, ino: Ino, include_objects: bool) -> MetaResult<studiofs_meta::engine::InodeSyncEvidence>);
     forward_method!(fn get_inode_lifecycle(&self, ino: Ino) -> MetaResult<Option<InodeLifecycleRecord>>);
     forward_method!(fn list_inode_lifecycles(&self) -> MetaResult<Vec<InodeLifecycleRecord>>);
     forward_method!(fn get_attrs_batch(&self, inos: &[Ino]) -> MetaResult<Vec<InodeAttr>>);

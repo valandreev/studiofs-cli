@@ -43,6 +43,10 @@ mod namespace;
 mod namespace_ops;
 mod os_cache;
 mod overlay;
+mod path_status;
+pub use path_status::{
+    CacheGranularity, PathByteCounts, PathSyncDetail, PathSyncState, PathSyncStatus,
+};
 mod prefetch;
 mod ram_readahead;
 mod read_context;

@@ -61,7 +61,7 @@ impl RedbMetaEngine {
         Self::collect_overlay_dentries_from_tables(&current, &base, &tombstones)
     }
 
-    fn entry_bindings_in_snapshot(
+    pub(super) fn entry_bindings_in_snapshot(
         txn: &redb::ReadTransaction,
         ino: Ino,
     ) -> MetaResult<Vec<(Ino, Vec<u8>)>> {

@@ -5013,3 +5013,21 @@ fn failed_publication_replays_to_remote_head_before_next_publish() {
     let backlog = pg.replication_backlog();
     assert_eq!((backlog.pending_ops, backlog.inflight_ops), (0, 0));
 }
+
+#[test]
+fn inode_sync_evidence_uses_shared_journal_only_on_shared_engine() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let attr = pg.local.create_file(1, b"status", 0, 0, 0o644).unwrap();
+    assert!(
+        pg.local
+            .inode_sync_evidence(attr.ino, false)
+            .unwrap()
+            .shared_generation
+            .is_none()
+    );
+    let expected = pg.local_outbound_ack_snapshot().unwrap().local_event_end;
+    let read_only = ReadOnlyMetaEngine::new(Arc::new(pg));
+    let sample = read_only.inode_sync_evidence(attr.ino, false).unwrap();
+    assert_eq!(sample.shared_generation, Some(expected));
+    assert!(sample.metadata_pending);
+}

@@ -227,17 +227,23 @@ impl RedbMetaEngine {
         Self::get_inode_lifecycle_from_read_txn(&txn, ino)
     }
 
-    pub(super) fn get_inode_lifecycle_from_read_txn(
+    fn stored_inode_lifecycle(
         txn: &ReadTransaction,
         ino: Ino,
     ) -> MetaResult<Option<InodeLifecycleRecord>> {
-        let stored_lifecycle = txn
-            .open_table(INODE_LIFECYCLE_TABLE)
+        txn.open_table(INODE_LIFECYCLE_TABLE)
             .map_err(|e| MetaError::Storage(e.to_string()))?
             .get(ino)
             .map_err(|e| MetaError::Storage(e.to_string()))?
             .map(|value| decode::<InodeLifecycleRecord>(value.value()))
-            .transpose()?;
+            .transpose()
+    }
+
+    pub(super) fn get_inode_lifecycle_from_read_txn(
+        txn: &ReadTransaction,
+        ino: Ino,
+    ) -> MetaResult<Option<InodeLifecycleRecord>> {
+        let stored_lifecycle = Self::stored_inode_lifecycle(txn, ino)?;
         let Some(stored_lifecycle) = stored_lifecycle else {
             return Ok(None);
         };
@@ -261,20 +267,31 @@ impl RedbMetaEngine {
             REGULAR_FILE_OVERLAY_TABLE,
             ino,
         )?;
-        if overlay_chunks.is_empty() {
-            return Ok(Some(stored_lifecycle));
+        Self::lifecycle_with_overlay(txn, ino, &attr, &overlay_chunks, stored_lifecycle).map(Some)
+    }
+
+    fn lifecycle_with_overlay(
+        txn: &ReadTransaction,
+        ino: Ino,
+        attr: &InodeAttr,
+        overlay_chunks: &BTreeMap<ChunkId, RegularFileChunkState>,
+        stored_lifecycle: InodeLifecycleRecord,
+    ) -> MetaResult<InodeLifecycleRecord> {
+        if overlay_chunks.is_empty()
+            || stored_lifecycle.state == InodeLifecycleState::DeletedBeforePublish
+        {
+            return Ok(stored_lifecycle);
         }
         let has_published_base =
             Self::has_regular_file_chunk_rows_in_read_txn(txn, REGULAR_FILE_BASE_TABLE, ino)?
                 || attr.committed_size > 0
                 || attr.committed_content_epoch > 0;
-
-        Ok(Some(Self::compute_inode_lifecycle_record(
-            &attr,
+        Ok(Self::compute_inode_lifecycle_record(
+            attr,
             overlay_chunks.values(),
             has_published_base,
             stored_lifecycle.deferred_cleanup_object_ids,
-        )))
+        ))
     }
 
     pub(crate) fn get_inode_lifecycle_in_write_txn(
@@ -1353,6 +1370,153 @@ impl RedbMetaEngine {
         Ok(overlay)
     }
 
+    /// Both shared controllers use this same local serving snapshot. A local-only
+    /// engine can expose work but cannot attest to a shared generation.
+    pub(crate) fn read_inode_sync_evidence(
+        &self,
+        ino: Ino,
+        include_objects: bool,
+        shared: bool,
+    ) -> MetaResult<InodeSyncEvidence> {
+        let txn = self.begin_read_txn()?;
+        let scratch_table = txn
+            .open_table(SCRATCH_INODES)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let scratch_attr = Self::get_attr_from_opened_table(&scratch_table, ino)?;
+        let scratch = scratch_attr.is_some();
+        let attr_pending = !scratch && Self::local_overlay_attr_inode_from_txn(&txn, ino)?;
+        // If the current row does not diverge it is either absent or byte
+        // identical to base. No graph comparison is needed to choose the attr.
+        let attr = match scratch_attr {
+            Some(attr) => attr,
+            None => Self::resolve_attr_with_preference_in_read_snapshot(&txn, ino, attr_pending)?,
+        };
+        let mut lifecycle = None;
+        let mut objects = None;
+        if attr.kind == FileType::RegularFile && (!scratch || include_objects) {
+            let table = if scratch {
+                SCRATCH_OVERLAY
+            } else {
+                REGULAR_FILE_OVERLAY_TABLE
+            };
+            let overlay = Self::regular_file_chunk_states_for_inode_in_read_txn(&txn, table, ino)?;
+            if !scratch {
+                lifecycle = Self::stored_inode_lifecycle(&txn, ino)?
+                    .map(|row| Self::lifecycle_with_overlay(&txn, ino, &attr, &overlay, row))
+                    .transpose()?;
+            }
+            if include_objects {
+                let base = if scratch {
+                    BTreeMap::new()
+                } else {
+                    Self::regular_file_chunk_states_for_inode_in_read_txn(
+                        &txn,
+                        REGULAR_FILE_BASE_TABLE,
+                        ino,
+                    )?
+                };
+                let visible =
+                    Self::resolve_stored_regular_file_slices(&overlay, &base, 0, attr.size)?
+                        .into_iter()
+                        .filter_map(|span| span.payload.map(|p| p.object_id))
+                        .collect();
+                let unpublished = overlay
+                    .values()
+                    .flat_map(|chunk| chunk.slices.values())
+                    .filter(|s| !scratch && s.payload_state != PayloadRefState::Published)
+                    .filter_map(|s| s.payload.as_ref().map(|p| p.object_id))
+                    .collect();
+                objects = Some(InodePayloadObjects {
+                    visible,
+                    unpublished,
+                });
+            }
+        }
+        // Finalization promotes slices locally before shared replay updates
+        // BASE_INODES. Do not mistake that intervening Published row for an ack.
+        let content_ack_pending = if attr_pending && attr.kind == FileType::RegularFile {
+            let base = txn
+                .open_table(BASE_INODES_TABLE)
+                .map_err(|e| MetaError::Storage(e.to_string()))?;
+            Self::get_attr_from_opened_table(&base, ino)?.is_none_or(|base| {
+                base.committed_content_epoch != attr.committed_content_epoch
+                    || base.committed_size != attr.committed_size
+            })
+        } else {
+            false
+        };
+        let metadata_pending = !scratch && (attr_pending || Self::aux_metadata_pending(&txn, ino)?);
+        let shared_generation = if shared && !scratch {
+            let (end, cursor) = Self::local_outbound_ack_positions_from_read_txn(&txn)?;
+            (cursor <= end).then_some(end)
+        } else {
+            None
+        };
+        Ok(InodeSyncEvidence {
+            attr,
+            lifecycle,
+            metadata_pending,
+            content_ack_pending,
+            shared_generation,
+            scratch,
+            objects,
+        })
+    }
+
+    fn aux_metadata_pending(txn: &ReadTransaction, ino: Ino) -> MetaResult<bool> {
+        let storage = |e: redb::TableError| MetaError::Storage(e.to_string());
+        let current = txn.open_table(DENTRIES_TABLE).map_err(storage)?;
+        let base = txn.open_table(BASE_DENTRIES_TABLE).map_err(storage)?;
+        let removed = txn.open_table(DENTRY_TOMBSTONES_TABLE).map_err(storage)?;
+        // Both indexes matter for a rename or a removed hard link.
+        for (parent, name) in Self::entry_bindings_in_snapshot(txn, ino)? {
+            let key = encode_dentry_key(parent, &name);
+            if Self::lookup_merged_exact_key_from_opened_tables(&base, &current, &removed, &key)?.1
+            {
+                return Ok(true);
+            }
+        }
+        if txn
+            .open_table(SYMLINK_TOMBSTONES_TABLE)
+            .map_err(storage)?
+            .get(ino)?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        if let Some(value) = txn.open_table(SYMLINKS_TABLE).map_err(storage)?.get(ino)?
+            && txn
+                .open_table(BASE_SYMLINKS_TABLE)
+                .map_err(storage)?
+                .get(ino)?
+                .is_none_or(|base| base.value() != value.value())
+        {
+            return Ok(true);
+        }
+        let prefix = xattr_prefix(ino);
+        let removed = txn.open_table(XATTR_TOMBSTONES_TABLE).map_err(storage)?;
+        if let Some((key, _)) = removed.range(prefix.as_slice()..)?.next().transpose()?
+            && key.value().starts_with(&prefix)
+        {
+            return Ok(true);
+        }
+        let current = txn.open_table(XATTRS_TABLE).map_err(storage)?;
+        let base = txn.open_table(BASE_XATTRS_TABLE).map_err(storage)?;
+        for row in current.range(prefix.as_slice()..)? {
+            let (key, value) = row?;
+            if !key.value().starts_with(&prefix) {
+                break;
+            }
+            if base
+                .get(key.value())?
+                .is_none_or(|original| original.value() != value.value())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn local_overlay_attr_inode_from_txn(
         txn: &redb::ReadTransaction,
         ino: Ino,
@@ -1557,6 +1721,14 @@ impl MetaInodes for RedbMetaEngine {
         let txn = self.begin_read_txn()?;
         let prefer_current = Self::prefer_current_attr_for_inode_from_txn(&txn, ino)?;
         Self::resolve_attr_with_preference_in_read_snapshot(&txn, ino, prefer_current)
+    }
+
+    fn inode_sync_evidence(
+        &self,
+        ino: Ino,
+        include_objects: bool,
+    ) -> MetaResult<InodeSyncEvidence> {
+        self.read_inode_sync_evidence(ino, include_objects, false)
     }
 
     fn get_inode_lifecycle(&self, ino: Ino) -> MetaResult<Option<InodeLifecycleRecord>> {

@@ -2154,6 +2154,32 @@ pub trait MetaFormat: Send + Sync {
     fn get_format_info(&self) -> MetaResult<FormatInfo>;
 }
 
+/// Local publication evidence from one serving-view transaction.
+pub struct InodeSyncEvidence {
+    /// Locally visible persisted attributes.
+    pub attr: InodeAttr,
+    /// Required for regular files.
+    pub lifecycle: Option<InodeLifecycleRecord>,
+    /// A local metadata row differs from the shared base.
+    pub metadata_pending: bool,
+    /// A locally finalized version is ahead of the shared base attribute.
+    pub content_ack_pending: bool,
+    /// Local journal generation, only available on a shared engine.
+    pub shared_generation: Option<u64>,
+    /// Entry belongs to the non-replicated scratch layer.
+    pub scratch: bool,
+    /// Requested regular-file objects from the same snapshot.
+    pub objects: Option<InodePayloadObjects>,
+}
+
+/// Object sets from a single inode's stored chunks, independent of sparse EOF.
+pub struct InodePayloadObjects {
+    /// Distinct visible payloads after overlay precedence and tombstones.
+    pub visible: HashSet<u64>,
+    /// Payloads still awaiting publication, including completed uploads.
+    pub unpublished: HashSet<u64>,
+}
+
 /// Capability trait for inode attributes, counters, and lifecycle metadata.
 pub trait MetaInodes: Send + Sync {
     /// Logical file usage including any larger, locally accepted EOF for each inode.
@@ -2190,6 +2216,15 @@ pub trait MetaInodes: Send + Sync {
 
     /// Get inode attributes.
     fn get_attr(&self, ino: Ino) -> MetaResult<InodeAttr>;
+
+    /// Read per-inode publication evidence locally, without probing a service.
+    fn inode_sync_evidence(
+        &self,
+        _ino: Ino,
+        _include_objects: bool,
+    ) -> MetaResult<InodeSyncEvidence> {
+        Err(MetaError::Storage("inode sync evidence unavailable".into()))
+    }
 
     /// Get the durable unpublished/published lifecycle state for a regular
     /// file, when present.

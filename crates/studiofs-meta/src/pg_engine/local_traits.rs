@@ -48,6 +48,15 @@ impl MetaInodes for PgMetaEngine {
         self.local.get_attr(ino)
     }
 
+    fn inode_sync_evidence(
+        &self,
+        ino: Ino,
+        include_objects: bool,
+    ) -> MetaResult<crate::engine::InodeSyncEvidence> {
+        self.local
+            .read_inode_sync_evidence(ino, include_objects, true)
+    }
+
     fn get_inode_lifecycle(&self, ino: Ino) -> MetaResult<Option<InodeLifecycleRecord>> {
         self.local.get_inode_lifecycle(ino)
     }

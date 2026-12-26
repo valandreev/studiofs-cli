@@ -367,6 +367,16 @@ pub trait LocalPayloadBackend: Send + Sync {
         None
     }
 
+    /// Distinguish a confirmed index miss from an unsupported or unreadable index.
+    fn try_object_stats(
+        &self,
+        object_id: u64,
+    ) -> Result<Option<LocalPayloadObjectStats>, LocalPayloadBackendError> {
+        self.object_stats(object_id)
+            .map(Some)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::Unsupported).into())
+    }
+
     /// Returns all payload object ids known to the backend.
     fn object_ids(&self) -> Vec<u64> {
         Vec::new()
