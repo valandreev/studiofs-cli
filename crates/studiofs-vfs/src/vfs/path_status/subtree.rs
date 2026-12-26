@@ -117,7 +117,7 @@ impl StudioVfs {
             if self.ignored_entry_attr(root).is_none()
                 && self.deferred_namespace_attr(root).is_none()
             {
-                self.sync_meta().get_attr(root)?;
+                self.sync_meta().inode_sync_evidence(root, false)?;
             }
             return Ok((out, 0));
         }

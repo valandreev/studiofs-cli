@@ -209,3 +209,39 @@ for all 12 workspace packages. No live or mounted scenarios were run.
 
 Sixth revision records the two rebases, the integration regression and the
 focused verification for independent review.
+
+## Independent review follow-up on d6a8fcacd
+
+Three tests failed before the repair. The VFS unlink and last release timed
+out, replacing an empty draft by rename left a pending target, and walking
+a scratch directory with a zero budget failed with InodeNotFound. All three
+passed on the first focused rerun.
+
+The VFS retains a displaced final link until guarded orphan finalization.
+Open unlink uses the same guard. A deferred-delete row means the inode could
+still be live or awaiting a retained purge decision, even after the last
+handle closes. Only a successful removal transaction can retire this
+obligation. Send the committed epoch bounds to active publication watches,
+excluding already published epochs, uploaded cleanup and unrelated journal
+positions. Recheck local writers, pending uploads and handles before releasing
+the target. Notify after the runtime cleanup finishes. No additional recovery
+rows, deletion events or GC operations are needed.
+
+The zero-budget branch keeps access checks and uses the existing scratch-aware
+read-only evidence without object accounting. A valid root returns a truncated
+result. The public VFS, token and progress types are unchanged.
+
+The rerun uses the same target directory, cache tests and static checks as
+above. The widened VFS and metadata filters include the earlier cases.
+
+    cargo test --offline -p studiofs-vfs --lib -- barrier_vfs_ subtree_zero_budget_scratch
+    cargo test --offline -p studiofs-vfs --lib -- path_status lock_order::tests sync_safety_ writer_stack_lock_order_ trash_ancestor_check writer_stack_detached_completed_block writer_stack_retries_transient_materialization_failure targeted_attribute_invalidation_keeps_unrelated_observation_admissible semantic_invalidation_rejects_inflight_attribute_observation writer_stack_tracks_dirty_bytes writer_stack_inode_reset writer_stack_reassigns_handle writer_stack_finish_cleans_closed process_upload_cancels deleted_upload_cleanup displaced_entry_ unlink_of_open_hardlink_keeps_inode orphan_finalize_of_live_inode orphan_deleted_inode_cleanup_batches test_release_fh_with_outcome_orphan_cleanup orphan_cleanup_clears_dirty_writer_stack unlink_without_open_handles_does_not_append
+    cargo test --offline -p studiofs-meta --features redis --lib -- inode_sync_evidence stale_local_only_lifecycle_without_overlay attr_only_lifecycle_overlay_does_not_block overlay_visibility_ get_inode_lifecycle_recomputes mark_uploaded_overlay_rebuilds zeroio_unlink_open_handle_marks_unpublished_epoch_deleted_before_publish redb_engine::tests::test_acl_ acknowledged_self_removals_retire_xattr_tombstones path_snapshot publish_regular_file_overlay outbound_ack_snapshot zeroio_delete_before_publish orphan_guard_ orphan_finalization_uses_exact_merged_ownership rename_retains_final_displaced_inode rename_retained_displaced_inode replay_rename_page_reconciles_displaced_inode foreign_rename_preserves_displaced_open_or_dirty_inode deferred_orphan_sweep_batch_wraps
+
+All 110 VFS, 39 metadata and four cache tests passed. Comparing test names
+with the earlier logs confirmed all 129 prior controls ran successfully.
+The release regression holds the file session until after handle removal
+and arms the waiter before the guarded commit. Additional cases keep uploaded
+cleanup and published epochs subject to their original obligations.
+
+Seventh revision records the two review findings and their regression evidence.

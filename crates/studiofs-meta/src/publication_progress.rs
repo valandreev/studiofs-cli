@@ -3,7 +3,7 @@ use crate::Ino;
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex, OnceLock, Weak,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tokio::sync::Notify;
 
@@ -37,6 +37,26 @@ impl PublicationProgress {
     }
 
     pub(crate) fn finalized(&self, receipts: &[(Ino, u64, u64)]) {
+        self.deliver(receipts.iter().map(|&(ino, epoch, end)| Receipt {
+            ino,
+            epoch,
+            end,
+            deleted_after: None,
+        }));
+    }
+
+    /// The guarded orphan removal committed. Only epochs strictly newer
+    /// than the last published generation can be excused by this removal.
+    pub(crate) fn orphan_removed(&self, ino: Ino, epoch: u64, published: u64, end: u64) {
+        self.deliver(std::iter::once(Receipt {
+            ino,
+            epoch,
+            end,
+            deleted_after: Some(published),
+        }));
+    }
+
+    fn deliver(&self, receipts: impl Iterator<Item = Receipt> + Clone) {
         let mut watches = self
             .watches
             .lock()
@@ -45,7 +65,7 @@ impl PublicationProgress {
             let Some(watch) = weak.upgrade() else {
                 return false;
             };
-            for &receipt in receipts {
+            for receipt in receipts.clone() {
                 watch.record(receipt);
             }
             true
@@ -55,23 +75,38 @@ impl PublicationProgress {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Receipt {
+    ino: Ino,
+    epoch: u64,
+    end: u64,
+    // Some(0) also covers a never-published empty draft.
+    deleted_after: Option<u64>,
+}
+
+struct PendingEpoch {
+    epoch: u64,
+    finalization_end: AtomicU64,
+    deleted: AtomicBool,
+}
+
 /// During a walk finalization can overtake enumeration. Buffer only a bounded
 /// number of concurrent receipts, then retain one position per pending inode.
 #[derive(Default)]
 pub struct PublicationWatch {
-    during_capture: Mutex<Vec<(Ino, u64, u64)>>,
+    during_capture: Mutex<Vec<Receipt>>,
     targets: OnceLock<CapturedEpochs>,
 }
 
 struct CapturedEpochs {
     initial: u64,
-    pending: HashMap<Ino, (u64, AtomicU64)>,
+    pending: HashMap<Ino, PendingEpoch>,
 }
 
 impl PublicationWatch {
     const CAPTURE_LIMIT: usize = 65_536;
 
-    fn record(&self, (ino, epoch, end): (Ino, u64, u64)) {
+    fn record(&self, receipt: Receipt) {
         if self.targets.get().is_none() {
             let mut early = self
                 .during_capture
@@ -79,18 +114,27 @@ impl PublicationWatch {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.targets.get().is_none() {
                 if early.len() <= Self::CAPTURE_LIMIT {
-                    early.push((ino, epoch, end));
+                    early.push(receipt);
                 }
                 return;
             }
         }
         if let Some(capture) = self.targets.get()
-            && end > capture.initial
-            && let Some((target, position)) = capture.pending.get(&ino)
-            && epoch >= *target
-            && epoch != 0
+            && receipt.end > capture.initial
+            && let Some(target) = capture.pending.get(&receipt.ino)
+            && receipt.epoch >= target.epoch
         {
-            position.fetch_min(end, Ordering::Release);
+            match receipt.deleted_after {
+                Some(published) if published == 0 || published < target.epoch => {
+                    target.deleted.store(true, Ordering::Release);
+                }
+                None if receipt.epoch != 0 => {
+                    target
+                        .finalization_end
+                        .fetch_min(receipt.end, Ordering::Release);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -98,7 +142,16 @@ impl PublicationWatch {
     #[must_use]
     pub fn seal(&self, initial: u64, pending: impl Iterator<Item = (Ino, u64)>) -> bool {
         let targets = pending
-            .map(|(ino, epoch)| (ino, (epoch, AtomicU64::new(u64::MAX))))
+            .map(|(ino, epoch)| {
+                (
+                    ino,
+                    PendingEpoch {
+                        epoch,
+                        finalization_end: AtomicU64::new(u64::MAX),
+                        deleted: AtomicBool::new(false),
+                    },
+                )
+            })
             .collect();
         let early = {
             let mut early = self
@@ -124,6 +177,14 @@ impl PublicationWatch {
         true
     }
 
+    /// Positive proof of guarded removal for this captured unpublished epoch.
+    pub fn deleted_before_publish(&self, ino: Ino) -> bool {
+        self.targets
+            .get()
+            .and_then(|c| c.pending.get(&ino))
+            .is_some_and(|target| target.deleted.load(Ordering::Acquire))
+    }
+
     /// Exclusive end of the first committed publication covering the epoch.
     pub fn finalization_end(&self, ino: Ino) -> Option<u64> {
         let end = self
@@ -131,7 +192,7 @@ impl PublicationWatch {
             .get()?
             .pending
             .get(&ino)?
-            .1
+            .finalization_end
             .load(Ordering::Acquire);
         (end != u64::MAX).then_some(end)
     }
@@ -140,6 +201,26 @@ impl PublicationWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_snapshot_orphan_proof_covers_only_unpublished_captured_epochs() {
+        let progress = PublicationProgress::default();
+        let watch = progress.subscribe();
+        progress.orphan_removed(1, 0, 0, 11);
+        progress.orphan_removed(2, 3, 2, 12);
+        assert!(watch.seal(10, [(1, 0), (2, 2), (3, 2), (4, 1), (5, 2)].into_iter()));
+        let wake = progress.notified();
+        progress.orphan_removed(3, 1, 0, 13);
+        progress.orphan_removed(4, 1, 0, 10);
+        progress.orphan_removed(5, 2, 1, 14);
+        assert!(futures::FutureExt::now_or_never(wake).is_some());
+        assert!(watch.deleted_before_publish(1));
+        assert!(!watch.deleted_before_publish(2));
+        assert!(!watch.deleted_before_publish(3));
+        assert!(!watch.deleted_before_publish(4));
+        assert!(watch.deleted_before_publish(5));
+        assert_eq!(watch.finalization_end(5), None);
+    }
 
     #[test]
     fn path_snapshot_discards_delayed_pre_capture_receipts() {

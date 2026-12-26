@@ -621,3 +621,130 @@ fn barrier_keeps_a_tracked_file_moved_to_trash_during_capture() {
     assert_eq!(step.outcome, BarrierOutcome::Progress);
     assert_eq!((step.remaining_inodes, step.skipped), (1, 1));
 }
+
+#[test]
+fn barrier_vfs_open_unlink_waits_for_last_close_and_wakes() {
+    let (_tmp, rt, vfs, meta) = fixture();
+    let ino = vfs.create(ROOT_INO, b"open", 0, 0, 0o644).unwrap().ino;
+    let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+    rt.block_on(vfs.write_fh(fh, ino, 0, b"local")).unwrap();
+    rt.block_on(vfs.fsync(ino, false)).unwrap();
+    let token = capture(&rt, &vfs, ino);
+    let initial = meta.get_counter(NEXT_EVENT_SEQ).unwrap();
+    vfs.unlink(ROOT_INO, b"open").unwrap();
+    assert_eq!(
+        step_at(&rt, &vfs, &meta, token, initial).remaining_inodes,
+        1
+    );
+    rt.block_on(async {
+        // Park the release after dropping the handle but before orphan commit.
+        // A new waiter must not rely on the earlier handle-count notification.
+        let gate = vfs
+            .state
+            .file_session
+            .enter_op(ino, FileSessionOperation::Write)
+            .await;
+        let release = vfs.release_fh(fh);
+        tokio::pin!(release);
+        assert!(futures::poll!(&mut release).is_pending());
+        assert_eq!(vfs.open_count(ino), 0);
+        let wait = vfs.wait_with_ack(token, Deadline::now() + Duration::from_secs(30), || {
+            ack(&meta, initial)
+        });
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        drop(gate);
+        release.await.unwrap();
+        assert!(meta.get_inode_lifecycle(ino).unwrap().is_none());
+        assert!(!vfs.inode_has_pending_uploads(ino));
+        let step = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .expect("wake after orphan cleanup")
+            .unwrap();
+        assert_eq!(step.outcome, BarrierOutcome::Synced);
+    });
+}
+
+#[test]
+fn barrier_vfs_rename_replacing_captured_empty_draft() {
+    let (_tmp, rt, vfs, meta) = fixture();
+    let ino = vfs.create(ROOT_INO, b"dst", 0, 0, 0o644).unwrap().ino;
+    vfs.create(ROOT_INO, b"src", 0, 0, 0o644).unwrap();
+    let token = capture(&rt, &vfs, ino);
+    let initial = meta.get_counter(NEXT_EVENT_SEQ).unwrap();
+    assert_eq!(
+        step_at(&rt, &vfs, &meta, token, initial).remaining_inodes,
+        1
+    );
+    vfs.rename(ROOT_INO, b"src", ROOT_INO, b"dst", true)
+        .unwrap();
+    assert!(meta.get_inode_lifecycle(ino).unwrap().is_none());
+    assert_eq!(
+        step_at(&rt, &vfs, &meta, token, initial - 1).outcome,
+        BarrierOutcome::Progress
+    );
+    assert_eq!(
+        step_at(&rt, &vfs, &meta, token, initial).outcome,
+        BarrierOutcome::Synced
+    );
+}
+
+#[test]
+fn subtree_zero_budget_scratch_root_is_truncated_without_mutation() {
+    let (_tmp, rt, vfs, meta) = fixture();
+    let scratch = vfs
+        .store_scratch_entry(b"scratch", InodeAttr::new_dir(0, ROOT_INO, 0, 0, 0o755))
+        .unwrap();
+    let initial = meta.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let cancel = CancellationToken::new();
+    let tree = rt
+        .block_on(vfs.subtree_status(scratch.ino, Some(0), &cancel))
+        .unwrap();
+    assert!(tree.truncated && tree.entries.is_empty());
+    assert_eq!(tree.state, PathSyncState::Unknown);
+    let token = rt
+        .block_on(vfs.capture_sync_barrier(scratch.ino, Some(0), &cancel))
+        .unwrap();
+    assert_eq!(
+        step_at(&rt, &vfs, &meta, token, initial).outcome,
+        BarrierOutcome::Truncated
+    );
+    assert!(
+        rt.block_on(vfs.subtree_status(777, Some(0), &cancel))
+            .is_err()
+    );
+    assert_eq!(meta.get_counter(NEXT_EVENT_SEQ).unwrap(), initial);
+}
+
+#[test]
+fn barrier_vfs_orphan_removal_cannot_waive_upload_cleanup_or_publication_ack() {
+    for publish in [false, true] {
+        let (_tmp, rt, vfs, meta) = fixture();
+        let ino = vfs.create(ROOT_INO, b"data", 0, 0, 0o644).unwrap().ino;
+        let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+        rt.block_on(vfs.write_fh(fh, ino, 0, b"data")).unwrap();
+        rt.block_on(vfs.fsync(ino, false)).unwrap();
+        let token = capture(&rt, &vfs, ino);
+        let (epoch, ids) = crate::vfs::tests::mark_all_overlay_objects_uploaded(&vfs, &meta, ino);
+        assert!(!ids.is_empty());
+        if publish {
+            crate::vfs::tests::publish_current_file_graph(&meta, ino, epoch, &ids);
+        }
+        let end = meta.get_counter(NEXT_EVENT_SEQ).unwrap();
+        vfs.unlink(ROOT_INO, b"data").unwrap();
+        rt.block_on(vfs.release_fh(fh)).unwrap();
+        if publish {
+            assert_eq!(
+                step_at(&rt, &vfs, &meta, token, end - 1).outcome,
+                BarrierOutcome::Progress
+            );
+            assert_eq!(
+                step_at(&rt, &vfs, &meta, token, end).outcome,
+                BarrierOutcome::Synced
+            );
+        } else {
+            let cursor = meta.get_counter(NEXT_EVENT_SEQ).unwrap();
+            assert_eq!(step_at(&rt, &vfs, &meta, token, cursor).remaining_inodes, 1);
+        }
+    }
+}

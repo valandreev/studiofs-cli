@@ -398,24 +398,33 @@ impl Snapshot {
                     continue;
                 }
             } else {
-                match view.as_ref().and_then(|v| v.lifecycle(ino).ok().flatten()) {
-                    Some(row)
-                        if row.state == InodeLifecycleState::DeletedBeforePublish
+                let row = view.as_ref().and_then(|v| v.lifecycle(ino).ok().flatten());
+                let deleted = self.watch.deleted_before_publish(ino)
+                    || row.as_ref().is_some_and(|row| {
+                        row.state == InodeLifecycleState::DeletedBeforePublish
                             && row.local_content_epoch >= target.epoch
+                            && (row.published_content_epoch == 0
+                                || row.published_content_epoch < target.epoch)
                             && row.deferred_cleanup_object_ids.is_empty()
-                            && !vfs.inode_has_pending_uploads(ino)
-                            && !vfs.has_pending_local_dirty_payloads_for_inode(ino)
-                            && vfs.open_count(ino) == 0 =>
+                    });
+                if deleted {
+                    if vfs.open_count(ino) == 0
+                        && !vfs.inode_has_pending_uploads(ino)
+                        && !vfs.inode_has_local_dirty_state(ino)
+                        && !vfs.state.writer_stack.has_unsettled_writers(ino)
                     {
                         continue;
                     }
-                    Some(row) if row.state == InodeLifecycleState::DeletedBeforePublish => {
-                        *awaiting_cleanup = true;
-                        publishing = true;
+                    *awaiting_cleanup = true;
+                    publishing = true;
+                } else {
+                    match row {
+                        Some(row) if row.state == InodeLifecycleState::Uploading => {
+                            uploading = true
+                        }
+                        Some(_) => publishing = true,
+                        None => unavailable = true,
                     }
-                    Some(row) if row.state == InodeLifecycleState::Uploading => uploading = true,
-                    Some(_) => publishing = true,
-                    _ => unavailable = true,
                 }
             }
             step.remaining_inodes += 1;

@@ -30,7 +30,22 @@ impl PathReadSnapshot for LocalPathSnapshot {
     }
 
     fn lifecycle(&self, ino: Ino) -> MetaResult<Option<InodeLifecycleRecord>> {
-        RedbMetaEngine::get_inode_lifecycle_from_read_txn(&self.txn, ino)
+        let row = RedbMetaEngine::get_inode_lifecycle_from_read_txn(&self.txn, ino)?;
+        // Last close drops the handle count before the guarded transaction.
+        // An open unlink's provisional row is not terminal deletion evidence.
+        if row
+            .as_ref()
+            .is_some_and(|r| r.state == InodeLifecycleState::DeletedBeforePublish)
+            && self
+                .txn
+                .open_table(DEFERRED_DELETES_TABLE)
+                .map_err(storage)?
+                .get(ino)?
+                .is_some()
+        {
+            return Ok(None);
+        }
+        Ok(row)
     }
 
     fn evidence(&self, ino: Ino, objects: bool) -> MetaResult<InodeSyncEvidence> {
