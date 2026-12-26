@@ -2613,6 +2613,31 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn healing_evicts_cached_attr_but_preserves_open_handle_attr() {
+        use studiofs_meta::MetaFsOps;
+
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "healing-open-handle");
+        let name = b"open";
+        let ino = meta.create_file(ROOT_INO, name, 0, 0, 0o644).unwrap().ino;
+        let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+        assert_eq!(vfs.getattr(ino).unwrap().ino, ino);
+        assert!(vfs.state.namespace.attr_read_cache.lock().contains(ino));
+        meta.remove_attr(ino).unwrap();
+
+        assert!(
+            vfs.heal_dangling_entry_if_inode_missing(ROOT_INO, name)
+                .unwrap()
+        );
+        assert!(matches!(
+            vfs.getattr(ino),
+            Err(VfsError::Meta(MetaError::InodeNotFound(found))) if found == ino
+        ));
+        assert_eq!(vfs.get_open_file_attr(fh).unwrap().ino, ino);
+        rt.block_on(vfs.release_fh(fh)).unwrap();
+    }
+
+    #[test]
     fn healing_preserves_pending_state_while_last_release_owns_inode() {
         use studiofs_meta::MetaFsOps;
 

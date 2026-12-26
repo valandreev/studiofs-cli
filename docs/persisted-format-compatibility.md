@@ -3,7 +3,9 @@
 The [0.3.0 rolling upgrade](#030-rolling-upgrade) extends the
 accepted 0.2.5 baseline and
 [ADR 0018](adr/0018-version-identities-and-capability-model.md).
-It defines release requirements. Cross-release verification is still required.
+Its rollback requirements apply to that release only. For every release,
+verify the [client compatibility requirements](#scope-and-binding-decisions)
+across supported versions.
 
 This page lists every boundary where StudioFS persists bytes that another
 binary, another release, or a later process of the same binary reads back. For
@@ -308,9 +310,21 @@ index.
   changes the schema or volume state, clients of the previous minor line
   0.(N-1).x keep working for all of 0.N. From 0.(N+1) on, support for 0.(N-1).x
   may be dropped. Example: a change in 0.4 keeps 0.3.x clients working; 0.5 or
-  0.6 may refuse them. Patch releases within one minor line stay mutually
-  compatible. For the 0.2 line the window starts at 0.2.5: 0.3 supports 0.2.5+
-  clients, never 0.2.0–0.2.4.
+  0.6 may refuse them. Patch releases within one minor line must interoperate
+  on shared volumes. For the 0.2 line the window starts at 0.2.5: 0.3 supports
+  0.2.5+ clients, never 0.2.0–0.2.4.
+- **Forward upgrades are required.** A release is blocked if any supported
+  existing client cannot upgrade successfully to it. Throughout a rolling
+  upgrade, supported peers that have not yet upgraded must be able to stay
+  mounted, remount, read, write and delete on the same volume.
+- **Client rollback is best effort.** Once a client has upgraded, inability
+  to return it to an earlier binary does not by itself block the release.
+  Make only small, practical, low-risk fixes for downgrade support. Defer
+  larger work.
+- **Data integrity is required in both directions.** Upgrades and rollback
+  attempts must preserve metadata and payload correctness and protect all
+  user data, including unpublished local writes. If a downgrade cannot
+  proceed safely, it must stop without altering that data.
 - A supported older client may lose access to new features, but it must still
   mount, read (lookup, readdir, stat, read), write (create, write, truncate,
   rename) and delete (unlink, rmdir) as a full read-write client. A change that

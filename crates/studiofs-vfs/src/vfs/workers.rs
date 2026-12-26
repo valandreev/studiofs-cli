@@ -3671,6 +3671,270 @@ impl StudioVfs {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CacheScrubConfig {
+    pub(super) interval_secs: u64,
+    pub(super) bytes_per_sec: u64,
+    pub(super) iops: u64,
+}
+
+struct ScrubBucket {
+    rate: u64,
+    credit: Duration,
+    updated: tokio::time::Instant,
+}
+
+impl ScrubBucket {
+    fn new(rate: u64, now: tokio::time::Instant) -> Self {
+        Self {
+            rate,
+            credit: Duration::ZERO,
+            updated: now,
+        }
+    }
+
+    fn reserve(&mut self, amount: u64, now: tokio::time::Instant) -> Duration {
+        let nanos = (u128::from(amount) * 1_000_000_000).div_ceil(u128::from(self.rate));
+        let cost = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+        // Allow one oversized object without accumulating an unbounded burst.
+        self.credit = self
+            .credit
+            .saturating_add(now.saturating_duration_since(self.updated))
+            .min(Duration::from_secs(1).max(cost));
+        let wait = cost.saturating_sub(self.credit);
+        self.credit = self.credit.saturating_sub(cost);
+        self.updated = now + wait;
+        wait
+    }
+}
+
+fn scrub_error_kind(error: &studiofs_cache::local::LocalPayloadBackendError) -> &'static str {
+    use studiofs_cache::local::LocalPayloadBackendError;
+    use studiofs_cache::runtime::CacheIndexError;
+
+    match error {
+        LocalPayloadBackendError::Io(_) => "io",
+        LocalPayloadBackendError::CapacityExhausted { .. } => "capacity_exhausted",
+        LocalPayloadBackendError::Other(source) => match source.downcast_ref::<CacheIndexError>() {
+            Some(CacheIndexError::Io(_)) => "index_io",
+            Some(CacheIndexError::Storage(_)) => "index_storage",
+            Some(CacheIndexError::DatabaseBusy) => "index_busy",
+            Some(CacheIndexError::LockProtocolMismatch) => "index_lock_protocol_mismatch",
+            Some(CacheIndexError::RepairRequired) => "index_repair_required",
+            Some(CacheIndexError::Corruption(_)) => "index_corruption",
+            Some(CacheIndexError::UnsupportedFormat { .. }) => "index_unsupported_format",
+            None => "backend",
+        },
+    }
+}
+
+impl StudioVfs {
+    /// Scrub telemetry is available when the background worker is enabled.
+    pub fn cache_scrub_snapshot(&self) -> Option<super::VfsCacheScrubSnapshot> {
+        self.cache_scrub.map(|_| *self.cache_scrub_stats.lock())
+    }
+
+    pub(super) fn spawn_cache_scrub_worker(self: &Arc<Self>) {
+        let Some(config) = self.cache_scrub else {
+            return;
+        };
+        let vfs = self.clone();
+        self.spawn_background_task(async move {
+            let Some(backend) = vfs
+                .local_payload_backend
+                .as_any()
+                .downcast_ref::<studiofs_cache::PersistentLocalPayloadBackend>()
+            else {
+                return;
+            };
+            let shutdown = &vfs.state.shutdown.background_shutdown_token;
+            while !shutdown.is_cancelled() {
+                if let Err(error) = vfs.run_cache_scrub(backend, config, shutdown).await {
+                    vfs.cache_scrub_stats.lock().progress = None;
+                    warn!(
+                        kind = scrub_error_kind(&error),
+                        "cache scrub pass interrupted"
+                    );
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    }
+                }
+            }
+        });
+    }
+
+    async fn run_cache_scrub(
+        &self,
+        backend: &studiofs_cache::PersistentLocalPayloadBackend,
+        config: CacheScrubConfig,
+        shutdown: &CancellationToken,
+    ) -> Result<(), studiofs_cache::local::LocalPayloadBackendError> {
+        use crate::fetch::FetchError;
+        use studiofs_cache::local::{CorruptEvictionOutcome, LocalPayloadBackend, ObservedPayload};
+
+        use studiofs_cache::runtime::ScrubCheck;
+
+        const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
+        let index = backend.scrub_index();
+        let mut cursor = run_local_cache_io(|| index.scrub_cursor()).0?;
+        if cursor.last_completed_ms != 0 {
+            self.cache_scrub_stats.lock().cache_scrub_pass_completed_at =
+                Some(cursor.last_completed_ms);
+        }
+        let now = tokio::time::Instant::now();
+        let mut bytes = ScrubBucket::new(config.bytes_per_sec, now);
+        let mut ops = ScrubBucket::new(config.iops, now);
+        let interval_ms = config.interval_secs.saturating_mul(1_000);
+        if cursor.started_ms == 0 || cursor.completed_ms != 0 {
+            if cursor.completed_ms != 0 {
+                let delay = interval_ms
+                    .saturating_sub(now_unix_millis().saturating_sub(cursor.completed_ms));
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return Ok(()),
+                    _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                }
+            }
+            cursor.started_ms = now_unix_millis();
+            cursor.completed_ms = 0;
+            run_local_cache_io(|| index.save_scrub_cursor(cursor)).0?;
+        }
+        self.cache_scrub_stats.lock().progress = Some(super::VfsCacheScrubProgress {
+            started_unix_ms: cursor.started_ms,
+            last_object_id: cursor.last_object_id,
+        });
+        let mut last_checkpoint = tokio::time::Instant::now();
+        let mut saved_object_id = cursor.last_object_id;
+        while !shutdown.is_cancelled() {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                _ = async {
+                    let wait = ops.reserve(1, tokio::time::Instant::now());
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                    self.qos.wait_foreground_local_io_idle().await;
+                } => {}
+            }
+            let page = run_local_cache_io(|| index.scrub_page(cursor.last_object_id, 32)).0?;
+            if page.is_empty() {
+                cursor.last_object_id = None;
+                cursor.completed_ms = now_unix_millis();
+                run_local_cache_io(|| index.save_scrub_cursor(cursor)).0?;
+                let mut stats = self.cache_scrub_stats.lock();
+                stats.cache_scrub_pass_completed_at = Some(cursor.completed_ms);
+                stats.progress = None;
+                return Ok(());
+            }
+            let mut checked = false;
+            for entry in page {
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                if entry.xxh64.is_some() {
+                    let mut pace = async || {
+                        let now = tokio::time::Instant::now();
+                        let wait = bytes
+                            .reserve(entry.payload_len, now)
+                            .max(ops.reserve(1, now));
+                        if !wait.is_zero() {
+                            tokio::time::sleep(wait).await;
+                        }
+                        self.qos.wait_foreground_local_io_idle().await;
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        _ = pace() => {}
+                    }
+                    let corruption = run_local_cache_io(|| backend.check_scrub_entry(&entry)).0;
+                    checked = true;
+                    let kind = {
+                        let mut stats = self.cache_scrub_stats.lock();
+                        let corrupt = &mut stats.cache_scrub_corrupt;
+                        let kind = match &corruption {
+                            Ok(ScrubCheck::Checksum) => Some(("checksum", &mut corrupt.checksum)),
+                            Ok(ScrubCheck::Missing) => Some(("missing", &mut corrupt.missing)),
+                            Ok(ScrubCheck::Size) => Some(("size", &mut corrupt.size)),
+                            Ok(ScrubCheck::Io) => Some(("io", &mut corrupt.io)),
+                            Ok(ScrubCheck::Clean | ScrubCheck::Skipped) => None,
+                            Err(error) => {
+                                warn!(
+                                    object_id = entry.object_id,
+                                    kind = scrub_error_kind(error),
+                                    "cache scrub verification failed"
+                                );
+                                None
+                            }
+                        };
+                        let kind = kind.map(|(kind, counter)| {
+                            *counter += 1;
+                            kind
+                        });
+                        if matches!(corruption, Ok(result) if result != ScrubCheck::Skipped) {
+                            stats.cache_scrub_checked += 1;
+                        }
+                        kind
+                    };
+                    if let Some(kind) = kind {
+                        let object_id = entry.object_id;
+                        warn!(object_id, kind, "cache scrub detected corruption");
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => break,
+                            _ = pace() => {}
+                        }
+                        match run_local_cache_io(|| {
+                            backend.evict_corrupt(object_id, &ObservedPayload::from(&entry))
+                        })
+                        .0
+                        {
+                            Ok(CorruptEvictionOutcome::Evicted) => {
+                                let keys =
+                                    format_object_fragment_keys(&self.data_prefix, object_id);
+                                tokio::select! {
+                                    _ = shutdown.cancelled() => break,
+                                    result = self.fetch_scheduler.refetch_scrubbed_payload(object_id, &keys) => {
+                                        match result {
+                                            Ok(_) => self.cache_scrub_stats.lock().cache_scrub_refetched += 1,
+                                            Err(FetchError::PrefetchSkipped) => {
+                                                debug!(object_id, "cache scrub refetch deferred by prefetch admission");
+                                            }
+                                            Err(_) => {
+                                                self.cache_scrub_stats.lock().cache_scrub_refetch_failed += 1;
+                                                error!(object_id, "cache scrub refetch failed");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(_) => warn!(object_id, "cache scrub eviction failed"),
+                        }
+                    }
+                }
+                cursor.last_object_id = Some(entry.object_id);
+                self.cache_scrub_stats.lock().progress = Some(super::VfsCacheScrubProgress {
+                    started_unix_ms: cursor.started_ms,
+                    last_object_id: cursor.last_object_id,
+                });
+            }
+            if checked || last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
+                run_local_cache_io(|| index.save_scrub_cursor(cursor)).0?;
+                saved_object_id = cursor.last_object_id;
+                last_checkpoint = tokio::time::Instant::now();
+            }
+        }
+        if cursor.last_object_id != saved_object_id {
+            run_local_cache_io(|| index.save_scrub_cursor(cursor)).0?;
+        }
+        self.cache_scrub_stats.lock().progress = None;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5152,269 +5416,5 @@ mod tests {
                 .expect("read after local metadata/cache reopen");
             assert_eq!(data.as_ref(), b"local data");
         });
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct CacheScrubConfig {
-    pub(super) interval_secs: u64,
-    pub(super) bytes_per_sec: u64,
-    pub(super) iops: u64,
-}
-
-struct ScrubBucket {
-    rate: u64,
-    credit: Duration,
-    updated: tokio::time::Instant,
-}
-
-impl ScrubBucket {
-    fn new(rate: u64, now: tokio::time::Instant) -> Self {
-        Self {
-            rate,
-            credit: Duration::ZERO,
-            updated: now,
-        }
-    }
-
-    fn reserve(&mut self, amount: u64, now: tokio::time::Instant) -> Duration {
-        let nanos = (u128::from(amount) * 1_000_000_000).div_ceil(u128::from(self.rate));
-        let cost = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
-        // Allow one oversized object without accumulating an unbounded burst.
-        self.credit = self
-            .credit
-            .saturating_add(now.saturating_duration_since(self.updated))
-            .min(Duration::from_secs(1).max(cost));
-        let wait = cost.saturating_sub(self.credit);
-        self.credit = self.credit.saturating_sub(cost);
-        self.updated = now + wait;
-        wait
-    }
-}
-
-fn scrub_error_kind(error: &studiofs_cache::local::LocalPayloadBackendError) -> &'static str {
-    use studiofs_cache::local::LocalPayloadBackendError;
-    use studiofs_cache::runtime::CacheIndexError;
-
-    match error {
-        LocalPayloadBackendError::Io(_) => "io",
-        LocalPayloadBackendError::CapacityExhausted { .. } => "capacity_exhausted",
-        LocalPayloadBackendError::Other(source) => match source.downcast_ref::<CacheIndexError>() {
-            Some(CacheIndexError::Io(_)) => "index_io",
-            Some(CacheIndexError::Storage(_)) => "index_storage",
-            Some(CacheIndexError::DatabaseBusy) => "index_busy",
-            Some(CacheIndexError::LockProtocolMismatch) => "index_lock_protocol_mismatch",
-            Some(CacheIndexError::RepairRequired) => "index_repair_required",
-            Some(CacheIndexError::Corruption(_)) => "index_corruption",
-            Some(CacheIndexError::UnsupportedFormat { .. }) => "index_unsupported_format",
-            None => "backend",
-        },
-    }
-}
-
-impl StudioVfs {
-    /// Scrub telemetry is available when the background worker is enabled.
-    pub fn cache_scrub_snapshot(&self) -> Option<super::VfsCacheScrubSnapshot> {
-        self.cache_scrub.map(|_| *self.cache_scrub_stats.lock())
-    }
-
-    pub(super) fn spawn_cache_scrub_worker(self: &Arc<Self>) {
-        let Some(config) = self.cache_scrub else {
-            return;
-        };
-        let vfs = self.clone();
-        self.spawn_background_task(async move {
-            let Some(backend) = vfs
-                .local_payload_backend
-                .as_any()
-                .downcast_ref::<studiofs_cache::PersistentLocalPayloadBackend>()
-            else {
-                return;
-            };
-            let shutdown = &vfs.state.shutdown.background_shutdown_token;
-            while !shutdown.is_cancelled() {
-                if let Err(error) = vfs.run_cache_scrub(backend, config, shutdown).await {
-                    vfs.cache_scrub_stats.lock().progress = None;
-                    warn!(
-                        kind = scrub_error_kind(&error),
-                        "cache scrub pass interrupted"
-                    );
-                    tokio::select! {
-                        _ = shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
-                    }
-                }
-            }
-        });
-    }
-
-    async fn run_cache_scrub(
-        &self,
-        backend: &studiofs_cache::PersistentLocalPayloadBackend,
-        config: CacheScrubConfig,
-        shutdown: &CancellationToken,
-    ) -> Result<(), studiofs_cache::local::LocalPayloadBackendError> {
-        use crate::fetch::FetchError;
-        use studiofs_cache::local::{CorruptEvictionOutcome, LocalPayloadBackend, ObservedPayload};
-
-        use studiofs_cache::runtime::ScrubCheck;
-
-        const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
-        let index = backend.scrub_index();
-        let mut cursor = run_local_cache_io(|| index.scrub_cursor()).0?;
-        if cursor.last_completed_ms != 0 {
-            self.cache_scrub_stats.lock().cache_scrub_pass_completed_at =
-                Some(cursor.last_completed_ms);
-        }
-        let now = tokio::time::Instant::now();
-        let mut bytes = ScrubBucket::new(config.bytes_per_sec, now);
-        let mut ops = ScrubBucket::new(config.iops, now);
-        let interval_ms = config.interval_secs.saturating_mul(1_000);
-        if cursor.started_ms == 0 || cursor.completed_ms != 0 {
-            if cursor.completed_ms != 0 {
-                let delay = interval_ms
-                    .saturating_sub(now_unix_millis().saturating_sub(cursor.completed_ms));
-                tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => return Ok(()),
-                    _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
-                }
-            }
-            cursor.started_ms = now_unix_millis();
-            cursor.completed_ms = 0;
-            run_local_cache_io(|| index.save_scrub_cursor(cursor)).0?;
-        }
-        self.cache_scrub_stats.lock().progress = Some(super::VfsCacheScrubProgress {
-            started_unix_ms: cursor.started_ms,
-            last_object_id: cursor.last_object_id,
-        });
-        let mut last_checkpoint = tokio::time::Instant::now();
-        let mut saved_object_id = cursor.last_object_id;
-        while !shutdown.is_cancelled() {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => break,
-                _ = async {
-                    let wait = ops.reserve(1, tokio::time::Instant::now());
-                    if !wait.is_zero() {
-                        tokio::time::sleep(wait).await;
-                    }
-                    self.qos.wait_foreground_local_io_idle().await;
-                } => {}
-            }
-            let page = run_local_cache_io(|| index.scrub_page(cursor.last_object_id, 32)).0?;
-            if page.is_empty() {
-                cursor.last_object_id = None;
-                cursor.completed_ms = now_unix_millis();
-                run_local_cache_io(|| index.save_scrub_cursor(cursor)).0?;
-                let mut stats = self.cache_scrub_stats.lock();
-                stats.cache_scrub_pass_completed_at = Some(cursor.completed_ms);
-                stats.progress = None;
-                return Ok(());
-            }
-            let mut checked = false;
-            for entry in page {
-                if shutdown.is_cancelled() {
-                    break;
-                }
-                if entry.xxh64.is_some() {
-                    let mut pace = async || {
-                        let now = tokio::time::Instant::now();
-                        let wait = bytes
-                            .reserve(entry.payload_len, now)
-                            .max(ops.reserve(1, now));
-                        if !wait.is_zero() {
-                            tokio::time::sleep(wait).await;
-                        }
-                        self.qos.wait_foreground_local_io_idle().await;
-                    };
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => break,
-                        _ = pace() => {}
-                    }
-                    let corruption = run_local_cache_io(|| backend.check_scrub_entry(&entry)).0;
-                    checked = true;
-                    let kind = {
-                        let mut stats = self.cache_scrub_stats.lock();
-                        let corrupt = &mut stats.cache_scrub_corrupt;
-                        let kind = match &corruption {
-                            Ok(ScrubCheck::Checksum) => Some(("checksum", &mut corrupt.checksum)),
-                            Ok(ScrubCheck::Missing) => Some(("missing", &mut corrupt.missing)),
-                            Ok(ScrubCheck::Size) => Some(("size", &mut corrupt.size)),
-                            Ok(ScrubCheck::Io) => Some(("io", &mut corrupt.io)),
-                            Ok(ScrubCheck::Clean | ScrubCheck::Skipped) => None,
-                            Err(error) => {
-                                warn!(
-                                    object_id = entry.object_id,
-                                    kind = scrub_error_kind(error),
-                                    "cache scrub verification failed"
-                                );
-                                None
-                            }
-                        };
-                        let kind = kind.map(|(kind, counter)| {
-                            *counter += 1;
-                            kind
-                        });
-                        if matches!(corruption, Ok(result) if result != ScrubCheck::Skipped) {
-                            stats.cache_scrub_checked += 1;
-                        }
-                        kind
-                    };
-                    if let Some(kind) = kind {
-                        let object_id = entry.object_id;
-                        warn!(object_id, kind, "cache scrub detected corruption");
-                        tokio::select! {
-                            biased;
-                            _ = shutdown.cancelled() => break,
-                            _ = pace() => {}
-                        }
-                        match run_local_cache_io(|| {
-                            backend.evict_corrupt(object_id, &ObservedPayload::from(&entry))
-                        })
-                        .0
-                        {
-                            Ok(CorruptEvictionOutcome::Evicted) => {
-                                let keys =
-                                    format_object_fragment_keys(&self.data_prefix, object_id);
-                                tokio::select! {
-                                    _ = shutdown.cancelled() => break,
-                                    result = self.fetch_scheduler.refetch_scrubbed_payload(object_id, &keys) => {
-                                        match result {
-                                            Ok(_) => self.cache_scrub_stats.lock().cache_scrub_refetched += 1,
-                                            Err(FetchError::PrefetchSkipped) => {
-                                                debug!(object_id, "cache scrub refetch deferred by prefetch admission");
-                                            }
-                                            Err(_) => {
-                                                self.cache_scrub_stats.lock().cache_scrub_refetch_failed += 1;
-                                                error!(object_id, "cache scrub refetch failed");
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(_) => warn!(object_id, "cache scrub eviction failed"),
-                        }
-                    }
-                }
-                cursor.last_object_id = Some(entry.object_id);
-                self.cache_scrub_stats.lock().progress = Some(super::VfsCacheScrubProgress {
-                    started_unix_ms: cursor.started_ms,
-                    last_object_id: cursor.last_object_id,
-                });
-            }
-            if checked || last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
-                run_local_cache_io(|| index.save_scrub_cursor(cursor)).0?;
-                saved_object_id = cursor.last_object_id;
-                last_checkpoint = tokio::time::Instant::now();
-            }
-        }
-        if cursor.last_object_id != saved_object_id {
-            run_local_cache_io(|| index.save_scrub_cursor(cursor)).0?;
-        }
-        self.cache_scrub_stats.lock().progress = None;
-        Ok(())
     }
 }

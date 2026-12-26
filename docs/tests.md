@@ -384,6 +384,13 @@ writes `target/e2e-runs/<prefix>-summary.json` with each step's status,
 failed and skipped scenarios and matrix cell counts, and exits 1 when any step
 failed. Retained sandboxes follow `--retain` (default `on-failure`).
 
+Report the gate result as recorded. Under the
+[compatibility policy](persisted-format-compatibility.md#scope-and-binding-decisions),
+a client downgrade failure alone does not block release. A failed supported
+upgrade, loss of interoperability between supported peers or a data integrity
+failure still blocks release. Historical rollback requirements apply only to
+the releases named in those reports.
+
 To rerun one failed step against the binaries from the previous build, pass
 `--skip-build` and `--step` (repeatable). Without `--allow-dirty`, the gate
 refuses `--skip-build` when the test-successor manifest was built from a commit

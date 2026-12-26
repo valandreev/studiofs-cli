@@ -651,30 +651,7 @@ impl FetchScheduler {
             };
 
             match action {
-                Action::Fetch => {
-                    if matches!(local_cache_hint, LocalCacheHint::ConfirmedMiss) {
-                        match self.payload_store_get_async(object_id).await {
-                            Ok(Some(cached)) => {
-                                self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
-                                self.metrics
-                                    .cache_hit_bytes
-                                    .fetch_add(cached.len() as u64, Ordering::Relaxed);
-                                if let Some((_, tx)) = self.inflight.remove(&object_id) {
-                                    let _ = tx.send(BroadcastResult::Success(cached.clone()));
-                                }
-                                return Ok(cached);
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                if let Some((_, tx)) = self.inflight.remove(&object_id) {
-                                    let _ = tx.send(BroadcastResult::Failure);
-                                }
-                                return Err(error);
-                            }
-                        }
-                    }
-                    break;
-                }
+                Action::Fetch => break,
                 Action::Wait(mut rx) => {
                     // Wait for the fetcher to finish (with a generous timeout
                     // to avoid infinite hangs).
@@ -700,17 +677,29 @@ impl FetchScheduler {
 
         // ── We are the fetcher ──────────────────────────────────────
 
-        // Guard: if we panic or return early, clean up the inflight entry
-        // so waiters receive `Closed` and can retry.
-        let _cleanup = InFlightCleanup {
+        // Guard ownership before the first await. A sibling fetch can fail
+        // and cancel us even during the local cache recheck.
+        let cleanup = InFlightCleanup {
             object_id,
             inflight: &self.inflight,
             active: std::cell::Cell::new(true),
         };
 
-        let result = self.do_fetch_with_retry(object_id, keys, class).await;
+        // Another fetch may have filled the cache since either kind of miss.
+        // Scrub refetches must still bypass the cache.
+        let result = if local_cache_hint != LocalCacheHint::Skip
+            && let Some(cached) = self.payload_store_get_async(object_id).await?
+        {
+            self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .cache_hit_bytes
+                .fetch_add(cached.len() as u64, Ordering::Relaxed);
+            Ok(cached)
+        } else {
+            self.do_fetch_with_retry(object_id, keys, class).await
+        };
 
-        // Notify waiters before cleanup removes the entry.
+        // Hand off cache hits and remote results through the same sender.
         if let Some((_, tx)) = self.inflight.remove(&object_id) {
             let broadcast_result = match &result {
                 Ok(payload) => BroadcastResult::Success(payload.clone()),
@@ -719,7 +708,7 @@ impl FetchScheduler {
             let _ = tx.send(broadcast_result);
         }
         // Defuse cleanup guard — we already removed the entry.
-        _cleanup.defuse();
+        cleanup.defuse();
 
         result
     }
@@ -1582,14 +1571,13 @@ enum LocalCacheHint {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// In-flight cleanup guard (panic safety)
+// In-flight cleanup guard
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// RAII guard that removes the in-flight entry on drop if not defused.
 ///
-/// If the fetcher panics, this ensures the singleflight entry is removed so
-/// that waiters receive `RecvError::Closed` (and can re-enter as fetchers)
-/// rather than hanging forever.
+/// Cancellation, panic, or an early error releases ownership and signals
+/// failure so waiters can retry.
 struct InFlightCleanup<'a> {
     /// Object identifier for the singleflight in-flight guard.
     object_id: u64,
@@ -1610,7 +1598,6 @@ impl InFlightCleanup<'_> {
 impl Drop for InFlightCleanup<'_> {
     fn drop(&mut self) {
         if self.active.get() {
-            // Panic path: remove entry so waiters get Closed.
             let removed = self.inflight.remove(&self.object_id);
             if let Some((_, tx)) = removed {
                 // Tell waiters the fetch failed before the channel closes.
@@ -1783,6 +1770,58 @@ mod tests {
         assert!(remote.starts_with(SFEC_MAGIC));
         assert!(!remote.starts_with(STFS_MAGIC));
         remote
+    }
+
+    #[tokio::test]
+    async fn fast_path_miss_rechecks_cache_when_taking_over_singleflight() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (scheduler, raw, cache, config) = make_encrypted_fetch_scheduler(&tmp, "takeover");
+        let object_id = 43;
+        let keys = [fragment_key(&config, object_id, 0)];
+        let payload = Bytes::from_static(b"cached before handoff");
+        put_encrypted_fragment(&scheduler, &raw, &keys[0], payload.clone()).await;
+
+        let owner = scheduler.test_insert_inflight_fetch(object_id);
+        let finish_owner = async {
+            while owner.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            // The previous owner populated the cache but was cancelled before handoff.
+            cache.put(object_id, &payload, true).unwrap();
+            scheduler.inflight.remove(&object_id).unwrap();
+            owner.send(BroadcastResult::Failure).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(scheduler.fetch_block(object_id, &keys), finish_owner)
+        })
+        .await
+        .expect("waiter should take over after the owner exits");
+
+        assert_eq!(result.unwrap(), payload);
+        assert!(!scheduler.inflight.contains_key(&object_id));
+        assert_eq!(scheduler.metrics.s3_fetches.load(Ordering::Relaxed), 0);
+        assert_eq!(scheduler.metrics.cache_hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_fetch_during_cache_recheck_releases_singleflight_owner() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (scheduler, _raw, _cache, config) =
+            make_encrypted_fetch_scheduler(&tmp, "cancel-cache-recheck");
+        let available = scheduler.qos.foreground_local_io_available();
+        scheduler
+            .qos
+            .forget_foreground_local_io_permits_for_test(available);
+
+        let object_id = 42;
+        let keys = [fragment_key(&config, object_id, 0)];
+        let mut owner = Box::pin(scheduler.fetch_block_after_local_miss(object_id, &keys));
+        assert!(futures::poll!(&mut owner).is_pending());
+        let mut waiter = scheduler.inflight.get(&object_id).unwrap().subscribe();
+        drop(owner);
+
+        assert!(!scheduler.inflight.contains_key(&object_id));
+        assert!(matches!(waiter.try_recv(), Ok(BroadcastResult::Failure)));
     }
 
     #[tokio::test]

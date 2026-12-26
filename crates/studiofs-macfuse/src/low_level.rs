@@ -2759,7 +2759,7 @@ mod tests {
         });
         tracing::dispatcher::with_default(&dispatch, || {
             let token = CancellationToken::new();
-            let mut cancelled = Box::pin(token.cancelled());
+            let mut cancelled = std::pin::pin!(token.cancelled());
             let waker = std::task::Waker::from(Arc::new(PanickingWake));
             let mut context = std::task::Context::from_waker(&waker);
             assert!(cancelled.as_mut().poll(&mut context).is_pending());
@@ -2820,7 +2820,7 @@ mod tests {
         let original = CancellationToken::new();
         let duplicate = CancellationToken::new();
         let duplicate_registry_was_unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut duplicate_cancelled = Box::pin(duplicate.cancelled());
+        let mut duplicate_cancelled = std::pin::pin!(duplicate.cancelled());
         let waker = std::task::Waker::from(Arc::new(RegistryLookupWake {
             key,
             registry_was_unlocked: Arc::clone(&duplicate_registry_was_unlocked),
@@ -2861,7 +2861,7 @@ mod tests {
         let key = next_interrupt_key();
         let token = CancellationToken::new();
         let registry_was_unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut cancelled = Box::pin(token.cancelled());
+        let mut cancelled = std::pin::pin!(token.cancelled());
         let waker = std::task::Waker::from(Arc::new(RegistryLookupWake {
             key,
             registry_was_unlocked: Arc::clone(&registry_was_unlocked),
