@@ -283,11 +283,6 @@ fixed or upgraded.
 
 ## WinFSP Bridge (`studiofs-winfsp`)
 
-WinFSP does not expose extended attributes. On Windows, use
-[`studiofs status --path`](configuration.md#mounted-path-status) to inspect
-a mounted file or folder and [`studiofs wait-synced`](configuration.md#wait-synced)
-to wait for publication.
-
 ### Requirements
 
 - [WinFSP](https://winfsp.dev/) installed with the architecture-matching
@@ -1209,7 +1204,7 @@ cross-platform name-semantics changes.
 | Windows attrs | `win_attrs` field in `InodeAttr` | Ignored |
 | Hardlinks | Limited by NTFS | Full support |
 | Symlinks | Supported via reparse points | Full support |
-| Extended attrs | Via `xattrs` table | Via FUSE xattr callbacks |
+| Extended attrs | Unavailable. Use [`status --path`](configuration.md#mounted-path-status) and [`wait-synced`](configuration.md#wait-synced) on Windows. | FUSE callbacks include [read-only status attributes](#per-inode-status-on-linux-fuse-and-macfuse). |
 | File locking | Via WinFSP mechanisms | `flock()` support |
 
 `mounted-symlink-attribute-convergence` validates only behavior exposed through

@@ -104,8 +104,9 @@ fn invalid_relative_paths_never_select_a_mount() {
 }
 
 #[test]
-fn help_explains_the_snapshot_lifetime() {
+fn help_explains_idle_expiry_and_renewal() {
     let output = run(&["wait-synced", "--help"]);
     let help = String::from_utf8(output.stdout).unwrap();
-    assert!(help.contains("300 seconds") && help.contains("exit 1"));
+    assert!(help.contains("300 seconds of inactivity"));
+    assert!(help.contains("renews") && help.contains("exit 1"));
 }

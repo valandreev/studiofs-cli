@@ -22,7 +22,8 @@ mod tests;
 #[command(
     after_help = "Synced does not guarantee peer catch-up or replace an orderly unmount.
 Unflushed handle buffers are excluded. This command never flushes them.
-The mount expires snapshots after 300 seconds, even during an active wait.
+Snapshots expire after 300 seconds of inactivity. Each valid wait step renews
+the idle timer for the same snapshot without extending --timeout.
 Expiry ends the wait with exit 1. The command never captures a replacement.
 Exit codes: 0 synced, 1 other error, 2 timeout, 3 mount lost or absent,
 4 sticky upload error, 5 node budget exceeded."

@@ -435,7 +435,30 @@ async fn frozen_continuation_preserves_progress_at_deadline() {
 }
 
 #[tokio::test]
-async fn active_snapshot_expiry_is_terminal_even_with_longer_timeout() {
+async fn long_active_wait_resumes_without_a_fixed_lifetime_warning() {
+    let m = Mount::new();
+    let mut args = m.wait();
+    args.timeout = Some(Duration::from_secs(600));
+    let (code, out, err) = m
+        .invoke(
+            Query::Wait(&args),
+            vec![
+                json!({"request":first(),"response":step("progress")}),
+                json!({"request":next(),"response":step("synced")}),
+            ],
+        )
+        .await;
+    assert_eq!(code, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["result"],
+        "synced"
+    );
+    assert!(err.contains("unflushed"));
+    assert!(!err.contains("expires"));
+}
+
+#[tokio::test]
+async fn idle_snapshot_expiry_is_terminal_even_with_longer_timeout() {
     let m = Mount::new();
     let mut args = m.wait();
     args.timeout = Some(Duration::from_secs(600));
@@ -455,12 +478,12 @@ async fn active_snapshot_expiry_is_terminal_even_with_longer_timeout() {
             "unknown_or_expired_token"
         ])
     );
-    assert!(err.contains("300 seconds"));
+    assert!(!err.contains("expires active"));
     args.json = false;
     let (code, out, err) = m.invoke(Query::Wait(&args), replies).await;
     assert_eq!(code, 1);
     assert!(out.is_empty());
-    assert!(err.contains("expired") && err.contains("300 seconds"));
+    assert!(err.contains("expired") && !err.contains("expires active"));
 }
 
 #[tokio::test]

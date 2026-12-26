@@ -487,15 +487,18 @@ studiofs status <name> --path <relative-path> [--recursive [--all]] [--json]
 studiofs status --path <absolute-mounted-path> [--recursive [--all]] [--json]
 ```
 
-Path queries require a live mount with diagnostics protocol v6. Omit `..`
-components. Volume options `--verbose` and `--cache-dir` conflict with `--path`.
+Both path commands require a live mount with diagnostics protocol v6.
+With a v5 mount, the CLI reports `unsupported` in JSON and exits with code 1.
+Omit `..` components. The final symlink is inspected without following it.
+Volume options `--verbose` and `--cache-dir` conflict with `--path`.
 Exit 0 means the query returned a report. Inspect its `state` for publication.
 An absent or lost mount gives exit 3.
 
 `--recursive` reports counts and lists up to 20 non-synced entries.
 `--all` requires `--recursive` and includes synced entries too. Neither
 option bypasses the 1,000,000-entry walk limit. `--json` emits one object
-with `schema_version` 1, `state`, byte counts, `cached_bytes_granularity`
+with `schema_version` 1, the mount-relative `path`, `state`, `detail`,
+`logical_bytes`, `pending_bytes`, `cached_bytes`, `cached_bytes_granularity`
 (`object`), `skipped` and `truncated`. Recursive reports add `visible_entries`,
 `unique_inodes`, `counts`, `entries` and `omitted`. Unavailable counts are
 `null`. A truncated walk reports `unknown` even with `--all`.
@@ -513,13 +516,19 @@ Unflushed handle buffers are excluded. The wait never flushes them.
 
 - `--timeout` sets the overall deadline, including discovery and capture.
   Examples include `500ms`, `30s`, `2m` and `1h`. By default the client sets
-  no deadline. An expired snapshot ends the wait without recapturing it.
+  no deadline. The mount expires a snapshot after 300 seconds of inactivity.
+  Valid steps renew the idle timer, so an active wait can exceed five minutes
+  without extending the caller's deadline. If the mount reports
+  `unknown_or_expired_token`, the CLI exits 1 without taking a new snapshot.
 - `--node-budget` limits visible entries at capture. The default and maximum
   are 1,000,000.
 - `--json` writes one final object to stdout with `schema_version` 1, `result`,
   `remaining_inodes`, `remaining_bytes`, `metadata_gap`, `skipped`,
   `unflushed_handles` and `reasons`. Progress and warnings go to stderr.
   Missing counts are `null`. A zero metadata gap alone cannot prove success.
+  The result is `synced`, `error`, `timeout`, `not_mounted` or `truncated`.
+  For `error`, exit 4 identifies a sticky upload failure and exit 1 covers
+  other errors. A timeout can occur during capture or while awaiting progress.
 
 See the [wait exit codes](user-guide/en/22-settings-status-and-activity.md#wait-for-publication)
 and [review handoff example](user-guide/en/19-sync-bad-wi-fi-and-other-surprises.md#hand-off-a-review-export).

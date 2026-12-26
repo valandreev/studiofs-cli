@@ -94,12 +94,6 @@ pub(super) async fn run(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> io::Result<i32> {
-    if args.timeout.is_some_and(|t| t > Duration::from_secs(300)) {
-        writeln!(
-            err,
-            "warning: the mount expires active snapshots after 300 seconds, before the requested timeout"
-        )?;
-    }
     let mut last = None;
     let wait = poll(root, args, &mut last, err);
     let result = match args.timeout {

@@ -126,6 +126,8 @@ studiofs wait-synced "Z:\SH010\review\v03" --timeout 2m --json
 
 The wait captures the file versions and metadata work at the start. Folders include their tracked contents automatically. Earlier metadata work elsewhere on the volume can delay the result. New files and later independent writes do not extend the wait. The wait follows a file through a rename. If the file is deleted before publication, it may have no remaining work. Always verify the expected files separately.
 
+Use `--timeout` to bound the whole wait. Active waits can run longer than five minutes. The mount discards a snapshot after five minutes of inactivity. If that happens, the command stops without starting over. With `--json`, standard output contains one final result. Progress and warnings go to standard error.
+
 The command leaves unflushed data in open handles out of the snapshot and warns about those handles on standard error. It never flushes them. Close writers first. A successful wait cannot tell you that a colleague has caught up or replace an [orderly unmount](17-unplug-safely-studiofs-umount.md).
 
 | Wait exit code | What to do |
@@ -141,9 +143,9 @@ See [how to hand off a review export](19-sync-bad-wi-fi-and-other-surprises.md#h
 
 ## Read status by attribute name
 
-On Linux FUSE and macFUSE mounts with virtual status attributes, request `user.studiofs.sync_state` by name for the same four states. For byte counts, read `user.studiofs.logical_bytes`, `user.studiofs.pending_bytes` or `user.studiofs.cached_bytes`. Values are plain ASCII without a trailing newline. Counts are decimal or the literal `unknown`. Directories report their own state and zero bytes. Use the CLI for a subtree or on Windows.
+On Linux FUSE and macFUSE, request `user.studiofs.sync_state` for the same four states. Read `user.studiofs.logical_bytes`, `user.studiofs.pending_bytes` and `user.studiofs.cached_bytes` for decimal counts or `unknown`. These read-only names are hidden from attribute listings. See the [Linux and macOS commands](../../platform-bridges.md#per-inode-status-on-linux-fuse-and-macfuse) for examples.
 
-The mount hides the entire `user.studiofs.` prefix from attribute listings, including the scratch marker. Existing stored values under that prefix are shadowed. Setting or removing a reserved name on a writable mount fails with `EPERM`. Ordinary attributes outside the prefix keep working as before.
+Directory attributes describe the directory itself. Use `studiofs status --path <absolute-folder-path> --recursive` for a subtree. On Windows, use the CLI for both files and folders.
 
 ## When status cannot explain a warning
 

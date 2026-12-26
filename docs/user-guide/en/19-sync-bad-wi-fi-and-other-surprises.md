@@ -13,7 +13,7 @@ Suppose you are sending shot SH010 for review. In this fictional example, you ha
 
 1. Let the exporter finish successfully. Close the programs writing the movie and its metadata. Waiting for publication cannot finish an export or flush an open writer's buffers.
 2. Check that `SH010/review/v03/` contains the finished `SH010_v03.mp4` and its matching `SH010_v03.meta.json`. Open the clip and check the sidecar's shot and version. Make sure both files are tracked. Keep this folder unchanged during the handoff.
-3. On the exporting computer, check both names in the listing. Stop if either file is missing or marked `local-only`.
+3. On the exporting computer, check both names in the listing. Stop if the walk is truncated or either file is missing or marked `local-only`.
 
 ```bash
 folder=/mnt/StudioFS/projectfs/SH010/review/v03
