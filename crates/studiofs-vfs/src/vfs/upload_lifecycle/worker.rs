@@ -1139,6 +1139,7 @@ struct VfsCachedStorePort {
 impl CachedStorePort for VfsCachedStorePort {
     fn complete_upload(&self, op: &PendingUpload) {
         self.vfs.cached_store.complete_upload(op);
+        self.vfs.barriers.cleanup.notify_waiters();
     }
 
     fn submit_upload(&self, op: &PendingUpload) {
@@ -1164,6 +1165,7 @@ impl CachedStorePort for VfsCachedStorePort {
 
     fn cancel_upload(&self, op: &PendingUpload) {
         self.vfs.cached_store.cancel_upload(op);
+        self.vfs.barriers.cleanup.notify_waiters();
     }
 }
 
@@ -2618,6 +2620,7 @@ impl UploadLifecycleWorker {
 
     fn cancel_deleted_queued_upload(&self, op: PendingUpload) {
         self.vfs.cached_store.cancel_upload(&op);
+        self.vfs.barriers.cleanup.notify_waiters();
         self.vfs
             .state
             .upload

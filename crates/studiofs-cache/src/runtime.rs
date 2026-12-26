@@ -2197,16 +2197,8 @@ impl LocalPayloadBackend for LocalPayloadBackendRuntime {
     }
 
     fn object_stats(&self, object_id: u64) -> Option<LocalPayloadObjectStats> {
-        match self.index.get_entry(object_id) {
-            Ok(Some(entry)) => Some(LocalPayloadObjectStats {
-                payload_len: entry.payload_len,
-                lifecycle: entry.lifecycle,
-                origin: entry.origin,
-                upload_state: entry.upload_state,
-                last_access_unix_millis: entry.last_access_unix_millis,
-                evictable: entry.evictable && !self.is_runtime_pinned(object_id),
-            }),
-            Ok(None) => None,
+        match self.try_object_stats(object_id) {
+            Ok(stats) => stats,
             Err(error) => {
                 warn!(
                     object_id,
@@ -2216,6 +2208,23 @@ impl LocalPayloadBackend for LocalPayloadBackendRuntime {
                 None
             }
         }
+    }
+
+    fn try_object_stats(
+        &self,
+        object_id: u64,
+    ) -> Result<Option<LocalPayloadObjectStats>, LocalPayloadBackendError> {
+        Ok(self
+            .index
+            .get_entry(object_id)?
+            .map(|entry| LocalPayloadObjectStats {
+                payload_len: entry.payload_len,
+                lifecycle: entry.lifecycle,
+                origin: entry.origin,
+                upload_state: entry.upload_state,
+                last_access_unix_millis: entry.last_access_unix_millis,
+                evictable: entry.evictable && !self.is_runtime_pinned(object_id),
+            }))
     }
 
     fn object_ids(&self) -> Vec<u64> {
@@ -3593,6 +3602,11 @@ mod tests {
         backend.put(10, b"local-pending", false).unwrap();
         backend.put(11, b"downloaded-cache", true).unwrap();
 
+        assert!(backend.try_object_stats(12).unwrap().is_none());
+        assert_eq!(
+            backend.try_object_stats(10).unwrap().unwrap().payload_len,
+            13
+        );
         let pending = backend.object_stats(10).unwrap();
         assert_eq!(pending.origin, LocalPayloadOrigin::Local);
         assert_eq!(pending.upload_state, LocalPayloadUploadState::Pending);

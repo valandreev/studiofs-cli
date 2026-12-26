@@ -2411,6 +2411,34 @@ impl StudioVfs {
         self.state.local_dirty.pending_bytes.load(Ordering::Relaxed)
     }
 
+    /// Snapshot only this inode. Unpersisted slice descriptors refer to the
+    /// buffered blocks already counted here, not additional payloads.
+    pub(super) fn collect_dirty_bytes(
+        &self,
+        ino: Ino,
+        bytes: &mut super::path_status::PendingBytes,
+    ) {
+        {
+            let pending = self.state.local_dirty.pending_payloads.lock();
+            for (_, payload) in pending.range((ino, 0)..=(ino, u32::MAX)) {
+                let len = payload.logical_len() as u64;
+                if let Some(id) = payload.reserved_object_id {
+                    bytes.object(id, len);
+                } else {
+                    bytes.buffered = bytes.buffered.and_then(|n| n.checked_add(len));
+                }
+            }
+        }
+        let pending = self.state.local_dirty.pending_chunk_slices.lock();
+        if let Some(chunks) = pending.get(&ino) {
+            for slice in chunks.values().flatten() {
+                if let Some(id) = slice.object_id {
+                    bytes.object(id, 0);
+                }
+            }
+        }
+    }
+
     pub(super) fn has_pending_local_dirty_payloads_for_inode(&self, ino: Ino) -> bool {
         if self
             .state
@@ -3353,6 +3381,7 @@ impl StudioVfs {
             self.recycle_write_buffer(buffer);
         }
         self.clear_pending_dirty_slices_for_inode(ino);
+        self.barriers.cleanup.notify_waiters();
     }
 
     pub(super) fn clear_pending_payload(&self, ino: Ino, block_index: u32) {

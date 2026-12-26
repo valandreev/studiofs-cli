@@ -5332,7 +5332,7 @@ fn assert_local_durable_not_remote_ready_boundary(
     );
 }
 
-fn mark_all_overlay_objects_uploaded(
+pub(super) fn mark_all_overlay_objects_uploaded(
     vfs: &Arc<StudioVfs>,
     meta: &Arc<RedbMetaEngine>,
     ino: Ino,
@@ -5365,7 +5365,7 @@ fn mark_all_overlay_objects_uploaded(
     (attr.content_epoch, object_ids)
 }
 
-fn publish_current_file_graph(
+pub(super) fn publish_current_file_graph(
     meta: &Arc<RedbMetaEngine>,
     ino: Ino,
     content_epoch: u64,

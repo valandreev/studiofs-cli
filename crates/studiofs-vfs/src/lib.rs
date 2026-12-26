@@ -57,15 +57,16 @@ pub use studiofs_meta::types::{SetattrArgs, TimeSpec};
 pub use upload::UploadScheduler;
 pub use utils::parse_size_bytes;
 pub use vfs::{
-    AttributeObservation, DirEntryWithAttr, DirectoryEnumerationObservation, KernelInvalidator,
-    LocalSyncPolicy, LockKind, LogicalQuotaStatus, NamespaceParent, NamespacePathStyle,
-    NamespaceResolver, NativeTrashProfile, OpenFile, OpenFlags, RUNTIME_STATS_FILE_INO,
-    RUNTIME_STATS_FILE_NAME, RUNTIME_STATS_FILE_NAME_STR, RUNTIME_STATS_FILE_REPORTED_SIZE,
-    RUNTIME_STATS_SCHEMA_VERSION, RUNTIME_STATS_SECTIONS, ReadAheadOwner, RuntimeLatencyBucket,
-    RuntimeLatencyHistogram, RuntimeScalarMetric, RuntimeStatsParseError, RuntimeStatsSection,
-    RuntimeStatsSnapshot, ScratchCleanOutcome, ScratchConflictSummary, ScratchListEntry,
-    ScratchOrphanSummary, ScratchPromoteOverLimitEntry, ScratchPromotePathOutcome,
-    ScratchRestoreOutcome, ScratchRuleFileWarning, StatFs, StudioVfs, VFS_RUNTIME_EVENT_CAPACITY,
+    AttributeObservation, CacheGranularity, DirEntryWithAttr, DirectoryEnumerationObservation,
+    KernelInvalidator, LocalSyncPolicy, LockKind, LogicalQuotaStatus, NamespaceParent,
+    NamespacePathStyle, NamespaceResolver, NativeTrashProfile, OpenFile, OpenFlags, PathByteCounts,
+    PathSyncDetail, PathSyncState, PathSyncStatus, RUNTIME_STATS_FILE_INO, RUNTIME_STATS_FILE_NAME,
+    RUNTIME_STATS_FILE_NAME_STR, RUNTIME_STATS_FILE_REPORTED_SIZE, RUNTIME_STATS_SCHEMA_VERSION,
+    RUNTIME_STATS_SECTIONS, ReadAheadOwner, RuntimeLatencyBucket, RuntimeLatencyHistogram,
+    RuntimeScalarMetric, RuntimeStatsParseError, RuntimeStatsSection, RuntimeStatsSnapshot,
+    ScratchCleanOutcome, ScratchConflictSummary, ScratchListEntry, ScratchOrphanSummary,
+    ScratchPromoteOverLimitEntry, ScratchPromotePathOutcome, ScratchRestoreOutcome,
+    ScratchRuleFileWarning, StatFs, StudioVfs, VFS_RUNTIME_EVENT_CAPACITY,
     VfsAttrReadCacheSnapshot, VfsCachePipelineMaterializeStats, VfsCachePipelineStats,
     VfsCacheScrubCorruption, VfsCacheScrubProgress, VfsCacheScrubSnapshot, VfsCacheStateSnapshot,
     VfsConfig, VfsConfigRaw, VfsConfigValidated, VfsError, VfsFetchStats,
@@ -89,4 +90,8 @@ pub use vfs::{
     is_hidden_platform_root_metadata_name, list_scratch_entries_offline,
     list_scratch_orphans_offline, promote_scratch_path_offline, read_runtime_stats_buffer,
     restore_scratch_orphan_offline, scratch_promote_entry_limit_from_env,
+};
+pub use vfs::{
+    BarrierError, BarrierOutcome, BarrierProgress, BarrierToken, DEFAULT_SUBTREE_NODE_BUDGET,
+    SubtreeEntry, SubtreeStatus,
 };

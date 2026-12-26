@@ -5013,3 +5013,111 @@ fn failed_publication_replays_to_remote_head_before_next_publish() {
     let backlog = pg.replication_backlog();
     assert_eq!((backlog.pending_ops, backlog.inflight_ops), (0, 0));
 }
+
+#[test]
+fn inode_sync_evidence_uses_shared_journal_only_on_shared_engine() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let attr = pg.local.create_file(1, b"status", 0, 0, 0o644).unwrap();
+    assert!(
+        pg.local
+            .inode_sync_evidence(attr.ino, false)
+            .unwrap()
+            .shared_generation
+            .is_none()
+    );
+    let expected = pg.local_outbound_ack_snapshot().unwrap().local_event_end;
+    let read_only = ReadOnlyMetaEngine::new(Arc::new(pg));
+    let sample = read_only.inode_sync_evidence(attr.ino, false).unwrap();
+    assert_eq!(sample.shared_generation, Some(expected));
+    assert!(sample.metadata_pending);
+}
+
+fn path_snapshot_shared_contract(pg: PgMetaEngine) {
+    let file = uploaded_pending_file(&pg, b"captured", 8001);
+    let capture = pg.path_snapshot().unwrap();
+    let initial = capture.positions().unwrap().0;
+    let progress = capture.progress();
+    let watch = progress.subscribe();
+    assert!(watch.seal(initial, std::iter::once((file.ino, file.content_epoch))));
+    drop(capture);
+    pg.local_journal()
+        .persist_flushed_event_seq(initial)
+        .unwrap();
+    let wake = progress.notified();
+    assert!(
+        pg.publish_regular_file_overlay_to_base_if_matches(file.ino, file.content_epoch)
+            .unwrap()
+    );
+    assert!(futures::FutureExt::now_or_never(wake).is_some());
+    let final_end = pg.local_outbound_ack_snapshot().unwrap().local_event_end;
+    assert!(final_end > initial);
+    pg.create_dir(ROOT_INO, b"unrelated", 0, 0, 0o755).unwrap();
+    let required = watch.finalization_end(file.ino).unwrap();
+    assert_eq!(required, final_end);
+    assert!(pg.local_outbound_ack_snapshot().unwrap().durable_cursor < required);
+    let wake = progress.notified();
+    pg.local_journal()
+        .persist_flushed_event_seq(final_end)
+        .unwrap();
+    assert!(futures::FutureExt::now_or_never(wake).is_some());
+    let acknowledged = pg.local_outbound_ack_snapshot().unwrap();
+    assert!(acknowledged.durable_cursor >= required);
+    assert!(acknowledged.durable_cursor < acknowledged.local_event_end);
+}
+
+#[test]
+fn path_snapshot_postgres_finalization() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    path_snapshot_shared_contract(pg);
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn path_snapshot_redis_oss_finalization() {
+    use crate::redis_engine::{
+        RedisEventLogAdapter, RedisKeyPrefix, publish::test_support::ScriptedTransport,
+    };
+    let (_dir, mut pg) = temp_pg_engine_for_unit();
+    let adapter = RedisEventLogAdapter::new(
+        Arc::new(ScriptedTransport::new(vec![])),
+        RedisKeyPrefix::default_v1(),
+    );
+    pg.backend = crate::pg_engine::shared_backend::SharedBackendHandle::redis(
+        Arc::new(adapter),
+        Duration::from_secs(1),
+    );
+    path_snapshot_shared_contract(pg);
+}
+
+#[test]
+fn path_snapshot_finalization_receipt_survives_ack_and_pruning_between_steps() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let file = uploaded_pending_file(&pg, b"pending", 8030);
+    let watch = pg.path_snapshot().unwrap().progress().subscribe();
+    let initial = pg.path_snapshot().unwrap().positions().unwrap().0;
+    assert!(
+        pg.publish_regular_file_overlay_to_base_if_matches(file.ino, file.content_epoch)
+            .unwrap()
+    );
+    let end = pg.local_outbound_ack_snapshot().unwrap().local_event_end;
+    pg.local_journal().persist_flushed_event_seq(end).unwrap();
+    pg.prune_local_event_log_once().unwrap();
+    assert!(pg.local.read_events_range(initial, end).unwrap().is_empty());
+    assert!(watch.seal(initial, std::iter::once((file.ino, file.content_epoch))));
+    assert_eq!(watch.finalization_end(file.ino), Some(end));
+}
+
+#[test]
+fn path_snapshot_wakes_on_lifecycle_change_and_rename() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let progress = pg.path_snapshot().unwrap().progress();
+    let wake = progress.notified();
+    pg.transition_pg_sync_lifecycle(PgSyncLifecycle::Degraded);
+    assert_eq!(pg.current_pg_sync_lifecycle(), PgSyncLifecycle::Degraded);
+    assert!(futures::FutureExt::now_or_never(wake).is_some());
+    pg.local.create_file(ROOT_INO, b"a", 0, 0, 0o644).unwrap();
+    pg.local.create_file(ROOT_INO, b"b", 0, 0, 0o644).unwrap();
+    let wake = progress.notified();
+    pg.local.rename(ROOT_INO, b"a", ROOT_INO, b"b").unwrap();
+    assert!(futures::FutureExt::now_or_never(wake).is_some());
+}

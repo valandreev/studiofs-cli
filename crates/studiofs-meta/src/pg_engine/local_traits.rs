@@ -48,6 +48,19 @@ impl MetaInodes for PgMetaEngine {
         self.local.get_attr(ino)
     }
 
+    fn path_snapshot(&self) -> MetaResult<Box<dyn crate::engine::PathReadSnapshot>> {
+        self.local.open_path_snapshot(true)
+    }
+
+    fn inode_sync_evidence(
+        &self,
+        ino: Ino,
+        include_objects: bool,
+    ) -> MetaResult<crate::engine::InodeSyncEvidence> {
+        self.local
+            .read_inode_sync_evidence(ino, include_objects, true)
+    }
+
     fn get_inode_lifecycle(&self, ino: Ino) -> MetaResult<Option<InodeLifecycleRecord>> {
         self.local.get_inode_lifecycle(ino)
     }

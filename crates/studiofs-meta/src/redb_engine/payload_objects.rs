@@ -587,17 +587,23 @@ impl MetaPayloadObjects for RedbMetaEngine {
         }
         let txn = self.begin_write_txn()?;
         let mut published = Vec::with_capacity(requests.len());
+        let mut receipts = Vec::new();
         for &(ino, expected_epoch) in requests {
-            published.push(
-                Self::publish_regular_file_overlay_to_base_if_matches_in_txn(
-                    &txn,
-                    ino,
-                    expected_epoch,
-                )?,
-            );
+            let receipt = Self::publish_regular_file_overlay_to_base_if_matches_in_txn(
+                &txn,
+                ino,
+                expected_epoch,
+            )?;
+            published.push(receipt.is_some());
+            if let Some((epoch, end)) = receipt {
+                receipts.push((ino, epoch, end));
+            }
         }
         txn.commit()
             .map_err(|e| MetaError::Storage(e.to_string()))?;
+        if !receipts.is_empty() {
+            self.publication_progress.finalized(&receipts);
+        }
         Ok(published)
     }
 
@@ -757,7 +763,7 @@ impl RedbMetaEngine {
         txn: &redb::WriteTransaction,
         ino: Ino,
         expected_epoch: u64,
-    ) -> MetaResult<bool> {
+    ) -> MetaResult<Option<(u64, u64)>> {
         let inodes = txn
             .open_table(INODES_TABLE)
             .map_err(|e| MetaError::Storage(e.to_string()))?;
@@ -766,11 +772,11 @@ impl RedbMetaEngine {
             .map_err(|e| MetaError::Storage(e.to_string()))?
         {
             Some(g) => g.value().to_vec(),
-            None => return Ok(false),
+            None => return Ok(None),
         };
         let mut attr: InodeAttr = decode(&attr_bytes)?;
         if attr.content_epoch != expected_epoch {
-            return Ok(false);
+            return Ok(None);
         }
         let base_regular_file = txn
             .open_table(REGULAR_FILE_BASE_TABLE)
@@ -788,7 +794,7 @@ impl RedbMetaEngine {
             match Self::publish_regular_file_overlay_to_base_in_txn(txn, ino)? {
                 Some(published) => published,
                 None if is_unpublished_empty => (0, Vec::new()),
-                None => return Ok(false),
+                None => return Ok(None),
             };
         let published_base_chunks = Self::regular_file_chunk_rows_for_inode_in_write_txn(
             txn,
@@ -869,9 +875,13 @@ impl RedbMetaEngine {
         }
         drop(pending_replace);
         // The ready SetAttr immediately follows this publish, pairing each payload with its EOF.
-        Self::append_event_in_txn(txn, &crate::events::MetaEvent::SetAttr { attr })?;
+        let epoch = attr.committed_content_epoch;
+        let seq = Self::append_event_returning_seq_in_txn(
+            txn,
+            &crate::events::MetaEvent::SetAttr { attr },
+        )?;
 
-        Ok(true)
+        Ok(Some((epoch, seq + 1)))
     }
 
     pub(super) fn apply_regular_file_overlay_mutation_in_txn(
@@ -1205,7 +1215,11 @@ impl RedbMetaEngine {
             .transpose()?;
         // Liveness is an exact namespace binding, never `nlink`: a flush through
         // an unlinked open handle rewrites its stale `nlink=1` snapshot.
-        let missing = Self::inode_missing_in_write_txn(&txn, ino)?;
+        let attr = match Self::get_attr_merged_in_write_txn(&txn, ino) {
+            Ok(attr) => Some(attr),
+            Err(MetaError::InodeNotFound(missing)) if missing == ino => None,
+            Err(error) => return Err(error),
+        };
         // A binding may reconcile before its attributes, including on a
         // repeated finalization after a previous pass retired the journal.
         if Self::has_authoritative_binding_in_write_txn(&txn, ino)? {
@@ -1216,7 +1230,7 @@ impl RedbMetaEngine {
             }
             return Ok(OrphanInodeFinalization::Live);
         }
-        if missing && deferred.is_none() {
+        if attr.is_none() && deferred.is_none() {
             // Already finalized (a sweep and a last close may both try).
             return Ok(OrphanInodeFinalization::Removed {
                 removed_ids: Vec::new(),
@@ -1230,6 +1244,24 @@ impl RedbMetaEngine {
             return Ok(OrphanInodeFinalization::Deferred);
         }
 
+        // Both last-close unlink and retained rename displacement reach this
+        // guard. Remember proof only for active watches, never in recovery rows.
+        let limit = crate::publication_progress::PublicationWatch::CAPTURE_LIMIT;
+        let mut unpublished = attr
+            .filter(|attr| {
+                deferred.is_some()
+                    && attr.kind == FileType::RegularFile
+                    && (attr.is_unpublished_empty_draft()
+                        || attr.content_epoch > attr.committed_content_epoch)
+            })
+            .and_then(|attr| {
+                let row = Self::get_inode_lifecycle_in_write_txn(&txn, ino).ok()??;
+                if row.deferred_cleanup_object_ids.len() > limit {
+                    return None;
+                }
+                let objects: BTreeSet<_> = row.deferred_cleanup_object_ids.into_iter().collect();
+                Some((attr, objects))
+            });
         let mut usage = std::collections::BTreeMap::new();
         for table in [REGULAR_FILE_OVERLAY_TABLE, REGULAR_FILE_BASE_TABLE] {
             for chunk_state in
@@ -1237,6 +1269,14 @@ impl RedbMetaEngine {
             {
                 for slice in chunk_state.slices.values() {
                     if let Some(block) = &slice.payload {
+                        if slice.payload_state == crate::schema::PayloadRefState::Uploaded
+                            && let Some((_, objects)) = &mut unpublished
+                        {
+                            objects.insert(block.object_id);
+                            if objects.len() > limit {
+                                unpublished = None;
+                            }
+                        }
                         record_regular_file_object_usage(&mut usage, block);
                     }
                 }
@@ -1259,7 +1299,10 @@ impl RedbMetaEngine {
         Self::remove_inode_overlay_in_txn(&txn, ino)?;
         Self::clear_inode_overlay_aux_in_txn(&txn, ino)?;
         Self::remove_inode_lifecycle_in_txn(&txn, ino)?;
-        Self::append_event_in_txn(&txn, &crate::events::MetaEvent::RemoveAttr { ino })?;
+        let seq = Self::append_event_returning_seq_in_txn(
+            &txn,
+            &crate::events::MetaEvent::RemoveAttr { ino },
+        )?;
         Self::remove_deferred_delete_in_txn(&txn, ino)?;
         if freed_bytes > 0 {
             Self::update_counter_in_txn(&txn, counters::USED_SPACE, |current| {
@@ -1268,6 +1311,15 @@ impl RedbMetaEngine {
         }
         txn.commit()
             .map_err(|e| MetaError::Storage(e.to_string()))?;
+        if let Some((attr, objects)) = unpublished {
+            self.publication_progress.orphan_removed(
+                ino,
+                attr.content_epoch,
+                attr.committed_content_epoch,
+                seq + 1,
+                objects.into_iter().collect(),
+            );
+        }
         Ok(OrphanInodeFinalization::Removed {
             removed_ids,
             freed_bytes,

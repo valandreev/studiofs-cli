@@ -167,6 +167,7 @@ fn removal_fault_engine(backend: &RemoveFaultBackend) -> RedbMetaEngine {
         settings_cache: Mutex::default(),
         invalidation_journal: Mutex::default(),
         invalidation_notify: Arc::new(tokio::sync::Notify::new()),
+        publication_progress: Arc::default(),
         allocator_state_write_hook: Mutex::new(None),
     }
 }

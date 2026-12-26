@@ -813,6 +813,7 @@ impl PgMetaEngine {
                 .compare_exchange(current_raw, next as u8, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                self.local.publication_progress.notify_waiters();
                 return true;
             }
         }

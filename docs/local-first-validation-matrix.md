@@ -293,21 +293,23 @@ closes.
 
 ## Planned: per-path sync status gate (ADR 0016)
 
-[ADR 0016](adr/0016-per-path-sync-status-and-barrier.md) is implemented in the
-Linear project "[0.3.0] Per-path sync & cache status" after sync health. Each
-invariant gets its tests in the owning issue; this table names the evidence
-that must exist before the gate closes.
+[ADR 0016](adr/0016-per-path-sync-status-and-barrier.md) is accepted for
+the 0.3.3 per-path sync and cache status project. The following evidence is
+still planned. Use [sync health v1](diagnostics-sync-health.md) as the
+vocabulary reference and replace these descriptions with test names as each
+stage ships.
 
-| Invariant | Evidence (owning issue) |
+| Invariant | Required evidence |
 |---|---|
-| A path is `synced` only when its content is published with matching epochs and it has no overlay metadata, dirty attributes, or local dirty payloads; unreadable or degraded inputs report `unknown`, never `synced` | classifier unit tests per lifecycle state, metadata-only change, sticky error, and degraded PG; lock-order test |
-| Byte counters do not hide pending data; `cached_bytes` is object-granular | cached, evicted, remote-only, and packed-object tests |
-| Recursive status is bounded, does not follow symlinks, counts hardlinks once, skips local-only subtrees, and reports a truncated walk as `unknown` | traversal tests |
-| A barrier waits only for its snapshot: later writes do not extend it, metadata waits for the watermark, sticky errors end it, and no publication notification is missed | snapshot and wait tests |
-| Per-path requests run only in the mounted process, are authenticated, cannot escape the mount, and keep v5 requests working | IPC v6 protocol and compatibility tests |
-| CLI output and exit codes are stable; an unmounted volume or a mount lost during a wait never reports success | golden output and exit-code tests |
-| Mounted status and barrier work with live PostgreSQL and S3, including S3 outage and unmount during a wait | `studiofs-e2e` scenario on Linux FUSE and WinFSP, macOS smoke |
-| `user.studiofs.*` is read-only, hidden from `listxattr`, and leaves other xattrs and xfstests unchanged | xattr unit tests; mounted xattr scenario on Linux FUSE and macFUSE and the xfstests xattr subset |
+| The four states map to outbound health at inode scope. Only fresh, consistent publication evidence permits `synced`. | Classifier tests for each lifecycle state, writer bytes, dirty attributes, metadata-only changes and sticky errors. Check `pending_writes`, `uploading`, `publishing_metadata`, `metadata_sync_pending`, `sync_failed`, `status_unavailable` and the `local-only` exclusion. Exercise concurrent writes under the VFS lock order. |
+| Unavailable evidence never becomes `synced` or zero pending. Publication is independent of inbound lag and connection status. | Cover stale, missing, conflicting and restarted samples, degraded and fatal lifecycles, unreadable inputs and preserved failure or pending evidence. Distinguish acceptance, observed disk sync, S3 completion and shared metadata acknowledgement. |
+| Byte counts distinguish logical size, pending payloads and object-granular residency. | Fully cached, partly evicted, remote-only, packed-object and non-regular cases. Verify pending bytes after publication and metadata still pending with no payload work. |
+| Recursive status is bounded, cancellable and read-only. Truncation yields `unknown`. | Walk tests for budget exhaustion, symlink loops, concurrent rename and skipped subtrees. Use hard links and packed objects to separate entry counts, unique inodes and summed residency from physical usage. Assert no fetch, recency update or prefetch. |
+| The barrier waits for captured epochs, the volume watermark **and** shared acknowledgement of subsequent finalization for those epochs. | Shared tests on PostgreSQL and one of Valkey or Redis OSS. Pass the initial watermark before finalization and verify the wait stays open. Cover metadata-only rename, unlink, deletion without obligation, excluded handles and paths, independent later writes, sticky errors, deadline and publication between check and wait. |
+| Authenticated IPC v6 stays inside the selected mount and preserves v5 collection. | Golden `PathStatus` and `WaitSynced` round trips, paging, invalid paths, authentication, token expiry, shutdown and cancellation. Exercise v5/v6 discovery, session and existing requests in both directions, unsupported path requests on v5 and unchanged bounded Health and runtime summary polling. |
+| CLI results distinguish partial, unavailable and complete answers. | Human and JSON goldens for file, directory, recursive, skipped, truncated and unknown results, plus unchanged plain status. Fake-server tests for all six wait exit codes, including timeout, mount loss and sticky failure. Verify the unflushed-handle warning and exit 3 when unmounted. |
+| Stage 1 proves captured publication before checking eventual peer visibility separately. | Reuse one registered `studiofs-e2e` scenario with disposable S3 and both backend choices above on Linux FUSE and WinFSP, plus a macFUSE smoke run. Check recursive status, late finalization, expected bytes and EOF on a peer, rename, later writes, S3 outage and recovery, and unmount during a wait. Retain diagnostics and use bounded observable waits. |
+| Stage 2 exposes fresh per-inode state and read-only byte xattrs without changing unrelated names. | Test size probes, memo invalidation, shadowed names, hidden listing and `EPERM` on mutation. Run mounted Linux FUSE and macFUSE checks including `cp -a`, `rsync -X` and the xfstests xattr subset. Windows uses the CLI. Count FSKit only if shipped. |
 
 ## Background local cache scrub gate (ADR 0017)
 

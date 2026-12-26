@@ -524,6 +524,7 @@ impl VfsBootstrap {
         };
 
         Arc::new(StudioVfs {
+            barriers: Default::default(),
             ignore_rules: super::ignore_rules::IgnoreRules::load(
                 meta.as_ref(),
                 resources.local_payload_backend.clone(),

@@ -1356,3 +1356,41 @@ fn rmdir_without_visibility_filter_leaves_dangling_child_to_vfs_heal() {
     ));
     assert_eq!(replica.get_counter(NEXT_EVENT_SEQ).unwrap(), start);
 }
+
+#[test]
+fn path_snapshot_preserves_base_and_overlay_across_rename_and_stops_early() {
+    let source = temp_engine();
+    for name in [b"one", b"two"] {
+        let attr = source.create_file(ROOT_INO, name, 0, 0, 0o644).unwrap();
+        mark_empty_file_published(&source, attr.ino);
+    }
+    let meta = temp_engine();
+    meta.import_snapshot(&source.export_snapshot().unwrap())
+        .unwrap();
+    meta.rename(ROOT_INO, b"one", ROOT_INO, b"overlay").unwrap();
+    let before = meta.readdir(ROOT_INO).unwrap();
+    let snapshot = meta.path_snapshot().unwrap();
+    meta.rename(ROOT_INO, b"overlay", ROOT_INO, b"later")
+        .unwrap();
+    let mut visible = vec![];
+    snapshot
+        .visit_children(ROOT_INO, &mut |entry| {
+            visible.push(entry);
+            false
+        })
+        .unwrap();
+    assert_eq!(visible.len(), 1);
+    visible.clear();
+    snapshot
+        .visit_children(ROOT_INO, &mut |entry| {
+            visible.push(entry);
+            true
+        })
+        .unwrap();
+    let names = |rows: Vec<DirEntry>| {
+        rows.into_iter()
+            .map(|e| e.name)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(names(visible), names(before));
+}

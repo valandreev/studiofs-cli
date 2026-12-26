@@ -190,6 +190,7 @@ struct FileWriter {
     next_object_id: u64,
     chunks: BTreeMap<ChunkId, ChunkWriter>,
     dirty_bytes: usize,
+    buffered_handles: HashSet<u64>,
     last_write: Instant,
     dirty_since: Instant,
     sticky_error: Option<StickyError>,
@@ -204,6 +205,7 @@ impl FileWriter {
                 next_object_id,
                 chunks: BTreeMap::new(),
                 dirty_bytes: 0,
+                buffered_handles: HashSet::new(),
                 last_write: Instant::now(),
                 dirty_since: Instant::now(),
                 sticky_error: None,
@@ -524,7 +526,9 @@ impl MountedWriterStack {
             file.visible_len = file.visible_len.max(end);
             if file.dirty_bytes == 0 {
                 file.dirty_since = Instant::now();
+                file.buffered_handles.clear();
             }
+            file.buffered_handles.insert(spec.fh);
             file.dirty_bytes = file.dirty_bytes.saturating_add(accepted_delta);
             accepted_dirty_bytes = accepted_dirty_bytes.saturating_add(accepted_delta);
             self.dirty_bytes.fetch_add(accepted_delta, Ordering::AcqRel);
@@ -1111,6 +1115,22 @@ impl MountedWriterStack {
         Ok(finished)
     }
 
+    /// Writer contributors and detached pages sampled under one file guard.
+    pub(super) fn buffered_handles(&self, ino: Ino) -> (Vec<u64>, bool) {
+        let shard = self.shards[Self::inode_shard_index(ino)].lock();
+        let Some(file) = shard.files.get(&ino) else {
+            return (Vec::new(), false);
+        };
+        let file = file.lock();
+        let materializing = has_detached_slices(&file);
+        let handles = if file.dirty_bytes == 0 {
+            Vec::new()
+        } else {
+            file.buffered_handles.iter().copied().collect()
+        };
+        (handles, materializing)
+    }
+
     pub(super) fn mark_closed(&self, fh: u64) {
         let handle_shard_index = Self::handle_shard_index(fh);
         let ino = self.handle_shards[handle_shard_index]
@@ -1118,7 +1138,7 @@ impl MountedWriterStack {
             .ino_by_handle
             .remove(&fh);
         if let Some(ino) = ino {
-            self.release_handle_for_inode(ino);
+            self.release_handle_for_inode(ino, fh);
         }
     }
 
@@ -1217,6 +1237,18 @@ impl MountedWriterStack {
         let shard = self.shards[Self::inode_shard_index(ino)].lock();
         let mut file = shard.files[&ino].lock();
         file.last_write -= by;
+    }
+
+    /// Detached pages have left dirty_bytes but may not yet have a local
+    /// dirty owner. During that handoff no exact buffered count is available.
+    pub(super) fn pending_writer_bytes(&self, ino: Ino) -> Option<usize> {
+        let file = {
+            let shard = self.shards[Self::inode_shard_index(ino)].lock();
+            shard.files.get(&ino).cloned()
+        };
+        let Some(file) = file else { return Some(0) };
+        let file = file.lock();
+        (!has_detached_slices(&file)).then_some(file.dirty_bytes)
     }
 
     pub(super) fn dirty_bytes_for_inode(&self, ino: Ino) -> usize {
@@ -1445,14 +1477,17 @@ impl MountedWriterStack {
             return;
         }
         if let Some(previous_ino) = previous_ino {
-            self.release_handle_for_inode(previous_ino);
+            self.release_handle_for_inode(previous_ino, fh);
         }
         let mut shard = self.shards[Self::inode_shard_index(ino)].lock();
         *shard.handle_counts_by_ino.entry(ino).or_default() += 1;
     }
 
-    fn release_handle_for_inode(&self, ino: Ino) {
+    fn release_handle_for_inode(&self, ino: Ino, fh: u64) {
         let mut shard = self.shards[Self::inode_shard_index(ino)].lock();
+        if let Some(file) = shard.files.get(&ino) {
+            file.lock().buffered_handles.remove(&fh);
+        }
         if let Some(count) = shard.handle_counts_by_ino.get_mut(&ino) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -1518,12 +1553,15 @@ fn file_is_clean_and_materialized(file: &FileWriter) -> bool {
 }
 
 fn file_is_settled(file: &FileWriter) -> bool {
-    file.dirty_bytes == 0
-        && file.chunks.values().all(|chunk| {
-            chunk.slices.iter().all(|slice| {
-                slice.materializing.is_empty() && slice.pending_materialization.is_empty()
-            })
+    file.dirty_bytes == 0 && !has_detached_slices(file)
+}
+
+fn has_detached_slices(file: &FileWriter) -> bool {
+    file.chunks.values().any(|chunk| {
+        chunk.slices.iter().any(|slice| {
+            !slice.materializing.is_empty() || !slice.pending_materialization.is_empty()
         })
+    })
 }
 
 /// Drops buffered slices whose whole range a newer buffered slice of the same
@@ -3080,6 +3118,7 @@ mod tests {
             .finish_inode(7)
             .expect_err("first materialization fails");
         assert_transient_local_payload_error(&materialization_error);
+        assert_eq!(stack.pending_writer_bytes(7), None);
         let materialization_source = match &materialization_error {
             WriterStackError::CachedStore { source } => Arc::clone(source),
             other => panic!("expected cached-store error, got {other}"),
