@@ -685,7 +685,9 @@ impl FetchScheduler {
             active: std::cell::Cell::new(true),
         };
 
-        let result = if matches!(local_cache_hint, LocalCacheHint::ConfirmedMiss)
+        // Another fetch may have filled the cache since either kind of miss.
+        // Scrub refetches must still bypass the cache.
+        let result = if local_cache_hint != LocalCacheHint::Skip
             && let Some(cached) = self.payload_store_get_async(object_id).await?
         {
             self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -1768,6 +1770,37 @@ mod tests {
         assert!(remote.starts_with(SFEC_MAGIC));
         assert!(!remote.starts_with(STFS_MAGIC));
         remote
+    }
+
+    #[tokio::test]
+    async fn fast_path_miss_rechecks_cache_when_taking_over_singleflight() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (scheduler, raw, cache, config) = make_encrypted_fetch_scheduler(&tmp, "takeover");
+        let object_id = 43;
+        let keys = [fragment_key(&config, object_id, 0)];
+        let payload = Bytes::from_static(b"cached before handoff");
+        put_encrypted_fragment(&scheduler, &raw, &keys[0], payload.clone()).await;
+
+        let owner = scheduler.test_insert_inflight_fetch(object_id);
+        let finish_owner = async {
+            while owner.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            // The previous owner populated the cache but was cancelled before handoff.
+            cache.put(object_id, &payload, true).unwrap();
+            scheduler.inflight.remove(&object_id).unwrap();
+            owner.send(BroadcastResult::Failure).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(scheduler.fetch_block(object_id, &keys), finish_owner)
+        })
+        .await
+        .expect("waiter should take over after the owner exits");
+
+        assert_eq!(result.unwrap(), payload);
+        assert!(!scheduler.inflight.contains_key(&object_id));
+        assert_eq!(scheduler.metrics.s3_fetches.load(Ordering::Relaxed), 0);
+        assert_eq!(scheduler.metrics.cache_hits.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
