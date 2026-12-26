@@ -13,7 +13,7 @@ const STEP_LIMIT: Duration = Duration::from_secs(5);
 const PAGE_TTL: Duration = Duration::from_secs(60);
 const MAX_WALKS: usize = 2;
 // The VFS owns expiry and admission. Never retain a wire alias indefinitely.
-const TOKEN_TTL: Duration = Duration::from_secs(300);
+const TOKEN_TTL: Duration = BarrierToken::IDLE_TTL;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PathPage {
@@ -273,10 +273,7 @@ impl PathDiagnostics {
         timeout: Option<u64>,
     ) -> PathResult<WaitStep> {
         let deadline = Instant::now() + step_duration(timeout);
-        self.barriers
-            .lock()
-            .retain(|_, (expires, _)| *expires > Instant::now());
-        let (token, barrier) = match (path, token) {
+        let (token, captured) = match (path, token) {
             (Some(path), None) => {
                 let root = self.resolve(&path)?;
                 let budget = budget.map(|n| n.min(DEFAULT_SUBTREE_NODE_BUDGET));
@@ -286,29 +283,37 @@ impl PathDiagnostics {
                 )
                 .await
                 .map_err(|_| PathError::StepTimeout)??;
-                let token = Uuid::new_v4().to_string();
-                self.barriers
-                    .lock()
-                    .insert(token.clone(), (Instant::now() + TOKEN_TTL, barrier));
-                (token, barrier)
+                (Uuid::new_v4().to_string(), Some(barrier))
             }
-            (None, Some(token)) if budget.is_none() => {
-                let (_, barrier) = self
-                    .barriers
-                    .lock()
-                    .get(&token)
-                    .copied()
-                    .ok_or(PathError::UnknownToken)?;
-                (token, barrier)
-            }
+            (None, Some(token)) if budget.is_none() => (token, None),
             _ => return Err(PathError::InvalidRequest),
+        };
+        // Expire and renew under one lock so a late resume cannot revive an
+        // idle alias. The VFS independently validates the captured token.
+        let barrier = {
+            let mut aliases = self.barriers.lock();
+            let now = Instant::now();
+            aliases.retain(|_, (expires, _)| *expires > now);
+            if let Some(barrier) = captured {
+                aliases.insert(token.clone(), (now + TOKEN_TTL, barrier));
+                barrier
+            } else {
+                let (expires, barrier) = aliases.get_mut(&token).ok_or(PathError::UnknownToken)?;
+                *expires = now + TOKEN_TTL;
+                *barrier
+            }
         };
         #[cfg(test)]
         self.started.notify_one();
         let result = self.vfs.wait_sync_barrier(barrier, deadline).await;
-        if !matches!(&result, Ok(step) if step.outcome == BarrierOutcome::Progress) {
-            self.barriers.lock().remove(&token);
+        let mut aliases = self.barriers.lock();
+        if matches!(&result, Ok(step) if step.outcome == BarrierOutcome::Progress) {
+            let (expires, _) = aliases.get_mut(&token).ok_or(PathError::UnknownToken)?;
+            *expires = Instant::now() + TOKEN_TTL;
+        } else {
+            aliases.remove(&token);
         }
+        drop(aliases);
         let step = result?;
         Ok(WaitStep {
             token,
@@ -415,6 +420,58 @@ mod tests {
                 paths.wait(None, Some(first.token), None, None).await,
                 Err(PathError::UnknownToken)
             ));
+        });
+    }
+
+    #[test]
+    fn ipc_v6_idle_ttl_follows_progress_until_caller_stops() {
+        let fixture = ContractVfsFixture::new("ipc-v6-idle").unwrap();
+        let paths = PathDiagnostics::new(fixture.vfs());
+        let clock = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        clock.block_on(async {
+            let start = Instant::now();
+            let first = paths
+                .wait(Some(".".into()), None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(first.outcome, WaitOutcome::Progress);
+            let original = paths.barriers.lock()[&first.token].1;
+            let resume = |ms| paths.wait(None, Some(first.token.clone()), None, Some(ms));
+            tokio::time::advance(Duration::from_secs(293)).await;
+            let next = resume(u64::MAX).await.unwrap();
+            assert!(next.token == first.token);
+            assert_eq!(next.outcome, WaitOutcome::Progress);
+            assert_eq!(Instant::now() - start, Duration::from_secs(303));
+            tokio::time::advance(Duration::from_secs(299)).await;
+            let last = resume(1500).await.unwrap();
+            assert_eq!(last.outcome, WaitOutcome::Progress);
+            assert_eq!(Instant::now() - start, Duration::from_millis(603_500));
+            assert_eq!(paths.barriers.lock()[&first.token].1, original);
+
+            tokio::time::advance(Duration::from_secs(299)).await;
+            assert!(matches!(
+                paths
+                    .wait(None, Some(first.token.clone()), Some(1), None)
+                    .await,
+                Err(PathError::InvalidRequest)
+            ));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(matches!(resume(0).await, Err(PathError::UnknownToken)));
+            assert!(paths.barriers.lock().is_empty());
+            assert!(matches!(
+                paths.vfs.wait_sync_barrier(original, Instant::now()).await,
+                Err(BarrierError::UnknownToken)
+            ));
+            let finished = paths
+                .wait(Some(".".into()), None, Some(0), None)
+                .await
+                .unwrap();
+            assert_eq!(finished.outcome, WaitOutcome::Truncated);
+            assert!(paths.barriers.lock().is_empty());
         });
     }
 

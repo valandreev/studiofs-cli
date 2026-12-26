@@ -8,11 +8,15 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 const MAX_SNAPSHOTS: usize = 8;
-const TTL: Duration = Duration::from_secs(300);
 
 /// Opaque, mount-scoped reference to a captured generation set.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct BarrierToken(Uuid);
+
+impl BarrierToken {
+    /// Inactivity allowed between steps on the same captured snapshot.
+    pub const IDLE_TTL: Duration = Duration::from_secs(300);
+}
 
 impl std::fmt::Debug for BarrierToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -80,7 +84,6 @@ struct Target {
 struct Snapshot {
     // Admission quota only. No session or data lock is retained.
     _slot: OwnedSemaphorePermit,
-    expires: Instant,
     initial: u64,
     progress: Arc<PublicationProgress>,
     watch: Arc<PublicationWatch>,
@@ -93,8 +96,13 @@ struct Snapshot {
     failure: Notify,
 }
 
+struct RetainedSnapshot {
+    expires: Instant,
+    snapshot: Arc<Snapshot>,
+}
+
 pub(in crate::vfs) struct BarrierRegistry {
-    snapshots: Mutex<HashMap<BarrierToken, Arc<Snapshot>>>,
+    snapshots: Mutex<HashMap<BarrierToken, RetainedSnapshot>>,
     slots: Arc<Semaphore>,
     pub(in crate::vfs) cleanup: Notify,
 }
@@ -111,7 +119,8 @@ impl Default for BarrierRegistry {
 
 impl BarrierRegistry {
     pub(in crate::vfs) fn fail_inode(&self, ino: Ino) {
-        for snapshot in self.snapshots.lock().values() {
+        for retained in self.snapshots.lock().values() {
+            let snapshot = &retained.snapshot;
             if snapshot.targets.contains_key(&ino) {
                 snapshot.failed.store(true, Ordering::Release);
                 snapshot.failure.notify_waiters();
@@ -119,9 +128,25 @@ impl BarrierRegistry {
         }
     }
 
-    fn reserve(&self) -> Result<OwnedSemaphorePermit, BarrierError> {
+    fn prune_idle(snapshots: &mut HashMap<BarrierToken, RetainedSnapshot>) {
         let now = Instant::now();
-        self.snapshots.lock().retain(|_, s| s.expires > now);
+        // Only in-flight waits clone the registry's Arc, under this same lock.
+        // A long step remains active even if another caller requests a slot.
+        snapshots.retain(|_, s| s.expires > now || Arc::strong_count(&s.snapshot) > 1);
+    }
+
+    fn resume(&self, token: BarrierToken) -> Result<Arc<Snapshot>, BarrierError> {
+        let mut snapshots = self.snapshots.lock();
+        Self::prune_idle(&mut snapshots);
+        let retained = snapshots
+            .get_mut(&token)
+            .ok_or(BarrierError::UnknownToken)?;
+        retained.expires = Instant::now() + BarrierToken::IDLE_TTL;
+        Ok(retained.snapshot.clone())
+    }
+
+    fn reserve(&self) -> Result<OwnedSemaphorePermit, BarrierError> {
+        Self::prune_idle(&mut self.snapshots.lock());
         self.slots
             .clone()
             .try_acquire_owned()
@@ -130,7 +155,13 @@ impl BarrierRegistry {
 
     fn insert(&self, snapshot: Snapshot) -> BarrierToken {
         let token = BarrierToken(Uuid::new_v4());
-        self.snapshots.lock().insert(token, Arc::new(snapshot));
+        self.snapshots.lock().insert(
+            token,
+            RetainedSnapshot {
+                expires: Instant::now() + BarrierToken::IDLE_TTL,
+                snapshot: Arc::new(snapshot),
+            },
+        );
         token
     }
 }
@@ -258,7 +289,6 @@ impl StudioVfs {
         }
         Ok(self.barriers.insert(Snapshot {
             _slot: slot,
-            expires: Instant::now() + TTL,
             initial,
             progress,
             watch,
@@ -290,20 +320,10 @@ impl StudioVfs {
         deadline: Instant,
         ack: impl Fn() -> Option<LocalOutboundAckSnapshot>,
     ) -> Result<BarrierProgress, BarrierError> {
-        let snapshot = self
-            .barriers
-            .snapshots
-            .lock()
-            .get(&token)
-            .cloned()
-            .ok_or(BarrierError::UnknownToken)?;
+        let snapshot = self.barriers.resume(token)?;
         loop {
             if self.shutdown_requested() {
                 return Err(BarrierError::MountLost);
-            }
-            if Instant::now() >= snapshot.expires {
-                self.barriers.snapshots.lock().remove(&token);
-                return Err(BarrierError::UnknownToken);
             }
             // notify_waiters covers futures created before the signal even when
             // first polled afterwards. Arm both before taking the read view.
@@ -317,6 +337,13 @@ impl StudioVfs {
                 return Ok(step);
             }
             if Instant::now() >= deadline {
+                // Give the caller a full idle window after progress. Never
+                // recreate a token consumed by a concurrent terminal step.
+                let mut snapshots = self.barriers.snapshots.lock();
+                let retained = snapshots
+                    .get_mut(&token)
+                    .ok_or(BarrierError::UnknownToken)?;
+                retained.expires = Instant::now() + BarrierToken::IDLE_TTL;
                 return Ok(step);
             }
             tokio::select! {
@@ -324,7 +351,7 @@ impl StudioVfs {
                 _ = failure => {},
                 _ = cleanup, if awaiting_cleanup => {},
                 _ = self.state.shutdown.background_shutdown_token.cancelled() => return Err(BarrierError::MountLost),
-                _ = tokio::time::sleep_until(deadline.min(snapshot.expires)) => {},
+                _ = tokio::time::sleep_until(deadline) => {},
             }
         }
     }
@@ -481,15 +508,60 @@ mod tests {
         assert!(matches!(capture(), Err(BarrierError::Capacity)));
         {
             let mut snapshots = vfs.barriers.snapshots.lock();
-            Arc::get_mut(snapshots.get_mut(&token).unwrap())
-                .unwrap()
-                .expires = Instant::now();
+            snapshots.get_mut(&token).unwrap().expires = Instant::now();
         }
         assert!(matches!(
             rt.block_on(vfs.wait_sync_barrier(token, Instant::now())),
             Err(BarrierError::UnknownToken)
         ));
         assert_ne!(capture().unwrap(), token);
+    }
+
+    #[test]
+    fn idle_ttl_preserves_active_snapshot_and_releases_watches() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("idle-barrier-");
+        let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "idle-barrier");
+        let ino = vfs.create(ROOT_INO, b"file", 0, 0, 0o644).unwrap().ino;
+        let clock = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        clock.block_on(async {
+            let cancel = CancellationToken::new();
+            let active = vfs.capture_sync_barrier(ino, None, &cancel).await.unwrap();
+            let idle = vfs.capture_sync_barrier(ino, None, &cancel).await.unwrap();
+            let watch =
+                |token| Arc::downgrade(&vfs.barriers.snapshots.lock()[&token].snapshot.watch);
+            let original = watch(active);
+            let abandoned = watch(idle);
+
+            tokio::time::advance(Duration::from_secs(299)).await;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let step = vfs.wait_sync_barrier(active, deadline).await.unwrap();
+            assert_eq!(step.outcome, BarrierOutcome::Progress);
+            assert_eq!(Instant::now(), deadline);
+            assert!(matches!(
+                vfs.wait_sync_barrier(idle, Instant::now()).await,
+                Err(BarrierError::UnknownToken)
+            ));
+            assert!(abandoned.upgrade().is_none());
+            assert!(original.ptr_eq(&watch(active)));
+
+            tokio::time::advance(Duration::from_secs(299)).await;
+            let wait = vfs.wait_sync_barrier(active, Instant::now() + Duration::from_secs(310));
+            tokio::pin!(wait);
+            assert!(futures::poll!(&mut wait).is_pending());
+            // An in-flight direct VFS wait is not idle at the next admission.
+            tokio::time::advance(Duration::from_secs(301)).await;
+            drop(vfs.barriers.reserve().unwrap());
+            assert!(original.ptr_eq(&watch(active)));
+            assert!(futures::poll!(&mut wait).is_pending());
+            vfs.mark_upload_sticky_error(ino, &VfsError::WouldBlock);
+            assert_eq!(wait.await.unwrap().outcome, BarrierOutcome::Error);
+            assert!(original.upgrade().is_none());
+            assert_eq!(vfs.barriers.slots.available_permits(), MAX_SNAPSHOTS);
+        });
     }
 
     #[test]
