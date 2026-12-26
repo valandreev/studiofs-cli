@@ -1216,10 +1216,27 @@ mod tests {
     mod adversarial;
     mod adversarial_live;
 
-    /// Resolve the standalone CLI next to the active Cargo profile.
-    /// Bin unit-test harnesses can live under either `deps` or `build`.
-    fn cli_binary() -> anyhow::Result<std::path::PathBuf> {
-        let test_exe = std::env::current_exe()?;
+    #[derive(serde::Deserialize)]
+    struct CargoDirectories {
+        build_directory: PathBuf,
+        target_directory: PathBuf,
+    }
+
+    /// Bin unit-test harnesses live under `deps` or `build` in Cargo's build
+    /// directory. The standalone CLI uses the same target triple and profile
+    /// under the (possibly separate) target directory.
+    fn cli_binary() -> anyhow::Result<PathBuf> {
+        let metadata = std::process::Command::new(env!("CARGO"))
+            .args(["metadata", "--offline", "--no-deps", "--format-version=1"])
+            .current_dir(studiofs_test_support::workspace_root())
+            .output()?;
+        anyhow::ensure!(
+            metadata.status.success(),
+            "cargo metadata failed: {}",
+            metadata.status
+        );
+        let dirs: CargoDirectories = serde_json::from_slice(&metadata.stdout)?;
+        let test_exe = std::env::current_exe()?.canonicalize()?;
         let profile_dir = test_exe
             .ancestors()
             .find(
@@ -1229,6 +1246,12 @@ mod tests {
             .ok_or_else(|| {
                 anyhow::anyhow!("cannot find Cargo profile directory from {test_exe:?}")
             })?;
+        let profile_dir = if dirs.build_directory == dirs.target_directory {
+            profile_dir.to_path_buf()
+        } else {
+            let relative = profile_dir.strip_prefix(dirs.build_directory.canonicalize()?)?;
+            dirs.target_directory.join(relative)
+        };
         let binary = profile_dir.join(if cfg!(windows) {
             "studiofs.exe"
         } else {
