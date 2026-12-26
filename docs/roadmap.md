@@ -145,8 +145,8 @@ already been verified.
 - Perform bounded inspection through the live mounted process, with no
   foreground remote lookups; incomplete or stale results must remain unknown.
 
-See the proposed [per-path status and barrier ADR](adr/0016-per-path-sync-status-and-barrier.md).
-The design is tracked; the implementation is not yet shipped.
+The [per-path status and barrier ADR](adr/0016-per-path-sync-status-and-barrier.md)
+is accepted. Implementation is still planned.
 
 ### 0.3.4 — Instant metadata search (`studiofs find`)
 
