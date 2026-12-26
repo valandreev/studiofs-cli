@@ -26,6 +26,20 @@ pub(crate) struct LocalDiagnosticsDiscovery {
     pub auth_token: String,
 }
 
+impl LocalDiagnosticsDiscovery {
+    pub(super) fn matches_session(&self, session: &DiagnosticsSessionInfo) -> bool {
+        self.session_id == session.session_id
+            && self.volume == session.volume
+            && self.volume_uuid == session.volume_uuid
+            && self.pid == session.pid
+            && self.started_unix_ms == session.started_unix_ms
+            && self.mount_point == session.mount_point
+            && self.cache_path == session.cache_path
+            && self.read_only == session.read_only
+            && self.bridge == session.bridge
+    }
+}
+
 impl std::fmt::Debug for LocalDiagnosticsDiscovery {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocalDiagnosticsDiscovery")
@@ -313,6 +327,9 @@ pub(super) struct RuntimeSummary {
 
 pub(crate) trait DiagnosticsDataSource: Send + Sync + 'static {
     fn session_info(&self) -> DiagnosticsSessionInfo;
+    fn path_diagnostics(&self) -> Option<&paths::PathDiagnostics> {
+        None
+    }
     fn snapshot_format_info(&self) -> Result<FormatInfo> {
         Err(anyhow!(
             "snapshot metadata is unavailable for this diagnostics session"

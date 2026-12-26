@@ -15,6 +15,7 @@ pub(super) struct DiagnosticsSessionService<'a> {
 
 #[derive(Debug)]
 pub(super) enum DiagnosticsServiceError {
+    Path(paths::PathError),
     InvestigationUnavailable,
     InvestigationStore(anyhow::Error),
     LeaseInvalid(anyhow::Error),
@@ -40,6 +41,7 @@ impl DiagnosticsServiceError {
 
     fn into_response(self) -> DiagnosticsResponse {
         match self {
+            Self::Path(error) => error.response(),
             Self::InvestigationUnavailable => DiagnosticsResponse::Error {
                 code: "investigation_unavailable".to_string(),
                 message: "investigation persistence is unavailable for this session".to_string(),
@@ -116,6 +118,29 @@ impl<'a> DiagnosticsSessionService<'a> {
         self.deps
             .profiling
             .ok_or(DiagnosticsServiceError::ProfilingUnavailable)
+    }
+
+    // Called on the existing blocking IPC worker. VFS walks and waits can
+    // yield without blocking either the socket reactor or mount callbacks.
+    fn run_path_request<T, R>(
+        &self,
+        run: impl FnOnce(&'a paths::PathDiagnostics) -> T,
+    ) -> DiagnosticsServiceResult<R>
+    where
+        T: Future<Output = Result<R, paths::PathError>>,
+    {
+        let paths = self
+            .deps
+            .source
+            .path_diagnostics()
+            .ok_or(DiagnosticsServiceError::Path(paths::PathError::Unsupported))?;
+        Handle::current().block_on(async {
+            tokio::select! {
+                biased;
+                _ = paths.cancel.cancelled() => Err(DiagnosticsServiceError::Path(paths::PathError::MountGone)),
+                result = run(paths) => result.map_err(DiagnosticsServiceError::Path),
+            }
+        })
     }
 
     pub(super) fn session_info(&self) -> DiagnosticsServiceResult<DiagnosticsSessionInfo> {
@@ -792,11 +817,42 @@ pub(super) fn dispatch_protocol(
     match request {
         DiagnosticsRequest::SessionInfo {
             auth_token: provided,
+            max_protocol_version,
         } => authorized_response(
             &provided,
             auth_token,
             || service.session_info(),
-            |session| DiagnosticsResponse::SessionInfo { session },
+            |mut session| {
+                if max_protocol_version.is_none_or(|max| max < DIAGNOSTICS_PROTOCOL_VERSION) {
+                    session.protocol_version =
+                        session.protocol_version.min(DIAGNOSTICS_DISCOVERY_VERSION);
+                }
+                DiagnosticsResponse::SessionInfo { session }
+            },
+        ),
+        DiagnosticsRequest::PathStatus {
+            auth_token: provided,
+            path,
+            recursive,
+            node_budget,
+            cursor,
+        } => authorized_response(
+            &provided,
+            auth_token,
+            || service.run_path_request(|paths| paths.status(path, recursive, node_budget, cursor)),
+            DiagnosticsResponse::PathStatus,
+        ),
+        DiagnosticsRequest::WaitSynced {
+            auth_token: provided,
+            path,
+            token,
+            node_budget,
+            step_timeout,
+        } => authorized_response(
+            &provided,
+            auth_token,
+            || service.run_path_request(|paths| paths.wait(path, token, node_budget, step_timeout)),
+            DiagnosticsResponse::WaitSynced,
         ),
         DiagnosticsRequest::SnapshotFormatInfo {
             auth_token: provided,

@@ -15,6 +15,7 @@ pub(crate) struct LiveMountDiagnosticsSource {
     format_info: FormatInfo,
     base_fingerprint: EnvironmentFingerprint,
     vfs: Arc<StudioVfs>,
+    paths: paths::PathDiagnostics,
     process_sampler: Mutex<ProcessMetricsSampler>,
 }
 
@@ -110,6 +111,7 @@ impl LiveMountDiagnosticsSource {
             identity,
             format_info: format_info.clone(),
             base_fingerprint,
+            paths: paths::PathDiagnostics::new(vfs.clone()),
             vfs,
             process_sampler: Mutex::new(ProcessMetricsSampler::new(pid)),
         }
@@ -117,6 +119,10 @@ impl LiveMountDiagnosticsSource {
 }
 
 impl DiagnosticsDataSource for LiveMountDiagnosticsSource {
+    fn path_diagnostics(&self) -> Option<&paths::PathDiagnostics> {
+        Some(&self.paths)
+    }
+
     fn session_info(&self) -> DiagnosticsSessionInfo {
         self.identity.clone()
     }

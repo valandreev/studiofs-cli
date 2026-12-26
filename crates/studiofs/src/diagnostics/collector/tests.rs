@@ -353,6 +353,7 @@ async fn collector_cancellation_drops_stream_and_caps_unterminated_frames() {
                 &mut BufReader::new(client),
                 DiagnosticsRequest::SessionInfo {
                     auth_token: String::new(),
+                    max_protocol_version: None,
                 },
             ),
         )
@@ -467,4 +468,69 @@ async fn collector_long_mount_uses_digest_filename() {
     fs::create_dir(&r.mounts).unwrap();
     let (_lock, d) = record(&r.mounts, &"deep/".repeat(80), "cache");
     assert!(r.select().await == Some(d));
+}
+
+#[test]
+fn ipc_v6_locked_discovery_preserves_legacy_collection_and_new_calls() {
+    use crate::diagnostics::tests::ipc_v6_source;
+    use studiofs_vfs::contract_harness::ContractVfsFixture;
+    let fixture = ContractVfsFixture::new("ipc-v6-collector").unwrap();
+    let source = ipc_v6_source(&fixture);
+    let session = source.session_info();
+    let root = studiofs_test_support::workspace_target_tempdir("ipc-v6-mount-");
+    let reader = LocalEvidenceReader::new(root.path(), &session.volume, &session.volume_uuid, None);
+    let point = &session.mount_point;
+    let (host, discovery) = LocalDiagnosticsHost::start_for_test(
+        fixture.runtime().handle(),
+        &reader.mounts,
+        &utils::sanitize_mount_point(point),
+        source,
+    )
+    .unwrap();
+    let path = |ext| utils::mount_record_path_in_mounts_dir(&reader.mounts, point, ext);
+    let lock = fs::File::create(path("lock")).unwrap();
+    lock.lock().unwrap();
+    let record = utils::MountRecordInfo {
+        volume: session.volume.clone(),
+        mount_point: point.clone(),
+        pid: session.pid,
+        status: utils::MountRecordStatus::Mounted,
+        cache_path: Some(session.cache_path),
+        diagnostics: Some(discovery.clone()),
+        ..Default::default()
+    };
+    fs::write(path("json"), serde_json::to_vec(&record).unwrap()).unwrap();
+    fixture.runtime().block_on(async {
+        let selected = reader.select().await.unwrap();
+        assert_eq!(selected.protocol_version, 5);
+        let client = LocalDiagnosticsClient::new(selected);
+        assert_eq!(client.session_info().await.unwrap().protocol_version, 5);
+        assert!(reader.request(None).await.is_some());
+        let (_, summary) = reader.request(Some(1)).await.unwrap();
+        assert_eq!(summary["snapshot"]["schema_version"], 2);
+        let root = || PathTarget::Start {
+            path: ".",
+            node_budget: None,
+        };
+        let page = client.path_status(root(), true).await.unwrap();
+        assert!(!page.entries.is_empty());
+        let step = client
+            .wait_synced(root(), Some(Duration::from_millis(10)))
+            .await
+            .unwrap();
+        let next = client
+            .wait_synced(PathTarget::Resume(&step.token), Some(Duration::ZERO))
+            .await
+            .unwrap();
+        assert!(next.token == step.token);
+        assert_eq!(next.outcome, paths::WaitOutcome::Progress);
+        let mut bad = discovery;
+        bad.auth_token = "incorrect".into();
+        let wrong = LocalDiagnosticsClient::new(bad);
+        assert_eq!(
+            wrong.wait_synced(root(), None).await.unwrap_err().code,
+            "unauthorized"
+        );
+        host.stop().await;
+    });
 }

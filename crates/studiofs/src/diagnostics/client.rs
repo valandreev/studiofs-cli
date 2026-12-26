@@ -28,6 +28,7 @@ impl LocalDiagnosticsClient {
         match self
             .send(DiagnosticsRequest::SessionInfo {
                 auth_token: self.discovery.auth_token.clone(),
+                max_protocol_version: None,
             })
             .await?
         {
@@ -671,18 +672,148 @@ impl LocalDiagnosticsClient {
     }
 
     pub(super) async fn send(&self, request: DiagnosticsRequest) -> Result<DiagnosticsResponse> {
-        #[cfg(unix)]
+        let path_request = matches!(
+            request,
+            DiagnosticsRequest::PathStatus { .. } | DiagnosticsRequest::WaitSynced { .. }
+        );
+        let result = self.exchange(request, path_request).await;
+        if path_request
+            && let Err(error) = &result
+            && error.is::<std::io::Error>()
         {
-            let LocalDiagnosticsEndpoint::UnixSocket { path } = &self.discovery.endpoint;
-            let stream = connect_unix_with_retry(path).await?;
-            send_request(stream, request).await
+            return Ok(paths::PathError::MountGone.response());
         }
+        result
+    }
 
+    async fn exchange(
+        &self,
+        request: DiagnosticsRequest,
+        path_request: bool,
+    ) -> Result<DiagnosticsResponse> {
+        let d = &self.discovery;
+        #[cfg(unix)]
+        let mut stream = {
+            let LocalDiagnosticsEndpoint::UnixSocket { path } = &d.endpoint;
+            let stream = connect_unix_with_retry(path).await?;
+            if path_request
+                && stream
+                    .peer_cred()?
+                    .pid()
+                    .is_some_and(|pid| u32::try_from(pid).ok() != Some(d.pid))
+            {
+                return Ok(paths::PathError::MountGone.response());
+            }
+            stream
+        };
         #[cfg(windows)]
-        {
-            let LocalDiagnosticsEndpoint::WindowsNamedPipe { name } = &self.discovery.endpoint;
-            let stream = connect_named_pipe_with_retry(name).await?;
-            send_request(stream, request).await
+        let mut stream = {
+            let LocalDiagnosticsEndpoint::WindowsNamedPipe { name } = &d.endpoint;
+            connect_named_pipe_with_retry(name).await?
+        };
+
+        if path_request {
+            // A deployed v5 server ignores the offer and returns a normal v5
+            // session. Never send an unrecognized tag to that server.
+            let offer = DiagnosticsRequest::SessionInfo {
+                auth_token: d.auth_token.clone(),
+                max_protocol_version: Some(DIAGNOSTICS_PROTOCOL_VERSION),
+            };
+            let reply = tokio::time::timeout(collector::DEADLINE, send_request(&mut stream, offer))
+                .await??;
+            match reply {
+                DiagnosticsResponse::SessionInfo { session } => {
+                    if !d.matches_session(&session)
+                        || d.session_id.is_empty()
+                        || d.volume.is_empty()
+                        || d.volume_uuid.is_empty()
+                    {
+                        return Ok(paths::PathError::MountGone.response());
+                    }
+                    if session.protocol_version != DIAGNOSTICS_PROTOCOL_VERSION {
+                        return Ok(paths::PathError::Unsupported.response());
+                    }
+                }
+                DiagnosticsResponse::Error { .. } => return Ok(reply),
+                _ => return Ok(paths::PathError::Unavailable.response()),
+            }
+        }
+        send_request(stream, request).await
+    }
+}
+
+/// A continuation always resumes the original scope and node budget.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "IPC client for the upcoming path CLI")
+)]
+pub(crate) enum PathTarget<'a> {
+    Start {
+        path: &'a str,
+        node_budget: Option<usize>,
+    },
+    Resume(&'a str),
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "IPC client for the upcoming path CLI")
+)]
+impl LocalDiagnosticsClient {
+    pub(crate) async fn path_status(
+        &self,
+        target: PathTarget<'_>,
+        recursive: bool,
+    ) -> Result<paths::PathPage, DiagnosticsClientError> {
+        let (path, node_budget, cursor) = match target {
+            PathTarget::Start { path, node_budget } => (Some(path.to_owned()), node_budget, None),
+            PathTarget::Resume(cursor) => (None, None, Some(cursor.to_owned())),
+        };
+        let request = DiagnosticsRequest::PathStatus {
+            auth_token: self.discovery.auth_token.clone(),
+            path,
+            node_budget,
+            recursive: recursive && cursor.is_none(),
+            cursor,
+        };
+        match self.path_reply(request).await? {
+            DiagnosticsResponse::PathStatus(page) => Ok(page),
+            _ => Err(paths::PathError::Unavailable.client_error()),
+        }
+    }
+
+    pub(crate) async fn wait_synced(
+        &self,
+        target: PathTarget<'_>,
+        step_timeout: Option<Duration>,
+    ) -> Result<paths::WaitStep, DiagnosticsClientError> {
+        let (path, node_budget, token) = match target {
+            PathTarget::Start { path, node_budget } => (Some(path.to_owned()), node_budget, None),
+            PathTarget::Resume(token) => (None, None, Some(token.to_owned())),
+        };
+        let request = DiagnosticsRequest::WaitSynced {
+            auth_token: self.discovery.auth_token.clone(),
+            path,
+            token,
+            node_budget,
+            step_timeout: step_timeout.map(|t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX)),
+        };
+        match self.path_reply(request).await? {
+            DiagnosticsResponse::WaitSynced(step) => Ok(step),
+            _ => Err(paths::PathError::Unavailable.client_error()),
+        }
+    }
+
+    async fn path_reply(
+        &self,
+        request: DiagnosticsRequest,
+    ) -> Result<DiagnosticsResponse, DiagnosticsClientError> {
+        match self.send(request).await {
+            Ok(DiagnosticsResponse::Error { code, message }) => {
+                Err(DiagnosticsClientError { code, message })
+            }
+            Ok(reply) => Ok(reply),
+            Err(_) => Err(paths::PathError::Unavailable.client_error()),
         }
     }
 }

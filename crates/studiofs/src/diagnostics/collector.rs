@@ -331,7 +331,7 @@ impl LocalEvidenceReader {
                     Source::Live
                 },
                 selected_backend: self.backend,
-                compatible: d.protocol_version == DIAGNOSTICS_PROTOCOL_VERSION,
+                compatible: d.protocol_version == DIAGNOSTICS_DISCOVERY_VERSION,
                 restarted,
                 counters_reset: delta.is_none(),
                 previous_generation: previous.and_then(|p| p.generation),
