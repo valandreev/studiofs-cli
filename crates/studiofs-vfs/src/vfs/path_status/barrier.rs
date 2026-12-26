@@ -446,7 +446,16 @@ impl Snapshot {
                     publishing = true;
                 } else {
                     match row {
-                        Some(row) if row.state == InodeLifecycleState::Uploading => {
+                        // A queued or retrying PUT can still have a LocalOnly
+                        // overlay. Only count work for the captured epoch.
+                        Some(row)
+                            if row.state == InodeLifecycleState::Uploading
+                                || (row.state == InodeLifecycleState::LocalOnly
+                                    && vfs
+                                        .pending_uploads_snapshot_for_inode(ino)
+                                        .iter()
+                                        .any(|op| op.content_epoch == target.epoch)) =>
+                        {
                             uploading = true
                         }
                         Some(_) => publishing = true,

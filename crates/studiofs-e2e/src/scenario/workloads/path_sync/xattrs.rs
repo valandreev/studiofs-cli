@@ -3,6 +3,7 @@
 use super::*;
 use crate::infra::{CommandOutput, CommandSpec};
 
+const PAYLOAD: &[u8] = b"one resident object\0with an odd EOF";
 const CONTROL: &str = "user.sfs-control";
 const NAMES: [&str; 4] = [
     "user.studiofs.sync_state",
@@ -61,11 +62,16 @@ fn ordinary(path: &Path, value: &str) -> Check {
     Ok(())
 }
 
-fn mutations(path: &Path, value: &str) -> Check {
+fn set_control(path: &Path, value: &str) -> Check {
     #[cfg(target_os = "linux")]
     success("setfattr", &["-n", CONTROL, "-v", value], path)?;
     #[cfg(target_os = "macos")]
     success("xattr", &["-w", CONTROL, value], path)?;
+    Ok(())
+}
+
+fn mutations(path: &Path, value: &str) -> Check {
+    set_control(path, value)?;
     for name in NAMES
         .into_iter()
         .chain(["user.studiofs.scratch", "user.studiofs.future"])
@@ -125,14 +131,70 @@ fn sample(ctx: &ScenarioContext, path: &Path, size: usize, state: &str) -> Check
     }
 }
 
+fn verify_copy(program: &str, destination: &Path) -> Check {
+    let copy = destination.join(TREE);
+    let file = copy.join("sample.bin");
+    ordinary(&copy, "directory")?;
+    ordinary(&file, "file")?;
+    if fs::read(file)? != PAYLOAD {
+        return Err(fail(format!("{program} changed payload or EOF")));
+    }
+    Ok(())
+}
+
+fn rsync_probe(root: &Path, flags: &[&str]) -> Check<i32> {
+    let src = tempfile::tempdir_in(root)?;
+    let dst = tempfile::tempdir_in(root)?;
+    match flags {
+        ["-aX"] => {
+            let source = src.path().display().to_string();
+            return Ok(tool("rsync", &["-aX", "-n", &source], dst.path())?.status);
+        }
+        ["-a", "--extended-attributes"] => {}
+        _ => return Err(fail("unknown rsync xattr mode")),
+    }
+
+    // Apple openrsync can fail while handling sidecars in dry-run mode.
+    let tree = src.path().join(TREE);
+    let file = tree.join("sample.bin");
+    fs::create_dir(&tree)?;
+    fs::write(&file, PAYLOAD)?;
+    set_control(&tree, "directory")?;
+    set_control(&file, "file")?;
+    let source = tree.display().to_string();
+    let mut args = flags.to_vec();
+    args.push(&source);
+    let status = tool("rsync", &args, dst.path())?.status;
+    if status == 0 {
+        verify_copy("rsync control", dst.path())?;
+    }
+    Ok(status)
+}
+
+fn rsync_flags(mut probe_mode: impl FnMut(&[&str]) -> Check<i32>) -> Check<Vec<&'static str>> {
+    let standard = vec!["-aX"];
+    let short_status = probe_mode(&standard)?;
+    if short_status == 0 {
+        return Ok(standard);
+    }
+    // Apple openrsync supports the long option. -E can mean executability.
+    let extended = vec!["-a", "--extended-attributes"];
+    let long_status = probe_mode(&extended)?;
+    if long_status == 0 {
+        return Ok(extended);
+    }
+    Err(fail(format!(
+        "rsync xattr probes failed (-aX dry run exited {short_status}, -a --extended-attributes control exited {long_status})"
+    )))
+}
+
 pub(super) fn probe(f: &mut Fixture<'_>) -> Check {
     let metadata = metadata_service_name(f.ctx);
     let tree = f.clients.client_at(0)?.mount_point.join(TREE);
     let file = tree.join("sample.bin");
-    let payload = b"one resident object\0with an odd EOF";
     f.stop(RUSTFS_SERVICE_NAME)?;
     f.stop(metadata)?;
-    write_mounted_file_with_readback(file.clone(), payload, "xattr fixture", true)?;
+    write_mounted_file_with_readback(file.clone(), PAYLOAD, "xattr fixture", true)?;
     mutations(&tree, "directory")?;
     mutations(&file, "file")?;
     record(
@@ -141,25 +203,24 @@ pub(super) fn probe(f: &mut Fixture<'_>) -> Check {
         json!({"set":"EPERM","remove":"EPERM"}),
     )?;
     sample(f.ctx, &tree, 0, "local")?;
-    sample(f.ctx, &file, payload.len(), "local")?;
+    sample(f.ctx, &file, PAYLOAD.len(), "local")?;
     f.start(RUSTFS_SERVICE_NAME)?;
     f.start(metadata)?;
     Wait::spawn(f, TREE, 180)?.finish("xattr-barrier", 0)?;
     sample(f.ctx, &tree, 0, "synced")?;
-    sample(f.ctx, &file, payload.len(), "synced")?;
+    sample(f.ctx, &file, PAYLOAD.len(), "synced")?;
     ordinary(&tree, "directory")?;
     ordinary(&file, "file")?;
 
-    for (program, flag) in [("cp", "-a"), ("rsync", "-aX")] {
+    // Select flags off-mount. Never retry a failed mount copy.
+    let rsync = rsync_flags(|flags| rsync_probe(&f.ctx.scenario_dir, flags))?;
+    let source = tree.display().to_string();
+    for (program, mut args) in [("cp", vec!["-a"]), ("rsync", rsync)] {
         let destination = f.ctx.scenario_dir.join(program);
         fs::create_dir(&destination)?;
-        success(program, &[flag, &tree.display().to_string()], &destination)?;
-        let copy = destination.join(TREE);
-        ordinary(&copy, "directory")?;
-        ordinary(&copy.join("sample.bin"), "file")?;
-        if fs::read(copy.join("sample.bin"))? != payload {
-            return Err(fail(format!("{program} changed payload or EOF")));
-        }
+        args.push(&source);
+        success(program, &args, &destination)?;
+        verify_copy(program, &destination)?;
         record(
             f.ctx,
             "copy",
@@ -169,13 +230,84 @@ pub(super) fn probe(f: &mut Fixture<'_>) -> Check {
     record(
         f.ctx,
         "copies-verified",
-        json!({"sha256":bytes_sha256(payload)}),
+        json!({"sha256":bytes_sha256(PAYLOAD)}),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rsync_installed_macos_can_copy_xattrs_off_mount() {
+        let root = studiofs_test_support::workspace_target_tempdir("rsync-probe-");
+        let flags = rsync_flags(|flags| rsync_probe(root.path(), flags)).unwrap();
+        assert!(matches!(
+            flags.as_slice(),
+            ["-aX"] | ["-a", "--extended-attributes"]
+        ));
+        assert!(fs::read_dir(root.path()).unwrap().next().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rsync_control_requires_both_attributes_and_exact_eof() {
+        let root = studiofs_test_support::workspace_target_tempdir("rsync-control-");
+        let tree = root.path().join(TREE);
+        let file = tree.join("sample.bin");
+        fs::create_dir(&tree).unwrap();
+        fs::write(&file, PAYLOAD).unwrap();
+        set_control(&file, "file").unwrap();
+        assert!(verify_copy("rsync", root.path()).is_err());
+        set_control(&tree, "directory").unwrap();
+        set_control(&file, "wrong").unwrap();
+        assert!(verify_copy("rsync", root.path()).is_err());
+        set_control(&file, "file").unwrap();
+        verify_copy("rsync", root.path()).unwrap();
+        fs::write(&file, &PAYLOAD[..PAYLOAD.len() - 1]).unwrap();
+        let error = verify_copy("rsync", root.path()).unwrap_err();
+        assert!(error.to_string().contains("changed payload or EOF"));
+    }
+
+    #[test]
+    fn rsync_probe_rejects_archive_only() {
+        let root = studiofs_test_support::workspace_target_tempdir("rsync-archive-");
+        let error = rsync_probe(root.path(), &["-a"]).unwrap_err();
+        assert!(error.to_string().contains("unknown rsync xattr mode"));
+    }
+
+    #[test]
+    fn rsync_prefers_standard_xattrs() {
+        assert_eq!(rsync_flags(|_| Ok(0)).unwrap(), ["-aX"]);
+    }
+
+    #[test]
+    fn rsync_accepts_openrsync_extended_attributes() {
+        let flags = rsync_flags(|args| match args {
+            ["-a", "--extended-attributes"] => Ok(0),
+            _ => Ok(1),
+        });
+        assert_eq!(flags.unwrap(), ["-a", "--extended-attributes"]);
+    }
+
+    #[test]
+    fn rsync_rejects_executability_alone() {
+        let flags = rsync_flags(|args| match args {
+            ["-aE"] | ["-a", "-E"] => Ok(0),
+            _ => Ok(1),
+        });
+        assert!(flags.is_err());
+    }
+
+    #[test]
+    fn rsync_propagates_probe_errors() {
+        let flags = rsync_flags(|args| match args {
+            ["-aX"] => Err(fail("probe failed")),
+            _ => Ok(0),
+        });
+        assert!(flags.is_err());
+    }
 
     #[test]
     fn listing_needs_a_control_and_hides_the_whole_prefix() {

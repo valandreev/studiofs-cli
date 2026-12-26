@@ -2154,6 +2154,77 @@ fn self_batch_acknowledges_projected_prefix_with_filtered_overlay_events() {
 }
 
 #[test]
+fn first_publication_carries_parent_times_after_hidden_draft_ack() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let start = pg.flushed_event_seq.load(Ordering::SeqCst);
+    let mut parent = pg.create_dir(ROOT_INO, b"frames", 0, 0, 0o755).unwrap();
+    parent.mtime = 1;
+    parent.ctime = 1;
+    pg.set_attr(&parent).unwrap();
+    let file = pg.create_file(parent.ino, b"frame", 0, 0, 0o644).unwrap();
+    let touched = pg.get_attr(parent.ino).unwrap();
+    pg.create_dir(ROOT_INO, b"visible", 0, 0, 0o755).unwrap();
+    let project = |start, end| {
+        let events = pg.local.read_events_range(start, end).unwrap();
+        RemoteApplyCoordinator::project_local_batch(&events).events
+    };
+    let initial = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let before = project(start, initial);
+    pg.local.apply_replica_events_to_base(&before).unwrap();
+    assert!(pg.local.get_base_attr(file.ino).unwrap().is_none());
+    assert_eq!(pg.local.get_base_attr(parent.ino).unwrap(), Some(parent));
+    pg.local_journal()
+        .persist_flushed_event_seq(initial)
+        .unwrap();
+
+    assert!(
+        pg.publish_regular_file_overlay_to_base_if_matches(file.ino, 0)
+            .unwrap()
+    );
+    let after = project(initial, pg.local.get_counter(NEXT_EVENT_SEQ).unwrap());
+    pg.local.apply_replica_events_to_base(&after).unwrap();
+    assert_eq!(pg.local.get_base_attr(touched.ino).unwrap(), Some(touched));
+    assert!(
+        !pg.inode_sync_evidence(file.parent, false)
+            .unwrap()
+            .metadata_pending
+    );
+}
+
+#[test]
+fn first_publication_does_not_replay_conflicting_parent_attributes() {
+    for newer in [false, true] {
+        let (_dir, pg) = temp_pg_engine_for_unit();
+        let dir = pg.create_dir(ROOT_INO, b"frames", 0, 0, 0o755).unwrap();
+        let file = pg.create_file(dir.ino, b"frame", 0, 0, 0o644).unwrap();
+        let mut base = pg.get_attr(dir.ino).unwrap();
+        if newer {
+            base.mtime += 1;
+            base.ctime += 1;
+        } else {
+            base.mode = 0o700;
+            base.mtime -= 1;
+            base.ctime -= 1;
+        }
+        pg.local
+            .apply_replica_events_to_base(&[MetaEvent::SetAttr { attr: base }])
+            .unwrap();
+        let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+        assert!(
+            pg.publish_regular_file_overlay_to_base_if_matches(file.ino, 0)
+                .unwrap()
+        );
+        let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+        let events = pg.local.read_events_range(start, end).unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, MetaEvent::SetAttr { attr } if attr.ino == dir.ino))
+        );
+    }
+}
+
+#[test]
 fn self_batch_acknowledges_contextually_filtered_draft_before_visible_namespace() {
     let (_dir, pg) = temp_pg_engine_for_unit();
     let start = pg.flushed_event_seq.load(Ordering::SeqCst);

@@ -1211,35 +1211,168 @@ fn run(request: JanitorRunRequest) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::cli::pg_test_schema::PgTestSchema;
+    use std::path::Path;
     use studiofs_meta::snapshot_ports::UploadedObjectDeletionOutcome;
 
     mod adversarial;
     mod adversarial_live;
 
-    /// Resolve the standalone CLI next to the active Cargo profile.
-    /// Bin unit-test harnesses can live under either `deps` or `build`.
-    fn cli_binary() -> anyhow::Result<std::path::PathBuf> {
-        let test_exe = std::env::current_exe()?;
-        let profile_dir = test_exe
-            .ancestors()
-            .find(
-                |path| matches!(path.file_name(), Some(name) if name == "deps" || name == "build"),
-            )
-            .and_then(std::path::Path::parent)
-            .ok_or_else(|| {
-                anyhow::anyhow!("cannot find Cargo profile directory from {test_exe:?}")
-            })?;
-        let binary = profile_dir.join(if cfg!(windows) {
-            "studiofs.exe"
-        } else {
-            "studiofs"
-        });
+    const CLI_NAME: &str = if cfg!(windows) {
+        "studiofs.exe"
+    } else {
+        "studiofs"
+    };
+
+    #[derive(serde::Deserialize)]
+    struct CargoDirectories {
+        build_directory: PathBuf,
+        target_directory: PathBuf,
+    }
+
+    /// Bin unit-test harnesses live under `deps` or `build` in Cargo's build
+    /// directory. The standalone CLI uses the same target triple and profile
+    /// under the (possibly separate) target directory.
+    fn cli_binary() -> anyhow::Result<PathBuf> {
+        let metadata = std::process::Command::new(env!("CARGO"))
+            .args(["metadata", "--offline", "--no-deps", "--format-version=1"])
+            .current_dir(studiofs_test_support::workspace_root())
+            .output()?;
+        anyhow::ensure!(
+            metadata.status.success(),
+            "cargo metadata failed: {}",
+            metadata.status
+        );
+        let dirs: CargoDirectories = serde_json::from_slice(&metadata.stdout)?;
+        resolve_cli_binary(&std::env::current_exe()?, dirs)
+    }
+
+    fn resolve_cli_binary(test_exe: &Path, mut dirs: CargoDirectories) -> anyhow::Result<PathBuf> {
+        // Compare the roots before mapping a profile symlinked outside both of them.
+        if dirs.build_directory != dirs.target_directory {
+            dirs.build_directory = dirs.build_directory.canonicalize()?;
+            // Keep the expected path for the missing-binary diagnostic if target is absent.
+            if let Ok(target) = dirs.target_directory.canonicalize() {
+                dirs.target_directory = target;
+            }
+        }
+        let binary = cli_binary_path(&test_exe.canonicalize()?, &dirs)?;
         anyhow::ensure!(
             binary.is_file(),
             "standalone CLI is missing at {}; run cargo test with --workspace --all-targets to build it",
             binary.display()
         );
         Ok(binary)
+    }
+
+    fn cli_binary_path(test_exe: &Path, dirs: &CargoDirectories) -> anyhow::Result<PathBuf> {
+        let profile_dir = test_exe
+            .ancestors()
+            .find(
+                |path| matches!(path.file_name(), Some(name) if name == "deps" || name == "build"),
+            )
+            .and_then(Path::parent)
+            .ok_or_else(|| {
+                anyhow::anyhow!("cannot find Cargo profile directory from {test_exe:?}")
+            })?;
+        let profile_dir = if dirs.build_directory == dirs.target_directory {
+            profile_dir.to_path_buf()
+        } else {
+            let relative = profile_dir
+                .strip_prefix(&dirs.build_directory)
+                .with_context(|| {
+                    format!(
+                        "Cargo profile {profile_dir:?} is outside build directory {:?}",
+                        dirs.build_directory
+                    )
+                })?;
+            dirs.target_directory.join(relative)
+        };
+        Ok(profile_dir.join(CLI_NAME))
+    }
+
+    #[test]
+    fn cli_binary_layout_split_preserves_profile_and_triple() -> anyhow::Result<()> {
+        let dirs = CargoDirectories {
+            build_directory: "build/workspace".into(),
+            target_directory: "target".into(),
+        };
+        for (profile, harness) in [
+            ("debug", "deps/studiofs-hash"),
+            (
+                "aarch64-apple-darwin/ci",
+                "build/studiofs/hash/out/studiofs-hash",
+            ),
+        ] {
+            let exe = dirs.build_directory.join(profile).join(harness);
+            let expected = dirs.target_directory.join(profile).join(CLI_NAME);
+            assert_eq!(cli_binary_path(&exe, &dirs)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cli_binary_layout_shared_directory() -> anyhow::Result<()> {
+        let dirs = CargoDirectories {
+            build_directory: "target".into(),
+            target_directory: "target".into(),
+        };
+        let exe = Path::new("target/release/deps/studiofs-hash");
+        assert_eq!(
+            cli_binary_path(exe, &dirs)?,
+            Path::new("target/release").join(CLI_NAME)
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_binary_layout_aliased_roots_with_symlinked_profile() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let temp = studiofs_test_support::workspace_target_tempdir("janitor-cli-");
+        let dirs = CargoDirectories {
+            build_directory: temp.path().join("alias"),
+            target_directory: temp.path().join("target"),
+        };
+        let profile = temp.path().join("external");
+        let shared = temp.path().join("shared");
+        std::fs::create_dir(&shared)?;
+        std::fs::create_dir_all(profile.join("deps"))?;
+        symlink(&shared, &dirs.build_directory)?;
+        symlink(&shared, &dirs.target_directory)?;
+        symlink(&profile, shared.join("debug"))?;
+        let exe = dirs.build_directory.join("debug/deps/studiofs-hash");
+        std::fs::write(&exe, [])?;
+        let expected = profile.join(CLI_NAME);
+        std::fs::write(&expected, [])?;
+        assert_eq!(resolve_cli_binary(&exe, dirs)?, expected.canonicalize()?);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_binary_layout_missing_target_rejects_stale_binaries() -> anyhow::Result<()> {
+        let temp = studiofs_test_support::workspace_target_tempdir("janitor-cli-");
+        let dirs = CargoDirectories {
+            build_directory: temp.path().join("intermediate"),
+            target_directory: temp.path().join("target"),
+        };
+        let exe = dirs.build_directory.join("debug/deps/studiofs-hash");
+        std::fs::create_dir_all(dirs.build_directory.join("debug/deps"))?;
+        std::fs::write(&exe, [])?;
+        std::fs::write(dirs.build_directory.join("debug").join(CLI_NAME), [])?;
+        std::fs::create_dir_all(dirs.target_directory.join("release"))?;
+        std::fs::write(dirs.target_directory.join("release").join(CLI_NAME), [])?;
+        let expected = dirs
+            .target_directory
+            .canonicalize()?
+            .join("debug")
+            .join(CLI_NAME);
+        let error = resolve_cli_binary(&exe, dirs).unwrap_err();
+        assert!(
+            error.to_string().contains(&expected.display().to_string()),
+            "{error}"
+        );
+        Ok(())
     }
 
     #[test]

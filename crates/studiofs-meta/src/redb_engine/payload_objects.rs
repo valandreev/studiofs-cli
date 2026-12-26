@@ -759,6 +759,33 @@ impl RedbMetaEngine {
         Ok(references.into_iter().collect())
     }
 
+    // Projection hides the parent's timestamp update with a draft AddEntry.
+    // A later visible event can acknowledge that prefix before first publish.
+    // SetAttr carries a whole inode, so never replay unrelated differences or
+    // regress a newer directory from the shared base.
+    fn journal_draft_parent_times(txn: &redb::WriteTransaction, parent: Ino) -> MetaResult<()> {
+        let Some(mut base) = Self::get_base_attr_in_write_txn(txn, parent)? else {
+            return Ok(());
+        };
+        let attr = match Self::get_attr_merged_in_write_txn(txn, parent) {
+            Ok(attr) => attr,
+            Err(MetaError::InodeNotFound(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if attr.kind == FileType::Directory
+            && attr.mtime == attr.ctime
+            && attr.mtime > base.mtime
+            && attr.ctime > base.ctime
+        {
+            base.mtime = attr.mtime;
+            base.ctime = attr.ctime;
+            if base == attr {
+                Self::append_event_in_txn(txn, &crate::events::MetaEvent::SetAttr { attr })?;
+            }
+        }
+        Ok(())
+    }
+
     fn publish_regular_file_overlay_to_base_if_matches_in_txn(
         txn: &redb::WriteTransaction,
         ino: Ino,
@@ -838,6 +865,7 @@ impl RedbMetaEngine {
         if !was_remote_visible {
             for key in dentry_keys {
                 let (parent, name) = decode_dentry_key(&key)?;
+                Self::journal_draft_parent_times(txn, parent)?;
                 Self::append_event_in_txn(
                     txn,
                     &crate::events::MetaEvent::AddEntry {
