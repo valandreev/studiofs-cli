@@ -496,12 +496,21 @@ An absent or lost mount gives exit 3.
 
 `--recursive` reports counts and lists up to 20 non-synced entries.
 `--all` requires `--recursive` and includes synced entries too. Neither
-option bypasses the 1,000,000-entry walk limit. `--json` emits one object
-with `schema_version` 1, the mount-relative `path`, `state`, `detail`,
+option bypasses the 1,000,000-entry walk limit.
+
+`--json` emits one object with `schema_version` 1. On exit 0 the report
+includes the mount-relative `path`, `state`, `detail`,
 `logical_bytes`, `pending_bytes`, `cached_bytes`, `cached_bytes_granularity`
 (`object`), `skipped` and `truncated`. Recursive reports add `visible_entries`,
 `unique_inodes`, `counts`, `entries` and `omitted`. Unavailable counts are
 `null`. A truncated walk reports `unknown` even with `--all`.
+
+If the query fails, the object contains an `error` code (for example,
+`unsupported` on v5 or `status_unavailable` on an IPC timeout) and
+`state` is `unknown`. The three byte counts, `skipped` and `truncated`
+are `null`. `cached_bytes_granularity` remains `object`. The CLI omits
+`path`, `detail` and all recursive report fields, even if it received
+some pages before the failure.
 
 ### `wait-synced`
 

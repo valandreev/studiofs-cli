@@ -761,14 +761,25 @@ impl LocalDiagnosticsClient {
             PathTarget::Start { path, node_budget } => (Some(path.to_owned()), node_budget, None),
             PathTarget::Resume(cursor) => (None, None, Some(cursor.to_owned())),
         };
+        // Only the first recursive page walks the tree (up to a million
+        // entries). Single inodes and retained pages use the normal IPC budget.
+        let recursive = recursive && cursor.is_none();
+        let deadline = if recursive {
+            Duration::from_secs(60)
+        } else {
+            collector::DEADLINE
+        };
         let request = DiagnosticsRequest::PathStatus {
             auth_token: self.discovery.auth_token.clone(),
             path,
             node_budget,
-            recursive: recursive && cursor.is_none(),
+            recursive,
             cursor,
         };
-        match self.path_reply(request).await? {
+        let reply = tokio::time::timeout(deadline, self.path_reply(request))
+            .await
+            .map_err(|_| paths::PathError::Unavailable.client_error())??;
+        match reply {
             DiagnosticsResponse::PathStatus(page) => Ok(page),
             _ => Err(paths::PathError::Unavailable.client_error()),
         }

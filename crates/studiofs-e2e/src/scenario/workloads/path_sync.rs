@@ -124,6 +124,7 @@ impl Scenario for PathSync {
                 "later-excluded",
                 "before-unmount",
                 "mount-lost",
+                "peer-read",
             ],
             Self::Xattrs => &[
                 "reserved-mutations-denied",
@@ -311,8 +312,7 @@ fn publication(f: &mut Fixture<'_>) -> Check {
         POLL,
         "peer rename",
     )?;
-    // Avoid a peer cache miss during the S3 outage. The original payload was
-    // already verified, so check the new name and EOF here.
+    // Check namespace and EOF while S3 is still offline for the mount-loss test.
     wait_for_required_paths_visible_until(
         std::slice::from_ref(&peer),
         &[RENAMED],
@@ -331,7 +331,11 @@ fn publication(f: &mut Fixture<'_>) -> Check {
     let mut lost = Wait::spawn(f, LATER, 180)?;
     lost.observe("before-unmount", Phase::Upload(1, later.len()))?;
     f.clients.unmount("client-a")?;
-    lost.finish("mount-lost", 3)
+    lost.finish("mount-lost", 3)?;
+    // A peer cache miss can now fetch the renamed payload without letting
+    // the independent write publish before the mount-loss assertion.
+    f.start(RUSTFS_SERVICE_NAME)?;
+    verify_peer(f.ctx, &peer, &[(RENAMED, note)])
 }
 
 fn verify_peer(ctx: &ScenarioContext, peer: &ClientSpec, files: &[(&str, &[u8])]) -> Check {

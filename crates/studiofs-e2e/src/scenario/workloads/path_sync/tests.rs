@@ -118,6 +118,16 @@ fn evidence_requires_capture_and_accepts_restoration_after_mount_loss() {
         record(&ctx, phase, json!({"matched":true, "metadata_gap":7})).unwrap();
     }
     record(&ctx, "started", json!("rustfs")).unwrap();
+    assert!(
+        scenario.validate(&ctx).is_err(),
+        "missing renamed peer read"
+    );
+    let peer =
+        crate::client::client_spec_for(tmp.path(), "demo", "client-b", tmp.path().join("peer"));
+    let note = b"publication snapshot\n";
+    fs::create_dir_all(peer.mount_point.join(TREE)).unwrap();
+    fs::write(peer.mount_point.join(RENAMED), note).unwrap();
+    verify_peer(&ctx, &peer, &[(RENAMED, note)]).unwrap();
     scenario.validate(&ctx).unwrap();
     let path = ctx.scenario_dir.join(EVIDENCE);
     let log = fs::read_to_string(&path).unwrap();

@@ -209,6 +209,40 @@ async fn file_directory_and_unknown_golden() {
 }
 
 #[tokio::test]
+async fn stalled_path_status_never_reports_a_partial_success() {
+    let m = Mount::new();
+    let root = entry("Directory", "synced", None, 0);
+    let aggregate = json!({"visible_entries":2,"unique_inodes":2,"skipped":0,"state":"synced",
+        "bytes":root["bytes"],"local":0,"synced":2,"error":0,"unknown":0,"truncated":false});
+    for (recursive, replies) in [
+        (
+            false,
+            vec![json!({"request":{"type":"path_status","recursive":false},"silent":true})],
+        ),
+        (
+            true,
+            vec![
+                json!({"request":{"type":"path_status","recursive":true},"response":page(vec![root],&aggregate,0,Some("more"))}),
+                json!({"request":{"type":"path_status","cursor":"more"},"silent":true}),
+            ],
+        ),
+    ] {
+        let (code, out, _) = m
+            .invoke(status(&m.point, recursive, false, true), replies)
+            .await;
+        assert_eq!(code, 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap(),
+            json!({
+                "schema_version":1,"error":"status_unavailable","state":"unknown",
+                "logical_bytes":null,"pending_bytes":null,"cached_bytes":null,
+                "cached_bytes_granularity":"object","skipped":null,"truncated":null
+            })
+        );
+    }
+}
+
+#[tokio::test]
 async fn recursive_pages_preserve_parents_and_bound_the_listing() {
     let m = Mount::new();
     let root = entry("Directory", "synced", None, 0);
