@@ -18,7 +18,7 @@ locally. This builds on .agent/execplans/per-inode-sync-status.md and ADR 0016.
 - [x] (2026-12-26 14:54Z) Reproduced loss of proof on journal pruning and passed the extended four-test metadata filter.
 - [x] (2026-12-26 15:00Z) Checked delayed notifications, expiry and writes during enumeration.
 - [x] (2026-12-26 15:08Z) Checked both crates, inspected the patch and addressed findings from independent Gemini review of the provisional patch.
-- [ ] Rebase on the independently verified correction to SFS-1097/1098 and repeat the checks before integrated review.
+- [x] (2026-12-26 15:16Z) Rebased on the verified correction 4beefe970, then replayed the four commits on 8295b618b.
 
 ## Surprises & Discoveries
 
@@ -137,7 +137,7 @@ derivation and stable observation checks. Reuse has_detached_slices in the
 writer stack. The new test module is separate to avoid conflicting with added
 per-inode tests. The earlier review does not cover the integrated revision.
 
-## File scope
+## SFS-1099 and SFS-1100 file scope
 
     .agent/execplans/subtree-publication-barrier.md
     crates/studiofs-meta/src/engine.rs
@@ -172,3 +172,40 @@ per-inode tests. The earlier review does not cover the integrated revision.
     crates/studiofs-vfs/src/vfs/writer_stack.rs
 
 Fifth revision records the review controls, validation, file scope and pending integration.
+
+## Integrated verification for SFS-1096 through SFS-1100
+
+The first rebase produced f5b6541cb. Two conflicts concerned lifecycle evidence
+in redb and the VFS observation. Use the reviewed peer-aware derivation in the
+pinned transaction and retain the reviewed stability check after the observation.
+The writer stack can reuse the reviewed has_detached_slices helper. The second
+rebase produced d831d1d5a with four unchanged patches according to git range-diff.
+The macOS timing change is already in the base. The union of the 24 earlier
+paths and 31 paths above contains 43 unique files, with 12 in common.
+
+The combined VFS test first passed 94 cases and failed one. A draft moved to
+trash after the root was enumerated inherited the current live exclusion even
+though the pinned view still contained a tracked name. The barrier incorrectly
+returned Synced. Use the pinned path for descendants, pruning at the trash root.
+Continue checking live ancestry for direct observations and requested roots.
+The separate integration commit isolates this change for review.
+
+Run the following from the repository root with its existing target directory.
+
+    cargo test --offline -p studiofs-vfs --lib -- path_status lock_order::tests sync_safety_ writer_stack_lock_order_ trash_ancestor_check writer_stack_detached_completed_block writer_stack_retries_transient_materialization_failure targeted_attribute_invalidation_keeps_unrelated_observation_admissible semantic_invalidation_rejects_inflight_attribute_observation writer_stack_tracks_dirty_bytes writer_stack_inode_reset writer_stack_reassigns_handle writer_stack_finish_cleans_closed process_upload_cancels deleted_upload_cleanup
+    cargo test --offline -p studiofs-meta --features redis --lib -- inode_sync_evidence stale_local_only_lifecycle_without_overlay attr_only_lifecycle_overlay_does_not_block overlay_visibility_ get_inode_lifecycle_recomputes mark_uploaded_overlay_rebuilds zeroio_unlink_open_handle_marks_unpublished_epoch_deleted_before_publish redb_engine::tests::test_acl_ acknowledged_self_removals_retire_xattr_tombstones path_snapshot publish_regular_file_overlay outbound_ack_snapshot zeroio_delete_before_publish
+    cargo test --offline -p studiofs-cache --lib -- local_backend_object_stats snapshot_pending_for_ino has_pending_for_ino
+    cargo check --offline -p studiofs-cache -p studiofs-meta -p studiofs-vfs
+    cargo clippy --offline -p studiofs-cache -p studiofs-meta -p studiofs-vfs --all-targets --features studiofs-meta/redis -- -D warnings
+    cargo metadata --offline --locked --no-deps --format-version=1
+    cargo fmt --all -- --check
+    git diff --check 8295b618b
+
+After the fix 95 VFS tests passed, including 50 path status cases. The 30
+metadata cases passed with synthetic PostgreSQL and scripted Redis OSS
+coverage. Four cache controls passed. Check, strict all-target Clippy,
+formatting and diff checks passed. Locked metadata reported version 0.3.3
+for all 12 workspace packages. No live or mounted scenarios were run.
+
+Sixth revision records the two rebases, the integration regression and the
+focused verification for independent review.

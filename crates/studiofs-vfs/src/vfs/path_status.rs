@@ -148,7 +148,7 @@ impl StudioVfs {
     // Follow handoffs from the writer through local stage, namespace and upload.
     // Each observation releases its guard before looking at another owner.
     fn observe_inode(&self, ino: Ino, pending: Option<&mut PendingBytes>) -> Observation {
-        self.observe_in_view(ino, pending, None)
+        self.observe_in_view(ino, pending, None, true)
     }
 
     fn observe_in_view(
@@ -156,6 +156,7 @@ impl StudioVfs {
         ino: Ino,
         mut pending: Option<&mut PendingBytes>,
         view: Option<&dyn PathReadSnapshot>,
+        check_ancestry: bool,
     ) -> Observation {
         let meta = self.sync_meta();
         let mut healthy = self.sync_status().lifecycle == PgSyncLifecycle::Live;
@@ -214,7 +215,9 @@ impl StudioVfs {
             .or(dirty_attr)
             .or(deferred)
             .or_else(|| sample.as_ref().map(|s| s.attr.clone()));
-        let trash = if let Some(attr) = attr.as_ref().filter(|_| !excluded) {
+        // A subtree walk prunes trash at its captured root component. A later
+        // live rename must not exempt a previously tracked descendant.
+        let trash = if let Some(attr) = attr.as_ref().filter(|_| check_ancestry && !excluded) {
             match self.inode_in_probable_trash(attr) {
                 Ok(Some(trash)) => trash,
                 Ok(None) | Err(_) => {

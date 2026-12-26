@@ -168,6 +168,7 @@ impl StudioVfs {
                 ino,
                 collect_status.then_some(&mut pending),
                 Some(view.as_ref()),
+                parent.is_none(),
             );
             let kind = kind
                 .or_else(|| observation.attr.as_ref().map(|a| a.kind))

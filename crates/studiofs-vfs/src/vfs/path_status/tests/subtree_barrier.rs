@@ -600,3 +600,24 @@ fn barrier_deferred_create_can_publish_and_capture_can_be_cancelled() {
         BarrierOutcome::Synced
     );
 }
+
+#[test]
+fn barrier_keeps_a_tracked_file_moved_to_trash_during_capture() {
+    let (_tmp, rt, vfs, meta) = fixture();
+    let trash = meta.create_dir(ROOT_INO, b".Trashes", 0, 0, 0o755).unwrap();
+    let file = meta.create_file(ROOT_INO, b"draft", 0, 0, 0o644).unwrap();
+    let initial = meta.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let token = rt.block_on(async {
+        let cancel = CancellationToken::new();
+        let capture = vfs.capture_sync_barrier(ROOT_INO, None, &cancel);
+        tokio::pin!(capture);
+        assert!(futures::poll!(&mut capture).is_pending());
+        meta.rename(ROOT_INO, b"draft", trash.ino, b"moved")
+            .unwrap();
+        capture.await.unwrap()
+    });
+    assert!(vfs.inode_sync_status(file.ino).excluded_from_barrier());
+    let step = step_at(&rt, &vfs, &meta, token, initial);
+    assert_eq!(step.outcome, BarrierOutcome::Progress);
+    assert_eq!((step.remaining_inodes, step.skipped), (1, 1));
+}
