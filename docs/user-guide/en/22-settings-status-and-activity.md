@@ -94,6 +94,57 @@ In the `Local Cache` section, distinguish these fields:
 
 If the volume is stopped, diagnostics are unreachable, or the sample is stale, keep the cache and check the mount and clock before refreshing status. Cached write metrics show their own age under `--verbose`. Neither those metrics nor a zero queue prove publication. An unavailable cache index gives unknown counts. Use `--verbose` for detailed sync and cache information. For PostgreSQL this also requests the remote metadata size with a timeout.
 
+## Check a file or folder
+
+When your CLI and mounted process support path diagnostics, you can check a single clip even while the volume is busy with other uploads. Use a path relative to the named volume's root, or give the full path inside the mount.
+
+```bash
+studiofs status projectfs --path SH010/review/v03/SH010_v03.mp4
+studiofs status --path /mnt/StudioFS/projectfs/SH010/review/v03 --recursive --json
+```
+
+Both `status --path` and `wait-synced` need a live mount. Neither can answer from an offline cache. Without `--path`, `status` still reports on the volume.
+
+| State | What this mount knows |
+|---|---|
+| `local` | Writes, uploads or metadata changes still need publication. The special detail `local-only` marks an excluded path. |
+| `synced` | At the time of the check, this mount confirmed publication of the data and shared metadata. Other computers may still be catching up. |
+| `error` | An upload failure persists for this file. Check the reported error before handing it off. |
+| `unknown` | The mount lacks enough reliable information to confirm publication. Check the mount and try again. |
+
+Read the state even when the command exits successfully. `logical_bytes` is the size you see here. `pending_bytes` counts dirty and queued payload data. **Zero pending bytes can still mean metadata is waiting.** Unavailable counts appear as `unknown` in text and `null` in JSON. `cached_bytes` counts whole cached objects, including objects shared with other files. Adding these values can overstate disk use.
+
+A folder alone reports its own metadata. Add `--recursive` for totals and up to 20 entries whose state is other than `synced`. Add `--all` to list every visited entry, including published files. The walk counts hard-linked names separately but counts their data and state once. It does not follow symlinks. Scratch, ignored and trash subtrees are skipped.
+
+In JSON, `omitted` counts additional entries hidden by the display limit. A different limit applies to the walk itself. If `truncated` is true, the totals are partial and the overall state is `unknown`. Try a smaller folder. Check `skipped` for exclusions even when the walk completes.
+
+## Wait for publication
+
+```powershell
+studiofs wait-synced "Z:\SH010\review\v03" --timeout 2m --json
+```
+
+The wait captures the file versions and metadata work at the start. Folders include their tracked contents automatically. Earlier metadata work elsewhere on the volume can delay the result. New files and later independent writes do not extend the wait. The wait follows a file through a rename. If the file is deleted before publication, it may have no remaining work. Always verify the expected files separately.
+
+The command leaves unflushed data in open handles out of the snapshot and warns about those handles on standard error. It never flushes them. Close writers first. A successful wait cannot tell you that a colleague has caught up or replace an [orderly unmount](17-unplug-safely-studiofs-umount.md).
+
+| Wait exit code | What to do |
+|---|---|
+| 0 | The mount confirmed completion of the captured publication work. Check exclusions and warnings before handing it off. |
+| 1 | Read the error, for example an unsupported mount or expired snapshot. A new invocation captures a new snapshot. |
+| 2 | The wait or snapshot capture timed out. Check progress and service availability. |
+| 3 | The volume is unmounted or the mount went away. Check the mount before retrying. |
+| 4 | A captured file has a persistent upload error. Investigate the failure. |
+| 5 | The snapshot exceeded the entry budget. Check a smaller subtree or raise a budget you lowered. |
+
+See [how to hand off a review export](19-sync-bad-wi-fi-and-other-surprises.md#hand-off-a-review-export) for a two-file example.
+
+## Read status by attribute name
+
+On Linux FUSE and macFUSE mounts with virtual status attributes, request `user.studiofs.sync_state` by name for the same four states. For byte counts, read `user.studiofs.logical_bytes`, `user.studiofs.pending_bytes` or `user.studiofs.cached_bytes`. Values are plain ASCII without a trailing newline. Counts are decimal or the literal `unknown`. Directories report their own state and zero bytes. Use the CLI for a subtree or on Windows.
+
+The mount hides the entire `user.studiofs.` prefix from attribute listings, including the scratch marker. Existing stored values under that prefix are shadowed. Setting or removing a reserved name on a writable mount fails with `EPERM`. Ordinary attributes outside the prefix keep working as before.
+
 ## When status cannot explain a warning
 
 Use `studiofs status projectfs` to check the age of the sample, local durability and shared publication. For a broader check, run `studiofs doctor projectfs`. Doctor checks the driver, local storage, free space and synchronization evidence. It also checks the configured metadata service and S3 when it can read the configuration.

@@ -480,6 +480,50 @@ studiofs status <name>
 also probes the Redis server (persistence, eviction policy, memory, admission);
 see [Operating a Redis-compatible metadata server](./redis-operations.md).
 
+#### Mounted path status
+
+```text
+studiofs status <name> --path <relative-path> [--recursive [--all]] [--json]
+studiofs status --path <absolute-mounted-path> [--recursive [--all]] [--json]
+```
+
+Path queries require a live mount with diagnostics protocol v6. Omit `..`
+components. Volume options `--verbose` and `--cache-dir` conflict with `--path`.
+Exit 0 means the query returned a report. Inspect its `state` for publication.
+An absent or lost mount gives exit 3.
+
+`--recursive` reports counts and lists up to 20 non-synced entries.
+`--all` requires `--recursive` and includes synced entries too. Neither
+option bypasses the 1,000,000-entry walk limit. `--json` emits one object
+with `schema_version` 1, `state`, byte counts, `cached_bytes_granularity`
+(`object`), `skipped` and `truncated`. Recursive reports add `visible_entries`,
+`unique_inodes`, `counts`, `entries` and `omitted`. Unavailable counts are
+`null`. A truncated walk reports `unknown` even with `--all`.
+
+### `wait-synced`
+
+```text
+studiofs wait-synced <path> [--timeout <duration>] [--node-budget <n>] [--json]
+```
+
+Use an absolute mounted path or a path relative to the current directory.
+The live mount captures one file or subtree and waits for publication,
+including shared acknowledgement of metadata that finalizes captured uploads.
+Unflushed handle buffers are excluded. The wait never flushes them.
+
+- `--timeout` sets the overall deadline, including discovery and capture.
+  Examples include `500ms`, `30s`, `2m` and `1h`. By default the client sets
+  no deadline. An expired snapshot ends the wait without recapturing it.
+- `--node-budget` limits visible entries at capture. The default and maximum
+  are 1,000,000.
+- `--json` writes one final object to stdout with `schema_version` 1, `result`,
+  `remaining_inodes`, `remaining_bytes`, `metadata_gap`, `skipped`,
+  `unflushed_handles` and `reasons`. Progress and warnings go to stderr.
+  Missing counts are `null`. A zero metadata gap alone cannot prove success.
+
+See the [wait exit codes](user-guide/en/22-settings-status-and-activity.md#wait-for-publication)
+and [review handoff example](user-guide/en/19-sync-bad-wi-fi-and-other-surprises.md#hand-off-a-review-export).
+
 ### `perf`
 
 ```bash

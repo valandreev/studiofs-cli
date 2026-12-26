@@ -283,6 +283,11 @@ fixed or upgraded.
 
 ## WinFSP Bridge (`studiofs-winfsp`)
 
+WinFSP does not expose extended attributes. On Windows, use
+[`studiofs status --path`](configuration.md#mounted-path-status) to inspect
+a mounted file or folder and [`studiofs wait-synced`](configuration.md#wait-synced)
+to wait for publication.
+
 ### Requirements
 
 - [WinFSP](https://winfsp.dev/) installed with the architecture-matching
