@@ -10400,7 +10400,7 @@ mod tests {
             let symlink = dir.join("symlink.txt");
             let mknod_file = dir.join("mknod.txt");
             let renamed = dir.join("renamed.txt");
-            let xattr_name = b"user.studiofs.test";
+            let xattr_name = b"user.studiofs-test";
             std::fs::create_dir(&dir)?;
             mknod_regular_file(&mknod_file)?;
             assert!(mknod_file.is_file());
