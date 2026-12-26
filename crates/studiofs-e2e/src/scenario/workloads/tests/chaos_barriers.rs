@@ -421,26 +421,40 @@ fn mounted_payload_readback_does_not_start_zero_millisecond_probe() {
 #[test]
 fn bounded_mounted_io_times_out_blocked_operation() {
     let pool = BoundedMountedIoPool::new(1);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let watchdog = Duration::from_secs(10);
 
-    let started = Instant::now();
     let err = pool
-        .run(
-            "blocked read",
-            Duration::from_millis(20),
-            || -> io::Result<Vec<u8>> {
-                thread::sleep(Duration::from_millis(200));
-                Ok(Vec::new())
-            },
-        )
+        .run("blocked read", Duration::from_millis(20), move || {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(watchdog)
+                .map_err(io::Error::other)?;
+            finished_tx.send(()).unwrap();
+            Ok(())
+        })
         .unwrap_err();
 
+    // Even a late-starting worker needs an explicit release after run returns.
+    entered_rx
+        .recv_timeout(watchdog)
+        .expect("worker should start");
+    release_tx
+        .send(())
+        .expect("worker should still be blocked after timeout");
+    finished_rx
+        .recv_timeout(watchdog)
+        .expect("worker should finish after release");
+
     assert!(
-        started.elapsed() < Duration::from_millis(150),
-        "bounded mounted I/O should return on timeout instead of waiting for the worker"
-    );
-    assert!(
-        matches!(err, ScenarioError::MountedIoTimeout { .. }),
-        "expected mounted I/O timeout, got {err:?}"
+        matches!(
+            &err,
+            ScenarioError::MountedIoTimeout { label, timeout_ms: 20, cancel_detail }
+                if label == "blocked read" && !cancel_detail.is_empty()
+        ),
+        "expected a 20 ms mounted I/O timeout for blocked read, got {err:?}"
     );
 }
 
