@@ -522,9 +522,13 @@ rename snapshot and that losing the mount during a wait returns exit 3.
 For `mounted-sync-xattrs` (65), use PostgreSQL on Linux FUSE and macFUSE.
 Provide `getfattr` and `setfattr` on Linux or `xattr` on macOS, plus
 `cp -a` and an rsync that preserves extended attributes. The runner
-probes `rsync -aX` first, then `rsync -a --extended-attributes` for Apple
-openrsync if needed. Both probes use dry runs on empty off-mount
-directories. The actual copy runs once. WinFSP uses the CLI.
+first tries `rsync -aX -n` on empty off-mount directories. If that exits
+nonzero, it tests `rsync -a --extended-attributes` with a real disposable
+off-mount copy because Apple openrsync can fail on sidecars during a dry run.
+The control and both copies from the mount must preserve the exact bytes,
+EOF and ordinary file and directory attributes, with no reserved names
+listed. Each tool copies from the mount once, without retries. WinFSP uses
+the CLI.
 
 ```bash
 target/debug/studiofs-e2e run mounted-sync-xattrs --studiofs-bin target/debug/studiofs --infra compose --meta-backend postgres --retain always
@@ -532,8 +536,7 @@ target/debug/studiofs-e2e run mounted-sync-xattrs --studiofs-bin target/debug/st
 
 Check all four attributes on a file and directory before and after
 publication. Reserved names must stay hidden from listings and reject
-mutation. Both copies must preserve the payload and ordinary attributes.
-For each run, inspect `report.json` and
+mutation. For each run, inspect `report.json` and
 `artifacts/scenarios/<scenario>/path-sync.ndjson` under
 `target/e2e-runs/<run-id>/`. Require an actual pass and successful cleanup.
 
