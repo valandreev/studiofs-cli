@@ -1887,7 +1887,7 @@ impl<E: ClientProcessExecutor> MultiClientController<E> {
         self.command(index, "umount", args)
     }
 
-    fn command(
+    pub(crate) fn command(
         &self,
         index: usize,
         action: &str,
@@ -2300,7 +2300,7 @@ fn wait_for_process_exit(
     }
 }
 
-fn force_kill_process_and_wait(
+pub(crate) fn force_kill_process_and_wait(
     process: &mut dyn ClientProcess,
     context: &str,
     timeout: Duration,
