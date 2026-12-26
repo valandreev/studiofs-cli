@@ -120,11 +120,12 @@ fn winfsp_cached_handle_reloads_after_queue_overflow() {
             .read(true)
             .open(&path)
             .expect("open read-only handle through WinFSP");
+        // Windows can also open the root directory during this call.
         let callbacks_after_open = vfs.write_path_observability_snapshot().winfsp_callbacks;
-        assert_eq!(
-            callbacks_after_open.os_cache_enabled_open,
-            callbacks_before_open.os_cache_enabled_open + 1,
-            "healthy read-only open should be admitted to the WinFSP file cache"
+        assert!(
+            callbacks_after_open.os_cache_enabled_open
+                > callbacks_before_open.os_cache_enabled_open,
+            "expected a cache-enabled WinFSP open"
         );
 
         let mut read = Vec::new();
@@ -133,21 +134,11 @@ fn winfsp_cached_handle_reloads_after_queue_overflow() {
             .expect("warm WinFSP cached file handle");
         assert_eq!(read, original);
         let callbacks_after_warm_read = vfs.write_path_observability_snapshot().winfsp_callbacks;
-        assert!(callbacks_after_warm_read.os_cache_miss_read_callbacks > 0);
-        cached_reader
-            .seek(SeekFrom::Start(0))
-            .expect("rewind warm handle");
-        read.clear();
-        cached_reader
-            .read_to_end(&mut read)
-            .expect("read cached bytes");
-        assert_eq!(read, original);
-        assert_eq!(
-            vfs.write_path_observability_snapshot()
-                .winfsp_callbacks
-                .os_cache_miss_read_callbacks,
-            callbacks_after_warm_read.os_cache_miss_read_callbacks,
-            "the repeated read must be served by the Windows cache"
+        // Check data caching on this single-file mount, including a fill during open.
+        assert!(
+            callbacks_after_warm_read.os_cache_miss_read_callbacks
+                > callbacks_before_open.os_cache_miss_read_callbacks,
+            "warming the read-only handle must cause a WinFSP cache miss"
         );
 
         let writer = vfs
@@ -170,6 +161,26 @@ fn winfsp_cached_handle_reloads_after_queue_overflow() {
                 .as_ref(),
             updated,
             "the current VFS view must contain the overwrite"
+        );
+
+        // Prove the same handle still serves stale cached data before recovery.
+        cached_reader
+            .seek(SeekFrom::Start(0))
+            .expect("rewind warm handle");
+        read.clear();
+        cached_reader
+            .read_to_end(&mut read)
+            .expect("read cached bytes");
+        assert_eq!(
+            read, original,
+            "the overwrite must still be hidden by the cache"
+        );
+        assert_eq!(
+            vfs.write_path_observability_snapshot()
+                .winfsp_callbacks
+                .read,
+            callbacks_after_warm_read.read,
+            "the repeated read must be served by the Windows cache"
         );
 
         let failed_before = queue.delivery_snapshot().failed_notifications;
