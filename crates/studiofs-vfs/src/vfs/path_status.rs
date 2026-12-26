@@ -111,25 +111,51 @@ impl StudioVfs {
         self.observe_inode(ino, None).status()
     }
 
+    fn inode_in_probable_trash(&self, attr: &InodeAttr) -> VfsResult<Option<bool>> {
+        let directory_in_trash = |dir| {
+            if dir == ROOT_INO {
+                return Ok(Some(false));
+            }
+            self.root_child_ancestor_name(dir, |_| true)
+                .map(|name| name.map(|name| is_probable_trash_component(&name)))
+        };
+        if attr.kind == FileType::Directory {
+            return directory_in_trash(attr.ino);
+        }
+        // File parent attributes can be stale after rename. Exclude an inode
+        // only if every live binding is under a verified trash root.
+        let meta = self.sync_meta();
+        let mut found = false;
+        for (parent, name) in meta.entry_bindings_for_inode(attr.ino)? {
+            match meta.lookup(parent, &name) {
+                Ok(entry) if entry.ino == attr.ino => found = true,
+                Ok(_) | Err(MetaError::EntryNotFound { .. }) => continue,
+                Err(err) => return Err(err.into()),
+            }
+            match directory_in_trash(parent)? {
+                Some(true) => {}
+                other => return Ok(other),
+            }
+        }
+        Ok(found.then_some(true))
+    }
+
     // Follow handoffs from the writer through local stage, namespace and upload.
     // Each observation releases its guard before looking at another owner.
     fn observe_inode(&self, ino: Ino, mut pending: Option<&mut PendingBytes>) -> Observation {
         let meta = self.sync_meta();
         let mut healthy = self.sync_status().lifecycle == PgSyncLifecycle::Live;
-        let writer = self.state.writer_stack.dirty_bytes_for_inode(ino);
-        let dirty = writer != 0
-            || self.state.writer_stack.has_unsettled_writers(ino)
-            || self.has_pending_local_dirty_payloads_for_inode(ino);
-        if let Some(bytes) = pending.as_deref_mut() {
-            bytes.buffered = Some(writer as u64);
-            self.collect_dirty_bytes(ino, bytes);
-            // If ownership changed across the two samples, adding both
-            // observations could count the same writer pages twice.
-            if self.state.writer_stack.dirty_bytes_for_inode(ino) != writer {
-                bytes.buffered = None;
-            }
-        }
         let token = self.attr_read_observation(ino);
+        let writer_dirty = if let Some(bytes) = pending.as_deref_mut() {
+            bytes.token = token;
+            bytes.writer = self.state.writer_stack.pending_writer_bytes(ino);
+            bytes.buffered = bytes.writer.map(|n| n as u64);
+            self.collect_dirty_bytes(ino, bytes);
+            bytes.writer != Some(0)
+        } else {
+            self.state.writer_stack.has_unsettled_writers(ino)
+        };
+        let dirty = writer_dirty || self.has_pending_local_dirty_payloads_for_inode(ino);
         let dirty_attr = self.peek_dirty_attr(ino);
         let (deferred, namespace_pending) = {
             let ns = self.state.namespace.deferred.inner.lock();
@@ -139,7 +165,6 @@ impl StudioVfs {
             )
         };
         let sample = meta.inode_sync_evidence(ino, pending.is_some()).ok();
-        healthy &= token == self.attr_read_observation(ino);
         let uploading = if let Some(bytes) = pending {
             let queue = self.pending_uploads_snapshot_for_inode(ino);
             for op in &queue {
@@ -171,14 +196,10 @@ impl StudioVfs {
             .or(dirty_attr)
             .or(deferred)
             .or_else(|| sample.as_ref().map(|s| s.attr.clone()));
-        let trash = if attr
-            .as_ref()
-            .is_some_and(|a| a.kind == FileType::Directory && a.parent == ROOT_INO)
-        {
-            match meta.lookup(ROOT_INO, &self.native_trash_profile().root_name()) {
-                Ok(entry) => entry.ino == ino,
-                Err(MetaError::EntryNotFound { .. }) => false,
-                Err(_) => {
+        let trash = if let Some(attr) = attr.as_ref().filter(|_| !excluded) {
+            match self.inode_in_probable_trash(attr) {
+                Ok(Some(trash)) => trash,
+                Ok(None) | Err(_) => {
                     healthy = false;
                     false
                 }
@@ -186,6 +207,8 @@ impl StudioVfs {
         } else {
             false
         };
+        let stable = token == self.attr_read_observation(ino);
+        healthy &= stable;
         healthy &= self.sync_status().lifecycle == PgSyncLifecycle::Live
             && !self.shutdown_requested()
             && !self
@@ -199,7 +222,7 @@ impl StudioVfs {
                 .deferred
                 .degraded
                 .load(Ordering::Acquire);
-        let local_status = if excluded || trash {
+        let local_status = if excluded || (trash && stable) {
             Some(PathSyncStatus {
                 state: PathSyncState::Local,
                 detail: Some(PathSyncDetail::LocalOnly),
@@ -268,6 +291,8 @@ pub enum CacheGranularity {
 /// queue length is a missing measurement, never an empty upload.
 #[derive(Default)]
 pub(super) struct PendingBytes {
+    token: AttrReadObservation,
+    writer: Option<usize>,
     pub(super) buffered: Option<u64>,
     objects: HashMap<u64, u64>,
 }
@@ -357,7 +382,13 @@ impl StudioVfs {
                 };
                 total = add_payload(total, len, resident);
             }
-            counts.pending_bytes = observation.confirm_pending(total);
+            // Recheck after sampling all downstream owners. A drain and a
+            // new write may leave the same byte count on different pages.
+            if self.state.writer_stack.pending_writer_bytes(attr.ino) == pending.writer
+                && pending.token == self.attr_read_observation(attr.ino)
+            {
+                counts.pending_bytes = observation.confirm_pending(total);
+            }
         }
         counts
     }
@@ -386,7 +417,8 @@ impl Observation {
         }
         if total == Some(0)
             && self.status().detail == Some(PathSyncDetail::Reason(Reason::PendingWrites))
-            && !sample.attr.is_unpublished_empty_draft()
+            && !(sample.attr.is_unpublished_empty_draft()
+                && self.attr.as_ref()?.is_unpublished_empty_draft())
         {
             return None;
         }

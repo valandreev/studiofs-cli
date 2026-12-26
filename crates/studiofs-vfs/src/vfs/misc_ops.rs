@@ -313,24 +313,35 @@ impl StudioVfs {
         dir_ino: Ino,
         matches: impl Fn(&[u8]) -> bool,
     ) -> VfsResult<bool> {
+        Ok(self.root_child_ancestor_name(dir_ino, matches)?.is_some())
+    }
+
+    /// Return the verified root child name. Status must distinguish an
+    /// unresolved path from a verified name outside trash.
+    pub(super) fn root_child_ancestor_name(
+        &self,
+        dir_ino: Ino,
+        matches: impl Fn(&[u8]) -> bool,
+    ) -> VfsResult<Option<Vec<u8>>> {
         let meta = self.sync_meta();
         let mut current = dir_ino;
         let mut hops = 0usize;
         // Directory `parent` is authoritative; hard links never apply to directories.
         let root_child = loop {
             if current == 0 || current == ROOT_INO || hops >= 1024 {
-                return Ok(false);
+                return Ok(None);
             }
             let parent = match meta.get_attr(current) {
-                Ok(attr) => attr.parent,
-                Err(MetaError::InodeNotFound(_)) => return Ok(false),
+                Ok(attr) if attr.kind == FileType::Directory => attr.parent,
+                Ok(_) => return Ok(None),
+                Err(MetaError::InodeNotFound(_)) => return Ok(None),
                 Err(err) => return Err(err.into()),
             };
             if parent == ROOT_INO {
                 break current;
             }
             if parent == 0 || parent == current {
-                return Ok(false);
+                return Ok(None);
             }
             current = parent;
             hops += 1;
@@ -343,13 +354,13 @@ impl StudioVfs {
             }
             match meta.lookup(ROOT_INO, &name) {
                 Ok(entry) if entry.ino == root_child && entry.kind == FileType::Directory => {
-                    return Ok(true);
+                    return Ok(Some(name));
                 }
                 Ok(_) | Err(MetaError::EntryNotFound { .. }) => {}
                 Err(err) => return Err(err.into()),
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Immediately evict a single block from every cache tier.

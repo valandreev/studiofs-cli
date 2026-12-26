@@ -4868,6 +4868,69 @@ fn stale_local_only_lifecycle_without_overlay_does_not_protect_committed_base_at
             .expect("probe protection"),
         "a stale LocalOnly lifecycle row must not protect a Ready committed base attr without overlay"
     );
+    let evidence = pg.inode_sync_evidence(file.ino, false).unwrap();
+    let row = evidence.lifecycle.unwrap();
+    assert_eq!(row.state, InodeLifecycleState::Published);
+    assert_eq!(row.local_content_epoch, current_attr.content_epoch);
+}
+
+#[test]
+fn inode_sync_evidence_follows_live_peer_create_and_update() {
+    let (_writer_dir, writer) = temp_pg_engine_for_unit();
+    let (_reader_dir, reader) = temp_pg_engine_for_unit();
+    let start = writer.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let file = create_published_small_file(&writer, ROOT_INO, b"peer", 87);
+    let end = writer.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    apply_projected_remote_range(&writer, &reader, start, end);
+    let created = reader.inode_sync_evidence(file.ino, true).unwrap();
+    assert!(
+        reader
+            .local
+            .get_inode_lifecycle(file.ino)
+            .unwrap()
+            .is_none()
+    );
+
+    // Simulate an existing recovery row left behind by a previous mount.
+    reader.local.rebuild_inode_lifecycle_table().unwrap();
+    set_file_state(&writer, file.ino, 64, 2);
+    writer
+        .stage_payload_slice(file.ino, 0, &PayloadRef::new_partial(88, 64))
+        .unwrap();
+    mark_overlay_objects_uploaded(&writer, file.ino, 2, &[88]);
+    assert!(
+        writer
+            .publish_regular_file_overlay_to_base_if_matches(file.ino, 2)
+            .unwrap()
+    );
+    apply_projected_remote_range(
+        &writer,
+        &reader,
+        end,
+        writer.local.get_counter(NEXT_EVENT_SEQ).unwrap(),
+    );
+    let updated = reader.inode_sync_evidence(file.ino, true).unwrap();
+    assert_eq!(
+        reader
+            .local
+            .get_inode_lifecycle(file.ino)
+            .unwrap()
+            .unwrap()
+            .local_content_epoch,
+        1
+    );
+    for (sample, epoch, id) in [(updated, 2, 88), (created, 1, 87)] {
+        assert_eq!(sample.attr.content_epoch, epoch);
+        assert!(!sample.metadata_pending && !sample.content_ack_pending);
+        assert!(sample.shared_generation.is_some());
+        let objects = sample.objects.unwrap();
+        assert!(objects.visible.contains(&id));
+        assert!(objects.unpublished.is_empty());
+        let row = sample.lifecycle.expect("published peer lifecycle");
+        assert_eq!(row.state, InodeLifecycleState::Published);
+        assert!(row.has_published_base && !row.local_view_differs_from_published());
+        assert_eq!(row.local_content_epoch, epoch);
+    }
 }
 
 #[test]

@@ -267,7 +267,11 @@ impl RedbMetaEngine {
             REGULAR_FILE_OVERLAY_TABLE,
             ino,
         )?;
-        Self::lifecycle_with_overlay(txn, ino, &attr, &overlay_chunks, stored_lifecycle).map(Some)
+        if overlay_chunks.is_empty() {
+            return Ok(Some(stored_lifecycle));
+        }
+        Self::lifecycle_with_overlay(txn, ino, &attr, &overlay_chunks, Some(stored_lifecycle))
+            .map(Some)
     }
 
     fn lifecycle_with_overlay(
@@ -275,22 +279,21 @@ impl RedbMetaEngine {
         ino: Ino,
         attr: &InodeAttr,
         overlay_chunks: &BTreeMap<ChunkId, RegularFileChunkState>,
-        stored_lifecycle: InodeLifecycleRecord,
+        stored_lifecycle: Option<InodeLifecycleRecord>,
     ) -> MetaResult<InodeLifecycleRecord> {
-        if overlay_chunks.is_empty()
-            || stored_lifecycle.state == InodeLifecycleState::DeletedBeforePublish
-        {
-            return Ok(stored_lifecycle);
-        }
-        let has_published_base =
-            Self::has_regular_file_chunk_rows_in_read_txn(txn, REGULAR_FILE_BASE_TABLE, ino)?
-                || attr.committed_size > 0
-                || attr.committed_content_epoch > 0;
+        let cleanup = match stored_lifecycle {
+            Some(row) if row.state == InodeLifecycleState::DeletedBeforePublish => return Ok(row),
+            Some(row) => row.deferred_cleanup_object_ids,
+            None => Vec::new(),
+        };
+        let has_published_base = attr.committed_size > 0
+            || attr.committed_content_epoch > 0
+            || Self::has_regular_file_chunk_rows_in_read_txn(txn, REGULAR_FILE_BASE_TABLE, ino)?;
         Ok(Self::compute_inode_lifecycle_record(
             attr,
             overlay_chunks.values(),
             has_published_base,
-            stored_lifecycle.deferred_cleanup_object_ids,
+            cleanup,
         ))
     }
 
@@ -1401,9 +1404,15 @@ impl RedbMetaEngine {
             };
             let overlay = Self::regular_file_chunk_states_for_inode_in_read_txn(&txn, table, ino)?;
             if !scratch {
-                lifecycle = Self::stored_inode_lifecycle(&txn, ino)?
-                    .map(|row| Self::lifecycle_with_overlay(&txn, ino, &attr, &overlay, row))
-                    .transpose()?;
+                // Live peer apply updates the serving graph and attributes without
+                // rebuilding recovery rows. Derive status in this same snapshot.
+                lifecycle = Some(Self::lifecycle_with_overlay(
+                    &txn,
+                    ino,
+                    &attr,
+                    &overlay,
+                    Self::stored_inode_lifecycle(&txn, ino)?,
+                )?);
             }
             if include_objects {
                 let base = if scratch {
@@ -1493,15 +1502,40 @@ impl RedbMetaEngine {
         {
             return Ok(true);
         }
-        let prefix = xattr_prefix(ino);
-        let removed = txn.open_table(XATTR_TOMBSTONES_TABLE).map_err(storage)?;
+        Ok(Self::keyed_metadata_pending(
+            txn,
+            xattr_prefix(ino),
+            XATTR_TOMBSTONES_TABLE,
+            XATTRS_TABLE,
+            BASE_XATTRS_TABLE,
+        )? || Self::keyed_metadata_pending(
+            txn,
+            acl_rule_prefix(ino),
+            ACL_RULE_TOMBSTONES_TABLE,
+            ACL_RULES_TABLE,
+            BASE_ACL_RULES_TABLE,
+        )?)
+    }
+
+    fn keyed_metadata_pending<V: redb::Value + 'static>(
+        txn: &ReadTransaction,
+        prefix: [u8; 8],
+        tombstones: TableDefinition<&[u8], u8>,
+        current: TableDefinition<&[u8], V>,
+        base: TableDefinition<&[u8], V>,
+    ) -> MetaResult<bool>
+    where
+        for<'a> V::SelfType<'a>: PartialEq,
+    {
+        let storage = |e: redb::TableError| MetaError::Storage(e.to_string());
+        let removed = txn.open_table(tombstones).map_err(storage)?;
         if let Some((key, _)) = removed.range(prefix.as_slice()..)?.next().transpose()?
             && key.value().starts_with(&prefix)
         {
             return Ok(true);
         }
-        let current = txn.open_table(XATTRS_TABLE).map_err(storage)?;
-        let base = txn.open_table(BASE_XATTRS_TABLE).map_err(storage)?;
+        let current = txn.open_table(current).map_err(storage)?;
+        let base = txn.open_table(base).map_err(storage)?;
         for row in current.range(prefix.as_slice()..)? {
             let (key, value) = row?;
             if !key.value().starts_with(&prefix) {

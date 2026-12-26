@@ -1219,6 +1219,18 @@ impl MountedWriterStack {
         file.last_write -= by;
     }
 
+    /// Detached pages have left dirty_bytes but may not yet have a local
+    /// dirty owner. During that handoff no exact buffered count is available.
+    pub(super) fn pending_writer_bytes(&self, ino: Ino) -> Option<usize> {
+        let file = {
+            let shard = self.shards[Self::inode_shard_index(ino)].lock();
+            shard.files.get(&ino).cloned()
+        };
+        let Some(file) = file else { return Some(0) };
+        let file = file.lock();
+        (!has_detached_slices(&file)).then_some(file.dirty_bytes)
+    }
+
     pub(super) fn dirty_bytes_for_inode(&self, ino: Ino) -> usize {
         let file = {
             let shard = self.shards[Self::inode_shard_index(ino)].lock();
@@ -1518,12 +1530,15 @@ fn file_is_clean_and_materialized(file: &FileWriter) -> bool {
 }
 
 fn file_is_settled(file: &FileWriter) -> bool {
-    file.dirty_bytes == 0
-        && file.chunks.values().all(|chunk| {
-            chunk.slices.iter().all(|slice| {
-                slice.materializing.is_empty() && slice.pending_materialization.is_empty()
-            })
+    file.dirty_bytes == 0 && !has_detached_slices(file)
+}
+
+fn has_detached_slices(file: &FileWriter) -> bool {
+    file.chunks.values().any(|chunk| {
+        chunk.slices.iter().any(|slice| {
+            !slice.materializing.is_empty() || !slice.pending_materialization.is_empty()
         })
+    })
 }
 
 /// Drops buffered slices whose whole range a newer buffered slice of the same
@@ -3080,6 +3095,7 @@ mod tests {
             .finish_inode(7)
             .expect_err("first materialization fails");
         assert_transient_local_payload_error(&materialization_error);
+        assert_eq!(stack.pending_writer_bytes(7), None);
         let materialization_source = match &materialization_error {
             WriterStackError::CachedStore { source } => Arc::clone(source),
             other => panic!("expected cached-store error, got {other}"),

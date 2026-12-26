@@ -13,6 +13,8 @@ A caller of StudioVfs should be able to ask whether one file has reached shared 
 - [x] 2026-12-26 14:22 UTC. Four byte tests and one cache test failed, then passed.
 - [x] 2026-12-26 14:28 UTC. Reproduced and fixed mixed-state overcounting, unsupported zero during handoff and degraded worker confirmation. Verified with 48 VFS tests, eight metadata tests and four cache tests.
 - [x] 2026-12-26 14:30 UTC. Preserved existing lifecycle read ordering, added sparse overlay coverage and inspected all staged changes for local delivery.
+- [x] 2026-12-26 14:56 UTC. Reproduced the five review findings on 6f6d2d2c with six VFS and two shared metadata assertion failures.
+- [x] 2026-12-26 15:06 UTC. Passed 63 VFS tests including 28 path status tests, 16 metadata tests, check, strict all-target Clippy and formatting. Both public observation signatures are unchanged.
 
 ## Surprises & Discoveries
 
@@ -74,3 +76,19 @@ Final revision records the additional checks and the publication gap discovered 
     git diff --cached --check
 
 The final focused run passed 49 VFS tests including 19 path status tests, eight metadata tests and four cache tests. The sparse fixture uses a 1 TiB logical size with two base objects and a replacement overlay. Only the replacement and the untouched base object contribute to residency.
+
+## Review follow-up on 6f6d2d2c
+
+The first focused runs reproduced two metadata failures (9 passed) and six VFS failures (52 passed). The serving snapshot had epoch 2 while the recovery row still had epoch 1. Another restored Ready attribute inherited PublishReady. ACL changes and removals could both report synced. A trash root was tracked, unresolved ancestry could report synced, and a growing draft and a detached writer reported unsupported counts of 0 and 4.
+
+Use the local read transaction for the lifecycle calculation and inode-prefixed ACL comparison. Keep terminal deletion records and the recovery API intact. Confirm trash ancestry with the existing bounded walk and check live names for hard links. A live name outside trash keeps the inode tracked. Unresolved ancestry cannot certify exclusion or sync. Require both visible and stored draft attributes for the empty draft exception.
+
+A separate drain test observed an unchanged writer byte count after different pages arrived. The first fix passed 59 tests, then two additional controls failed (26 passed). A volume activity counter invalidated an unrelated file and missed a drain that started and ended at zero. Bracket the sample with the existing inode observation token, recheck the writer after counting, and return unknown during detached materialization. No file session, extra index or remote operation is needed.
+
+    cargo test --offline -p studiofs-vfs --lib -- path_status lock_order::tests sync_safety_ writer_stack_lock_order_ trash_ancestor_check writer_stack_detached_completed_block writer_stack_retries_transient_materialization_failure targeted_attribute_invalidation_keeps_unrelated_observation_admissible semantic_invalidation_rejects_inflight_attribute_observation
+    cargo test --offline -p studiofs-meta --lib -- inode_sync_evidence stale_local_only_lifecycle_without_overlay attr_only_lifecycle_overlay_does_not_block overlay_visibility_ get_inode_lifecycle_recomputes mark_uploaded_overlay_rebuilds read_only_wrapper_preserves_pg_outbound_ack_snapshot zeroio_delete_before_publish_persists_tombstone_lifecycle zeroio_unlink_open_handle_marks_unpublished_epoch_deleted_before_publish redb_engine::tests::test_acl_ acknowledged_self_removals_retire_xattr_tombstones
+    cargo check --offline -p studiofs-meta -p studiofs-vfs
+    cargo clippy --offline -p studiofs-meta -p studiofs-vfs --all-targets -- -D warnings
+    cargo fmt --all -- --check
+    git diff --check
+    git diff --cached --check

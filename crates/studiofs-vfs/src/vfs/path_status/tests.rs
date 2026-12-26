@@ -91,9 +91,18 @@ fn published_requires_live_shared_evidence_and_matching_epochs() {
 #[test]
 fn deleted_before_publish_is_not_a_live_success() {
     let (_tmp, _rt, _vfs, meta) = fixture();
-    let mut sample = meta.inode_sync_evidence(published(&meta), false).unwrap();
+    let ino = published(&meta);
+    let mut attr = meta.get_attr(ino).unwrap();
+    attr.content_epoch += 1;
+    attr.size = 12;
+    meta.set_attr(&attr).unwrap();
+    meta.unlink_open_handle(ROOT_INO, b"file").unwrap();
+    let mut sample = meta.inode_sync_evidence(ino, false).unwrap();
+    assert_eq!(
+        sample.lifecycle.as_ref().unwrap().state,
+        InodeLifecycleState::DeletedBeforePublish
+    );
     sample.shared_generation = Some(1);
-    sample.lifecycle.as_mut().unwrap().state = InodeLifecycleState::DeletedBeforePublish;
     assert_eq!(
         PathSyncStatus::classify(Some(&sample), true).state,
         PathSyncState::Unknown
@@ -480,11 +489,7 @@ fn dirty_attr_cannot_certify_zero_during_payload_handoff() {
 fn degraded_local_commit_cannot_confirm_a_clean_shared_inode() {
     let (_tmp, _rt, vfs, meta) = fixture();
     let ino = published(&meta);
-    let status = || {
-        let mut observation = vfs.observe_inode(ino, None);
-        observation.sample.as_mut().unwrap().shared_generation = Some(1);
-        observation.status()
-    };
+    let status = || shared_status(&vfs, ino);
     assert_eq!(status().state, PathSyncState::Synced);
     for lifecycle in [PgSyncLifecycle::Degraded, PgSyncLifecycle::Fatal] {
         vfs.set_pg_sync_lifecycle_for_test(Some(lifecycle));
@@ -567,4 +572,183 @@ fn byte_counts_ignore_shadowed_base_objects_and_sparse_holes() {
     assert_eq!(counts.logical_bytes, Some(1 << 40));
     assert_eq!(counts.cached_bytes, Some(8));
     assert_eq!(counts.pending_bytes, Some(6));
+}
+
+fn shared_status(vfs: &StudioVfs, ino: Ino) -> PathSyncStatus {
+    let mut observation = vfs.observe_inode(ino, None);
+    observation.sample.as_mut().unwrap().shared_generation = Some(1);
+    observation.status()
+}
+
+#[test]
+fn acl_rule_change_is_pending_until_mirrored() {
+    use studiofs_meta::engine::MetaAcl;
+    let (_tmp, _rt, vfs, meta) = fixture();
+    let ino = published(&meta);
+    meta.set_acl_rule(ino, "editor", AccessLevel::ReadOnly)
+        .unwrap();
+    reason(
+        shared_status(&vfs, ino),
+        PathSyncState::Local,
+        Reason::MetadataSyncPending,
+    );
+    mirror(&meta);
+    assert_eq!(shared_status(&vfs, ino).state, PathSyncState::Synced);
+    meta.set_acl_rule(ino, "editor", AccessLevel::ReadWrite)
+        .unwrap();
+    reason(
+        shared_status(&vfs, ino),
+        PathSyncState::Local,
+        Reason::MetadataSyncPending,
+    );
+}
+
+#[test]
+fn acl_tombstone_only_affects_its_inode() {
+    use studiofs_meta::engine::MetaAcl;
+    let (_tmp, _rt, vfs, meta) = fixture();
+    let ino = published(&meta);
+    meta.set_acl_rule(ino, "editor", AccessLevel::ReadOnly)
+        .unwrap();
+    mirror(&meta);
+    meta.remove_acl_rule(ino, "editor").unwrap();
+    reason(
+        shared_status(&vfs, ino),
+        PathSyncState::Local,
+        Reason::MetadataSyncPending,
+    );
+    assert!(
+        !meta
+            .inode_sync_evidence(ROOT_INO, false)
+            .unwrap()
+            .metadata_pending
+    );
+}
+
+#[test]
+fn probable_trash_roots_and_descendants_are_excluded_without_creation() {
+    use studiofs_meta::engine::MetaNamespace;
+    let (_tmp, _rt, vfs, meta) = fixture();
+    let native = vfs.native_trash_profile().root_name();
+    let root = meta
+        .create_dir(ROOT_INO, b".Trash-12345", 0, 0, 0o700)
+        .unwrap();
+    let dir = meta.create_dir(root.ino, b"files", 0, 0, 0o700).unwrap();
+    let file = meta.create_file(dir.ino, b"removed", 0, 0, 0o600).unwrap();
+    let before = meta.get_counter(NEXT_EVENT_SEQ).unwrap();
+    for ino in [root.ino, dir.ino, file.ino] {
+        assert!(vfs.inode_sync_status(ino).excluded_from_barrier(), "{ino}");
+    }
+    assert_eq!(meta.get_counter(NEXT_EVENT_SEQ).unwrap(), before);
+    assert!(matches!(
+        meta.lookup(ROOT_INO, &native),
+        Err(MetaError::EntryNotFound { .. })
+    ));
+    meta.link(file.ino, ROOT_INO, b"live").unwrap();
+    assert!(!vfs.inode_sync_status(file.ino).excluded_from_barrier());
+}
+
+#[test]
+fn unresolved_directory_ancestry_cannot_confirm_sync_or_exclusion() {
+    let (_tmp, _rt, vfs, meta) = fixture();
+    let mut dir = meta.create_dir(ROOT_INO, b"plain", 0, 0, 0o700).unwrap();
+    dir.parent = 4567;
+    meta.set_attr(&dir).unwrap();
+    mirror(&meta);
+    reason(
+        shared_status(&vfs, dir.ino),
+        PathSyncState::Unknown,
+        Reason::StatusUnavailable,
+    );
+}
+
+#[test]
+fn empty_persisted_draft_cannot_certify_zero_for_growing_dirty_file() {
+    let (_tmp, _rt, vfs, meta) = fixture();
+    let mut attr = meta.create_file(ROOT_INO, b"new", 0, 0, 0o600).unwrap();
+    let ino = attr.ino;
+    assert!(attr.is_unpublished_empty_draft());
+    assert_eq!(vfs.inode_byte_counts(ino).pending_bytes, Some(0));
+    attr.size = 200;
+    vfs.state.namespace.dirty_attrs.lock().insert(ino, attr);
+    let bytes = vfs.inode_byte_counts(ino);
+    assert_eq!(bytes.logical_bytes, Some(200));
+    assert_eq!(bytes.pending_bytes, None);
+}
+
+#[test]
+fn detached_writer_cannot_report_only_an_unrelated_queued_object() {
+    let (_tmp, rt, vfs, meta) = fixture();
+    let ino = published(&meta);
+    let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+    rt.block_on(vfs.write_fh(fh, ino, 4, b"more")).unwrap();
+    let stack = &vfs.state.writer_stack;
+    assert_eq!(stack.prepare_finish_inode(ino).unwrap(), 1);
+    let finished = stack.finish_prepared_inode(ino, 906, false).unwrap();
+    assert_eq!(finished.len(), 1);
+    assert!(stack.has_unsettled_writers(ino));
+    assert_eq!(stack.dirty_bytes_for_inode(ino), 0);
+    vfs.cached_store()
+        .submit_upload_with_payload(ino, 0, None, 905, 1, 4);
+    assert_eq!(vfs.inode_byte_counts(ino).pending_bytes, None);
+}
+
+#[test]
+fn equal_writer_byte_count_after_drain_cannot_validate_an_old_sample() {
+    let (_tmp, rt, vfs, meta) = fixture();
+    let ino = published(&meta);
+    let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+    rt.block_on(vfs.write_fh(fh, ino, 0, b"abcd")).unwrap();
+    let mut pending = PendingBytes::default();
+    let observed = vfs.observe_inode(ino, Some(&mut pending));
+    assert_eq!(
+        rt.block_on(vfs.materialize_writer_stack_for_inode(ino))
+            .unwrap(),
+        4
+    );
+    rt.block_on(vfs.write_fh(fh, ino, 4, b"efgh")).unwrap();
+    assert_eq!(vfs.state.writer_stack.dirty_bytes_for_inode(ino), 4);
+    assert_eq!(vfs.count_inode_bytes(observed, pending).pending_bytes, None);
+    assert_eq!(vfs.inode_byte_counts(ino).pending_bytes, Some(8));
+}
+
+#[test]
+fn unrelated_writer_does_not_invalidate_pending_bytes() {
+    let (_tmp, rt, vfs, meta) = fixture();
+    let ino = published(&meta);
+    let other = meta
+        .create_file(ROOT_INO, b"other", 0, 0, 0o600)
+        .unwrap()
+        .ino;
+    let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+    let other_fh = vfs.open_file(other, OpenFlags::RDWR, false).unwrap();
+    rt.block_on(vfs.write_fh(fh, ino, 0, b"abcd")).unwrap();
+    let mut pending = PendingBytes::default();
+    let observed = vfs.observe_inode(ino, Some(&mut pending));
+    rt.block_on(vfs.write_fh(other_fh, other, 0, b"elsewhere"))
+        .unwrap();
+    assert_eq!(
+        vfs.count_inode_bytes(observed, pending).pending_bytes,
+        Some(4)
+    );
+}
+
+#[test]
+fn queued_bytes_cannot_hide_a_write_drained_during_observation() {
+    let (_tmp, rt, vfs, meta) = fixture();
+    let ino = published(&meta);
+    let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+    vfs.cached_store()
+        .submit_upload_with_payload(ino, 0, None, 905, 1, 4);
+    let mut pending = PendingBytes::default();
+    let observed = vfs.observe_inode(ino, Some(&mut pending));
+    rt.block_on(vfs.write_fh(fh, ino, 4, b"more")).unwrap();
+    assert_eq!(
+        rt.block_on(vfs.materialize_writer_stack_for_inode(ino))
+            .unwrap(),
+        4
+    );
+    assert_eq!(vfs.state.writer_stack.dirty_bytes_for_inode(ino), 0);
+    assert_eq!(vfs.count_inode_bytes(observed, pending).pending_bytes, None);
+    assert_eq!(vfs.inode_byte_counts(ino).pending_bytes, Some(8));
 }
