@@ -587,17 +587,23 @@ impl MetaPayloadObjects for RedbMetaEngine {
         }
         let txn = self.begin_write_txn()?;
         let mut published = Vec::with_capacity(requests.len());
+        let mut receipts = Vec::new();
         for &(ino, expected_epoch) in requests {
-            published.push(
-                Self::publish_regular_file_overlay_to_base_if_matches_in_txn(
-                    &txn,
-                    ino,
-                    expected_epoch,
-                )?,
-            );
+            let receipt = Self::publish_regular_file_overlay_to_base_if_matches_in_txn(
+                &txn,
+                ino,
+                expected_epoch,
+            )?;
+            published.push(receipt.is_some());
+            if let Some((epoch, end)) = receipt {
+                receipts.push((ino, epoch, end));
+            }
         }
         txn.commit()
             .map_err(|e| MetaError::Storage(e.to_string()))?;
+        if !receipts.is_empty() {
+            self.publication_progress.finalized(&receipts);
+        }
         Ok(published)
     }
 
@@ -757,7 +763,7 @@ impl RedbMetaEngine {
         txn: &redb::WriteTransaction,
         ino: Ino,
         expected_epoch: u64,
-    ) -> MetaResult<bool> {
+    ) -> MetaResult<Option<(u64, u64)>> {
         let inodes = txn
             .open_table(INODES_TABLE)
             .map_err(|e| MetaError::Storage(e.to_string()))?;
@@ -766,11 +772,11 @@ impl RedbMetaEngine {
             .map_err(|e| MetaError::Storage(e.to_string()))?
         {
             Some(g) => g.value().to_vec(),
-            None => return Ok(false),
+            None => return Ok(None),
         };
         let mut attr: InodeAttr = decode(&attr_bytes)?;
         if attr.content_epoch != expected_epoch {
-            return Ok(false);
+            return Ok(None);
         }
         let base_regular_file = txn
             .open_table(REGULAR_FILE_BASE_TABLE)
@@ -788,7 +794,7 @@ impl RedbMetaEngine {
             match Self::publish_regular_file_overlay_to_base_in_txn(txn, ino)? {
                 Some(published) => published,
                 None if is_unpublished_empty => (0, Vec::new()),
-                None => return Ok(false),
+                None => return Ok(None),
             };
         let published_base_chunks = Self::regular_file_chunk_rows_for_inode_in_write_txn(
             txn,
@@ -869,9 +875,13 @@ impl RedbMetaEngine {
         }
         drop(pending_replace);
         // The ready SetAttr immediately follows this publish, pairing each payload with its EOF.
-        Self::append_event_in_txn(txn, &crate::events::MetaEvent::SetAttr { attr })?;
+        let epoch = attr.committed_content_epoch;
+        let seq = Self::append_event_returning_seq_in_txn(
+            txn,
+            &crate::events::MetaEvent::SetAttr { attr },
+        )?;
 
-        Ok(true)
+        Ok(Some((epoch, seq + 1)))
     }
 
     pub(super) fn apply_regular_file_overlay_mutation_in_txn(

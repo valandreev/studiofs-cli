@@ -937,6 +937,7 @@ impl RedbMetaEngine {
         } else {
             txn.commit()
                 .map_err(|e| MetaError::Storage(e.to_string()))?;
+            self.publication_progress.notify_waiters();
         }
         Ok(result)
     }
@@ -973,6 +974,7 @@ impl MetaFsOps for RedbMetaEngine {
         )?;
         txn.commit()
             .map_err(|error| MetaError::Storage(error.to_string()))?;
+        self.publication_progress.notify_waiters();
         Ok(result)
     }
 

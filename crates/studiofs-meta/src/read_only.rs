@@ -295,6 +295,10 @@ where
         self.inner.get_attr(ino)
     }
 
+    fn path_snapshot(&self) -> MetaResult<Box<dyn crate::engine::PathReadSnapshot>> {
+        self.inner.path_snapshot()
+    }
+
     fn inode_sync_evidence(
         &self,
         ino: Ino,

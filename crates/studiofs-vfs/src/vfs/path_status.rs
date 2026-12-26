@@ -2,7 +2,12 @@
 use super::*;
 use VfsSyncSafetyReason as Reason;
 use serde::Serialize;
-use studiofs_meta::engine::InodeSyncEvidence;
+use studiofs_meta::engine::{InodeSyncEvidence, PathReadSnapshot};
+mod barrier;
+pub(super) use barrier::BarrierRegistry;
+pub use barrier::{BarrierError, BarrierOutcome, BarrierProgress, BarrierToken};
+mod subtree;
+pub use subtree::{DEFAULT_SUBTREE_NODE_BUDGET, SubtreeEntry, SubtreeStatus};
 
 /// Outbound work for a single inode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -142,7 +147,16 @@ impl StudioVfs {
 
     // Follow handoffs from the writer through local stage, namespace and upload.
     // Each observation releases its guard before looking at another owner.
-    fn observe_inode(&self, ino: Ino, mut pending: Option<&mut PendingBytes>) -> Observation {
+    fn observe_inode(&self, ino: Ino, pending: Option<&mut PendingBytes>) -> Observation {
+        self.observe_in_view(ino, pending, None)
+    }
+
+    fn observe_in_view(
+        &self,
+        ino: Ino,
+        mut pending: Option<&mut PendingBytes>,
+        view: Option<&dyn PathReadSnapshot>,
+    ) -> Observation {
         let meta = self.sync_meta();
         let mut healthy = self.sync_status().lifecycle == PgSyncLifecycle::Live;
         let token = self.attr_read_observation(ino);
@@ -164,7 +178,11 @@ impl StudioVfs {
                 ns.pending_inodes.contains_key(&ino) || ns.parent_updates.contains_key(&ino),
             )
         };
-        let sample = meta.inode_sync_evidence(ino, pending.is_some()).ok();
+        let sample = match view {
+            Some(view) => view.evidence(ino, pending.is_some()),
+            None => meta.inode_sync_evidence(ino, pending.is_some()),
+        }
+        .ok();
         let uploading = if let Some(bytes) = pending {
             let queue = self.pending_uploads_snapshot_for_inode(ino);
             for op in &queue {

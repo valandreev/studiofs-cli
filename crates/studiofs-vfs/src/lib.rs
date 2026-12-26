@@ -91,3 +91,7 @@ pub use vfs::{
     list_scratch_orphans_offline, promote_scratch_path_offline, read_runtime_stats_buffer,
     restore_scratch_orphan_offline, scratch_promote_entry_limit_from_env,
 };
+pub use vfs::{
+    BarrierError, BarrierOutcome, BarrierProgress, BarrierToken, DEFAULT_SUBTREE_NODE_BUDGET,
+    SubtreeEntry, SubtreeStatus,
+};

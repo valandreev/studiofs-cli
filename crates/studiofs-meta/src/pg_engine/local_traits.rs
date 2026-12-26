@@ -48,6 +48,10 @@ impl MetaInodes for PgMetaEngine {
         self.local.get_attr(ino)
     }
 
+    fn path_snapshot(&self) -> MetaResult<Box<dyn crate::engine::PathReadSnapshot>> {
+        self.local.open_path_snapshot(true)
+    }
+
     fn inode_sync_evidence(
         &self,
         ino: Ino,

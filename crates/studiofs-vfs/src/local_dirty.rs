@@ -3381,6 +3381,7 @@ impl StudioVfs {
             self.recycle_write_buffer(buffer);
         }
         self.clear_pending_dirty_slices_for_inode(ino);
+        self.barriers.cleanup.notify_waiters();
     }
 
     pub(super) fn clear_pending_payload(&self, ino: Ino, block_index: u32) {

@@ -633,7 +633,7 @@ pub async fn release_client_ack(
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     //! Scripted [`RedisCommandTransport`] shared by the publish and reconcile tests.
 
     use std::collections::VecDeque;

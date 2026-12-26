@@ -826,6 +826,7 @@ impl StudioVfs {
         debug!("release_fh fh={} ino={} remaining={}", fh, ino, remaining);
         self.state.file_session.note_close_handle(ino, remaining);
         self.sync_meta().note_open_handle(ino, false);
+        self.barriers.cleanup.notify_waiters();
         self.clear_access_tracking_for_stream(ino, stream_id);
         self.debug_pending_inode_state(ino, "release_handle_closed");
         let Some(release) = release else {

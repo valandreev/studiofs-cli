@@ -31,6 +31,7 @@ use self::layout::*;
 
 mod fs_ops;
 mod logical_usage;
+mod path_snapshot;
 #[cfg(test)]
 pub(crate) mod retained;
 #[cfg(not(test))]
@@ -201,6 +202,7 @@ pub struct RedbMetaEngine {
     settings_cache: Mutex<volume_settings::SettingsCache>,
     invalidation_journal: Mutex<InvalidationJournal>,
     pub(crate) invalidation_notify: Arc<tokio::sync::Notify>,
+    pub(crate) publication_progress: Arc<crate::publication_progress::PublicationProgress>,
     #[cfg(test)]
     allocator_state_write_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -1400,6 +1402,7 @@ impl RedbMetaEngine {
             settings_cache: Mutex::default(),
             invalidation_journal: Mutex::default(),
             invalidation_notify: Arc::new(tokio::sync::Notify::new()),
+            publication_progress: Arc::default(),
             #[cfg(test)]
             allocator_state_write_hook: Mutex::new(None),
         };
@@ -1457,6 +1460,7 @@ impl RedbMetaEngine {
             settings_cache: Mutex::default(),
             invalidation_journal: Mutex::default(),
             invalidation_notify: Arc::new(tokio::sync::Notify::new()),
+            publication_progress: Arc::default(),
             #[cfg(test)]
             allocator_state_write_hook: Mutex::new(None),
         };

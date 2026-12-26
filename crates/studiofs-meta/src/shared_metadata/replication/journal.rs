@@ -421,9 +421,13 @@ impl<'a> LocalJournal<'a> {
             self.namespace_version
                 .fetch_max(outcome.max_namespace_version, Ordering::SeqCst);
         }
-        if let Some(flushed_event_seq) = outcome.flushed_event_seq {
-            self.flushed_event_seq
-                .fetch_max(flushed_event_seq, Ordering::SeqCst);
+        if let Some(flushed_event_seq) = outcome.flushed_event_seq
+            && self
+                .flushed_event_seq
+                .fetch_max(flushed_event_seq, Ordering::SeqCst)
+                < flushed_event_seq
+        {
+            self.local.publication_progress.notify_waiters();
         }
     }
 

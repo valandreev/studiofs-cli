@@ -2180,6 +2180,25 @@ pub struct InodePayloadObjects {
     pub unpublished: HashSet<u64>,
 }
 
+/// Consistent local namespace and generation view for one diagnostic walk.
+/// Release before waiting for publication so old redb pages can be reclaimed.
+pub trait PathReadSnapshot: Send + Sync {
+    /// Local journal end and durable cursor from this same read transaction.
+    fn positions(&self) -> MetaResult<(u64, u64)>;
+    /// Wake after committed finalization, removal or durable cursor progress.
+    fn progress(&self) -> Arc<crate::publication_progress::PublicationProgress>;
+    /// Stream visible tracked and scratch children. A false return stops the scan.
+    fn visit_children(
+        &self,
+        parent: Ino,
+        visit: &mut dyn FnMut(DirEntry) -> bool,
+    ) -> MetaResult<()>;
+    /// Includes retained deletion evidence for unlinked files.
+    fn lifecycle(&self, ino: Ino) -> MetaResult<Option<InodeLifecycleRecord>>;
+    /// Read the inode's evidence at the same generation as its name.
+    fn evidence(&self, ino: Ino, objects: bool) -> MetaResult<InodeSyncEvidence>;
+}
+
 /// Capability trait for inode attributes, counters, and lifecycle metadata.
 pub trait MetaInodes: Send + Sync {
     /// Logical file usage including any larger, locally accepted EOF for each inode.
@@ -2216,6 +2235,11 @@ pub trait MetaInodes: Send + Sync {
 
     /// Get inode attributes.
     fn get_attr(&self, ino: Ino) -> MetaResult<InodeAttr>;
+
+    /// Pin the local serving view for one bounded diagnostic walk.
+    fn path_snapshot(&self) -> MetaResult<Box<dyn PathReadSnapshot>> {
+        Err(MetaError::Storage("local path snapshot unavailable".into()))
+    }
 
     /// Read per-inode publication evidence locally, without probing a service.
     fn inode_sync_evidence(

@@ -3555,6 +3555,9 @@ impl RedbMetaEngine {
         Self::clear_base_replacements_in_ranges_in_txn(&txn, ranges)?;
         txn.commit()
             .map_err(|e| MetaError::Storage(e.to_string()))?;
+        if flushed_event_seq.is_some() {
+            self.publication_progress.notify_waiters();
+        }
         Ok(())
     }
 

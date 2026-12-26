@@ -1381,18 +1381,26 @@ impl RedbMetaEngine {
         include_objects: bool,
         shared: bool,
     ) -> MetaResult<InodeSyncEvidence> {
-        let txn = self.begin_read_txn()?;
+        Self::evidence_in_snapshot(&self.begin_read_txn()?, ino, include_objects, shared)
+    }
+
+    pub(super) fn evidence_in_snapshot(
+        txn: &ReadTransaction,
+        ino: Ino,
+        include_objects: bool,
+        shared: bool,
+    ) -> MetaResult<InodeSyncEvidence> {
         let scratch_table = txn
             .open_table(SCRATCH_INODES)
             .map_err(|e| MetaError::Storage(e.to_string()))?;
         let scratch_attr = Self::get_attr_from_opened_table(&scratch_table, ino)?;
         let scratch = scratch_attr.is_some();
-        let attr_pending = !scratch && Self::local_overlay_attr_inode_from_txn(&txn, ino)?;
+        let attr_pending = !scratch && Self::local_overlay_attr_inode_from_txn(txn, ino)?;
         // If the current row does not diverge it is either absent or byte
         // identical to base. No graph comparison is needed to choose the attr.
         let attr = match scratch_attr {
             Some(attr) => attr,
-            None => Self::resolve_attr_with_preference_in_read_snapshot(&txn, ino, attr_pending)?,
+            None => Self::resolve_attr_with_preference_in_read_snapshot(txn, ino, attr_pending)?,
         };
         let mut lifecycle = None;
         let mut objects = None;
@@ -1402,16 +1410,16 @@ impl RedbMetaEngine {
             } else {
                 REGULAR_FILE_OVERLAY_TABLE
             };
-            let overlay = Self::regular_file_chunk_states_for_inode_in_read_txn(&txn, table, ino)?;
+            let overlay = Self::regular_file_chunk_states_for_inode_in_read_txn(txn, table, ino)?;
             if !scratch {
                 // Live peer apply updates the serving graph and attributes without
                 // rebuilding recovery rows. Derive status in this same snapshot.
                 lifecycle = Some(Self::lifecycle_with_overlay(
-                    &txn,
+                    txn,
                     ino,
                     &attr,
                     &overlay,
-                    Self::stored_inode_lifecycle(&txn, ino)?,
+                    Self::stored_inode_lifecycle(txn, ino)?,
                 )?);
             }
             if include_objects {
@@ -1419,7 +1427,7 @@ impl RedbMetaEngine {
                     BTreeMap::new()
                 } else {
                     Self::regular_file_chunk_states_for_inode_in_read_txn(
-                        &txn,
+                        txn,
                         REGULAR_FILE_BASE_TABLE,
                         ino,
                     )?
@@ -1454,9 +1462,9 @@ impl RedbMetaEngine {
         } else {
             false
         };
-        let metadata_pending = !scratch && (attr_pending || Self::aux_metadata_pending(&txn, ino)?);
+        let metadata_pending = !scratch && (attr_pending || Self::aux_metadata_pending(txn, ino)?);
         let shared_generation = if shared && !scratch {
-            let (end, cursor) = Self::local_outbound_ack_positions_from_read_txn(&txn)?;
+            let (end, cursor) = Self::local_outbound_ack_positions_from_read_txn(txn)?;
             (cursor <= end).then_some(end)
         } else {
             None
@@ -1755,6 +1763,10 @@ impl MetaInodes for RedbMetaEngine {
         let txn = self.begin_read_txn()?;
         let prefer_current = Self::prefer_current_attr_for_inode_from_txn(&txn, ino)?;
         Self::resolve_attr_with_preference_in_read_snapshot(&txn, ino, prefer_current)
+    }
+
+    fn path_snapshot(&self) -> MetaResult<Box<dyn crate::engine::PathReadSnapshot>> {
+        self.open_path_snapshot(false)
     }
 
     fn inode_sync_evidence(

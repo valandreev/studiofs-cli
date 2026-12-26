@@ -49,6 +49,8 @@ pub mod pg_engine;
 /// TLS-aware PostgreSQL transport helpers.
 #[cfg(feature = "postgres")]
 pub mod pg_transport;
+/// Local generation barrier notifications.
+pub mod publication_progress;
 /// Read-only metadata adapter used by immutable snapshot mounts.
 pub mod read_only;
 /// redb-backed metadata engine implementation.

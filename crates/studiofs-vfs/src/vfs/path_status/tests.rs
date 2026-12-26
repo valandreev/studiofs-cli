@@ -1,3 +1,5 @@
+mod subtree_barrier;
+
 use super::*;
 use crate::vfs::tests::make_unstarted_test_vfs;
 use studiofs_meta::RedbMetaEngine;
@@ -374,6 +376,46 @@ fn byte_counts_packed_object_eviction_and_remote_only() {
     assert_eq!(
         serde_json::to_value(bytes).unwrap()["cached_bytes_granularity"],
         "object"
+    );
+    meta.link(ino, ROOT_INO, b"alias").unwrap();
+    let other = meta
+        .create_file(ROOT_INO, b"other", 0, 0, 0o644)
+        .unwrap()
+        .ino;
+    let mut second = meta.get_attr(other).unwrap();
+    second.size = 2;
+    second.content_epoch = 1;
+    second.upload_state = MetaUploadState::Uploading;
+    let packed = SliceRecord::new(
+        SliceId(0),
+        SliceOrder(0),
+        SliceRange::new(0, 2).unwrap(),
+        PayloadRef::new_partial(801, 2),
+    );
+    meta.flush_regular_file_overlay_slices_with_attr(
+        other,
+        &[(ChunkId(0), vec![packed])],
+        Some(&second),
+    )
+    .unwrap();
+    let before = backend.try_object_stats(801).unwrap();
+    let capacity = vfs.prefetch_tx.capacity();
+    let result = _rt
+        .block_on(vfs.subtree_status(ROOT_INO, None, &CancellationToken::new()))
+        .unwrap();
+    assert_eq!(result.entries.len(), 4);
+    assert_eq!(result.unique_inodes, 3);
+    assert_eq!(result.bytes.logical_bytes, Some(8));
+    assert_eq!(result.bytes.cached_bytes, Some(24));
+    assert_eq!(result.bytes.pending_bytes, Some(24));
+    assert_eq!(backend.try_object_stats(801).unwrap(), before);
+    assert_eq!(vfs.prefetch_tx.capacity(), capacity);
+    assert_eq!(
+        vfs.fetch_scheduler
+            .metrics
+            .s3_fetches
+            .load(Ordering::Relaxed),
+        0
     );
     backend.remove(802).unwrap();
     assert_eq!(vfs.inode_byte_counts(ino).cached_bytes, Some(10));

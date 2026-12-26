@@ -45,7 +45,9 @@ mod os_cache;
 mod overlay;
 mod path_status;
 pub use path_status::{
-    CacheGranularity, PathByteCounts, PathSyncDetail, PathSyncState, PathSyncStatus,
+    BarrierError, BarrierOutcome, BarrierProgress, BarrierToken, CacheGranularity,
+    DEFAULT_SUBTREE_NODE_BUDGET, PathByteCounts, PathSyncDetail, PathSyncState, PathSyncStatus,
+    SubtreeEntry, SubtreeStatus,
 };
 mod prefetch;
 mod ram_readahead;
@@ -4232,6 +4234,7 @@ pub struct WritePathSample {
 /// On a current-thread runtime, use the same blocking-pool dispatch.
 /// Calling directly on its scheduler returns `VfsError::OperationNotSupported`.
 pub struct StudioVfs {
+    barriers: path_status::BarrierRegistry,
     ignore_rules: ignore_rules::IgnoreRules,
     /// Preferred metadata execution boundary for hot-path call sites.
     meta: MetaExecutor<dyn VfsMeta>,
@@ -6660,6 +6663,8 @@ impl StudioVfs {
             .map(|existing| existing != &message)
             .unwrap_or(true);
         sticky.insert(ino, message.clone());
+        drop(sticky);
+        self.barriers.fail_inode(ino);
         if changed {
             warn!(
                 ino,
@@ -6833,6 +6838,7 @@ impl StudioVfs {
         drop(pending_evictions);
         for ino in debug_inos {
             self.debug_pending_inode_state(ino, "pending_upload_canceled");
+            self.barriers.cleanup.notify_waiters();
         }
     }
 
