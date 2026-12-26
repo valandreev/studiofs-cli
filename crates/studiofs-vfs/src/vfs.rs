@@ -7502,9 +7502,14 @@ impl StudioVfs {
         let compression = self.data_write.compression_stats();
         VfsUploadStats {
             compression_policy: self.data_write.current_compression_policy().ok(),
-            compression_stored_logical_ratio: (compression.logical_bytes_uploaded > 0).then(|| {
-                compression.stored_bytes_uploaded as f64 / compression.logical_bytes_uploaded as f64
-            }),
+            compression_stored_logical_ratio: if compression.logical_bytes_uploaded > 0 {
+                Some(
+                    compression.stored_bytes_uploaded as f64
+                        / compression.logical_bytes_uploaded as f64,
+                )
+            } else {
+                None
+            },
             logical_bytes_uploaded: compression.logical_bytes_uploaded,
             stored_bytes_uploaded: compression.stored_bytes_uploaded,
             v3_fragments_uploaded: compression.v3_fragments_uploaded,
