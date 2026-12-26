@@ -521,7 +521,10 @@ rename snapshot and that losing the mount during a wait returns exit 3.
 
 For `mounted-sync-xattrs` (65), use PostgreSQL on Linux FUSE and macFUSE.
 Provide `getfattr` and `setfattr` on Linux or `xattr` on macOS, plus
-`cp -a` and an rsync with `-X` support. WinFSP uses the CLI.
+`cp -a` and an rsync that preserves extended attributes. The runner
+probes `rsync -aX` first, then `rsync -a --extended-attributes` for Apple
+openrsync if needed. Both probes use dry runs on empty off-mount
+directories. The actual copy runs once. WinFSP uses the CLI.
 
 ```bash
 target/debug/studiofs-e2e run mounted-sync-xattrs --studiofs-bin target/debug/studiofs --infra compose --meta-backend postgres --retain always

@@ -125,6 +125,23 @@ fn sample(ctx: &ScenarioContext, path: &Path, size: usize, state: &str) -> Check
     }
 }
 
+fn rsync_flags(mut dry_run: impl FnMut(&[&str]) -> Check<i32>) -> Check<Vec<&'static str>> {
+    let standard = vec!["-aX"];
+    let short_status = dry_run(&standard)?;
+    if short_status == 0 {
+        return Ok(standard);
+    }
+    // Apple openrsync supports the long option. -E can mean executability.
+    let extended = vec!["-a", "--extended-attributes"];
+    let long_status = dry_run(&extended)?;
+    if long_status == 0 {
+        return Ok(extended);
+    }
+    Err(fail(format!(
+        "rsync xattr dry runs failed (-aX exited {short_status}, -a --extended-attributes exited {long_status})"
+    )))
+}
+
 pub(super) fn probe(f: &mut Fixture<'_>) -> Check {
     let metadata = metadata_service_name(f.ctx);
     let tree = f.clients.client_at(0)?.mount_point.join(TREE);
@@ -150,10 +167,21 @@ pub(super) fn probe(f: &mut Fixture<'_>) -> Check {
     ordinary(&tree, "directory")?;
     ordinary(&file, "file")?;
 
-    for (program, flag) in [("cp", "-a"), ("rsync", "-aX")] {
+    // Probe only empty off-mount directories. Never retry a failed mount copy.
+    let rsync = rsync_flags(|flags| {
+        let src = tempfile::tempdir_in(&f.ctx.scenario_dir)?;
+        let dst = tempfile::tempdir_in(&f.ctx.scenario_dir)?;
+        let mut args = flags.to_vec();
+        let source = src.path().display().to_string();
+        args.extend(["-n", &source]);
+        Ok(tool("rsync", &args, dst.path())?.status)
+    })?;
+    let source = tree.display().to_string();
+    for (program, mut args) in [("cp", vec!["-a"]), ("rsync", rsync)] {
         let destination = f.ctx.scenario_dir.join(program);
         fs::create_dir(&destination)?;
-        success(program, &[flag, &tree.display().to_string()], &destination)?;
+        args.push(&source);
+        success(program, &args, &destination)?;
         let copy = destination.join(TREE);
         ordinary(&copy, "directory")?;
         ordinary(&copy.join("sample.bin"), "file")?;
@@ -176,6 +204,38 @@ pub(super) fn probe(f: &mut Fixture<'_>) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rsync_prefers_standard_xattrs() {
+        assert_eq!(rsync_flags(|_| Ok(0)).unwrap(), ["-aX"]);
+    }
+
+    #[test]
+    fn rsync_accepts_openrsync_extended_attributes() {
+        let flags = rsync_flags(|args| match args {
+            ["-a", "--extended-attributes"] => Ok(0),
+            _ => Ok(1),
+        });
+        assert_eq!(flags.unwrap(), ["-a", "--extended-attributes"]);
+    }
+
+    #[test]
+    fn rsync_rejects_executability_alone() {
+        let flags = rsync_flags(|args| match args {
+            ["-aE"] | ["-a", "-E"] => Ok(0),
+            _ => Ok(1),
+        });
+        assert!(flags.is_err());
+    }
+
+    #[test]
+    fn rsync_propagates_probe_errors() {
+        let flags = rsync_flags(|args| match args {
+            ["-aX"] => Err(fail("probe failed")),
+            _ => Ok(0),
+        });
+        assert!(flags.is_err());
+    }
 
     #[test]
     fn listing_needs_a_control_and_hides_the_whole_prefix() {
