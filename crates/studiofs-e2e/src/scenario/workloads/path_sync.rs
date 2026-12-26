@@ -84,12 +84,20 @@ impl Scenario for PathSync {
                 client_names,
                 clean_existing_local_metadata: true,
             })?;
-            #[cfg(target_os = "macos")]
             for index in 0..fixture.clients.clients().len() {
                 let name = fixture.clients.client_at(index)?.name.clone();
-                fixture
-                    .clients
-                    .set_client_env_overrides(&name, [("STUDIOFS_MOUNT_BACKEND", "macfuse")])?;
+                let mut env = Vec::new();
+                #[cfg(target_os = "macos")]
+                env.push(("STUDIOFS_MOUNT_BACKEND", "macfuse"));
+                if matches!(self, Self::Publication) && name == "client-a" {
+                    // Four attempts exhaust after 1.4 s of backoff and correctly
+                    // cause exit 4. Keep retryable PUTs pending through both
+                    // outages (over 5 minutes at the default capped backoff).
+                    env.push(("STUDIOFS_UPLOAD_MAX_ATTEMPTS", "70"));
+                }
+                if !env.is_empty() {
+                    fixture.clients.set_client_env_overrides(&name, env)?;
+                }
             }
             fixture.clients.mount_all()?;
             match self {
@@ -239,6 +247,17 @@ fn with_cleanup(result: Check, cleanup: Check) -> Check {
     }
 }
 
+// Unpublished file events at the journal tail stay replayable while S3 is
+// down. Append a publishable directory outside the tree so the shared cursor
+// can acknowledge that prefix. The wait must still prove the gap reached zero.
+fn append_metadata_marker(path: PathBuf) -> Check {
+    run_bounded_mounted_io(
+        "create metadata marker",
+        MOUNTED_WRITE_READBACK_TIMEOUT,
+        move || fs::create_dir(path),
+    )
+}
+
 fn publication(f: &mut Fixture<'_>) -> Check {
     let writer = f.clients.client_at(0)?.mount_point.clone();
     let peer = f.clients.client_at(1)?.clone();
@@ -265,6 +284,7 @@ fn publication(f: &mut Fixture<'_>) -> Check {
 
     // The same child must see the original watermark acknowledged, then incur
     // a fresh gap for finalization while shared metadata is still unavailable.
+    append_metadata_marker(writer.join("capture-marker"))?;
     let mut wait = Wait::spawn(f, TREE, 180)?;
     wait.observe("capture", Phase::Upload(2, bytes))?;
     f.stop(metadata)?;
@@ -328,6 +348,7 @@ fn publication(f: &mut Fixture<'_>) -> Check {
     if !renamed.is_file() || renamed.len() != note.len() as u64 {
         return Err(fail("renamed peer file has wrong EOF"));
     }
+    append_metadata_marker(writer.join("mount-loss-marker"))?;
     let mut lost = Wait::spawn(f, LATER, 180)?;
     lost.observe("before-unmount", Phase::Upload(1, later.len()))?;
     f.clients.unmount("client-a")?;

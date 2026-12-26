@@ -140,8 +140,11 @@ fn barrier_requires_later_finalize_even_if_initial_cursor_passed() {
     let first = step_at(&rt, &vfs, &meta, token, initial);
     assert_eq!(first.outcome, BarrierOutcome::Progress);
     assert_eq!(first.remaining_bytes, Some(4));
+    assert_eq!(first.reasons, [Reason::Uploading]);
     meta.rename(ROOT_INO, b"file", ROOT_INO, b"moved").unwrap();
     let (epoch, ids) = crate::vfs::tests::mark_all_overlay_objects_uploaded(&vfs, &meta, ino);
+    let uploaded = step_at(&rt, &vfs, &meta, token, initial);
+    assert_eq!(uploaded.reasons, [Reason::PublishingMetadata]);
     crate::vfs::tests::publish_current_file_graph(&meta, ino, epoch, &ids);
     let final_end = meta.get_counter(NEXT_EVENT_SEQ).unwrap();
     assert!(final_end > initial);
@@ -151,6 +154,7 @@ fn barrier_requires_later_finalize_even_if_initial_cursor_passed() {
     let step = step_at(&rt, &vfs, &meta, token, initial);
     assert_eq!(step.outcome, BarrierOutcome::Progress);
     assert_eq!(step.metadata_gap, Some(final_end - initial));
+    assert_eq!(step.reasons, [Reason::MetadataSyncPending]);
     assert_eq!(step.remaining_inodes, 1);
     assert_eq!(
         step_at(&rt, &vfs, &meta, token, final_end - 1).outcome,
