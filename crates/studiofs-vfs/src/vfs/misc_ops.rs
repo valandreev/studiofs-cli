@@ -1,23 +1,87 @@
 use super::{
-    AccessLevel, FileSessionOperation, FileType, Ino, MetaError, ROOT_INO, StudioVfs, VfsError,
-    VfsResult, debug, warn,
+    AccessLevel, AttrReadCache, AttrReadObservation, FileSessionOperation, FileType, Ino,
+    MetaError, PathByteCounts, PathSyncState, ROOT_INO, StudioVfs, VfsError, VfsResult, debug,
+    warn,
 };
 use crate::runtime::run_local_cache_io_blocking;
+use std::time::{Duration, Instant};
 
 /// Virtual read-only extended attribute marking local-only scratch entries.
 pub const SCRATCH_XATTR_NAME: &[u8] = b"user.studiofs.scratch";
 const SCRATCH_XATTR_VALUE: &[u8] = b"1";
 
-fn reserved_scratch_xattr_error(ino: Ino) -> VfsError {
-    VfsError::Meta(MetaError::AccessDenied {
-        ino,
-        principal: "reserved-xattr".to_string(),
-        required: AccessLevel::ReadWrite,
-        actual: AccessLevel::ReadOnly,
-    })
+const RESERVED_XATTR_PREFIX: &[u8] = b"user.studiofs.";
+
+impl AttrReadCache {
+    fn cached_xattr_bytes(&mut self, ino: Ino, now: Instant) -> Option<PathByteCounts> {
+        let &(sampled, counts) = self.xattr_bytes.get(&ino)?;
+        (now.duration_since(sampled) < Duration::from_secs(1)).then_some(counts)
+    }
+
+    fn admit_xattr_bytes(
+        &mut self,
+        ino: Ino,
+        observed: AttrReadObservation,
+        counts: PathByteCounts,
+        now: Instant,
+    ) -> PathByteCounts {
+        if observed != self.observation(ino) || observed.global_generation == u64::MAX {
+            return counts;
+        }
+        // Concurrent misses must agree with the first probe to finish.
+        if let Some(current) = self.cached_xattr_bytes(ino, now) {
+            return current;
+        }
+        self.xattr_bytes.put(ino, (now, counts));
+        counts
+    }
 }
 
 impl StudioVfs {
+    fn xattr_byte_counts(&self, ino: Ino) -> PathByteCounts {
+        let cache = &self.state.namespace.attr_read_cache;
+        let observed = {
+            let mut guard = cache.lock();
+            if let Some(counts) = guard.cached_xattr_bytes(ino, Instant::now()) {
+                return counts;
+            }
+            guard.observation(ino)
+        };
+        // Sampling takes writer, namespace and upload locks individually.
+        let counts = self.inode_byte_counts(ino);
+        cache
+            .lock()
+            .admit_xattr_bytes(ino, observed, counts, Instant::now())
+    }
+
+    fn virtual_xattr(&self, ino: Ino, name: &[u8]) -> VfsResult<Option<Vec<u8>>> {
+        let count = match name {
+            SCRATCH_XATTR_NAME => {
+                return Ok(self
+                    .is_scratch_inode(ino)?
+                    .then(|| SCRATCH_XATTR_VALUE.to_vec()));
+            }
+            b"user.studiofs.sync_state" => {
+                let state = match self.inode_sync_status(ino).state {
+                    PathSyncState::Local => "local",
+                    PathSyncState::Synced => "synced",
+                    PathSyncState::Error => "error",
+                    PathSyncState::Unknown => "unknown",
+                };
+                return Ok(Some(state.as_bytes().to_vec()));
+            }
+            b"user.studiofs.logical_bytes" => self.xattr_byte_counts(ino).logical_bytes,
+            b"user.studiofs.cached_bytes" => self.xattr_byte_counts(ino).cached_bytes,
+            b"user.studiofs.pending_bytes" => self.xattr_byte_counts(ino).pending_bytes,
+            // Never fall through to a stored value in the reserved namespace.
+            _ => return Ok(None),
+        };
+        Ok(Some(count.map_or_else(
+            || b"unknown".to_vec(),
+            |n| n.to_string().into_bytes(),
+        )))
+    }
+
     /// Return a local metadata stamp for a negative capability lookup.
     /// Synthetic entries have no durable metadata identity.
     pub fn write_capability_observation(&self, ino: Ino) -> Option<u64> {
@@ -35,23 +99,23 @@ impl StudioVfs {
             }
             return Err(err);
         }
+        if name.starts_with(RESERVED_XATTR_PREFIX) {
+            return self.virtual_xattr(ino, name);
+        }
         if self.is_synthesized_ignored_ino(ino) {
             return Ok(None);
         }
         if self.is_scratch_inode(ino)? {
-            if name == SCRATCH_XATTR_NAME {
-                return Ok(Some(SCRATCH_XATTR_VALUE.to_vec()));
-            }
             return Ok(self.sync_meta().get_scratch_xattr(ino, name)?);
-        }
-        if name == SCRATCH_XATTR_NAME {
-            return Ok(None);
         }
         Ok(self.sync_meta().get_xattr(ino, name)?)
     }
 
     /// Get an extended attribute value size without returning the value bytes.
     pub fn get_xattr_size(&self, ino: Ino, name: &[u8]) -> VfsResult<Option<usize>> {
+        if name.starts_with(RESERVED_XATTR_PREFIX) {
+            return Ok(self.get_xattr(ino, name)?.map(|value| value.len()));
+        }
         if let Err(err) = self.enforce_access(ino, AccessLevel::ReadOnly) {
             if matches!(err, VfsError::Meta(MetaError::InodeNotFound(_))) {
                 return Ok(None);
@@ -62,27 +126,21 @@ impl StudioVfs {
             return Ok(None);
         }
         if self.is_scratch_inode(ino)? {
-            if name == SCRATCH_XATTR_NAME {
-                return Ok(Some(SCRATCH_XATTR_VALUE.len()));
-            }
             return Ok(self
                 .sync_meta()
                 .get_scratch_xattr(ino, name)?
                 .map(|value| value.len()));
-        }
-        if name == SCRATCH_XATTR_NAME {
-            return Ok(None);
         }
         Ok(self.sync_meta().get_xattr_size(ino, name)?)
     }
 
     /// Set an extended attribute.
     pub fn set_xattr(&self, ino: Ino, name: &[u8], value: &[u8], flags: u32) -> VfsResult<()> {
+        if name.starts_with(RESERVED_XATTR_PREFIX) {
+            return Err(VfsError::ReservedXattr);
+        }
         let operation = self.try_mutating_operation_admission()?;
         self.enforce_access(ino, AccessLevel::ReadWrite)?;
-        if name == SCRATCH_XATTR_NAME {
-            return Err(reserved_scratch_xattr_error(ino));
-        }
         if self.is_synthesized_ignored_ino(ino) {
             let ignored = self.visible_ignored_entry_snapshot(ino)?;
             if ignored.view.is_some() {
@@ -109,11 +167,11 @@ impl StudioVfs {
 
     /// Remove an extended attribute.
     pub fn remove_xattr(&self, ino: Ino, name: &[u8]) -> VfsResult<()> {
+        if name.starts_with(RESERVED_XATTR_PREFIX) {
+            return Err(VfsError::ReservedXattr);
+        }
         let operation = self.try_mutating_operation_admission()?;
         self.enforce_access(ino, AccessLevel::ReadWrite)?;
-        if name == SCRATCH_XATTR_NAME {
-            return Err(reserved_scratch_xattr_error(ino));
-        }
         if self.is_synthesized_ignored_ino(ino) {
             let ignored = self.visible_ignored_entry_snapshot(ino)?;
             if ignored.view.is_some() {
@@ -196,10 +254,13 @@ impl StudioVfs {
         if self.is_synthesized_ignored_ino(ino) {
             return Ok(Vec::new());
         }
-        if self.is_scratch_inode(ino)? {
-            return Ok(self.sync_meta().list_scratch_xattrs(ino)?);
-        }
-        Ok(self.sync_meta().list_xattrs(ino)?)
+        let mut names = if self.is_scratch_inode(ino)? {
+            self.sync_meta().list_scratch_xattrs(ino)?
+        } else {
+            self.sync_meta().list_xattrs(ino)?
+        };
+        names.retain(|name| !name.starts_with(RESERVED_XATTR_PREFIX));
+        Ok(names)
     }
 
     // Once this guard is held, the operation may finish even if shutdown starts.
@@ -431,4 +492,47 @@ impl StudioVfs {
 pub(super) struct MutatingOperationAdmission<'a> {
     _shutdown_guard: tokio::sync::RwLockReadGuard<'a, ()>,
     _activity_guard: super::SyncSafetyActivityGuard,
+}
+
+#[cfg(test)]
+mod virtual_xattr_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_misses_share_the_first_result_until_expiry() {
+        let mut cache = AttrReadCache::new(8, 4096);
+        let observed = cache.observation(7);
+        let now = Instant::now();
+        let first = PathByteCounts::default();
+        let next = PathByteCounts {
+            logical_bytes: Some(42),
+            ..first
+        };
+        cache.admit_xattr_bytes(7, observed, first, now);
+        let later = now + Duration::from_millis(999);
+        assert_eq!(cache.admit_xattr_bytes(7, observed, next, later), first);
+        let expiry = now + Duration::from_secs(1);
+        assert_eq!(cache.cached_xattr_bytes(7, expiry), None);
+        assert_eq!(cache.admit_xattr_bytes(7, observed, next, expiry), next);
+    }
+
+    #[test]
+    fn invalidation_rejects_inflight_samples_and_capacity_evicts_lru() {
+        let mut cache = AttrReadCache::new(8, 4096);
+        let now = Instant::now();
+        let counts = PathByteCounts::default();
+        let stale = cache.observation(1);
+        cache.remove(1);
+        cache.admit_xattr_bytes(1, stale, counts, now);
+        assert_eq!(cache.cached_xattr_bytes(1, now), None);
+        let capacity = cache.xattr_bytes.cap().get() as Ino;
+        for ino in 1..=capacity {
+            cache.admit_xattr_bytes(ino, cache.observation(ino), counts, now);
+        }
+        assert_eq!(cache.cached_xattr_bytes(1, now), Some(counts));
+        let extra = capacity + 1;
+        cache.admit_xattr_bytes(extra, cache.observation(extra), counts, now);
+        assert_eq!(cache.cached_xattr_bytes(2, now), None);
+        assert_eq!(cache.cached_xattr_bytes(1, now), Some(counts));
+    }
 }

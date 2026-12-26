@@ -123,7 +123,6 @@ impl LocalDiagnosticsHost {
 
     pub(crate) async fn stop(self) {
         let _ = self.shutdown_tx.send(true);
-        self.task.abort();
         if let Err(error) = self.task.await
             && !error.is_cancelled()
         {

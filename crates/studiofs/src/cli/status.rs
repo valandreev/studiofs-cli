@@ -48,12 +48,35 @@ impl Verbosity {
 #[command(after_help = "\
 EXAMPLES:
   studiofs status myvolume
+  studiofs status myvolume --path shots --recursive
+  studiofs status --path /mnt/studio/shot.exr --json
   studiofs status myvolume --verbose
   studiofs status myvolume --cache-dir D:\\cache\\studiofs
+
+Path status requires a live mount. Cached bytes count whole objects, including
+shared objects in full. Synced means published. It does not guarantee peer
+catch-up or replace an orderly unmount.
 ")]
 pub(crate) struct StatusArgs {
-    /// Volume name
-    name: String,
+    /// Volume name (optional for an absolute mounted path)
+    #[arg(required_unless_present = "path")]
+    name: Option<String>,
+
+    /// Mounted path, relative to the named volume or absolute
+    #[arg(long, conflicts_with_all = ["cache_dir", "verbose"])]
+    path: Option<PathBuf>,
+
+    /// Summarize the subtree and list up to 20 entries other than synced
+    #[arg(long, requires = "path")]
+    recursive: bool,
+
+    /// List every entry, including synced paths
+    #[arg(long, requires = "recursive")]
+    all: bool,
+
+    /// Emit one versioned path status object
+    #[arg(long, requires = "path")]
+    json: bool,
 
     /// Override local cache base directory (defaults to `<meta-dir>/cache`)
     #[arg(long)]
@@ -65,14 +88,29 @@ pub(crate) struct StatusArgs {
 }
 
 impl StatusArgs {
-    pub(crate) fn dispatch(&self) -> anyhow::Result<()> {
-        let meta_dir = super::utils::get_default_meta_dir(&self.name)?;
+    pub(super) fn execute(&self) -> anyhow::Result<i32> {
+        if let Some(path) = &self.path {
+            return super::path_sync::Query::Status {
+                volume: self.name.as_deref(),
+                path,
+                recursive: self.recursive,
+                all: self.all,
+                json: self.json,
+            }
+            .execute();
+        }
+        let name = self
+            .name
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("missing volume"))?;
+        let meta_dir = super::utils::get_default_meta_dir(name)?;
         let verbosity = if self.verbose {
             Verbosity::Verbose
         } else {
             Verbosity::Normal
         };
-        run(&self.name, &meta_dir, self.cache_dir.as_deref(), verbosity)
+        run(name, &meta_dir, self.cache_dir.as_deref(), verbosity)?;
+        Ok(0)
     }
 }
 
@@ -1825,8 +1863,9 @@ mod tests {
                 name,
                 cache_dir,
                 verbose,
+                ..
             }) => {
-                assert_eq!(name, "vol");
+                assert_eq!(name.as_deref(), Some("vol"));
                 assert_eq!(cache_dir.unwrap(), PathBuf::from("D:\\cache\\studiofs"));
                 assert!(!verbose);
             }
@@ -1842,8 +1881,9 @@ mod tests {
                 name,
                 cache_dir,
                 verbose,
+                ..
             }) => {
-                assert_eq!(name, "vol");
+                assert_eq!(name.as_deref(), Some("vol"));
                 assert!(cache_dir.is_none());
                 assert!(verbose);
             }

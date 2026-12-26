@@ -6871,6 +6871,27 @@ mod tests {
     }
 
     #[test]
+    fn virtual_xattr_reserved_prefix_is_read_only_and_hidden() {
+        let (_fixture, state) = reply_fixture("virtual-xattr");
+        for name in [
+            &b"user.studiofs.scratch"[..],
+            b"user.studiofs.sync_state",
+            b"user.studiofs.logical_bytes",
+            b"user.studiofs.cached_bytes",
+            b"user.studiofs.pending_bytes",
+            b"user.studiofs.future",
+        ] {
+            assert_eq!(state.set_xattr(1, name, b"value", 0), Err(libc::EPERM));
+            assert_eq!(state.remove_xattr(1, name), Err(libc::EPERM));
+        }
+        let logical = b"user.studiofs.logical_bytes";
+        assert_eq!(state.get_xattr_size(1, logical), Ok(Some(1)));
+        assert_eq!(state.get_xattr(1, logical), Ok(Some(b"0".to_vec())));
+        assert_eq!(state.get_xattr(1, b"user.studiofs.future"), Ok(None));
+        assert_eq!(state.list_xattrs(1), Ok(Vec::new()));
+    }
+
+    #[test]
     fn posix_acl_xattrs_are_rejected_not_silently_stored() {
         let fixture =
             studiofs_vfs::contract_harness::ContractVfsFixture::new("linux-fuse-posix-acl")
@@ -10379,7 +10400,7 @@ mod tests {
             let symlink = dir.join("symlink.txt");
             let mknod_file = dir.join("mknod.txt");
             let renamed = dir.join("renamed.txt");
-            let xattr_name = b"user.studiofs.test";
+            let xattr_name = b"user.studiofs-test";
             std::fs::create_dir(&dir)?;
             mknod_regular_file(&mknod_file)?;
             assert!(mknod_file.is_file());

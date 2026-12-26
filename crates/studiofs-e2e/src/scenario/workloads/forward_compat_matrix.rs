@@ -3106,7 +3106,7 @@ fn exercise_mounted_xattr(
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
 
-    let name = CString::new("user.studiofs.compat").expect("static xattr name");
+    let name = CString::new("user.studiofs-compat").expect("static xattr name");
     let succ_c = CString::new(succ_file.as_os_str().as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let base_c = CString::new(base_file.as_os_str().as_bytes())
@@ -3181,7 +3181,7 @@ fn exercise_mounted_xattr(
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
-                        "timed out waiting for user.studiofs.compat xattr convergence ({direction})"
+                        "timed out waiting for user.studiofs-compat xattr convergence ({direction})"
                     ),
                 )
                 .into());
@@ -3192,7 +3192,7 @@ fn exercise_mounted_xattr(
     Ok(OperationRecord {
         name: "mounted_xattr_two_way".to_string(),
         status: CellStatus::Passed,
-        detail: "user.studiofs.compat changes converged in both directions".to_string(),
+        detail: "user.studiofs-compat changes converged in both directions".to_string(),
     })
 }
 

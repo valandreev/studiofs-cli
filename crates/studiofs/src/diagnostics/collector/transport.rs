@@ -47,8 +47,19 @@ impl LocalEvidenceReader {
         .flatten()
     }
 
-    #[cfg(test)]
-    pub(super) async fn select(&self) -> Option<LocalDiagnosticsDiscovery> {
+    /// Bootstrap a path query without opening the local metadata database.
+    /// The caller pins the returned UUID and confirms the record with select.
+    pub(crate) async fn path_session(
+        root: &Path,
+        volume: &str,
+    ) -> Option<LocalDiagnosticsDiscovery> {
+        let reader = Self::new(root, volume, "", None);
+        Some(reader.select_record(None, None).await?.0)
+    }
+
+    /// Select a single active owner record for a pinned volume. The path
+    /// client checks the authenticated identity again on each connection.
+    pub(crate) async fn select(&self) -> Option<LocalDiagnosticsDiscovery> {
         if self.volume.is_empty() || self.uuid.is_empty() {
             return None;
         }
@@ -187,7 +198,7 @@ impl LocalEvidenceReader {
                 || d.cache_path.is_empty()
                 || r.cache_path.is_some_and(|path| path != d.cache_path)
                 || d.endpoint != endpoint
-                || d.protocol_version != DIAGNOSTICS_PROTOCOL_VERSION
+                || d.protocol_version != DIAGNOSTICS_DISCOVERY_VERSION
                 || d.session_id.is_empty()
                 || d.auth_token.is_empty()
                 || d.started_unix_ms == 0
@@ -281,6 +292,7 @@ pub(super) async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
             &mut stream,
             DiagnosticsRequest::SessionInfo {
                 auth_token: d.auth_token.clone(),
+                max_protocol_version: None,
             },
         )
         .await?;
@@ -288,17 +300,7 @@ pub(super) async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
             return None;
         }
         let s: DiagnosticsSessionInfo = serde_json::from_value(reply["session"].take()).ok()?;
-        if s.protocol_version != d.protocol_version
-            || s.session_id != d.session_id
-            || s.volume != d.volume
-            || s.volume_uuid != d.volume_uuid
-            || s.pid != d.pid
-            || s.started_unix_ms != d.started_unix_ms
-            || s.mount_point != d.mount_point
-            || s.cache_path != d.cache_path
-            || s.read_only != d.read_only
-            || s.bridge != d.bridge
-        {
+        if s.protocol_version != d.protocol_version || !d.matches_session(&s) {
             return None;
         }
         let auth_token = d.auth_token.clone();

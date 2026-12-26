@@ -1,10 +1,35 @@
 use super::*;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum DiagnosticsRequest {
     SessionInfo {
         auth_token: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_protocol_version: Option<u32>,
+    },
+    PathStatus {
+        auth_token: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default)]
+        recursive: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        node_budget: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
+    WaitSynced {
+        auth_token: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        node_budget: Option<usize>,
+        /// Milliseconds. The server also caps an explicit timeout.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        step_timeout: Option<u64>,
     },
     SnapshotFormatInfo {
         auth_token: String,
@@ -185,6 +210,8 @@ pub(super) enum DiagnosticsRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum DiagnosticsResponse {
+    PathStatus(paths::PathPage),
+    WaitSynced(paths::WaitStep),
     SessionInfo {
         session: DiagnosticsSessionInfo,
     },

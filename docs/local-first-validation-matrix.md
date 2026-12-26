@@ -293,23 +293,42 @@ closes.
 
 ## Planned: per-path sync status gate (ADR 0016)
 
-[ADR 0016](adr/0016-per-path-sync-status-and-barrier.md) is accepted for
-the 0.3.3 per-path sync and cache status project. The following evidence is
-still planned. Use [sync health v1](diagnostics-sync-health.md) as the
-vocabulary reference and replace these descriptions with test names as each
-stage ships.
+[ADR 0016](adr/0016-per-path-sync-status-and-barrier.md) uses the
+[sync health v1](diagnostics-sync-health.md) vocabulary. The ordinary tests
+below cover local behavior and runner assertions. Both mounted stages and
+the xfstests comparison remain **planned and unverified**. Follow the
+[mounted qualification steps](tests.md#mounted-path-sync-qualification)
+and retain evidence for each platform and backend.
 
-| Invariant | Required evidence |
+| Invariant | Ordinary tests |
 |---|---|
-| The four states map to outbound health at inode scope. Only fresh, consistent publication evidence permits `synced`. | Classifier tests for each lifecycle state, writer bytes, dirty attributes, metadata-only changes and sticky errors. Check `pending_writes`, `uploading`, `publishing_metadata`, `metadata_sync_pending`, `sync_failed`, `status_unavailable` and the `local-only` exclusion. Exercise concurrent writes under the VFS lock order. |
-| Unavailable evidence never becomes `synced` or zero pending. Publication is independent of inbound lag and connection status. | Cover stale, missing, conflicting and restarted samples, degraded and fatal lifecycles, unreadable inputs and preserved failure or pending evidence. Distinguish acceptance, observed disk sync, S3 completion and shared metadata acknowledgement. |
-| Byte counts distinguish logical size, pending payloads and object-granular residency. | Fully cached, partly evicted, remote-only, packed-object and non-regular cases. Verify pending bytes after publication and metadata still pending with no payload work. |
-| Recursive status is bounded, cancellable and read-only. Truncation yields `unknown`. | Walk tests for budget exhaustion, symlink loops, concurrent rename and skipped subtrees. Use hard links and packed objects to separate entry counts, unique inodes and summed residency from physical usage. Assert no fetch, recency update or prefetch. |
-| The barrier waits for captured epochs, the volume watermark **and** shared acknowledgement of subsequent finalization for those epochs. | Shared tests on PostgreSQL and one of Valkey or Redis OSS. Pass the initial watermark before finalization and verify the wait stays open. Cover metadata-only rename, unlink, deletion without obligation, excluded handles and paths, independent later writes, sticky errors, deadline and publication between check and wait. |
-| Authenticated IPC v6 stays inside the selected mount and preserves v5 collection. | Golden `PathStatus` and `WaitSynced` round trips, paging, invalid paths, authentication, token expiry, shutdown and cancellation. Exercise v5/v6 discovery, session and existing requests in both directions, unsupported path requests on v5 and unchanged bounded Health and runtime summary polling. |
-| CLI results distinguish partial, unavailable and complete answers. | Human and JSON goldens for file, directory, recursive, skipped, truncated and unknown results, plus unchanged plain status. Fake-server tests for all six wait exit codes, including timeout, mount loss and sticky failure. Verify the unflushed-handle warning and exit 3 when unmounted. |
-| Stage 1 proves captured publication before checking eventual peer visibility separately. | Reuse one registered `studiofs-e2e` scenario with disposable S3 and both backend choices above on Linux FUSE and WinFSP, plus a macFUSE smoke run. Check recursive status, late finalization, expected bytes and EOF on a peer, rename, later writes, S3 outage and recovery, and unmount during a wait. Retain diagnostics and use bounded observable waits. |
-| Stage 2 exposes fresh per-inode state and read-only byte xattrs without changing unrelated names. | Test size probes, memo invalidation, shadowed names, hidden listing and `EPERM` on mutation. Run mounted Linux FUSE and macFUSE checks including `cp -a`, `rsync -X` and the xfstests xattr subset. Windows uses the CLI. Count FSKit only if shipped. |
+| Only fresh, consistent outbound evidence permits `synced`. Missing evidence must preserve known work and failures. | `published_requires_live_shared_evidence_and_matching_epochs`, `uploading_and_sticky_error_survive_missing_inputs`, `dirty_attributes_survive_degraded_lifecycle_and_missing_inode_is_unknown`, `concurrent_write_does_not_require_file_session` |
+| Logical bytes, object-granular residency and pending payload differ. Unknown pending bytes must stay unknown. | `byte_counts_packed_object_eviction_and_remote_only`, `byte_counts_non_regular_and_missing`, `dirty_attr_cannot_certify_zero_during_payload_handoff`, `metadata_only_pending_has_zero_payload_and_no_unrelated_work` |
+| A bounded, cancellable walk keeps a consistent view. It reports skipped subtrees and returns `unknown` on truncation. | `subtree_budget_counts_visible_paths_and_never_follows_symlinks`, `subtree_rename_at_yield_keeps_one_consistent_tree`, `subtree_lists_ignored_scratch_and_trash_without_descending`, `recursive_truncation_and_skipped_golden` |
+| The captured watermark alone is insufficient. Wait for shared acknowledgement of late finalization and outstanding cleanup. | `barrier_requires_later_finalize_even_if_initial_cursor_passed`, `barrier_metadata_rename_waits_only_for_captured_watermark`, `barrier_vfs_uploaded_orphan_wakes_only_after_last_gc_ack`, `path_snapshot_cleanup_budget_rejects_incomplete_early_capture`, `path_snapshot_cleanup_budget_protects_acknowledgements_during_churn` |
+| IPC v6 checks mount identity, bounds pages and preserves v5 collection. | `ipc_v6_rejects_mismatched_identity_before_status`, `ipc_v6_pages_fit_with_global_indices`, `ipc_v6_locked_discovery_preserves_legacy_collection_and_new_calls`, `v5_mount_rejects_both_commands_before_path_request` |
+| Active steps renew idle expiry. The caller deadline still bounds each exchange. Expiration never recaptures. | `idle_ttl_preserves_active_snapshot_and_releases_watches`, `ipc_v6_idle_ttl_follows_progress_until_caller_stops`, `idle_snapshot_expiry_is_terminal_even_with_longer_timeout`, `silent_mount_hits_overall_deadline_without_progress`, `frozen_continuation_preserves_progress_at_deadline` |
+| Human and JSON output distinguish unknown, partial and complete results. Mount loss cannot succeed. | `file_directory_and_unknown_golden`, `recursive_pages_preserve_parents_and_bound_the_listing`, `wait_resumes_once_captured_and_keeps_stdout_clean`, `terminal_outcomes_and_expired_token`, `disappearing_mount_never_succeeds`, `wait_requires_a_mount` |
+| Virtual attributes expose per-inode state, check access and keep reserved names hidden and read-only. | `size_probe_holds_byte_snapshot_until_invalidation_but_state_is_live`, `read_access_is_checked_even_on_a_memo_hit`, `stored_reserved_names_are_shadowed_on_tracked_and_scratch_inodes`, `virtual_xattr_reserved_prefix_is_read_only_and_hidden` |
+
+| Registered scenario | Runner tests | Pending native evidence |
+|---|---|---|
+| Stage 1 · 64 · `mounted-path-sync` | `path_sync_uses_the_shared_backend_matrix`, `upload_and_late_ack_require_distinct_progress_on_the_same_capture`, `evidence_requires_capture_and_accepts_restoration_after_mount_loss` | Linux FUSE and WinFSP with disposable PostgreSQL and Valkey, each with S3, plus macFUSE smoke. Check outage and recovery, recursive status, late acknowledgement, separate peer bytes and EOF, rename, later writes and mount loss. |
+| Stage 2 · 65 · `mounted-sync-xattrs` | `path_sync_xattrs_are_registered_for_mounted_runs`, `listing_needs_a_control_and_hides_the_whole_prefix` | Linux FUSE and macFUSE with PostgreSQL. Check direct reads, listing, mutation denial and ordinary attributes through `cp -a` and `rsync -aX`. Compare the Linux xfstests xattr subset separately. Windows uses the CLI. Count FSKit only if shipped. |
+
+Keep these checks in the qualification plan alongside the named tests.
+
+- Exercise stale, restarted and conflicting samples under degraded and
+  fatal lifecycles. Neither inbound lag nor connection state proves
+  publication. Distinguish local acceptance, disk sync, S3 completion,
+  shared publication and peer catch-up.
+- Verify walks leave payloads, recency and prefetch demand untouched.
+  Count every visible hard link but sum each inode once. Packed-object
+  residency across inodes can exceed physical usage.
+- Cover cancellation, invalid paths, unflushed handles, unlink with and
+  without obligations, sticky errors and publication between check and
+  wait. Preserve plain status, all six wait exit codes and bounded
+  Health and runtime summary polling across v5 and v6.
 
 ## Background local cache scrub gate (ADR 0017)
 

@@ -1,4 +1,5 @@
 mod subtree_barrier;
+mod virtual_xattr;
 
 use super::*;
 use crate::vfs::tests::make_unstarted_test_vfs;

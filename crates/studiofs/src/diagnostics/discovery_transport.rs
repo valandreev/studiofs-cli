@@ -86,7 +86,7 @@ pub(super) fn discovery_from_source(
     endpoint: LocalDiagnosticsEndpoint,
 ) -> LocalDiagnosticsDiscovery {
     LocalDiagnosticsDiscovery {
-        protocol_version: DIAGNOSTICS_PROTOCOL_VERSION,
+        protocol_version: DIAGNOSTICS_DISCOVERY_VERSION,
         session_id: session.session_id,
         volume: session.volume,
         volume_uuid: session.volume_uuid,
@@ -184,6 +184,7 @@ pub(super) async fn run_server(
     profiling: Option<Arc<DiagnosticsProfilingCoordinator>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let mut clients = tokio::task::JoinSet::new();
     let connection_limit = Arc::new(Semaphore::new(MAX_DIAGNOSTICS_CONNECTIONS));
 
     #[cfg(unix)]
@@ -203,11 +204,8 @@ pub(super) async fn run_server(
         }
         loop {
             tokio::select! {
-                changed = shutdown_rx.changed() => {
-                    if changed.is_ok() && *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
+                _ = shutdown_rx.changed() => break,
+                _ = clients.join_next(), if !clients.is_empty() => {},
                 accept = listener.accept() => {
                     match accept {
                         Ok((stream, _)) => {
@@ -221,7 +219,7 @@ pub(super) async fn run_server(
                             let lease_manager = lease_manager.clone();
                             let investigation_store = investigation_store.clone();
                             let profiling = profiling.clone();
-                            tokio::spawn(async move {
+                            clients.spawn(async move {
                                 if let Err(error) = handle_client(stream, auth_token, source, lease_manager, investigation_store, profiling, permit).await
                                     && !is_expected_diagnostics_client_disconnect(&error)
                                 {
@@ -258,11 +256,8 @@ pub(super) async fn run_server(
         };
         loop {
             tokio::select! {
-                changed = shutdown_rx.changed() => {
-                    if changed.is_ok() && *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
+                _ = shutdown_rx.changed() => break,
+                _ = clients.join_next(), if !clients.is_empty() => {},
                 connect = server.connect() => {
                     match connect {
                         Ok(()) => {
@@ -285,7 +280,7 @@ pub(super) async fn run_server(
                             let lease_manager = lease_manager.clone();
                             let investigation_store = investigation_store.clone();
                             let profiling = profiling.clone();
-                            tokio::spawn(async move {
+                            clients.spawn(async move {
                                 if let Err(error) = handle_client(connected_server, auth_token, source, lease_manager, investigation_store, profiling, permit).await
                                     && !is_expected_diagnostics_client_disconnect(&error)
                                 {
@@ -302,6 +297,16 @@ pub(super) async fn run_server(
             }
         }
     }
+    // Let in-flight waits send mount_gone before closing their streams.
+    // An idle or stalled peer must never hold up unmount indefinitely.
+    if let Some(paths) = source.path_diagnostics() {
+        paths.cancel.cancel();
+        let _ = tokio::time::timeout(collector::DEADLINE, async {
+            while clients.join_next().await.is_some() {}
+        })
+        .await;
+    }
+    clients.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -385,7 +390,17 @@ where
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
     loop {
-        let line = match read_frame_line(&mut reader, MAX_DIAGNOSTICS_REQUEST_FRAME_BYTES).await {
+        let read = read_frame_line(&mut reader, MAX_DIAGNOSTICS_REQUEST_FRAME_BYTES);
+        let frame = if let Some(paths) = source.path_diagnostics() {
+            tokio::select! {
+                biased;
+                _ = paths.cancel.cancelled() => break,
+                frame = read => frame,
+            }
+        } else {
+            read.await
+        };
+        let line = match frame {
             Ok(Some(line)) => line,
             Ok(None) => break,
             Err(FrameReadError::TooLarge) => {
@@ -442,13 +457,15 @@ where
             }
             continue;
         }
-        let response = tokio::task::spawn_blocking(execute)
-            .await
-            .map_err(|error| anyhow!("diagnostics request task failed: {error}"))?;
-        writer
-            .write_all(serde_json::to_string(&response)?.as_bytes())
-            .await?;
-        writer.write_all(b"\n").await?;
+        // Encode large path pages off the socket reactor as well.
+        let frame = tokio::task::spawn_blocking(move || {
+            let mut frame = serde_json::to_vec(&execute())?;
+            frame.push(b'\n');
+            Ok::<_, serde_json::Error>(frame)
+        })
+        .await
+        .map_err(|error| anyhow!("diagnostics request task failed: {error}"))??;
+        writer.write_all(&frame).await?;
         writer.flush().await?;
     }
     Ok(())
@@ -578,7 +595,13 @@ where
     writer.flush().await?;
     let line = match read_frame_line(&mut reader, MAX_DIAGNOSTICS_RESPONSE_FRAME_BYTES).await {
         Ok(Some(line)) => line,
-        Ok(None) => return Err(anyhow!("diagnostics peer closed without responding")),
+        Ok(None) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "diagnostics peer closed without responding",
+            )
+            .into());
+        }
         Err(FrameReadError::TooLarge) => {
             return Err(anyhow!(
                 "diagnostics response exceeded {} bytes",

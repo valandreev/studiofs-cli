@@ -159,7 +159,7 @@ fn legacy_health_cannot_certify_sync_completion() {
 
 #[derive(Clone)]
 pub(super) struct StaticDiagnosticsSource {
-    session: DiagnosticsSessionInfo,
+    pub(super) session: DiagnosticsSessionInfo,
     health: DiagnosticsHealthSnapshot,
     recent_events: Vec<DiagnosticsRecentEvent>,
     fingerprint: EnvironmentFingerprint,
@@ -866,7 +866,7 @@ fn diagnostics_runtime_snapshot_cache_scrub_is_additive_in_v5() {
     let new = serde_json::to_value(&snapshot).unwrap();
     let v5: V5RuntimeSnapshot = serde_json::from_value(new.clone()).unwrap();
     assert_eq!(serde_json::to_value(v5).unwrap(), old);
-    assert_eq!(DIAGNOSTICS_PROTOCOL_VERSION, 5);
+    assert_eq!(DIAGNOSTICS_DISCOVERY_VERSION, 5);
     assert_eq!(
         serde_json::from_value::<DiagnosticsRuntimeSnapshot>(new)
             .unwrap()
@@ -3317,6 +3317,7 @@ fn client_accepts_large_response_frames() {
             client,
             DiagnosticsRequest::SessionInfo {
                 auth_token: "secret".to_string(),
+                max_protocol_version: None,
             },
         )
         .await?;
@@ -3656,4 +3657,251 @@ async fn collector_summary_pipeline_half_close() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn ipc_v6_golden_requests() {
+    for golden in [
+        r#"{"type":"path_status","auth_token":"fixture","path":"shot","recursive":true,"node_budget":12}"#,
+        r#"{"type":"wait_synced","auth_token":"fixture","path":"shot","node_budget":12,"step_timeout":50}"#,
+        r#"{"type":"wait_synced","auth_token":"fixture","token":"sample","step_timeout":5}"#,
+    ] {
+        let request: DiagnosticsRequest = serde_json::from_str(golden).unwrap();
+        assert_eq!(serde_json::to_string(&request).unwrap(), golden);
+    }
+}
+
+#[test]
+fn ipc_v6_negotiation_preserves_v5_discovery_and_session() {
+    let source = static_source();
+    let discovery = discovery_from_source(source.session_info(), sample_discovery(5).endpoint);
+    assert_eq!(discovery.protocol_version, 5);
+    for (wire, version) in [
+        (r#"{"type":"session_info","auth_token":"fixture"}"#, 5),
+        (
+            r#"{"type":"session_info","auth_token":"fixture","max_protocol_version":6}"#,
+            6,
+        ),
+    ] {
+        let response = execute_request(
+            serde_json::from_str(wire).unwrap(),
+            "fixture",
+            &source,
+            &ControllerLeaseManager::default(),
+            None,
+            None,
+        );
+        let DiagnosticsResponse::SessionInfo { session } = response else {
+            panic!("session expected")
+        };
+        assert_eq!(session.protocol_version, version);
+        assert_eq!(session.session_id, discovery.session_id);
+    }
+}
+
+pub(super) fn ipc_v6_source(
+    fixture: &studiofs_vfs::contract_harness::ContractVfsFixture,
+) -> Arc<LiveMountDiagnosticsSource> {
+    Arc::new(LiveMountDiagnosticsSource::new(
+        fixture.core().format_info(),
+        "/shot",
+        fixture.cache_dir(),
+        std::process::id(),
+        false,
+        LiveMountRuntimeFingerprint {
+            bridge: "test".into(),
+            cache_size: None,
+            endpoint_override: None,
+            snapshot_id: None,
+            vfs_config: serde_json::Value::Null,
+        },
+        fixture.vfs(),
+    ))
+}
+
+#[test]
+fn ipc_v6_validates_before_lookup_and_preserves_vfs_results() {
+    use serde_json::{Value, json};
+    use studiofs_meta::schema::ROOT_INO;
+    use studiofs_vfs::contract_harness::ContractVfsFixture;
+    let fixture = ContractVfsFixture::new("ipc-v6-status").unwrap();
+    let vfs = fixture.vfs();
+    let file = vfs.create(ROOT_INO, b"file", 0, 0, 0o644).unwrap();
+    let link = vfs.symlink(ROOT_INO, b"link", b"file", 0, 0).unwrap();
+    let source = ipc_v6_source(&fixture);
+    let exchange = |mut wire: Value| {
+        if wire.get("auth_token").is_none() {
+            wire["auth_token"] = json!("fixture");
+        }
+        let request = serde_json::from_value(wire).unwrap();
+        let source = source.clone();
+        let reply = fixture
+            .runtime()
+            .block_on(fixture.runtime().spawn_blocking(move || {
+                execute_request(
+                    request,
+                    "fixture",
+                    source.as_ref(),
+                    &ControllerLeaseManager::default(),
+                    None,
+                    None,
+                )
+            }))
+            .unwrap();
+        serde_json::to_value(reply).unwrap()
+    };
+    for tag in ["path_status", "wait_synced"] {
+        let bad = exchange(json!({"type":tag, "auth_token":"wrong", "path":"."}));
+        assert_eq!(bad["code"], "unauthorized");
+        for path in [
+            "",
+            "../file",
+            "/file",
+            "a/../../b",
+            "C:\\outside",
+            "\\outside",
+            "bad\0name",
+        ] {
+            assert_eq!(
+                exchange(json!({"type":tag,"path":path}))["code"],
+                "invalid_path"
+            );
+        }
+    }
+    let entry = exchange(json!({"type":"path_status","path":"link"}));
+    assert_eq!(entry["entries"][0]["ino"], link.ino);
+    assert_eq!(
+        entry["entries"][0]["status"],
+        json!(vfs.inode_sync_status(link.ino))
+    );
+    let root = exchange(json!({"type":"path_status","path":"."}));
+    assert_eq!(root["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(root["aggregate"]["truncated"], false);
+    let tree = exchange(json!({"type":"path_status","path":".","recursive":true}));
+    assert!(
+        tree["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["ino"] == file.ino)
+    );
+    let partial =
+        exchange(json!({"type":"path_status","path":".","recursive":true,"node_budget":1}));
+    assert_eq!(partial["aggregate"]["truncated"], true);
+    assert_eq!(partial["aggregate"]["state"], "unknown");
+    let partial =
+        exchange(json!({"type":"wait_synced","path":".","node_budget":1,"step_timeout":10}));
+    assert_eq!(partial["outcome"], "truncated");
+    assert!(partial["token"].is_string());
+    for token in [json!("missing"), partial["token"].clone()] {
+        assert_eq!(
+            exchange(json!({"type":"wait_synced","token":token}))["code"],
+            "unknown_or_expired_token"
+        );
+    }
+    assert_eq!(
+        exchange(json!({"type":"wait_synced","path":".","token":"both"}))["code"],
+        "invalid_request"
+    );
+    let first = exchange(json!({"type":"wait_synced","path":"file","step_timeout":10}));
+    assert_eq!(first["outcome"], "progress");
+    assert!(first["remaining_inodes"].is_number());
+    assert!(first.get("metadata_gap").is_some());
+    assert!(first["reasons"].as_array().is_some_and(|r| !r.is_empty()));
+    assert_eq!(first["skipped"], 0);
+    assert_eq!(first["unflushed_handles"], 0);
+    let next = exchange(json!({"type":"wait_synced","token":first["token"],"step_timeout":1}));
+    assert!(next["token"] == first["token"]);
+    assert_eq!(next["outcome"], "progress");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ipc_v6_legacy_peer_gets_only_v5_tags() {
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum LegacyRequest {
+        SessionInfo { auth_token: String },
+        Health { auth_token: String },
+    }
+    let mut source = static_source();
+    source.session.protocol_version = 5;
+    source.session.pid = std::process::id();
+    let dir = mounts_dir_temp();
+    let discovery = discovery_from_source(
+        source.session_info(),
+        endpoint_for(dir.path(), "legacy", source.session.pid),
+    );
+    let LocalDiagnosticsEndpoint::UnixSocket { path } = &discovery.endpoint;
+    let listener = UnixListener::bind(path).unwrap();
+    let server = async {
+        for _ in 0..3 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let response =
+                match serde_json::from_str::<LegacyRequest>(&line).expect("only legacy requests") {
+                    LegacyRequest::SessionInfo { auth_token } => {
+                        assert!(auth_token == discovery.auth_token);
+                        DiagnosticsResponse::SessionInfo {
+                            session: source.session_info(),
+                        }
+                    }
+                    LegacyRequest::Health { auth_token } => {
+                        assert!(auth_token == discovery.auth_token);
+                        DiagnosticsResponse::Health {
+                            health: Box::new(source.health_snapshot()),
+                        }
+                    }
+                };
+            let mut frame = serde_json::to_vec(&response).unwrap();
+            frame.push(b'\n');
+            stream.get_mut().write_all(&frame).await.unwrap();
+            assert!(stream.fill_buf().await.unwrap().is_empty());
+        }
+    };
+    let requests = async {
+        let client = LocalDiagnosticsClient::new(discovery.clone());
+        client.health().await.unwrap();
+        for request in [
+            DiagnosticsRequest::PathStatus {
+                auth_token: discovery.auth_token.clone(),
+                path: Some(".".into()),
+                recursive: false,
+                node_budget: None,
+                cursor: None,
+            },
+            DiagnosticsRequest::WaitSynced {
+                auth_token: discovery.auth_token.clone(),
+                path: Some(".".into()),
+                token: None,
+                node_budget: None,
+                step_timeout: None,
+            },
+        ] {
+            assert!(
+                matches!(client.send(request).await, Ok(DiagnosticsResponse::Error{code,..}) if code=="unsupported")
+            );
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(server, requests)
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn ipc_v6_golden_replies_preserve_unknown_counts_and_typed_outcomes() {
+    for golden in [
+        r#"{"type":"path_status","offset":0,"entries":[],"aggregate":{"state":"unknown","truncated":true},"next_cursor":null}"#,
+        r#"{"type":"wait_synced","token":"sample","outcome":"progress","remaining_inodes":1,"remaining_bytes":null,"metadata_gap":0,"skipped":2,"unflushed_handles":1,"reasons":["status_unavailable"]}"#,
+        r#"{"type":"wait_synced","token":"sample","outcome":"error","remaining_inodes":1,"remaining_bytes":12,"metadata_gap":null,"skipped":0,"unflushed_handles":0,"reasons":["sync_failed"]}"#,
+        r#"{"type":"wait_synced","token":"sample","outcome":"synced","remaining_inodes":0,"remaining_bytes":0,"metadata_gap":0,"skipped":0,"unflushed_handles":0,"reasons":[]}"#,
+    ] {
+        let reply: DiagnosticsResponse = serde_json::from_str(golden).unwrap();
+        assert!(!format!("{reply:?}").contains("sample"));
+        assert_eq!(serde_json::to_string(&reply).unwrap(), golden);
+    }
 }

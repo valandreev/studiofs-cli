@@ -80,6 +80,9 @@ pub fn posix_flags_to_open_flags(flags: i32) -> (OpenFlags, bool) {
 
 /// Map `VfsError` to the platform-neutral POSIX errno used by bridge replies.
 pub fn vfs_err_to_errno(error: &VfsError) -> i32 {
+    if matches!(error, VfsError::ReservedXattr) {
+        return libc::EPERM;
+    }
     match classify_vfs_error(error) {
         BridgeVfsErrorKind::NotFound => libc::ENOENT,
         BridgeVfsErrorKind::AlreadyExists => libc::EEXIST,

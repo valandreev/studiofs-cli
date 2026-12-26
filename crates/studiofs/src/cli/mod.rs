@@ -33,6 +33,7 @@ pub mod benchmark_profile;
 pub mod benchmark_profile_stub;
 pub mod mount_profile_types;
 pub mod operator_test;
+mod path_sync;
 pub mod perf;
 #[cfg(test)]
 mod pg_test_schema;
@@ -149,30 +150,42 @@ pub(crate) struct Cli {
     command: Commands,
 }
 
-pub(crate) fn is_doctor_invocation() -> bool {
+pub(crate) fn argument_error_exit() -> Option<i32> {
     use clap::CommandFactory;
+    use std::io::Write;
     let command = Cli::command();
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--log-level" {
             args.next();
         } else if arg == "doctor" {
-            return true;
+            let _ = writeln!(
+                std::io::stderr(),
+                "Invalid doctor arguments. See studiofs doctor --help"
+            );
+            return Some(2);
+        } else if arg == "wait-synced" {
+            // Reserve exit 2 for real timeouts, including with malformed durations.
+            let json = args
+                .take_while(|arg| arg != "--")
+                .any(|arg| arg == "--json");
+            return Some(path_sync::invalid_wait_arguments(json));
         } else if arg
             .to_str()
             .is_some_and(|name| command.find_subcommand(name).is_some())
         {
-            // Once another command is selected, doctor may be its volume name.
-            return false;
+            // Subsequent arguments can include a volume named like a command.
+            return None;
         }
     }
-    false
+    None
 }
 
 impl Cli {
     pub(crate) fn read_only_exit(&self) -> anyhow::Result<Option<i32>> {
         match &self.command {
-            Commands::Status(args) => args.dispatch().map(|()| Some(0)),
+            Commands::Status(args) => args.execute().map(Some),
+            Commands::WaitSynced(args) => path_sync::Query::Wait(args).execute().map(Some),
             Commands::Dashboard(args) => args.dispatch().map(|()| Some(0)),
             Commands::Doctor(args) => Ok(Some(args.execute())),
             Commands::Fsck(args) if args.check_only => args.check().map(Some),
@@ -242,6 +255,7 @@ enum Commands {
     /// Diagnose a volume without mounting or repairing it
     Doctor(doctor::DoctorArgs),
     Status(status::StatusArgs),
+    WaitSynced(path_sync::WaitArgs),
     Settings(settings::SettingsArgs),
     Snapshot(snapshot::SnapshotArgs),
     Janitor(janitor::JanitorArgs),
@@ -274,7 +288,9 @@ impl Commands {
             Self::Scratch(args) => args.dispatch(),
             Self::Dashboard(args) => args.dispatch(),
             Self::Doctor(_) => anyhow::bail!("doctor requires read-only startup"),
-            Self::Status(args) => args.dispatch(),
+            Self::Status(_) | Self::WaitSynced(_) => {
+                anyhow::bail!("status and wait-synced require read-only startup")
+            }
             Self::Settings(args) => args.dispatch(),
             Self::Snapshot(args) => args.dispatch(),
             Self::Janitor(args) => args.dispatch(),

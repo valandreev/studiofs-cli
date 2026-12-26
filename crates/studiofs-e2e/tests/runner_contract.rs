@@ -1624,3 +1624,19 @@ fn scenario_names_by_index(indexes: &[usize]) -> Vec<String> {
         .map(|index| scenarios[index - 1].name.to_string())
         .collect()
 }
+
+#[test]
+fn path_sync_uses_the_shared_backend_matrix() {
+    assert!(studiofs_e2e::scenario::backend_matrix_scenarios().contains(&"mounted-path-sync"));
+}
+
+#[test]
+fn path_sync_xattrs_are_registered_for_mounted_runs() {
+    assert!(
+        studiofs_e2e::scenario::available_scenarios()
+            .iter()
+            .any(
+                |scenario| scenario.name == "mounted-sync-xattrs" && scenario.requires_studiofs_bin
+            )
+    );
+}

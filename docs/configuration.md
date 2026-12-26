@@ -480,6 +480,68 @@ studiofs status <name>
 also probes the Redis server (persistence, eviction policy, memory, admission);
 see [Operating a Redis-compatible metadata server](./redis-operations.md).
 
+#### Mounted path status
+
+```text
+studiofs status <name> --path <relative-path> [--recursive [--all]] [--json]
+studiofs status --path <absolute-mounted-path> [--recursive [--all]] [--json]
+```
+
+Both path commands require a live mount with diagnostics protocol v6.
+With a v5 mount, the CLI reports `unsupported` in JSON and exits with code 1.
+Omit `..` components. The final symlink is inspected without following it.
+Volume options `--verbose` and `--cache-dir` conflict with `--path`.
+Exit 0 means the query returned a report. Inspect its `state` for publication.
+An absent or lost mount gives exit 3.
+
+`--recursive` reports counts and lists up to 20 non-synced entries.
+`--all` requires `--recursive` and includes synced entries too. Neither
+option bypasses the 1,000,000-entry walk limit.
+
+`--json` emits one object with `schema_version` 1. On exit 0 the report
+includes the mount-relative `path`, `state`, `detail`,
+`logical_bytes`, `pending_bytes`, `cached_bytes`, `cached_bytes_granularity`
+(`object`), `skipped` and `truncated`. Recursive reports add `visible_entries`,
+`unique_inodes`, `counts`, `entries` and `omitted`. Unavailable counts are
+`null`. A truncated walk reports `unknown` even with `--all`.
+
+If the query fails, the object contains an `error` code (for example,
+`unsupported` on v5 or `status_unavailable` on an IPC timeout) and
+`state` is `unknown`. The three byte counts, `skipped` and `truncated`
+are `null`. `cached_bytes_granularity` remains `object`. The CLI omits
+`path`, `detail` and all recursive report fields, even if it received
+some pages before the failure.
+
+### `wait-synced`
+
+```text
+studiofs wait-synced <path> [--timeout <duration>] [--node-budget <n>] [--json]
+```
+
+Use an absolute mounted path or a path relative to the current directory.
+The live mount captures one file or subtree and waits for publication,
+including shared acknowledgement of metadata that finalizes captured uploads.
+Unflushed handle buffers are excluded. The wait never flushes them.
+
+- `--timeout` sets the overall deadline, including discovery and capture.
+  Examples include `500ms`, `30s`, `2m` and `1h`. By default the client sets
+  no deadline. The mount expires a snapshot after 300 seconds of inactivity.
+  Valid steps renew the idle timer, so an active wait can exceed five minutes
+  without extending the caller's deadline. If the mount reports
+  `unknown_or_expired_token`, the CLI exits 1 without taking a new snapshot.
+- `--node-budget` limits visible entries at capture. The default and maximum
+  are 1,000,000.
+- `--json` writes one final object to stdout with `schema_version` 1, `result`,
+  `remaining_inodes`, `remaining_bytes`, `metadata_gap`, `skipped`,
+  `unflushed_handles` and `reasons`. Progress and warnings go to stderr.
+  Missing counts are `null`. A zero metadata gap alone cannot prove success.
+  The result is `synced`, `error`, `timeout`, `not_mounted` or `truncated`.
+  For `error`, exit 4 identifies a sticky upload failure and exit 1 covers
+  other errors. A timeout can occur during capture or while awaiting progress.
+
+See the [wait exit codes](user-guide/en/22-settings-status-and-activity.md#wait-for-publication)
+and [review handoff example](user-guide/en/19-sync-bad-wi-fi-and-other-surprises.md#hand-off-a-review-export).
+
 ### `perf`
 
 ```bash

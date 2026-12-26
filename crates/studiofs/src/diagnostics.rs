@@ -75,7 +75,9 @@ use windows::{
 pub(crate) const DIAGNOSTICS_RUNTIME_SURFACE_PROTOCOL_VERSION: u32 = 3;
 pub(crate) const DIAGNOSTICS_SAFE_ACTIONS_PROTOCOL_VERSION: u32 = 4;
 pub(crate) const DIAGNOSTICS_WORKFLOW_PROTOCOL_VERSION: u32 = 5;
-pub(crate) const DIAGNOSTICS_PROTOCOL_VERSION: u32 = DIAGNOSTICS_WORKFLOW_PROTOCOL_VERSION;
+// Deployed readers require an exact match on discovery and plain SessionInfo.
+const DIAGNOSTICS_DISCOVERY_VERSION: u32 = DIAGNOSTICS_WORKFLOW_PROTOCOL_VERSION;
+pub(crate) const DIAGNOSTICS_PROTOCOL_VERSION: u32 = 6;
 const DIAGNOSTICS_RUNTIME_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 const DEFAULT_LEASE_TTL_MS: u64 = 5_000;
 const MAX_LEASE_TTL_MS: u64 = 60_000;
@@ -163,6 +165,7 @@ mod host;
 mod lease;
 mod live_source;
 pub(crate) mod model;
+pub(crate) mod paths;
 mod profiling;
 mod protocol;
 mod types;

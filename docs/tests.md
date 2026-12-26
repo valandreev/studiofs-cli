@@ -491,6 +491,56 @@ no early slot one minute before the second client's deadline (08:01Z for
 the four observations, generation 1 local slot keys, UTC due times and one
 completed job and Ready snapshot per day.
 
+### Mounted path sync qualification
+
+Scenarios 64 and 65 are registered. Native qualification for
+[ADR 0016](adr/0016-per-path-sync-status-and-barrier.md) is pending. The
+[validation matrix](local-first-validation-matrix.md#planned-per-path-sync-status-gate-adr-0016)
+lists the ordinary tests that can run without a mount.
+
+Use an approved disposable host with its native driver and an isolated
+Compose project. The scenarios stop and restart the run's RustFS and
+metadata services. Build both binaries from the same candidate. For
+`mounted-path-sync` (64), run both backend choices on Linux FUSE and
+WinFSP, plus a macFUSE smoke run. Use the corresponding `.exe` paths on
+Windows.
+
+```bash
+cargo build -j2 -p studiofs -p studiofs-e2e
+target/debug/studiofs-e2e run mounted-path-sync --studiofs-bin target/debug/studiofs --infra compose --meta-backend postgres --retain always
+target/debug/studiofs-e2e run mounted-path-sync --studiofs-bin target/debug/studiofs --infra compose --meta-backend valkey --retain always
+```
+
+Check recursive status and a timeout (exit 2) while RustFS is stopped.
+The runner establishes the outage. The CLI reports `uploading`, which
+does not identify an S3 outage on its own. Start a second wait. Require
+that same wait to show a zero metadata gap during upload, then a positive
+gap for late finalization before shared acknowledgement. After success, check peer
+bytes and EOF separately. Verify that a later write stays outside the
+rename snapshot and that losing the mount during a wait returns exit 3.
+
+For `mounted-sync-xattrs` (65), use PostgreSQL on Linux FUSE and macFUSE.
+Provide `getfattr` and `setfattr` on Linux or `xattr` on macOS, plus
+`cp -a` and an rsync with `-X` support. WinFSP uses the CLI.
+
+```bash
+target/debug/studiofs-e2e run mounted-sync-xattrs --studiofs-bin target/debug/studiofs --infra compose --meta-backend postgres --retain always
+```
+
+Check all four attributes on a file and directory before and after
+publication. Reserved names must stay hidden from listings and reject
+mutation. Both copies must preserve the payload and ordinary attributes.
+For each run, inspect `report.json` and
+`artifacts/scenarios/<scenario>/path-sync.ndjson` under
+`target/e2e-runs/<run-id>/`. Require an actual pass and successful cleanup.
+
+Separately, use the [pinned xfstests harness](../tools/xfstests/README.md)
+on an approved Linux ext4 host with fresh dedicated volumes. Compare
+`generic/020`, `037`, `093`, `097`, `337`, `377`, `403`, `486`, `611`,
+`618` and `728` with the pre-change baseline under the same profile.
+Investigate skips, missing reports, timeouts and failures before claiming
+no regressions.
+
 ### Supported-Release Forward-Compatibility Matrix
 
 `mounted-forward-compat-matrix` (alias `forward-compat-matrix`) is the opt-in
