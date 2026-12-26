@@ -1246,15 +1246,22 @@ impl RedbMetaEngine {
 
         // Both last-close unlink and retained rename displacement reach this
         // guard. Remember proof only for active watches, never in recovery rows.
-        let mut unpublished = attr.filter(|attr| {
-            deferred.is_some()
-                && attr.kind == FileType::RegularFile
-                && (attr.is_unpublished_empty_draft()
-                    || attr.content_epoch > attr.committed_content_epoch)
-                && Self::get_inode_lifecycle_in_write_txn(&txn, ino).is_ok_and(|row| {
-                    row.is_some_and(|row| row.deferred_cleanup_object_ids.is_empty())
-                })
-        });
+        let limit = crate::publication_progress::PublicationWatch::CAPTURE_LIMIT;
+        let mut unpublished = attr
+            .filter(|attr| {
+                deferred.is_some()
+                    && attr.kind == FileType::RegularFile
+                    && (attr.is_unpublished_empty_draft()
+                        || attr.content_epoch > attr.committed_content_epoch)
+            })
+            .and_then(|attr| {
+                let row = Self::get_inode_lifecycle_in_write_txn(&txn, ino).ok()??;
+                if row.deferred_cleanup_object_ids.len() > limit {
+                    return None;
+                }
+                let objects: BTreeSet<_> = row.deferred_cleanup_object_ids.into_iter().collect();
+                Some((attr, objects))
+            });
         let mut usage = std::collections::BTreeMap::new();
         for table in [REGULAR_FILE_OVERLAY_TABLE, REGULAR_FILE_BASE_TABLE] {
             for chunk_state in
@@ -1262,8 +1269,13 @@ impl RedbMetaEngine {
             {
                 for slice in chunk_state.slices.values() {
                     if let Some(block) = &slice.payload {
-                        if slice.payload_state == crate::schema::PayloadRefState::Uploaded {
-                            unpublished = None;
+                        if slice.payload_state == crate::schema::PayloadRefState::Uploaded
+                            && let Some((_, objects)) = &mut unpublished
+                        {
+                            objects.insert(block.object_id);
+                            if objects.len() > limit {
+                                unpublished = None;
+                            }
                         }
                         record_regular_file_object_usage(&mut usage, block);
                     }
@@ -1299,12 +1311,13 @@ impl RedbMetaEngine {
         }
         txn.commit()
             .map_err(|e| MetaError::Storage(e.to_string()))?;
-        if let Some(attr) = unpublished {
+        if let Some((attr, objects)) = unpublished {
             self.publication_progress.orphan_removed(
                 ino,
                 attr.content_epoch,
                 attr.committed_content_epoch,
                 seq + 1,
+                objects.into_iter().collect(),
             );
         }
         Ok(OrphanInodeFinalization::Removed {

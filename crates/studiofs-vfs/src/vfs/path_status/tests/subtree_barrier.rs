@@ -748,3 +748,81 @@ fn barrier_vfs_orphan_removal_cannot_waive_upload_cleanup_or_publication_ack() {
         }
     }
 }
+
+#[test]
+fn barrier_vfs_uploaded_orphan_wakes_only_after_last_gc_ack() {
+    use studiofs_meta::MetaEngine;
+    use studiofs_meta::engine::MetaGc;
+    use studiofs_meta::schema::{ChunkId, SliceId, SliceOrder, SliceRange, SliceRecord};
+
+    for replace in [false, true] {
+        let (_tmp, rt, vfs, meta) = fixture();
+        let mut attr = meta.create_file(ROOT_INO, b"dst", 0, 0, 0o644).unwrap();
+        let ino = attr.ino;
+        attr.content_epoch = 1;
+        attr.size = 8;
+        let records = [8031, 8032]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let start = i as u32 * 4;
+                SliceRecord::new(
+                    SliceId(i as u64 + 1),
+                    SliceOrder(i as u64 + 1),
+                    SliceRange::new(start, start + 4).unwrap(),
+                    PayloadRef::new_partial(id, 4),
+                )
+            })
+            .collect();
+        meta.flush_regular_file_overlay_slices_with_attr(
+            ino,
+            &[(ChunkId(0), records)],
+            Some(&attr),
+        )
+        .unwrap();
+        for id in [8031, 8032] {
+            assert!(
+                meta.mark_regular_file_overlay_object_uploaded_if_matches(ino, 1, id)
+                    .unwrap()
+            );
+        }
+        let token = capture(&rt, &vfs, ino);
+        let initial = meta.get_counter(NEXT_EVENT_SEQ).unwrap();
+        if replace {
+            meta.create_file(ROOT_INO, b"src", 0, 0, 0o644).unwrap();
+            vfs.rename(ROOT_INO, b"src", ROOT_INO, b"dst", true)
+                .unwrap();
+        } else {
+            let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+            vfs.unlink(ROOT_INO, b"dst").unwrap();
+            rt.block_on(vfs.release_fh(fh)).unwrap();
+        }
+        assert!(meta.get_inode_lifecycle(ino).unwrap().is_none());
+        assert_eq!(meta.get_pending_deletions().unwrap().len(), 2);
+        assert_eq!(
+            step_at(&rt, &vfs, &meta, token, initial).remaining_inodes,
+            1
+        );
+        // Simulate the worker's post-delete commit, without touching remote data.
+        meta.remove_pending_deletion(8031).unwrap();
+        meta.remove_pending_deletion(8031).unwrap();
+        assert_eq!(
+            step_at(&rt, &vfs, &meta, token, initial).remaining_inodes,
+            1
+        );
+        rt.block_on(async {
+            let wait = vfs.wait_with_ack(token, Deadline::now() + Duration::from_secs(30), || {
+                ack(&meta, initial)
+            });
+            tokio::pin!(wait);
+            assert!(futures::poll!(&mut wait).is_pending());
+            meta.remove_pending_deletion(8032).unwrap();
+            assert!(meta.get_pending_deletions().unwrap().is_empty());
+            let step = tokio::time::timeout(Duration::from_secs(2), wait)
+                .await
+                .expect("wake after the final committed GC acknowledgement")
+                .unwrap();
+            assert_eq!(step.outcome, BarrierOutcome::Synced);
+        });
+    }
+}

@@ -548,21 +548,22 @@ impl MetaGc for RedbMetaEngine {
 
     fn remove_pending_deletion(&self, object_id: u64) -> MetaResult<()> {
         let txn = self.begin_write_txn()?;
-        {
+        let removed = {
             let mut table = txn
                 .open_table(PENDING_DELETIONS_TABLE)
                 .map_err(|e| MetaError::Storage(e.to_string()))?;
-            table
-                .remove(object_id)
-                .map_err(|e| MetaError::Storage(e.to_string()))?;
-
-            Self::append_event_in_txn(
-                &txn,
-                &crate::events::MetaEvent::RemovePendingDeletion { object_id },
-            )?;
-        }
+            table.remove(object_id)?.is_some()
+        };
+        let seq = Self::append_event_returning_seq_in_txn(
+            &txn,
+            &crate::events::MetaEvent::RemovePendingDeletion { object_id },
+        )?;
         txn.commit()
             .map_err(|e| MetaError::Storage(e.to_string()))?;
+        if removed {
+            self.publication_progress
+                .cleanup_completed(object_id, seq + 1);
+        }
         Ok(())
     }
 
