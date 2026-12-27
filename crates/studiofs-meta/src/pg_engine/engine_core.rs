@@ -8,6 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 impl MetaEngineCore for PgMetaEngine {
+    fn tier_policy_store(&self) -> Option<&dyn crate::tier::TierPolicyStore> {
+        Some(self)
+    }
     fn create_scratch_entry(&self, parent: Ino, name: &[u8], attr: &InodeAttr) -> MetaResult<()> {
         self.local.create_scratch_entry(parent, name, attr)
     }

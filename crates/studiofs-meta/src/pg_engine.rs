@@ -495,6 +495,8 @@ pub(crate) mod snapshot_reachability;
 mod sql;
 #[path = "pg_engine/startup_schema.rs"]
 mod startup_schema;
+#[path = "pg_engine/tier_policy.rs"]
+mod tier_policy;
 mod volume_protocol;
 mod volume_settings;
 pub(crate) use admin::PgMetadataAdminBackend;

@@ -1661,11 +1661,25 @@ mod scratch;
 pub(crate) use scratch::ScratchReconciliationOutcome;
 mod snapshots;
 mod symlink;
+mod tier_policy;
 mod txn;
 mod upload_ledger;
 mod xattr;
 
 impl MetaEngineCore for RedbMetaEngine {
+    fn tier_policy_store(&self) -> Option<&dyn crate::tier::TierPolicyStore> {
+        if self.read_only_db.is_some()
+            || self
+                .get_format_info()
+                .ok()?
+                .metadata
+                .backend
+                .is_shared_remote()
+        {
+            return None;
+        }
+        Some(self)
+    }
     fn create_scratch_entry(&self, parent: Ino, name: &[u8], attr: &InodeAttr) -> MetaResult<()> {
         self.insert_scratch_entry(parent, name, attr)
     }

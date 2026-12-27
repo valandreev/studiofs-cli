@@ -412,7 +412,12 @@ pub(super) async fn prepare_publish(
         }
     }
     Ok((
-        publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua),
+        match crate::tier::publication_head(request) {
+            Some(head) => {
+                super::lua_library::publish_tier_cmd(keys.publish_event_batch_keys(), &lua, head)
+            }
+            None => publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua),
+        },
         lua.request_fingerprint,
     ))
 }

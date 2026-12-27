@@ -396,8 +396,6 @@ impl RedbMetaEngine {
         }
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
     pub(super) fn format_info_from_write_txn(
         txn: &redb::WriteTransaction,
     ) -> MetaResult<FormatInfo> {

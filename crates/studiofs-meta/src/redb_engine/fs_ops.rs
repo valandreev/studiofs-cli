@@ -189,6 +189,7 @@ impl<'a> NamespaceCreateTxn<'a> {
         self.clear_inode_tombstone(spec.parent)?;
 
         self.append_create_events(spec, &attr, parent_attr)?;
+        RedbMetaEngine::inherit_tier(self.txn, spec.parent, &attr)?;
         Ok(attr)
     }
 

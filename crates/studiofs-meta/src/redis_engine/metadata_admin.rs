@@ -1220,6 +1220,22 @@ fn live_catalog_entries(catalog: HashFields) -> SharedMetadataResult<u64> {
     Ok(live)
 }
 
+fn portable_protocol(policy: Option<VolumeProtocol>) -> VolumeProtocol {
+    // The unactivated v1 registry has no proto hash. read_head_state
+    // synthesizes an epoch-zero baseline for live fencing. Portable dumps
+    // and PostgreSQL require a positive initial epoch. Never rewrite the
+    // source registry or normalize a non-baseline policy.
+    let baseline = VolumeProtocol::baseline_for(MetadataBackend::RedisCompatible);
+    let mut volume_protocol = policy.unwrap_or_else(|| baseline.clone());
+    if volume_protocol.epoch == 0
+        && volume_protocol.write_requirement == baseline.write_requirement
+        && volume_protocol.requirements == baseline.requirements
+    {
+        volume_protocol.epoch = baseline.epoch;
+    }
+    volume_protocol
+}
+
 /// Reads a dump of one Redis volume (`studiofs dump`).
 ///
 /// Redis has no multi-key read snapshot, so the export pins and downloads the
@@ -1374,9 +1390,7 @@ async fn export_volume(
             publication_state: descriptor.publication_state,
             generation: descriptor.publication_generation,
         },
-        volume_protocol: head
-            .policy
-            .unwrap_or_else(|| VolumeProtocol::baseline_for(MetadataBackend::RedisCompatible)),
+        volume_protocol: portable_protocol(head.policy),
         schema_revisions,
         counters,
         events,
@@ -2123,6 +2137,22 @@ mod tests {
     use crate::{
         CURRENT_FORMAT_VERSION, DEFAULT_BLOCK_SIZE, ENCRYPTION_KEY_LENGTH, EncryptionConfig,
     };
+
+    #[test]
+    fn portable_protocol_only_normalizes_the_unactivated_baseline() {
+        let baseline = VolumeProtocol::baseline_for(MetadataBackend::RedisCompatible);
+        let mut policy = baseline.clone();
+        policy.epoch = 0;
+        assert_eq!(portable_protocol(Some(policy.clone())), baseline);
+        policy.write_requirement += 1;
+        assert_eq!(portable_protocol(Some(policy.clone())), policy);
+        policy.write_requirement = baseline.write_requirement;
+        policy.requirements.features.clear();
+        assert_eq!(portable_protocol(Some(policy.clone())), policy);
+        let mut activated = baseline;
+        activated.epoch += 1;
+        assert_eq!(portable_protocol(Some(activated.clone())), activated);
+    }
 
     /// Replays scripted query replies in order, recording each command line.
     /// An unscripted query or any write panics, so a test proves no further I/O ran.

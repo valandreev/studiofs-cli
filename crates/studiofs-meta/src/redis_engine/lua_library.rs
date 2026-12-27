@@ -872,6 +872,42 @@ pub fn publish_event_batch_cmd(keys: [&str; 19], request: &LuaPublishRequest) ->
     fcall(FN_PUBLISH_EVENT_BATCH, &keys, encode_publish(request))
 }
 
+// Reuse v1's exact validation and commit functions without changing the
+// installed library checksum. Duplicate acknowledgements take precedence
+// over the head condition when recovering a lost reply.
+pub(super) fn publish_tier_cmd(keys: [&str; 19], request: &LuaPublishRequest, head: u64) -> Cmd {
+    static SCRIPT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let source = STUDIOFS_META_V1_SOURCE;
+        let start = source.find("local COUNTER_LIMIT =").expect("v1 constants");
+        let end = source
+            .find("local function validate_session_validate(")
+            .expect("v1 publication end");
+        let mut script = source[start..end].to_owned();
+        script.push_str(
+            r#"
+local expected = table.remove(ARGV)
+return guarded(function(keys,args)
+    local reply,commit = publish_validate(keys,args)
+    if not commit then return reply end
+    local found = redis.call('HGET',keys[1],'version')
+    if found ~= expected then
+        return {'err','CAS_CONFLICT','tier_head',expected,found}
+    end
+    return nil,commit
+end)(KEYS,ARGV)
+"#,
+        );
+        script
+    });
+    let mut cmd = redis::cmd("EVAL");
+    cmd.arg(SCRIPT.as_str()).arg(keys.len()).arg(&keys[..]);
+    for arg in encode_publish(request).0 {
+        cmd.arg(arg);
+    }
+    cmd.arg(head);
+    cmd
+}
+
 /// Builds `FCALL sfs_validate_publication_session` (3 keys, read-only).
 #[must_use]
 pub fn validate_publication_session_cmd(keys: [&str; 3], fence: &PublicationFence) -> Cmd {
@@ -1412,6 +1448,7 @@ fn static_resource(name: &str) -> Option<&'static str> {
         "client_slot" => Some("client_slot"),
         "volume_settings" => Some("volume_settings"),
         "restore_head" => Some("restore_head"),
+        "tier_head" => Some("tier_head"),
         _ => None,
     }
 }
