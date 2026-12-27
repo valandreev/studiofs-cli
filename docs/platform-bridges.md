@@ -58,6 +58,31 @@ Path walks are centralized in VFS `NamespaceResolver`:
 - macFUSE uses VFS component lookup (`lookup`) which is routed through the same resolver logic.
 - Bridge-local namespace traversal should not bypass VFS runtime filtering.
 
+## Find on a running mount
+
+[`studiofs find`](user-guide/en/34-find.md) sends one search to the mount
+owner’s authenticated diagnostics session (v7). On Linux and macOS it
+uses the local Unix socket. WinFSP mounts use the owner-only Windows named
+pipe `\\.\pipe\studiofs-<base_name>-<pid>-diagnostics` from discovery.
+The CLI checks the session and volume identity before searching. An older
+session cannot serve Find. There is no offline database fallback.
+
+On Windows, use a drive-rooted path such as `P:\seq01`, a path below
+a discovered UNC mount such as `\\server\share\seq01`, or a volume and
+relative subpath such as `projectfs seq01/sh010`. Both separators work in
+Windows input paths. Use `.\seq01` for a directory relative to the working
+directory. Bare `seq01` selects a volume. Drive-relative forms such as
+`P:seq01` and parent components (`..`) are rejected. Path mode selects
+the deepest containing mount and keeps the spelling below it. Output
+uses native separators, while `--path`, `--regex` and JSON `rel_path`
+always use `/`.
+
+The diagnostics worker walks local serving metadata under StudioFS access
+rules, including scratch and dirty attributes. It does no payload reads
+and adds no callbacks or changes to the Linux FUSE, macFUSE or WinFSP
+callback paths. See [ADR 0021](adr/0021-mounted-metadata-search.md) and
+the [native gate](tests.md#mounted-find).
+
 ## Per-inode status on Linux FUSE and macFUSE
 
 Request these read-only extended attributes by name. Both bridges return

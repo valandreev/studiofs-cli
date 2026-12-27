@@ -42,6 +42,7 @@
 - [21. Двоє людей, один файл: співпраця та конфлікти](21-two-people-one-file-collaboration-and-conflicts.md)
 - [22. Налаштування, стан та активність](22-settings-status-and-activity.md)
 - [31. Локальний scratch-шар та `.studiofsignore`](31-scratch-layer-and-studiofsignore.md)
+- [34. Пошук кадрів і файлів на підключеному томі](34-find.md)
 
 ## Безпека та обслуговування
 

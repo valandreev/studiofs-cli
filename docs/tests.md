@@ -491,6 +491,54 @@ no early slot one minute before the second client's deadline (08:01Z for
 the four observations, generation 1 local slot keys, UTC due times and one
 completed job and Ready snapshot per day.
 
+### Mounted Find
+
+Use the registered `mounted-find` scenario (66) on an approved disposable
+host. It creates a synthetic volume in a per-run Compose project and
+**stops and restarts its RustFS service** to force an upload failure.
+Use a fresh run ID and keep the artifacts. Rebuild both binaries from
+the same checkout after product changes.
+
+```bash
+cargo run -p studiofs-e2e -- list
+cargo build --locked -p studiofs -p studiofs-e2e
+target/debug/studiofs-e2e run mounted-find --studiofs-bin "$PWD/target/debug/studiofs" --platform linux-fuse --infra compose --meta-backend postgres --retain always
+```
+
+Linux requires libfuse3, a usable `/dev/fuse` and `fusermount3`. Unix
+runs also require `xargs -0` and `stat`. On Windows run the same scenario
+with the two `.exe` paths and `--platform windows-winfsp`. For macOS smoke,
+[configure the mount root](#real-mounted-e2e-runner-contract) and use
+`--platform macos-fuse`. The scenario selects macFUSE. FSKit does not
+qualify. Only an actual pass and successful cleanup on each native host
+count for that platform.
+
+Inspect `report.json`, `cleanup.json` and
+`artifacts/scenarios/mounted-find/{find.ndjson,paths.nul}` under
+`target/e2e-runs/<run-id>/`. The [Find gate](local-first-validation-matrix.md#metadata-search-gate-adr-0021)
+checks the local serving view against known bytes and mounted attributes,
+including a dirty child under a synced parent and an admitted create.
+Look for the exact frame and alias sets, scratch inclusion, retained trash
+exclusion, a symlink without descendants, filter counts and a budget stop
+(exit 5). Unix passes the original bytes of the NUL records, including an
+invalid UTF-8 name, through `xargs -0 stat` outside the UTF-8 tree validator.
+Two paused readers must finish across a rename, while the third search
+gets 6. Check the sticky upload error and exclusion from synced results,
+then exit 3 after unmount.
+
+For the separate [million-path benchmark](perf/sfs-1112-find-benchmark.md#reproduce),
+use a quiet host and run the single ignored release probe from the repository
+root. The temporary database lives under `target/studiofs-tests`.
+
+```bash
+cargo test --locked --release -p studiofs-vfs --lib vfs::find::benchmark::million_paths -- --exact --ignored --nocapture --test-threads=1
+```
+
+Require one selected test. The benchmark measures the warm local metadata
+walk, memory and concurrent foreground calls. The five-second target
+applies to a standalone warm walk. It excludes IPC, CLI formatting and
+native filesystem operations.
+
 ### Mounted path sync qualification
 
 Scenarios 64 and 65 are registered. Native qualification for

@@ -11,11 +11,17 @@ access and edit heavy source assets (4K, RAW, proxies, geometry, caches)
 through a local mount, fetching remote payloads on demand and publishing local
 changes in the background.
 
-[StudioFS 0.3.0](docs/release-notes/v0.3.0.md) adds rolling upgrade
-and rollback checks for PostgreSQL and Valkey, plus a verified program updater.
-See [chapter 32](docs/user-guide/en/32-upgrades-and-version-compatibility.md)
-before changing a client. The [roadmap](docs/roadmap.md) proposes StudioFS
-Doctor and expanded status reporting for 0.3.1 and a dashboard for 0.3.2.
+[StudioFS 0.3.1](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.1)
+introduced Doctor and expanded status reporting.
+[0.3.2](docs/release-notes/v0.3.2.md) added the local dashboard.
+With [0.3.3](docs/release-notes/v0.3.3.md), use `studiofs status --path`
+to check a clip or folder. Close the writer first, then run
+`studiofs wait-synced` to wait for publication. Other computers may still
+be catching up. See the [status guide](docs/user-guide/en/22-settings-status-and-activity.md#check-a-file-or-folder)
+and [upgrade guide](docs/user-guide/en/32-upgrades-and-version-compatibility.md).
+
+The current development build adds [`studiofs find`](docs/user-guide/en/34-find.md)
+to search a running mount by name, size, time or publication state.
 
 - **Mounted access to heavy media**
   Work directly with proxies, 4K, RAW footage, and other large assets from the
@@ -253,7 +259,11 @@ studiofs mount myvolume Y:
 | `mount` | Mount a volume as a local filesystem |
 | `smount` | Mount a Ready snapshot as a read-only filesystem |
 | `umount` | Unmount an active mountpoint |
-| `status` | Show volume status, metadata backend binding, and local/runtime counters |
+| `doctor` | Check the local client, driver, storage and synchronization health |
+| `dashboard` | Open the read-only local dashboard |
+| `status` | Show volume status or check a mounted file or directory with `--path` |
+| `wait-synced` | Wait for a mounted path’s captured changes to reach shared storage |
+| [`find`](docs/user-guide/en/34-find.md) | Search the live mount and stream matching paths (development build) |
 | `settings` | Show or update persistent client settings and runtime tuning |
 | `trash-days` | Show or change the shared trash retention period in whole days |
 | `quota` | Show or change the shared logical byte quota (`unlimited` removes it) |
