@@ -92,6 +92,71 @@ impl PathReadSnapshot for LocalPathSnapshot {
         RedbMetaEngine::evidence_in_snapshot(&self.txn, ino, objects, self.shared)
     }
 
+    fn walk_lookup(
+        &self,
+        parent: Ino,
+        name: &[u8],
+        principal: &str,
+        exact: bool,
+    ) -> MetaResult<OrderedChild> {
+        let txn = &self.txn;
+        let mut row = OrderedChild {
+            name: name.to_vec(),
+            attr: None,
+            scratch: false,
+            access: None,
+        };
+        let ino = if parent == ROOT_INO && name == b"." {
+            ROOT_INO
+        } else {
+            let scratch = txn.open_table(SCRATCH_DENTRIES).map_err(storage)?;
+            let scratch_inodes = txn.open_table(SCRATCH_INODES).map_err(storage)?;
+            let found = if exact {
+                let key = encode_dentry_key(parent, name);
+                scratch
+                    .get(key.as_slice())?
+                    .map(|ino| (name.to_vec(), ino.value()))
+            } else {
+                super::scratch::find_scratch_dentry_in_table(&scratch, parent, name)?
+            };
+            if let Some((stored, ino)) = found {
+                row.name = stored;
+                row.scratch = true;
+                row.attr = RedbMetaEngine::get_attr_from_opened_table(&scratch_inodes, ino)?;
+                ino
+            } else if scratch_inodes.get(parent)?.is_some() {
+                return Ok(row);
+            } else {
+                let Some(entry) = RedbMetaEngine::lookup_in_read_snapshot(
+                    txn,
+                    parent,
+                    name,
+                    exact,
+                    true,
+                    |raw| row.name = raw.to_vec(),
+                )?
+                else {
+                    return Ok(row);
+                };
+                entry.ino
+            }
+        };
+        if !row.scratch {
+            // As in ordered_children, differing current attrs have local authority.
+            row.attr =
+                match RedbMetaEngine::resolve_attr_with_preference_in_read_snapshot(txn, ino, true)
+                {
+                    Ok(attr) => Some(attr),
+                    Err(MetaError::InodeNotFound(_)) if ino != ROOT_INO => None,
+                    Err(err) => return Err(err),
+                };
+        }
+        if let Some(lookup) = super::acl::open_acl_lookup(txn)? {
+            row.access = lookup(ino, principal)?;
+        }
+        Ok(row)
+    }
+
     fn ordered_children<'a>(
         &'a self,
         parent: Ino,
@@ -175,10 +240,9 @@ impl PathReadSnapshot for LocalPathSnapshot {
             }
             let is_scratch = attr.is_none() && scratch_ino.is_some();
             if is_scratch && let Some(ino) = scratch_ino {
-                attr = Some(
-                    RedbMetaEngine::get_attr_from_opened_table(&scratch_inodes, ino.value())?
-                        .ok_or(MetaError::InodeNotFound(ino.value()))?,
-                );
+                // As in readdir_scratch, an orphan name is invisible. Keep
+                // its key for progress and propagate real read/decode errors.
+                attr = RedbMetaEngine::get_attr_from_opened_table(&scratch_inodes, ino.value())?;
             }
             let access = match (&acl, &attr) {
                 (Some(lookup), Some(attr)) => lookup(attr.ino, principal)?,

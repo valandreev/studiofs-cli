@@ -2,6 +2,7 @@ use super::*;
 use crate::find::FindFilters;
 use crate::vfs::tests::make_unstarted_test_vfs;
 use studiofs_meta::MetaEngine;
+use studiofs_meta::MetaNamespace;
 use studiofs_meta::RedbMetaEngine;
 use studiofs_meta::engine::{MetaFsOps, MetaInodes, MetaPayloadObjects};
 use studiofs_meta::schema::counters::NEXT_EVENT_SEQ;
@@ -110,6 +111,9 @@ fn serving_view_matches_mount_without_payload_demand() {
     let nfc = meta.create_file(ROOT_INO, composed, 0, 0, 0o644).unwrap();
     let nfd = meta.create_file(ROOT_INO, decomposed, 0, 0, 0o644).unwrap();
     assert_ne!(nfc.ino, nfd.ino);
+    // Direct redb fixture inserts bypass the mount's parent invalidation.
+    // Getattr and the snapshot must start with the same committed root.
+    vfs.invalidate_attr_read_cache([ROOT_INO]);
     let before = backend.try_object_stats(801).unwrap();
     let reads = || {
         vfs.state
@@ -120,6 +124,10 @@ fn serving_view_matches_mount_without_payload_demand() {
     let initial_reads = reads();
     let capacity = vfs.prefetch_tx.capacity();
     let tracked = vfs.dir_prefetch.debug_tracked_dir_count();
+    walk_rows(&vfs, b"middle", |entry| {
+        assert_eq!((entry.attr.ino, entry.attr.size), (dirty.ino, 9));
+    })
+    .unwrap();
     // Force a read renewal between canonically equivalent, byte-distinct keys.
     let matcher = FindFilters {
         name: Some("Café.mov".into()),
@@ -466,5 +474,330 @@ fn node_budget_cannot_raise_the_mount_limit() {
         assert!(walk.summary.truncated);
         assert_eq!(walk.summary.visited, DEFAULT_SUBTREE_NODE_BUDGET);
         assert!(walk.matches.is_empty());
+    }
+}
+
+fn walk_rows(
+    vfs: &StudioVfs,
+    root: &[u8],
+    mut step: impl FnMut(&WalkEntry),
+) -> VfsResult<Vec<Vec<u8>>> {
+    let mut paths = vec![];
+    let summary = vfs.walk_serving_view(
+        root,
+        WalkOptions {
+            batch_rows: Some(1),
+            node_budget: Some(32),
+            ..Default::default()
+        },
+        &CancellationToken::new(),
+        |_, _, _, _| true,
+        |batch| {
+            assert_eq!(batch.len(), 1);
+            assert!(crate::debug_lock_stack().is_empty());
+            paths.push(batch[0].rel_path.clone());
+            step(&batch[0]);
+            Ok(())
+        },
+    )?;
+    assert!(!summary.truncated);
+    assert_eq!(summary.visited, paths.len());
+    Ok(paths)
+}
+
+#[test]
+fn folded_root_cannot_enter_excluded_stored_names() {
+    let (_tmp, _rt, vfs, meta) = fixture();
+    let mut leaked = vec![];
+    for stored in [
+        ".Trash",
+        ".Trashes",
+        ".Trash-89765",
+        ".Spotlight-V100",
+        ".fseventsd",
+        ".studiofs-retained",
+        ".studiofs-runtime-stats",
+    ] {
+        let dir = meta
+            .create_dir(ROOT_INO, stored.as_bytes(), 0, 0, 0o755)
+            .unwrap();
+        meta.create_file(dir.ino, b"child", 0, 0, 0o600).unwrap();
+        let alias = stored.to_ascii_uppercase();
+        assert_eq!(
+            meta.lookup(ROOT_INO, alias.as_bytes()).unwrap().ino,
+            dir.ino
+        );
+        for root in [alias.clone(), format!("{alias}/child")] {
+            if walk_rows(&vfs, root.as_bytes(), |_| {}).is_ok() {
+                leaked.push(root);
+            }
+        }
+    }
+    assert!(leaked.is_empty(), "{leaked:?}");
+}
+
+#[test]
+fn folded_root_keeps_the_actual_basename_and_legitimate_case_variants() {
+    let (_tmp, _rt, vfs, meta) = fixture();
+    let dir = meta.create_dir(ROOT_INO, b".trash", 0, 0, 0o755).unwrap();
+    let child = meta.create_file(dir.ino, b".Trashes", 0, 0, 0o600).unwrap();
+    let mut actual = vec![];
+    vfs.walk_serving_view(
+        b".TRASH/.trashes",
+        WalkOptions::default(),
+        &CancellationToken::new(),
+        |name, _, _, attr| {
+            actual.push((name.to_vec(), attr.ino));
+            true
+        },
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(actual, [(b".Trashes".to_vec(), child.ino)]);
+}
+
+#[test]
+fn validate_every_component_before_any_resolution() {
+    let (_tmp, _rt, vfs, _) = fixture();
+    for root in [
+        b"missing/..".as_slice(),
+        b"missing//later",
+        b"missing/with\0nul",
+    ] {
+        assert!(matches!(
+            walk_rows(&vfs, root, |_| {}),
+            Err(VfsError::InvalidName(_))
+        ));
+    }
+    assert!(vfs.dentry_cache_lookup(ROOT_INO, b"missing").is_none());
+}
+
+#[test]
+fn root_and_resume_leave_metadata_caches_cold() {
+    let (_tmp, _rt, vfs, meta) = fixture();
+    let dir = meta.create_dir(ROOT_INO, b"dir", 0, 0, 0o755).unwrap();
+    meta.create_file(dir.ino, b"child", 0, 0, 0o600).unwrap();
+    let cold = || {
+        (
+            vfs.dentry_cache_lookup(ROOT_INO, b"dir").is_none(),
+            vfs.effective_access_level_cached(dir.ino).is_none(),
+            !vfs.state.namespace.attr_read_cache.lock().contains(dir.ino),
+        )
+    };
+    assert_eq!(cold(), (true, true, true));
+    assert_eq!(
+        walk_rows(&vfs, b"dir", |_| {}).unwrap(),
+        [b".".as_slice(), b"child"]
+    );
+    assert_eq!(cold(), (true, true, true));
+}
+
+#[test]
+fn root_reads_ready_metadata_without_retiring_drained_writer_state() {
+    let (_tmp, _rt, vfs, meta) = fixture();
+    let mut ready = meta.create_file(ROOT_INO, b"file", 0, 0, 0o600).unwrap();
+    ready.upload_state = MetaUploadState::Ready;
+    ready.size = 42;
+    ready.committed_size = ready.size;
+    ready.committed_content_epoch = ready.content_epoch;
+    meta.set_attr(&ready).unwrap();
+    let mut dirty = ready.clone();
+    dirty.size = 5;
+    dirty.upload_state = MetaUploadState::Updating;
+    dirty.content_epoch += 1;
+    vfs.state
+        .namespace
+        .dirty_attrs
+        .lock()
+        .insert(ready.ino, dirty.clone());
+    walk_rows(&vfs, b"file", |e| assert_eq!(e.attr.size, 42)).unwrap();
+    assert_eq!(vfs.peek_dirty_attr(ready.ino), Some(dirty));
+}
+
+#[test]
+fn removing_resumed_directory_keeps_later_sibling() {
+    let (_tmp, _rt, vfs, meta) = fixture();
+    meta.create_dir(ROOT_INO, b"a", 0, 0, 0o755).unwrap();
+    meta.create_file(ROOT_INO, b"z", 0, 0, 0o600).unwrap();
+    let paths = walk_rows(&vfs, b".", |entry| {
+        if entry.rel_path == b"a" {
+            meta.rmdir(ROOT_INO, b"a").unwrap();
+        }
+    })
+    .unwrap();
+    assert_eq!(paths, [b".", b"a", b"z"]);
+}
+
+#[test]
+fn resume_rechecks_ancestry_and_prunes_only_the_displaced_branch() {
+    for change in ["acl", "retained", "trash", "rename", "replace"] {
+        let (_tmp, _rt, vfs, meta) = fixture();
+        let dir = meta.create_dir(ROOT_INO, b"a", 0, 0, 0o755).unwrap();
+        let nested = meta.create_dir(dir.ino, b"b", 0, 0, 0o755).unwrap();
+        meta.create_file(nested.ino, b"secret", 0, 0, 0o600)
+            .unwrap();
+        meta.create_file(ROOT_INO, b"z", 0, 0, 0o600).unwrap();
+        vfs.set_acl_rule(nested.ino, "*", AccessLevel::ReadOnly)
+            .unwrap();
+        let paths = walk_rows(&vfs, b".", |entry| {
+            if entry.rel_path == b"a/b" {
+                match change {
+                    "acl" => vfs
+                        .set_acl_rule(dir.ino, "*", AccessLevel::NoAccess)
+                        .unwrap(),
+                    "retained" | "trash" => {
+                        let root = if change == "retained" {
+                            retained_views::PRIVATE_STORE_NAME
+                        } else {
+                            b".Trash"
+                        };
+                        let hidden = meta.create_dir(ROOT_INO, root, 0, 0, 0o755).unwrap();
+                        meta.rename(ROOT_INO, b"a", hidden.ino, b"moved").unwrap();
+                    }
+                    "rename" => {
+                        meta.rename(ROOT_INO, b"a", ROOT_INO, b"c").unwrap();
+                    }
+                    "replace" => {
+                        meta.rename(ROOT_INO, b"a", ROOT_INO, b"0").unwrap();
+                        meta.create_dir(ROOT_INO, b"a", 0, 0, 0o755).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        })
+        .unwrap();
+        let mut expected = vec![b".".as_slice(), b"a", b"a/b"];
+        if change == "rename" {
+            expected.extend([b"c".as_slice(), b"c/b", b"c/b/secret"]);
+        }
+        expected.push(b"z");
+        assert_eq!(paths, expected, "{change}");
+    }
+}
+
+#[test]
+fn resume_propagates_a_closed_snapshot_fence() {
+    let (_tmp, _rt, mut vfs, meta) = fixture();
+    let dir = meta.create_dir(ROOT_INO, b"a", 0, 0, 0o755).unwrap();
+    meta.create_file(ROOT_INO, b"z", 0, 0, 0o600).unwrap();
+    let closed = CancellationToken::new();
+    let fence = closed.clone();
+    Arc::get_mut(&mut vfs).unwrap().snapshot_mount_fence = Some(Arc::new(move |ino| {
+        if ino == dir.ino && fence.is_cancelled() {
+            return Err(MetaError::AccessDenied {
+                ino,
+                principal: "snapshot-mount-lease".into(),
+                required: AccessLevel::ReadOnly,
+                actual: AccessLevel::NoAccess,
+            }
+            .into());
+        }
+        Ok(())
+    }));
+    let result = walk_rows(&vfs, b".", |entry| {
+        if entry.rel_path == b"a" {
+            closed.cancel();
+        }
+    });
+    assert!(matches!(
+        result,
+        Err(VfsError::Meta(MetaError::AccessDenied { .. }))
+    ));
+}
+
+#[test]
+fn shutdown_interrupts_between_batches_even_before_ipc_cancellation() {
+    let (_tmp, _rt, vfs, meta) = fixture();
+    meta.create_file(ROOT_INO, b"z", 0, 0, 0o600).unwrap();
+    let result = walk_rows(&vfs, b".", |_| {
+        vfs.state
+            .shutdown
+            .shutdown_requested
+            .store(true, Ordering::Release);
+    });
+    assert!(matches!(result, Err(VfsError::Io(e)) if e.kind() == io::ErrorKind::Interrupted));
+}
+
+#[test]
+fn scoped_resume_drops_a_moved_search_root_even_with_an_explicit_grant() {
+    let (_tmp, _rt, vfs, meta) = fixture();
+    let top = meta.create_dir(ROOT_INO, b"top", 0, 0, 0o755).unwrap();
+    let selected = meta.create_dir(top.ino, b"selected", 0, 0, 0o755).unwrap();
+    meta.create_file(selected.ino, b"secret", 0, 0, 0o600)
+        .unwrap();
+    vfs.set_acl_rule(selected.ino, "*", AccessLevel::ReadOnly)
+        .unwrap();
+    let paths = walk_rows(&vfs, b"TOP/selected", |entry| {
+        if entry.rel_path == b"." {
+            meta.rename(ROOT_INO, b"top", ROOT_INO, b".Trash").unwrap();
+        }
+    })
+    .unwrap();
+    assert_eq!(paths, [b"."]);
+}
+
+#[test]
+fn direct_roots_see_scratch_and_pending_creates_under_a_readable_parent() {
+    let (_tmp, _rt, vfs, meta) = fixture();
+    let dir = meta.create_dir(ROOT_INO, b"dir", 0, 0, 0o755).unwrap();
+    let scratch = vfs
+        .store_scratch_entry(b"temp", InodeAttr::new_file(0, dir.ino, 0, 0, 0o600))
+        .unwrap();
+    let pending = InodeAttr::new_file(meta.next_inode().unwrap(), ROOT_INO, 0, 0, 0o600);
+    crate::vfs::tests::enqueue_deferred_namespace_create(&vfs, &pending, b"pending");
+    for (root, ino) in [
+        (b"dir/TEMP".as_slice(), scratch.ino),
+        (b"pending", pending.ino),
+    ] {
+        walk_rows(&vfs, root, |entry| assert_eq!(entry.attr.ino, ino)).unwrap();
+    }
+    vfs.set_acl_rule(ROOT_INO, "*", AccessLevel::NoAccess)
+        .unwrap();
+    for root in [b"dir/TEMP".as_slice(), b"pending"] {
+        assert!(walk_rows(&vfs, root, |_| panic!("hidden")).is_err());
+    }
+    assert!(meta.get_attr(pending.ino).is_err());
+}
+
+#[test]
+fn private_store_identity_is_excluded_even_if_stored_with_other_case() {
+    let (_tmp, _rt, vfs, meta) = fixture();
+    let dir = meta
+        .create_dir(ROOT_INO, b".STUDIOFS-RETAINED", 0, 0, 0o755)
+        .unwrap();
+    assert!(vfs.inode_is_in_private_store(dir.ino).unwrap());
+    assert!(walk_rows(&vfs, b".STUDIOFS-RETAINED", |_| {}).is_err());
+    assert_eq!(walk_rows(&vfs, b".", |_| {}).unwrap(), [b"."]);
+}
+
+#[test]
+fn fatal_lifecycle_and_closed_mount_take_priority_over_root_pruning() {
+    for fatal in [false, true] {
+        let (_tmp, _rt, mut vfs, _) = fixture();
+        let closed = CancellationToken::new();
+        let fence = closed.clone();
+        Arc::get_mut(&mut vfs).unwrap().snapshot_mount_fence = Some(Arc::new(move |_| {
+            if fence.is_cancelled() {
+                return Err(MetaError::Storage("closed test snapshot".into()).into());
+            }
+            Ok(())
+        }));
+        let result = walk_rows(&vfs, b".", |_| {
+            vfs.set_acl_rule(ROOT_INO, "*", AccessLevel::NoAccess)
+                .unwrap();
+            if fatal {
+                vfs.set_pg_sync_lifecycle_for_test(Some(PgSyncLifecycle::Fatal));
+            } else {
+                closed.cancel();
+            }
+        });
+        if fatal {
+            assert!(matches!(
+                result,
+                Err(VfsError::Meta(MetaError::LifecycleFatal))
+            ));
+        } else {
+            assert!(matches!(result, Err(VfsError::Meta(MetaError::Storage(_)))));
+        }
     }
 }

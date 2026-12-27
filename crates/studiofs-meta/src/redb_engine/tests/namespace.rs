@@ -816,6 +816,7 @@ fn merged_dentry_case_insensitive_current_only_entry_stays_locally_visible() {
     let base = read_txn.open_table(BASE_DENTRIES_TABLE).unwrap();
     let current = read_txn.open_table(DENTRIES_TABLE).unwrap();
     let tombstones = read_txn.open_table(DENTRY_TOMBSTONES_TABLE).unwrap();
+    let mut spelling = Vec::new();
     let (_, is_overlay) = RedbMetaEngine::lookup_merged_from_opened_tables(
         &base,
         &current,
@@ -828,8 +829,10 @@ fn merged_dentry_case_insensitive_current_only_entry_stays_locally_visible() {
         },
         ROOT_INO,
         b"local",
+        |raw| spelling.extend_from_slice(raw),
     )
     .unwrap();
+    assert_eq!(spelling, b"LoCaL");
     assert!(
         is_overlay,
         "resolved local name must retain its authority flag"
@@ -1096,6 +1099,11 @@ fn read_only_artifact_without_folded_indexes_keeps_case_insensitive_lookup() {
     let engine = RedbMetaEngine::open_read_only(&path).unwrap();
     assert_eq!(engine.lookup(ROOT_INO, b"MiXeD").unwrap().ino, file_ino);
     assert_eq!(engine.lookup(ROOT_INO, b"mixed").unwrap().ino, file_ino);
+    let view = engine.path_snapshot().unwrap();
+    let row = view.walk_lookup(ROOT_INO, b"mixed", "artist", false).unwrap();
+    assert_eq!(row.name, b"MiXeD");
+    assert_eq!(row.attr.unwrap().ino, file_ino);
+    assert!(view.walk_lookup(ROOT_INO, b"mixed", "artist", true).unwrap().attr.is_none());
     assert!(matches!(
         engine.lookup(ROOT_INO, b"missing"),
         Err(MetaError::EntryNotFound { .. })
@@ -1432,7 +1440,11 @@ fn ordered_children_merge_resume_and_hide_tombstones() {
     assert_eq!(rows[1].attr.as_ref().unwrap().size, 123);
     assert!(rows[2].scratch);
     assert_eq!(rows[2].attr.as_ref().unwrap().ino, scratch.ino);
+    assert!(view.walk_lookup(ROOT_INO, b"e", "artist", false).unwrap().attr.is_none());
     for (i, row) in rows.iter().enumerate() {
+        let exact = view.walk_lookup(ROOT_INO, &row.name, "artist", true).unwrap();
+        assert_eq!(exact.attr, row.attr);
+        assert_eq!(exact.scratch, row.scratch);
         let rest = scan(&row.name);
         assert_eq!(
             rest.iter().map(|r| &r.name).collect::<Vec<_>>(),
@@ -1476,6 +1488,28 @@ fn ordered_children_do_not_expose_an_unpublished_replica_draft() {
     let mut rows = view.ordered_children(dir, b"", "artist").unwrap();
     let hidden = rows.next().unwrap().unwrap();
     assert_eq!(hidden.name, b"draft");
+    assert!(view.walk_lookup(dir, b"DRAFT", "artist", false).unwrap().attr.is_none());
     assert!(hidden.attr.is_none());
     assert!(rows.next().is_none());
+}
+
+#[test]
+fn ordered_children_skip_missing_scratch_inode_but_propagate_corrupt_rows() {
+    let meta = temp_engine();
+    let scratch = InodeAttr::new_file(meta.next_inode().unwrap(), ROOT_INO, 0, 0, 0o600);
+    meta.create_scratch_entry(ROOT_INO, b"a", &scratch).unwrap();
+    meta.create_file(ROOT_INO, b"b", 0, 0, 0o644).unwrap();
+    let txn = meta.begin_write_txn().unwrap();
+    txn.open_table(SCRATCH_INODES).unwrap().remove(scratch.ino).unwrap();
+    txn.commit().unwrap();
+    let view = meta.path_snapshot().unwrap();
+    let mut rows = view.ordered_children(ROOT_INO, b"", "artist").unwrap();
+    assert!(rows.next().unwrap().unwrap().attr.is_none());
+    assert_eq!(rows.next().unwrap().unwrap().name, b"b");
+    let txn = meta.begin_write_txn().unwrap();
+    txn.open_table(SCRATCH_INODES).unwrap().insert(scratch.ino, &[][..]).unwrap();
+    txn.commit().unwrap();
+    let view = meta.path_snapshot().unwrap();
+    let mut rows = view.ordered_children(ROOT_INO, b"", "artist").unwrap();
+    assert!(matches!(rows.next().unwrap(), Err(MetaError::Serialization(_))));
 }

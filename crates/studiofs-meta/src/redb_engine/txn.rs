@@ -339,6 +339,7 @@ impl RedbMetaEngine {
         open_folded: F,
         parent: Ino,
         name: &[u8],
+        on_folded: impl FnOnce(&[u8]),
     ) -> MetaResult<(Option<DirEntryValue>, bool)>
     where
         TBase: ReadableTable<&'static [u8], &'static [u8]>,
@@ -358,7 +359,9 @@ impl RedbMetaEngine {
         #[cfg(test)]
         super::tests::CASE_FALLBACK_MERGED_SCANS.with(|count| count.set(count.get() + 1));
         let Some((current_folded, base_folded)) = open_folded()? else {
-            return Self::lookup_merged_by_directory_scan(base, current, tombstones, parent, name);
+            return Self::lookup_merged_by_directory_scan(
+                base, current, tombstones, parent, name, on_folded,
+            );
         };
         let prefix = folded_dentry_prefix(parent, name)?;
         let current_rows = current_folded
@@ -387,6 +390,7 @@ impl RedbMetaEngine {
                     &stored_key,
                 )?;
                 if resolved.0.is_some() {
+                    on_folded(stored_name);
                     return Ok(resolved);
                 }
             }
@@ -403,6 +407,7 @@ impl RedbMetaEngine {
         tombstones: &TTombstones,
         parent: Ino,
         name: &[u8],
+        on_folded: impl FnOnce(&[u8]),
     ) -> MetaResult<(Option<DirEntryValue>, bool)>
     where
         TBase: ReadableTable<&'static [u8], &'static [u8]>,
@@ -436,6 +441,7 @@ impl RedbMetaEngine {
                     key.value(),
                 )?;
                 if resolved.0.is_some() {
+                    on_folded(stored_name);
                     return Ok(resolved);
                 }
             }
@@ -858,6 +864,7 @@ impl RedbMetaEngine {
                 || Self::open_folded_dentry_indexes_in_write_txn(txn).map(Some),
                 parent,
                 name,
+                |_| {},
             )?
         };
         let Some(entry) = entry else {

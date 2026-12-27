@@ -2206,6 +2206,17 @@ pub trait PathReadSnapshot: Send + Sync {
         parent: Ino,
         visit: &mut dyn FnMut(DirEntry) -> bool,
     ) -> MetaResult<()>;
+    /// Resolve one serving component (or "." for the volume root), returning
+    /// its stored spelling. Exact probes never follow a case-only rename.
+    fn walk_lookup(
+        &self,
+        _parent: Ino,
+        _name: &[u8],
+        _principal: &str,
+        _exact: bool,
+    ) -> MetaResult<OrderedChild> {
+        Err(MetaError::Storage("snapshot lookup unavailable".into()))
+    }
     /// Merge local names strictly after `after` in byte order. Empty starts at
     /// the first name. Drop the iterator before renewing the snapshot.
     fn ordered_children<'a>(

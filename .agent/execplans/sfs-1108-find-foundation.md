@@ -19,6 +19,7 @@ later work.
 - [x] 2026-12-27 09:46 UTC. Verified budget, matching, roots and framing against the contract review.
 - [x] 2026-12-27 09:46 UTC. Checked adjacent diagnostics, formatting, compilation and lints.
 - [x] 2026-12-27 09:56 UTC. Reproduced SFS-1110 review cases on d331cd93, corrected glob translation and offset validation and passed 21 focused tests.
+- [x] 2026-12-27 10:09 UTC. Reproduced SFS-1109 findings on 680929cd. Verified read-only root resolution and exact path checks at transaction renewal.
 
 ## Surprises & Discoveries
 
@@ -38,6 +39,15 @@ rule but also let `[éè]` match a lone 0xC3. Folding the raw pattern first
 turned `[Z-a]` into a descending range. The backslash cases passed on
 Linux. The locked globset 0.4.22 source uses the host separator predicate
 in parse_star even with escaping enabled. No Windows execution is claimed.
+
+Root lookup formerly checked the requested bytes before case fallback.
+A request for .TRASH reached the stored .Trash. An explicitly readable
+descendant also survived a move of its ancestor into a hidden subtree.
+Ordinary lookup populated all three foreground metadata caches and retired
+a drained dirty attribute. The parity fixture had inserted two names
+directly through redb after caching the parent, leaving getattr with an old
+timestamp. Invalidate that parent once during fixture setup and retain the
+full attribute comparison.
 
 ## Decision Log
 
@@ -70,6 +80,16 @@ byte one wildcard position in a temporary copy. Keep regex input and raw
 identity intact. The locked regex engine already limits its lazy DFA cache
 to 2 MiB separately from the 1 MiB compiled pattern limit. No cache tuning
 or dependency change was needed.
+
+On 2026-12-27 the author reused merged redb lookup and scratch lookup in
+the walk transaction. Preserve the raw spelling selected on case fallback.
+Validate all components before lookup. Capture deferred names before opening
+the transaction. At renewal, repeat exact name and inode checks for the
+selected scope and the live directory stack. A failed binding or hidden
+ancestor prunes that branch. Resume strictly after its old raw name. A
+moved directory can appear later at its new public name. Check the mount
+fence and lifecycle separately so their errors cannot turn into a skipped
+branch. Shutdown interrupts the worker even before IPC cancellation.
 
 ## Outcomes & Retrospective
 
@@ -229,3 +249,41 @@ commands use the same local environment and target as above.
 
 Revision 2026-12-27 09:58 UTC. Verified eight local ADR links, the staged
 diff and the package suite. No native mounts or remote services were used.
+
+Revision 2026-12-27 10:09 UTC. Verified the walker and snapshot sources on
+680929cd matched 8cd530e1. The following tests used synthetic local state.
+
+    cargo test --locked -p studiofs-vfs --lib vfs::find::tests::
+        10 failed, 8 passed on the old implementation after fixing the
+        test trait import and using the deferred helper's root parent
+    cargo test --locked -p studiofs-meta --lib ordered_children_skip
+        1 failed on an orphan scratch name
+    cargo test --locked -p studiofs-vfs --lib fatal_lifecycle_and_closed_mount
+        1 failed when a closed lease coincided with an ACL change
+
+The first walker fix passed 17 of 18. After the fixture invalidation all
+18 passed. The additional lease regression passed after checking the fence
+before reading the root. The focused commands below include these tests.
+
+    cargo test --locked -p studiofs-vfs --lib find::
+        34 passed
+    cargo test --locked -p studiofs-meta --lib -- merged_dentry case_insensitive ordered_children path_snapshot_preserves redb_engine::acl::tests
+        18 passed before the change and 19 passed after it
+    cargo test --locked -p studiofs-vfs --lib -- path_status:: deferred_namespace getattr_unchecked ready_remote_attr_supersedes acl::tests
+        120 passed
+    cargo test --locked -p studiofs --bin studiofs -- ipc_v6 cli::path_sync::
+        26 passed
+    cargo test --locked -p studiofs-meta --lib -- redb_engine::tests::test_lookup redb_engine::tests::lookup redb_engine::tests::read_only_artifact redb_engine::scratch::tests::scratch_namespace_ops redb_engine::tests::entry_bindings redb_engine::tests::merged_dentry redb_engine::tests::case_insensitive_lookup ordered_children path_snapshot_preserves redb_engine::acl::tests
+        23 passed including both exact and folded snapshot probes
+    cargo fmt --all -- --check
+    git diff --check
+    cargo check --locked -p studiofs-meta -p studiofs-vfs -p studiofs
+    cargo clippy --locked -p studiofs-meta -p studiofs-vfs -p studiofs --all-targets -- -D warnings
+        all passed
+    cargo test --locked -p studiofs-vfs -- --test-threads=4
+        1,824 passed, 0 failed, 141 ignored in the same isolated environment
+
+Revision 2026-12-27 10:11 UTC. The local SFS-1109 correction is complete.
+The one-row tests verify progress after each change without sleeps. The
+controller owns independent review. IPC disconnect and worker joins, the
+million-inode benchmark and native mounts remain separate gates.

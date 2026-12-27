@@ -78,7 +78,7 @@ impl ScratchIndex {
     }
 }
 
-fn find_scratch_dentry_in_table<T>(
+pub(super) fn find_scratch_dentry_in_table<T>(
     table: &T,
     parent: Ino,
     name: &[u8],
