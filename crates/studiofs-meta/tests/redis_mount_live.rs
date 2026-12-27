@@ -894,5 +894,11 @@ fn backup_source_valkey_replays_without_writer() {
     assert_eq!(live.head_version(), before);
     writer.create_dir(ROOT_INO, b"next", 0, 0, 0o755).unwrap();
     writer.flush_metadata().unwrap();
-    assert!(live.rt.block_on(reader.reconcile()).unwrap() > before);
+    let cut = live.rt.block_on(reader.reconcile()).unwrap();
+    assert!(cut > before);
+    let page = reader.children(cut, &[], b"", 10).unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.entries[0].chain[0].0, b"next");
+    assert_eq!(page.entries[1].chain[0].0, b"published");
+    assert!(page.resume.is_none());
 }

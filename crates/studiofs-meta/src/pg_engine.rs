@@ -2124,6 +2124,6 @@ pub(crate) fn apply_decoded_batches_for_scratch_test(
     Ok(())
 }
 
+pub mod backup_source;
 #[cfg(test)]
 mod tests;
-pub mod backup_source;

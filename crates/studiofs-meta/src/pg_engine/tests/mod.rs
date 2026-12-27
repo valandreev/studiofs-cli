@@ -1093,6 +1093,22 @@ fn backup_source_pg_replays_without_writer() {
         reader.file(&path).unwrap().generation().mapping,
         old.mapping
     );
+    use crate::{engine::MetaAcl, schema::AccessLevel};
+    writer
+        .set_acl_rule(file.ino, "a", AccessLevel::NoAccess)
+        .unwrap();
+    writer.flush_metadata().unwrap();
+    let restricted = rt.block_on(reader.reconcile()).unwrap();
+    assert!(reader.file(&path).is_err());
+    assert!(reader.children(restricted, &[], b"", 10).is_err());
+    writer
+        .set_acl_rule(ROOT_INO, "*", AccessLevel::NoAccess)
+        .unwrap();
+    writer.flush_metadata().unwrap();
+    assert!(rt.block_on(reader.reconcile()).is_err());
+    assert!(reader.settings().is_err());
+    writer.remove_acl_rule(ROOT_INO, "*").unwrap();
+    writer.flush_metadata().unwrap();
     drop(reader);
     assert!(open("b").is_err());
     let mut reader = open("a").unwrap();
