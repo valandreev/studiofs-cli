@@ -123,10 +123,10 @@ fn count(n: Option<u64>) -> String {
 }
 
 #[derive(Clone, Copy)]
-struct Failure {
+pub(super) struct Failure {
     code: &'static str,
     message: &'static str,
-    exit: i32,
+    pub(super) exit: i32,
 }
 const GONE: Failure = Failure {
     code: "not_mounted",
@@ -247,6 +247,12 @@ impl Session {
 }
 
 fn absolute_mount(root: &Path, path: &Path) -> Result<MountedRuntimeInfo, Failure> {
+    resolve_mounted_runtime_in(path, locked_mounts(root)?).ok_or(GONE)
+}
+
+/// Bounded, read-only enumeration for path queries. Each caller verifies
+/// the selected discovery record and session before sending a request.
+pub(super) fn locked_mounts(root: &Path) -> Result<Vec<MountedRuntimeInfo>, Failure> {
     let mut mounts = Vec::new();
     for (index, item) in std::fs::read_dir(utils::mounts_dir_in_client_root(root))
         .map_err(|_| GONE)?
@@ -275,7 +281,7 @@ fn absolute_mount(root: &Path, path: &Path) -> Result<MountedRuntimeInfo, Failur
             cache_path: record.cache_path.map(Into::into),
         });
     }
-    resolve_mounted_runtime_in(path, mounts).ok_or(GONE)
+    Ok(mounts)
 }
 
 pub(super) fn invalid_wait_arguments(json: bool) -> i32 {

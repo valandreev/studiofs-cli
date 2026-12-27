@@ -3905,3 +3905,6 @@ fn ipc_v6_golden_replies_preserve_unknown_counts_and_typed_outcomes() {
         assert_eq!(serde_json::to_string(&reply).unwrap(), golden);
     }
 }
+
+#[cfg(unix)]
+mod ipc_v7;

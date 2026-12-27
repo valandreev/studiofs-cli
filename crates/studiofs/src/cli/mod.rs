@@ -14,6 +14,7 @@ pub mod destroy;
 pub mod discovery;
 mod doctor;
 pub mod dump_load;
+mod find;
 pub mod fsck;
 pub mod init;
 pub mod internal;
@@ -164,6 +165,12 @@ pub(crate) fn argument_error_exit() -> Option<i32> {
                 "Invalid doctor arguments. See studiofs doctor --help"
             );
             return Some(2);
+        } else if arg == "find" {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Invalid find arguments. See studiofs find --help"
+            );
+            return Some(1);
         } else if arg == "wait-synced" {
             // Reserve exit 2 for real timeouts, including with malformed durations.
             let json = args
@@ -184,6 +191,7 @@ pub(crate) fn argument_error_exit() -> Option<i32> {
 impl Cli {
     pub(crate) fn read_only_exit(&self) -> anyhow::Result<Option<i32>> {
         match &self.command {
+            Commands::Find(args) => args.execute().map(Some),
             Commands::Status(args) => args.execute().map(Some),
             Commands::WaitSynced(args) => path_sync::Query::Wait(args).execute().map(Some),
             Commands::Dashboard(args) => args.dispatch().map(|()| Some(0)),
@@ -254,6 +262,7 @@ enum Commands {
     Dashboard(dashboard::DashboardArgs),
     /// Diagnose a volume without mounting or repairing it
     Doctor(doctor::DoctorArgs),
+    Find(find::FindArgs),
     Status(status::StatusArgs),
     WaitSynced(path_sync::WaitArgs),
     Settings(settings::SettingsArgs),
@@ -288,6 +297,7 @@ impl Commands {
             Self::Scratch(args) => args.dispatch(),
             Self::Dashboard(args) => args.dispatch(),
             Self::Doctor(_) => anyhow::bail!("doctor requires read-only startup"),
+            Self::Find(_) => anyhow::bail!("find requires read-only startup"),
             Self::Status(_) | Self::WaitSynced(_) => {
                 anyhow::bail!("status and wait-synced require read-only startup")
             }

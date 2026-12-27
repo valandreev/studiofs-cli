@@ -1640,3 +1640,12 @@ fn path_sync_xattrs_are_registered_for_mounted_runs() {
             )
     );
 }
+
+#[test]
+fn mounted_find_uses_the_native_release_and_backend_gates() {
+    let scenarios = studiofs_e2e::scenario::available_scenarios();
+    assert_eq!(scenarios.get(65).map(|s| s.name), Some("mounted-find"));
+    assert!(scenarios[65].requires_studiofs_bin);
+    assert!(studiofs_e2e::scenario::release_gate_scenarios().contains(&"mounted-find"));
+    assert!(studiofs_e2e::scenario::backend_matrix_scenarios().contains(&"mounted-find"));
+}

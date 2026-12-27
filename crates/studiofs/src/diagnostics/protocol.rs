@@ -3,6 +3,7 @@ use super::*;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum DiagnosticsRequest {
+    Find(Box<find::FindRequest>),
     SessionInfo {
         auth_token: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -210,6 +211,10 @@ pub(super) enum DiagnosticsRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum DiagnosticsResponse {
+    FindBatch {
+        entries: Vec<find::FindEntry>,
+    },
+    FindDone(find::FindStats),
     PathStatus(paths::PathPage),
     WaitSynced(paths::WaitStep),
     SessionInfo {

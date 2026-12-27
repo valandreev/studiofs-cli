@@ -795,3 +795,53 @@ fn queued_bytes_cannot_hide_a_write_drained_during_observation() {
     assert_eq!(vfs.count_inode_bytes(observed, pending).pending_bytes, None);
     assert_eq!(vfs.inode_byte_counts(ino).pending_bytes, Some(8));
 }
+
+#[test]
+fn find_sync_state_tracks_live_evidence_and_sticky_failure_per_observation() {
+    use crate::find::{FindFilters, SyncMatch};
+    let (_tmp, _rt, vfs, meta) = fixture();
+    let ino = published(&meta);
+    let select = |state| {
+        FindFilters {
+            sync_states: vec![state],
+            ..Default::default()
+        }
+        .compile()
+        .unwrap()
+    };
+    let synced = select(PathSyncState::Synced);
+    assert_eq!(
+        synced.select_sync(|| vfs.inode_sync_status(ino)),
+        SyncMatch::Rejected
+    );
+    // Only the synthetic shared-generation evidence distinguishes this from
+    // the unconfirmed local redb publication above.
+    assert_eq!(
+        synced.select_sync(|| shared_status(&vfs, ino)),
+        SyncMatch::Selected(PathSyncStatus {
+            state: PathSyncState::Synced,
+            detail: None
+        })
+    );
+    vfs.set_pg_sync_lifecycle_for_test(Some(PgSyncLifecycle::Fatal));
+    assert_eq!(
+        synced.select_sync(|| shared_status(&vfs, ino)),
+        SyncMatch::Rejected
+    );
+    vfs.state
+        .upload
+        .upload_sticky_errors
+        .lock()
+        .insert(ino, "fixture".into());
+    assert_eq!(
+        select(PathSyncState::Error).select_sync(|| vfs.inode_sync_status(ino)),
+        SyncMatch::Selected(PathSyncStatus::reason(
+            PathSyncState::Error,
+            Reason::SyncFailed
+        ))
+    );
+    assert_eq!(
+        synced.select_sync(|| shared_status(&vfs, ino)),
+        SyncMatch::Rejected
+    );
+}

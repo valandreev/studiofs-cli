@@ -196,6 +196,33 @@ fn serving_view_matches_mount_without_payload_demand() {
     assert_eq!(summary.visited, actual.len());
     assert_eq!(summary.matched, actual.len());
     assert!(!summary.truncated);
+    // Apply the opt-in selector to the same serving inodes under the same
+    // payload, cache recency and prefetch assertions as the plain walk.
+    let local = FindFilters {
+        sync_states: vec![PathSyncState::Local],
+        ..Default::default()
+    }
+    .compile()
+    .unwrap();
+    for (path, attr) in &actual {
+        let selection = local.select_sync(|| vfs.inode_sync_status(attr.ino));
+        let detail = match path.as_slice() {
+            b"a/scratch" | b"a/scratch/hit" => PathSyncDetail::LocalOnly,
+            // Deferred creation installs dirty attributes before metadata commit.
+            b"middle" | b"alias" | b"deferred" => {
+                PathSyncDetail::Reason(VfsSyncSafetyReason::PendingWrites)
+            }
+            _ => continue,
+        };
+        assert_eq!(
+            selection,
+            crate::find::SyncMatch::Selected(PathSyncStatus {
+                state: PathSyncState::Local,
+                detail: Some(detail),
+            }),
+            "{path:?}"
+        );
+    }
     assert_eq!(backend.try_object_stats(801).unwrap(), before);
     assert_eq!(reads(), initial_reads);
     assert_eq!(vfs.prefetch_tx.capacity(), capacity);

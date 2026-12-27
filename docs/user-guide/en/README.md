@@ -42,6 +42,7 @@
 - [21. Two People, One File: Collaboration and Conflicts](21-two-people-one-file-collaboration-and-conflicts.md)
 - [22. Settings, Status and Activity](22-settings-status-and-activity.md)
 - [31. Local Scratch Layer and `.studiofsignore`](31-scratch-layer-and-studiofsignore.md)
+- [34. Find Frames and Files on a Mount](34-find.md)
 
 ## Safety and Maintenance
 

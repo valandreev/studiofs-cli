@@ -417,3 +417,54 @@ fn glob_rejects_ambiguous_and_oversized_classes() {
         );
     }
 }
+
+#[test]
+fn sync_state_wire_is_optional_and_accepts_only_the_four_adr_states() {
+    let mut wire = serde_json::to_value(FindFilters::default()).unwrap();
+    assert!(wire.get("sync_states").is_none());
+    for state in ["local", "synced", "error", "unknown"] {
+        wire["sync_states"] = serde_json::json!([state, "local"]);
+        let filters: FindFilters = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(filters).unwrap(), wire);
+    }
+    for state in ["pending", "sync_failed", "Synced", "cached", ""] {
+        wire["sync_states"] = serde_json::json!([state]);
+        assert!(serde_json::from_value::<FindFilters>(wire.clone()).is_err());
+    }
+}
+
+#[test]
+fn sync_state_selection_is_lazy_exact_and_uses_one_observation_per_path() {
+    use PathSyncState::*;
+    let plain = FindFilters::default().compile().unwrap();
+    assert_eq!(
+        plain.select_sync(|| panic!("plain find sampled state")),
+        SyncMatch::Plain
+    );
+    let matcher = FindFilters {
+        sync_states: vec![Synced, Error, Synced],
+        ..Default::default()
+    }
+    .compile()
+    .unwrap();
+    let mut calls = 0;
+    for state in [Local, Unknown, Synced, Error] {
+        let status = PathSyncStatus {
+            state,
+            detail: None,
+        };
+        let selection = matcher.select_sync(|| {
+            calls += 1;
+            status
+        });
+        assert_eq!(
+            selection,
+            if matches!(state, Synced | Error) {
+                SyncMatch::Selected(status)
+            } else {
+                SyncMatch::Rejected
+            }
+        );
+    }
+    assert_eq!(calls, 4);
+}

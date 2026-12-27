@@ -128,7 +128,8 @@ struct Walk {
 }
 
 pub(crate) struct PathDiagnostics {
-    vfs: Arc<StudioVfs>,
+    pub(super) vfs: Arc<StudioVfs>,
+    pub(super) find_slots: Semaphore,
     pub(super) cancel: CancellationToken,
     #[cfg(test)]
     started: tokio::sync::Notify,
@@ -143,6 +144,7 @@ impl PathDiagnostics {
     pub(super) fn new(vfs: Arc<StudioVfs>) -> Self {
         Self {
             vfs,
+            find_slots: Semaphore::new(find::MAX_SEARCHES),
             cancel: CancellationToken::new(),
             #[cfg(test)]
             started: tokio::sync::Notify::new(),

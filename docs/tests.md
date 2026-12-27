@@ -491,6 +491,89 @@ no early slot one minute before the second client's deadline (08:01Z for
 the four observations, generation 1 local slot keys, UTC due times and one
 completed job and Ready snapshot per day.
 
+### Mounted Find
+
+Use the registered `mounted-find` scenario (66) on an approved disposable
+host. It creates a synthetic volume in a per-run Compose project and
+**stops and restarts its RustFS service** to force an upload failure.
+Use a fresh run ID and keep the artifacts. Rebuild both binaries from
+the same checkout after product changes.
+
+```bash
+cargo run -p studiofs-e2e -- list
+cargo build --locked -p studiofs -p studiofs-e2e
+target/debug/studiofs-e2e run mounted-find --studiofs-bin "$PWD/target/debug/studiofs" --platform linux-fuse --infra compose --meta-backend postgres --retain always
+```
+
+For a separate Valkey run, replace `--meta-backend postgres` with
+`--meta-backend valkey` and use a new run ID.
+
+Linux requires libfuse3, a usable `/dev/fuse` and `fusermount3`. Unix
+runs also require `xargs -0` and `stat`. On Windows run the same scenario
+with the two `.exe` paths and `--platform windows-winfsp`. For macOS smoke,
+[configure the mount root](#real-mounted-e2e-runner-contract) and use
+`--platform macos-fuse`. The scenario selects macFUSE. FSKit does not
+qualify. Only an actual pass and successful cleanup on each native host
+count for that platform.
+
+Inspect `report.json`, `cleanup.json` and
+`artifacts/scenarios/mounted-find/{find.ndjson,paths.nul}` under
+`target/e2e-runs/<run-id>/`. The [Find gate](local-first-validation-matrix.md#metadata-search-gate-adr-0021)
+checks the local serving view against known bytes and mounted attributes,
+including a dirty child under a synced parent. Linux and Windows require
+a deferred create with distinct admission and commit timestamps. On macFUSE,
+the first stat after open can already reflect the commit. The `open-drafts`
+phase checks all 64 live drafts against open handles and checks the settled
+attributes after release. The scenario lists `open-drafts.json` in
+`report.json` with both counts and `deferred_verified: false`. It does
+not establish pre-commit visibility.
+Run the VFS tests `serving_view_matches_mount_without_payload_demand` and
+`direct_roots_see_scratch_and_pending_creates_under_a_readable_parent`
+separately for that invariant.
+
+Linux FUSE and macFUSE must create both links. Find must return both hard
+link names with one inode and list the directory symlink without descending
+into it. Unix passes the original NUL-delimited path bytes, including an
+invalid UTF-8 name, through `xargs -0 stat` outside the UTF-8 tree validator.
+
+Windows attempts both native operations and records their outcomes in
+`windows-links.json` beside `find.ndjson`. A successful creation requires
+the same link checks as Unix. The scenario accepts two fallback cases.
+
+- `distinct_file_os_error` 50 (`ERROR_NOT_SUPPORTED`) for a hard link.
+  The scenario creates a separate file with the same bytes and requires a
+  different inode.
+- `missing_symlink_os_error` 31 (`ERROR_GEN_FAILURE`), 50 or 1314
+  (`ERROR_PRIVILEGE_NOT_HELD`) for a directory symlink. On error 31 the
+  scenario first verifies the target frame is readable and retries once.
+  If creation still fails with an accepted error, the tree must omit the
+  link and `--type l` must return no matches.
+
+On WinFSP 2.2.26286.14d6e02, both the PostgreSQL and Valkey runs recorded
+error 50 for the hard link and error 31 for the directory symlink. Both
+operations succeeded on the same host's local drive. The mounted runs
+verified the separate file and empty symlink result. They do not establish
+native link support on that WinFSP mount.
+
+Check the exact frame paths, scratch inclusion, retained trash exclusion,
+filter counts and a budget stop (exit 5).
+Two paused readers must finish across a rename, while the third search
+gets 6. Check the sticky upload error and exclusion from synced results,
+then exit 3 after unmount.
+
+For the separate [million-path benchmark](perf/sfs-1112-find-benchmark.md#reproduce),
+use a quiet host and run the single ignored release probe from the repository
+root. The temporary database lives under `target/studiofs-tests`.
+
+```bash
+cargo test --locked --release -p studiofs-vfs --lib vfs::find::benchmark::million_paths -- --exact --ignored --nocapture --test-threads=1
+```
+
+Require one selected test. The benchmark measures the warm local metadata
+walk, memory and concurrent foreground calls. The five-second target
+applies to a standalone warm walk. It excludes IPC, CLI formatting and
+native filesystem operations.
+
 ### Mounted path sync qualification
 
 Scenarios 64 and 65 are registered. Native qualification for

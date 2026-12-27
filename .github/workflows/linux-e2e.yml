@@ -116,6 +116,7 @@ jobs:
               --scenario snapshot-shared-root
               --scenario mounted-path-sync
               --scenario mounted-sync-xattrs
+              --scenario mounted-find
             )
           fi
 

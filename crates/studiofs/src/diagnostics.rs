@@ -77,7 +77,9 @@ pub(crate) const DIAGNOSTICS_SAFE_ACTIONS_PROTOCOL_VERSION: u32 = 4;
 pub(crate) const DIAGNOSTICS_WORKFLOW_PROTOCOL_VERSION: u32 = 5;
 // Deployed readers require an exact match on discovery and plain SessionInfo.
 const DIAGNOSTICS_DISCOVERY_VERSION: u32 = DIAGNOSTICS_WORKFLOW_PROTOCOL_VERSION;
-pub(crate) const DIAGNOSTICS_PROTOCOL_VERSION: u32 = 6;
+const PATH_PROTOCOL_VERSION: u32 = 6;
+const FIND_PROTOCOL_VERSION: u32 = 7;
+pub(crate) const DIAGNOSTICS_PROTOCOL_VERSION: u32 = FIND_PROTOCOL_VERSION;
 const DIAGNOSTICS_RUNTIME_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 const DEFAULT_LEASE_TTL_MS: u64 = 5_000;
 const MAX_LEASE_TTL_MS: u64 = 60_000;
@@ -161,6 +163,7 @@ mod client;
 pub(crate) mod collector;
 mod discovery_transport;
 mod evidence;
+pub(crate) mod find;
 mod host;
 mod lease;
 mod live_source;

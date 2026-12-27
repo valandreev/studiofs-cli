@@ -10,7 +10,7 @@ mod subtree;
 pub use subtree::{DEFAULT_SUBTREE_NODE_BUDGET, SubtreeEntry, SubtreeStatus};
 
 /// Outbound work for a single inode.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PathSyncState {
     /// Work remains on this mount, or this entry is excluded.
@@ -24,7 +24,7 @@ pub enum PathSyncState {
 }
 
 /// A phase of outbound work or an explicit exclusion from publication.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 pub enum PathSyncDetail {
     /// Scratch, ignored or trash entry.
     #[serde(rename = "local-only")]

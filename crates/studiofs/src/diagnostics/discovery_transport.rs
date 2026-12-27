@@ -301,6 +301,12 @@ pub(super) async fn run_server(
     // An idle or stalled peer must never hold up unmount indefinitely.
     if let Some(paths) = source.path_diagnostics() {
         paths.cancel.cancel();
+        // A Find handler holds its slot until it has joined its worker. Drain
+        // those handlers before the general client deadline can abort them.
+        let _idle = paths
+            .find_slots
+            .acquire_many(find::MAX_SEARCHES as u32)
+            .await;
         let _ = tokio::time::timeout(collector::DEADLINE, async {
             while clients.join_next().await.is_some() {}
         })
@@ -389,6 +395,7 @@ where
 {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
+    let mut negotiated = None;
     loop {
         let read = read_frame_line(&mut reader, MAX_DIAGNOSTICS_REQUEST_FRAME_BYTES);
         let frame = if let Some(paths) = source.path_diagnostics() {
@@ -421,7 +428,28 @@ where
             Err(FrameReadError::Io(error)) => return Err(error.into()),
             Err(FrameReadError::Utf8(error)) => return Err(error.into()),
         };
-        let request: DiagnosticsRequest = serde_json::from_str(line.trim_end())?;
+        // Deserializer errors may include private request material. Never
+        // propagate them to the connection logger or echo them to the peer.
+        let Ok(request) = serde_json::from_str::<DiagnosticsRequest>(&line) else {
+            return find::write_reply(&mut writer, paths::PathError::InvalidRequest.response())
+                .await;
+        };
+        if let DiagnosticsRequest::Find(request) = request {
+            if request.auth_token != auth_token {
+                return find::write_reply(&mut writer, session_service::unauthorized_response())
+                    .await;
+            }
+            let Some(paths) = source
+                .path_diagnostics()
+                .filter(|_| negotiated == Some(FIND_PROTOCOL_VERSION))
+            else {
+                return find::write_reply(&mut writer, find::unsupported()).await;
+            };
+            return find::serve(paths, *request, &mut reader, &mut writer).await;
+        }
+        if matches!(request, DiagnosticsRequest::SessionInfo { .. }) {
+            negotiated = None;
+        }
         let auth_token_for_request = auth_token.clone();
         let source_for_request = source.clone();
         let lease_manager_for_request = lease_manager.clone();
@@ -458,13 +486,19 @@ where
             continue;
         }
         // Encode large path pages off the socket reactor as well.
-        let frame = tokio::task::spawn_blocking(move || {
-            let mut frame = serde_json::to_vec(&execute())?;
+        let (frame, version) = tokio::task::spawn_blocking(move || {
+            let response = execute();
+            let version = match &response {
+                DiagnosticsResponse::SessionInfo { session } => Some(session.protocol_version),
+                _ => None,
+            };
+            let mut frame = serde_json::to_vec(&response)?;
             frame.push(b'\n');
-            Ok::<_, serde_json::Error>(frame)
+            Ok::<_, serde_json::Error>((frame, version))
         })
         .await
         .map_err(|error| anyhow!("diagnostics request task failed: {error}"))??;
+        negotiated = version.or(negotiated);
         writer.write_all(&frame).await?;
         writer.flush().await?;
     }
@@ -543,7 +577,11 @@ where
             if buffer.is_empty() {
                 return Ok(None);
             }
-            break;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "incomplete diagnostics frame",
+            )
+            .into());
         }
 
         reader.consume(consumed);
@@ -593,7 +631,13 @@ where
         .await?;
     writer.write_all(b"\n").await?;
     writer.flush().await?;
-    let line = match read_frame_line(&mut reader, MAX_DIAGNOSTICS_RESPONSE_FRAME_BYTES).await {
+    read_response(&mut reader).await
+}
+
+pub(super) async fn read_response(
+    reader: &mut (impl AsyncBufRead + Unpin),
+) -> Result<DiagnosticsResponse> {
+    let line = match read_frame_line(reader, MAX_DIAGNOSTICS_RESPONSE_FRAME_BYTES).await {
         Ok(Some(line)) => line,
         Ok(None) => {
             return Err(std::io::Error::new(
@@ -611,7 +655,7 @@ where
         Err(FrameReadError::Io(error)) => return Err(error.into()),
         Err(FrameReadError::Utf8(error)) => return Err(error.into()),
     };
-    Ok(serde_json::from_str(line.trim_end())?)
+    serde_json::from_str(&line).map_err(|_| anyhow!("invalid diagnostics response"))
 }
 
 #[cfg(unix)]

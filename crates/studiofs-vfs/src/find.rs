@@ -1,5 +1,6 @@
 //! IO-free Find request model shared by the CLI and the mounted process.
 
+use crate::{PathSyncState, PathSyncStatus};
 use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -21,6 +22,8 @@ pub struct FindFilters {
     pub path: Option<String>,
     pub regex: Option<String>,
     pub types: Vec<FileType>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_states: Vec<PathSyncState>,
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
     pub newer_than_ns: Option<i64>,
@@ -38,6 +41,7 @@ impl Default for FindFilters {
             path: None,
             regex: None,
             types: Vec::new(),
+            sync_states: Vec::new(),
             min_size: None,
             max_size: None,
             newer_than_ns: None,
@@ -98,10 +102,14 @@ impl FindFilters {
         {
             return Err(FilterError::Bounds("mtime"));
         }
-        // Bound per-entry work even for a long list of repeated --type flags.
+        // Bound per-entry work even for long lists of repeated flags.
         let mut filters = self.clone();
         filters.types.sort_unstable_by_key(|kind| *kind as u8);
         filters.types.dedup();
+        filters
+            .sync_states
+            .sort_unstable_by_key(|state| *state as u8);
+        filters.sync_states.dedup();
         Ok(FindMatcher {
             filters,
             name: pattern("name", self.name.as_deref())?,
@@ -145,7 +153,32 @@ fn nfc(bytes: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(result)
 }
 
+/// Final selection for a metadata match, after releasing the walk snapshot.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SyncMatch {
+    /// Emit the path without observing sync state.
+    Plain,
+    /// Emit this exact observation, even if publication advances before output.
+    Selected(PathSyncStatus),
+    /// The observed state was outside the requested set.
+    Rejected,
+}
+
 impl FindMatcher {
+    /// Evaluate only in the sink, once per path that passed `matches`.
+    pub fn select_sync(&self, observe: impl FnOnce() -> PathSyncStatus) -> SyncMatch {
+        let states = &self.filters.sync_states;
+        if states.is_empty() {
+            return SyncMatch::Plain;
+        }
+        let status = observe();
+        if states.contains(&status.state) {
+            SyncMatch::Selected(status)
+        } else {
+            SyncMatch::Rejected
+        }
+    }
+
     /// Pass this bound to the walker so it can skip opening deeper directories.
     pub fn max_depth(&self) -> Option<u32> {
         self.filters.max_depth
