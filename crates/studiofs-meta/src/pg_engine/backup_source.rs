@@ -228,6 +228,235 @@ impl BackupSource {
         Ok(head.head_version)
     }
 }
+
+use crate::schema::{
+    ChunkId, DEFAULT_CHUNK_SIZE, InodeAttr, PayloadRefState, ResolvedSliceSpan, SliceRange,
+    resolve_chunk_slice_spans,
+};
+use sha2::{Digest, Sha256};
+
+fn eligible(parent: u64, name: &[u8]) -> bool {
+    !matches!(name, b".DS_Store" | b"Thumbs.db" | b"desktop.ini")
+        && (parent != ROOT_INO
+            || !(matches!(
+                name,
+                b".Trashes" | b".Spotlight-V100" | b".fseventsd" | b".Trash" | b".studiofs"
+            ) || name.starts_with(b".Trash-")))
+}
+
+/// Raw relative components, with the inode observed at each step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Binding {
+    /// Immutable source UUID.
+    pub volume: String,
+    /// Raw names and inode identities from the root.
+    pub chain: Vec<(Vec<u8>, u64)>,
+    /// Kind at the final component.
+    pub kind: FileType,
+}
+
+/// Identity independent of unrelated changes to the replay cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Generation {
+    /// Published path identity.
+    pub binding: Binding,
+    /// Committed content epoch.
+    pub epoch: u64,
+    /// Published logical EOF.
+    pub length: u64,
+    /// Digest of ordered resolved spans.
+    pub mapping: [u8; 32],
+}
+
+/// A page is complete only at the requested cut and without a resume key.
+pub struct Page {
+    /// Eligible children in raw name order.
+    pub entries: Vec<Binding>,
+    /// Last scanned key if another page is required.
+    pub resume: Option<Vec<u8>>,
+}
+
+fn checked(row: crate::engine::OrderedChild) -> MetaResult<InodeAttr> {
+    if row.access == Some(AccessLevel::NoAccess) {
+        return Err(MetaError::Storage("backup subtree ACL denied".into()));
+    }
+    if row.scratch {
+        return Err(refused());
+    }
+    row.attr.ok_or_else(refused)
+}
+
+impl BackupSource {
+    fn view(&self) -> MetaResult<&Replica> {
+        self.settings()?;
+        self.replica.as_ref().ok_or_else(refused)
+    }
+
+    fn resolve(&self, path: &[Vec<u8>]) -> MetaResult<(Binding, InodeAttr)> {
+        let replica = self.view()?;
+        let snap = replica.local.open_path_snapshot(true)?;
+        let mut attr = replica.local.get_attr(ROOT_INO)?;
+        let mut chain = Vec::new();
+        for name in path {
+            if attr.kind != FileType::Directory || !eligible(attr.ino, name) || !valid_name(name) {
+                return Err(refused());
+            }
+            attr = checked(snap.walk_lookup(attr.ino, name, &self.who, true)?)?;
+            if attr.ino == ROOT_INO || chain.iter().any(|(_, ino)| *ino == attr.ino) {
+                return Err(refused());
+            }
+            chain.push((name.clone(), attr.ino));
+        }
+        Ok((
+            Binding {
+                volume: self.info.uuid.clone(),
+                chain,
+                kind: attr.kind,
+            },
+            attr,
+        ))
+    }
+
+    /// Page one directory locally. Restart coverage if a reconcile changed the cut.
+    pub fn children(
+        &self,
+        cut: i64,
+        path: &[Vec<u8>],
+        after: &[u8],
+        limit: usize,
+    ) -> MetaResult<Page> {
+        let replica = self.view()?;
+        if cut != replica.version || !(1..=4096).contains(&limit) {
+            return Err(refused());
+        }
+        let (parent, attr) = self.resolve(path)?;
+        if attr.kind != FileType::Directory {
+            return Err(refused());
+        }
+        let snap = replica.local.open_path_snapshot(true)?;
+        let mut rows = snap.ordered_children(attr.ino, after, &self.who)?;
+        let mut entries = Vec::new();
+        let mut resume = None;
+        for _ in 0..limit {
+            let Some(row) = rows.next() else {
+                return Ok(Page {
+                    entries,
+                    resume: None,
+                });
+            };
+            let row = row?;
+            if !valid_name(&row.name) {
+                return Err(refused());
+            }
+            let name = row.name.clone();
+            resume = Some(name.clone());
+            if !eligible(attr.ino, &name) || row.scratch {
+                continue;
+            }
+            let child = checked(row)?;
+            if child.is_unpublished_empty_draft() {
+                continue;
+            }
+            if child.ino == ROOT_INO || parent.chain.iter().any(|(_, ino)| *ino == child.ino) {
+                return Err(refused());
+            }
+            let mut chain = parent.chain.clone();
+            chain.push((name, child.ino));
+            entries.push(Binding {
+                volume: parent.volume.clone(),
+                chain,
+                kind: child.kind,
+            });
+        }
+        Ok(Page { entries, resume })
+    }
+
+    /// Borrow the immutable replica for the duration of one copy attempt.
+    /// The mutable reconcile operation cannot run while this view is in use.
+    pub fn file(&self, path: &[Vec<u8>]) -> MetaResult<PublishedFile<'_>> {
+        let (binding, attr) = self.resolve(path)?;
+        if attr.kind != FileType::RegularFile || attr.is_unpublished_empty_draft() {
+            return Err(refused());
+        }
+        let mut file = PublishedFile {
+            local: &self.view()?.local,
+            ino: attr.ino,
+            generation: Generation {
+                binding,
+                epoch: attr.committed_content_epoch,
+                length: attr.committed_size,
+                mapping: [0; 32],
+            },
+        };
+        let mut digest = Sha256::new();
+        for index in 0..file.chunk_count() {
+            for span in file.chunk(index)? {
+                digest.update(index.to_le_bytes());
+                digest.update(span.range.start.to_le_bytes());
+                digest.update(span.range.end.to_le_bytes());
+                if let Some(payload) = span.payload {
+                    digest.update([1]);
+                    digest.update(payload.object_id.to_le_bytes());
+                    digest.update(payload.offset.to_le_bytes());
+                } else {
+                    digest.update([0]);
+                }
+            }
+        }
+        file.generation.mapping = digest.finalize().into();
+        Ok(file)
+    }
+}
+
+fn valid_name(name: &[u8]) -> bool {
+    !matches!(name, b"" | b"." | b"..") && !name.contains(&0) && !name.contains(&b'/')
+}
+
+/// Read-only handle tied to one validated cut.
+pub struct PublishedFile<'a> {
+    local: &'a RedbMetaEngine,
+    ino: u64,
+    generation: Generation,
+}
+impl PublishedFile<'_> {
+    /// Stable content and namespace identity.
+    pub fn generation(&self) -> &Generation {
+        &self.generation
+    }
+    /// Number of logical chunks including sparse regions.
+    pub fn chunk_count(&self) -> u64 {
+        self.generation
+            .length
+            .div_ceil(u64::from(DEFAULT_CHUNK_SIZE))
+    }
+    /// One bounded chunk of ordered, clipped published spans.
+    pub fn chunk(&self, index: u64) -> MetaResult<Vec<ResolvedSliceSpan>> {
+        if index >= self.chunk_count() {
+            return Err(refused());
+        }
+        let id = ChunkId(index);
+        let size = u64::from(DEFAULT_CHUNK_SIZE);
+        let end = (self.generation.length - index * size).min(size) as u32;
+        let base = self.local.backup_chunk(self.ino, id)?;
+        if let Some(state) = &base {
+            for slice in state.slices.values() {
+                if let Some(payload) = &slice.payload
+                    && (slice.payload_state != PayloadRefState::Published
+                        || payload.length != slice.range.end - slice.range.start
+                        || payload.offset.checked_add(payload.length).is_none())
+                {
+                    return Err(refused());
+                }
+            }
+        }
+        Ok(resolve_chunk_slice_spans(
+            id,
+            SliceRange { start: 0, end },
+            None,
+            base.as_ref(),
+        ))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,4 +467,12 @@ mod tests {
         assert_eq!(principal(Some(" alice "), Some("env")), "alice");
         assert_eq!(principal(Some(" "), Some("env")), "*");
     }
+}
+
+#[test]
+fn backup_source_exclusions() {
+    assert!(!eligible(ROOT_INO, b".Trashes"));
+    assert!(!eligible(42, b".DS_Store"));
+    assert!(eligible(42, b"\xff"));
+    assert!(eligible(42, b".Trashes"));
 }

@@ -7,7 +7,7 @@ Implement ADR 0022 through a source API only. Discovery provides a local FormatI
 ## Progress
 
 - [x] SFS-1260 isolated session and replay
-- [ ] SFS-1261 bounded enumeration and stable generation
+- [x] SFS-1261 bounded enumeration and stable generation
 - [ ] SFS-1262 verified stream with stale retry
 
 ## Surprises and discoveries
@@ -29,3 +29,5 @@ From repository root run cargo test -p studiofs-meta --features redis --lib back
 ## Recovery and outcomes
 
 Rerun focused tests in fresh adjacent temporary directories. Remove only this run's named containers. Principal red (1 failure), then 2 library and 1 Valkey tests passed with --features redis --lib --test redis_mount_live backup_source -- --include-ignored. The private replica rebuilds on restart from a compatible checkpoint. Only identity persists here.
+
+The exclusion test failed on .Trashes before filtering. The same metadata command passed 3 library tests and 1 Valkey test including a published file with a dirty then published same-size rewrite on PostgreSQL.

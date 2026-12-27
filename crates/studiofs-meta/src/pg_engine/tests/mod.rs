@@ -1017,7 +1017,49 @@ fn backup_source_pg_replays_without_writer() {
     let before = rt.block_on(reader.reconcile()).unwrap();
     writer.create_dir(ROOT_INO, b"next", 0, 0, 0o755).unwrap();
     writer.flush_metadata().unwrap();
-    assert!(rt.block_on(reader.reconcile()).unwrap() > before);
+    let cut = rt.block_on(reader.reconcile()).unwrap();
+    assert!(cut > before);
+    assert!(reader.children(before, &[], b"", 1).is_err());
+    let first = reader.children(cut, &[], b"", 1).unwrap();
+    assert_eq!(first.entries[0].chain[0].0, b"initial");
+    let second = reader
+        .children(cut, &[], &first.resume.unwrap(), 2)
+        .unwrap();
+    assert_eq!(second.entries[0].chain[0].0, b"next");
+    assert!(second.resume.is_none());
+    let path = vec![b"file".to_vec()];
+    let file = create_published_small_file(&writer, ROOT_INO, b"file", 81);
+    writer.flush_metadata().unwrap();
+    rt.block_on(reader.reconcile()).unwrap();
+    let first = reader.file(&path).unwrap();
+    assert_eq!(
+        first.chunk(0).unwrap()[0]
+            .payload
+            .as_ref()
+            .unwrap()
+            .object_id,
+        81
+    );
+    let old = first.generation().clone();
+    set_file_state(&writer, file.ino, 64, 2);
+    writer
+        .stage_payload_slice(file.ino, 0, &PayloadRef::new_partial(82, 64))
+        .unwrap();
+    writer.flush_metadata().unwrap();
+    rt.block_on(reader.reconcile()).unwrap();
+    assert_eq!(reader.file(&path).unwrap().generation(), &old);
+    mark_overlay_objects_uploaded(&writer, file.ino, 2, &[82]);
+    assert!(
+        writer
+            .publish_regular_file_overlay_to_base_if_matches(file.ino, 2)
+            .unwrap()
+    );
+    writer.flush_metadata().unwrap();
+    rt.block_on(reader.reconcile()).unwrap();
+    assert_ne!(
+        reader.file(&path).unwrap().generation().mapping,
+        old.mapping
+    );
     drop(reader);
     assert!(open("b").is_err());
     let mut reader = open("a").unwrap();

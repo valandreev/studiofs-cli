@@ -1506,3 +1506,22 @@ impl RedbMetaEngine {
         Ok(normalize(current) == normalize(committed))
     }
 }
+
+#[cfg(feature = "postgres")]
+impl RedbMetaEngine {
+    /// Backup must check publication before resolution drops payload state.
+    pub(crate) fn backup_chunk(
+        &self,
+        ino: Ino,
+        id: ChunkId,
+    ) -> MetaResult<Option<RegularFileChunkState>> {
+        let txn = self.begin_read_txn()?;
+        let table = txn
+            .open_table(REGULAR_FILE_BASE_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        table
+            .get(encode_regular_file_chunk_key(ino, id).as_slice())?
+            .map(|v| decode(v.value()))
+            .transpose()
+    }
+}
