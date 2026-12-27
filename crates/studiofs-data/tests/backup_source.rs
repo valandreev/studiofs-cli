@@ -146,7 +146,7 @@ fn run(valkey: bool) {
     };
     publish(1);
     let mut source = rt
-        .block_on(BackupSource::from_binding(info, state.path(), "*"))
+        .block_on(BackupSource::from_binding(info.clone(), state.path(), "*"))
         .unwrap();
     let path = [b"packed".to_vec()];
     let mut attempts = 0;
@@ -208,8 +208,9 @@ fn run(valkey: bool) {
         let saved = output.path().join("packed");
         assert_eq!(std::fs::read(&saved).unwrap(), bytes);
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let idle = rt.block_on(target.sweep(&mut source, &cancel)).unwrap();
+        let idle = rt.block_on(target.poll(&mut source, &cancel)).unwrap();
         assert!(idle.complete);
+        assert!(!idle.scanned);
         assert_eq!((idle.delivered, idle.deferred), (0, 0));
         publish(3);
         rt.block_on(store.delete_by_key(&key(ids[31]))).unwrap();
@@ -237,8 +238,16 @@ fn run(valkey: bool) {
         );
         let bytes = [40, 40, 40, 40, 0, 0, 0, 0, 41, 41, 41, 41, 0, 0, 0, 0];
         assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+        publish(5);
+        publish(6);
+        rt.block_on(store.delete_by_key(&key(ids[51]))).unwrap();
+        let delta = rt.block_on(target.poll(&mut source, &cancel)).unwrap();
+        assert_eq!((delta.delivered, delta.deferred), (1, 0));
+        assert!(!delta.scanned);
+        let bytes = [60, 60, 60, 60, 0, 0, 0, 0, 61, 61, 61, 61, 0, 0, 0, 0];
+        assert_eq!(std::fs::read(&saved).unwrap(), bytes);
         let ino = std::fs::metadata(&saved).unwrap().ino();
-        rt.block_on(store.delete_by_key(&key(ids[41]))).unwrap();
+        rt.block_on(store.delete_by_key(&key(ids[61]))).unwrap();
         writer
             .rename(ROOT_INO, b"packed", ROOT_INO, b"moved")
             .unwrap();
@@ -285,11 +294,120 @@ fn run(valkey: bool) {
         writer.flush_metadata().unwrap();
         let foreign = output.path().join("foreign");
         std::fs::write(&foreign, b"untouched").unwrap();
-        let done = rt.block_on(target.sweep(&mut source, &cancel)).unwrap();
-        assert_eq!(done.delivered, 2);
+        let cursor = target.cursor().unwrap();
+        use std::sync::atomic::Ordering;
+        assert!(
+            rt.block_on(target.sweep_observed(&mut source, &cancel, || {
+                cancel.store(true, Ordering::Release)
+            }))
+            .is_err()
+        );
+        assert_eq!(target.cursor().unwrap(), cursor);
+        assert!(output.path().join("top/child").is_dir());
+        cancel.store(false, Ordering::Release);
+        let peer_db = dir.path().join("peer.redb");
+        let seed = RedbMetaEngine::open(&peer_db).unwrap();
+        seed.set_format_info(&info).unwrap();
+        seed.init_root(0, 0).unwrap();
+        drop(seed);
+        let peer = PgMetaEngine::open_with_options(
+            &peer_db,
+            PgOpenOptions {
+                background_poll: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut changed = false;
+        let stale = rt
+            .block_on(target.sweep_observed(&mut source, &cancel, || {
+                if !changed {
+                    changed = true;
+                    std::thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                peer.create_dir(ROOT_INO, b"top", 0, 0, 0o755).unwrap();
+                                peer.flush_metadata().unwrap();
+                            })
+                            .join()
+                            .unwrap()
+                    });
+                }
+            }))
+            .unwrap();
+        assert!(!stale.complete);
+        assert!(output.path().join("top/child").is_dir());
+        drop(source);
+        let mut source = rt
+            .block_on(BackupSource::from_binding(info, state.path(), "*"))
+            .unwrap();
+        let restarted = rt.block_on(target.poll(&mut source, &cancel)).unwrap();
+        assert!(restarted.scanned);
+        assert!(output.path().join("top").is_dir());
+        assert!(!output.path().join("top/child").exists());
+        peer.rmdir(ROOT_INO, b"top").unwrap();
+        peer.flush_metadata().unwrap();
+        let detached = dir.path().join("detached");
+        std::fs::rename(output.path(), &detached).unwrap();
+        let mut reports = 0;
+        rt.block_on(target.follow(&mut source, &cancel, |result| {
+            reports += 1;
+            if reports == 1 {
+                assert!(result.is_err());
+                assert!(!output.path().exists());
+                std::fs::rename(&detached, output.path()).unwrap();
+            } else {
+                assert_eq!(result.unwrap().delivered, 1);
+                cancel.store(true, Ordering::Release);
+            }
+        }));
+        assert_eq!(reports, 2);
+        cancel.store(false, Ordering::Release);
         assert_eq!(std::fs::read(&foreign).unwrap(), b"untouched");
         assert!(!moved.exists());
         assert!(!output.path().join("empty").exists());
         assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 2);
+        assert!(target.pending(10).unwrap().is_empty());
+        rt.block_on(target.follow(&mut source, &cancel, |progress| {
+            assert!(!progress.unwrap().scanned);
+            cancel.store(true, Ordering::Release)
+        }));
+        assert!(cancel.load(Ordering::Acquire));
+        cancel.store(false, Ordering::Release);
+        let cursor = target.cursor().unwrap();
+        for n in 0..129 {
+            writer
+                .create_dir(ROOT_INO, format!("page{n:03}").as_bytes(), 0, 0, 0o755)
+                .unwrap();
+        }
+        writer.flush_metadata().unwrap();
+        let mut pages = 0;
+        assert!(
+            rt.block_on(target.sweep_observed(&mut source, &cancel, || {
+                pages += 1;
+                if pages == 2 {
+                    cancel.store(true, Ordering::Release)
+                }
+            }))
+            .is_err()
+        );
+        assert_eq!(pages, 2);
+        assert_eq!(target.cursor().unwrap(), cursor);
+        assert!(target.pending(10).unwrap().is_empty());
+        cancel.store(false, Ordering::Release);
+        let batch = rt.block_on(target.poll(&mut source, &cancel)).unwrap();
+        assert_eq!(batch.delivered, 128);
+        assert_eq!(target.pending(10).unwrap().len(), 1);
+        let tail = rt.block_on(target.poll(&mut source, &cancel)).unwrap();
+        assert!(!tail.scanned);
+        assert_eq!(tail.delivered, 1);
+        for n in 0..129 {
+            assert!(output.path().join(format!("page{n:03}")).is_dir());
+        }
+        let cursor = target.cursor().unwrap();
+        let head = rt.block_on(source.reconcile()).unwrap() as u64;
+        target.receive(cursor, head + 1, &[]).unwrap();
+        assert!(rt.block_on(target.poll(&mut source, &cancel)).is_err());
+        assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 131);
     }
 }

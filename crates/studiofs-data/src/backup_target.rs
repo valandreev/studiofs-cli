@@ -128,6 +128,8 @@ pub struct Target {
     dir: File,
     owner: Owner,
     _marker: File,
+    coverage: Option<(i64, std::time::Instant)>,
+    throttle: std::sync::Arc<crate::payload_throttle::PayloadThrottle>,
 }
 impl Target {
     /// First use requires an empty target. Subsequent opens require the same
@@ -198,6 +200,8 @@ impl Target {
             dir,
             owner,
             _marker: marker,
+            coverage: None,
+            throttle: std::sync::Arc::new(crate::payload_throttle::PayloadThrottle::new(0, 100)),
         };
         this.check(0)?;
         this.recover()?;
@@ -325,7 +329,7 @@ fn backup_target_rename_identity() {
     assert!(!same_content(&generation(b"a", 1), &generation(b"b", 2)));
 }
 
-use crate::backup_source::{CopyError, copy_latest};
+use crate::backup_source::{CopyError, copy_throttled};
 use sha2::{Digest, Sha256};
 use studiofs_meta::{
     pg_engine::backup_source::{BackupSource, Binding, Generation},
@@ -611,7 +615,13 @@ impl Target {
     ) -> Result<Generation, PublishError> {
         self.recover()?;
         self.authorize(source)?;
-        let (generation, stage) = copy_latest(source, path, || self.stage(path, false)).await?;
+        let (generation, stage) = copy_throttled(
+            source,
+            path,
+            || self.stage(path, false),
+            self.throttle.clone(),
+        )
+        .await?;
         let (_, attr) = source.attributes(path).map_err(|_| CopyError::Source)?;
         let mtime = if attr.mtime >= 0 {
             std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(attr.mtime as u64))

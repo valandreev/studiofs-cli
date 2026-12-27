@@ -160,6 +160,7 @@ pub struct BackupSource {
     info: FormatInfo,
     who: String,
     valid: bool,
+    changed: Option<(i64, std::collections::BTreeSet<u64>)>,
     _owner: File,
 }
 impl BackupSource {
@@ -184,6 +185,7 @@ impl BackupSource {
             info,
             who,
             valid: false,
+            changed: None,
             _owner: owner,
         };
         session.reconcile().await?;
@@ -195,8 +197,20 @@ impl BackupSource {
         self.valid.then_some(&self.info).ok_or_else(refused)
     }
 
+    /// Exact set of affected file inodes for the last successful refresh.
+    /// Any namespace, permission, unknown event, lost range or rebootstrap
+    /// invalidates this optimization and requires complete local coverage.
+    pub fn changed_files(&self, after: i64) -> Option<&std::collections::BTreeSet<u64>> {
+        self.settings().ok()?;
+        self.changed
+            .as_ref()
+            .filter(|(base, _)| *base == after)
+            .map(|(_, set)| set)
+    }
+
     /// Reauthenticate, refresh silent configuration changes and replay a frozen head.
     pub async fn reconcile(&mut self) -> MetaResult<i64> {
+        let was_valid = self.valid;
         self.valid = false;
         let timeout = Duration::from_secs(30);
         let (backend, id) = PgMetaEngine::shared_backend(&self.info, 1, timeout, timeout)?;
@@ -248,6 +262,13 @@ impl BackupSource {
                 version: desc.checkpoint_version,
             });
         }
+        let mut changed = if replacement.is_none() && was_valid {
+            self.replica
+                .as_ref()
+                .map(|r| (r.version, std::collections::BTreeSet::new()))
+        } else {
+            None
+        };
         let replica = replacement
             .as_mut()
             .or(self.replica.as_mut())
@@ -278,6 +299,28 @@ impl BackupSource {
             )?;
             for batch in &mut batches {
                 batch.is_self_batch = false;
+                for event in &batch.events {
+                    use crate::events::MetaEvent;
+                    let Some((_, set)) = &mut changed else { break };
+                    let ino = match event {
+                        MetaEvent::SetAttr { attr } if attr.kind == FileType::RegularFile => {
+                            attr.ino
+                        }
+                        MetaEvent::PublishRegularFileBaseSlices { ino, .. }
+                        | MetaEvent::ReplaceRegularFileBaseSlices { ino, .. } => *ino,
+                        MetaEvent::AddPendingDeletion { .. }
+                        | MetaEvent::RemovePendingDeletion { .. } => continue,
+                        _ => {
+                            changed = None;
+                            break;
+                        }
+                    };
+                    set.insert(ino);
+                    if set.len() > 4096 {
+                        changed = None;
+                        break;
+                    }
+                }
             }
             let txn = replica.local.begin_write_txn()?;
             let execution = RemoteReplayExecution::new(ctx.deadline, &|| false);
@@ -313,6 +356,7 @@ impl BackupSource {
         if replacement.is_some() {
             self.replica = replacement;
         }
+        self.changed = changed;
         self.info = fresh;
         self.valid = true;
         Ok(head.head_version)
@@ -442,7 +486,8 @@ impl BackupSource {
     }
 
     /// Prove absence at the first missing raw component. An inaccessible
-    /// or replaced ancestor cannot authorize removing its descendants.
+    /// ancestor cannot authorize removal. Walk the currently authorized
+    /// ancestors after recreation and require absence beneath the new parent.
     pub fn vacated(&self, old: &Binding) -> MetaResult<bool> {
         let replica = self.view()?;
         if old.volume != self.info.uuid || old.chain.is_empty() {
@@ -450,7 +495,7 @@ impl BackupSource {
         }
         let snap = replica.local.open_path_snapshot(true)?;
         let mut parent = ROOT_INO;
-        for (i, (name, ino)) in old.chain.iter().enumerate() {
+        for (i, (name, _)) in old.chain.iter().enumerate() {
             if !valid_name(name) || !eligible(parent, name) {
                 return Err(refused());
             }
@@ -463,7 +508,7 @@ impl BackupSource {
             let Some(attr) = checked(snap.walk_lookup(parent, name, &self.who, true)?)? else {
                 return Ok(false);
             };
-            if attr.ino != *ino || attr.kind != FileType::Directory {
+            if attr.kind != FileType::Directory {
                 return Ok(false);
             }
             parent = attr.ino;

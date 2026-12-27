@@ -104,6 +104,7 @@ impl Target {
     /// Accept one complete ordered input range. A repeated cut can enqueue
     /// reconciliation repairs. Backpressure is the caller's responsibility.
     pub fn receive(&mut self, after: u64, through: u64, work: &[Work]) -> io::Result<()> {
+        self.coverage = None;
         if through < after || after != self.cursor()? || work.len() > 4096 {
             return Err(conflict());
         }

@@ -9,6 +9,8 @@ pub struct Progress {
     pub deferred: usize,
     /// Complete authorized coverage.
     pub complete: bool,
+    /// Whether this iteration needed a full inventory walk.
+    pub scanned: bool,
 }
 use std::sync::atomic::Ordering;
 const INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("coverage-v1");
@@ -53,7 +55,13 @@ impl Target {
     // The scratch index is never itself authority. Only a successful walk and
     // the same live cut can enable destructive work. A cancelled transaction
     // leaves both the old obligations and their received cursor intact.
-    fn scan(&self, source: &BackupSource, cut: i64, cancel: &AtomicBool) -> io::Result<bool> {
+    fn scan(
+        &self,
+        source: &BackupSource,
+        cut: i64,
+        cancel: &AtomicBool,
+        mut observe: impl FnMut(),
+    ) -> io::Result<bool> {
         let through = u64::try_from(cut).map_err(db_error)?;
         if through < self.cursor()? {
             return Err(conflict());
@@ -70,6 +78,8 @@ impl Target {
             let page = source
                 .children(cut, &path, &after, PAGE)
                 .map_err(|_| conflict())?;
+            observe();
+            active(cancel)?;
             complete &= !page.incomplete;
             if let Some(next) = page.resume {
                 if next <= after {
@@ -115,9 +125,19 @@ impl Target {
                 }
                 let mut ik = vec![b'i'];
                 ik.extend(inode(action.binding())?);
-                index
+                if index
                     .insert(ik.as_slice(), encoded.as_slice())
-                    .map_err(db_error)?;
+                    .map_err(db_error)?
+                    .is_some()
+                {
+                    // One inode can have multiple published names. A single
+                    // path hint cannot cover all of them on a later update.
+                    let mut alias = ik.clone();
+                    alias[0] = b'a';
+                    index
+                        .insert(alias.as_slice(), b"".as_slice())
+                        .map_err(db_error)?;
+                }
                 if let Some(r) = lookup::<Record>(&inventory, &k)?
                     && action.matches(&r)
                     && self.intact(&r).unwrap_or(false)
@@ -164,13 +184,11 @@ impl Target {
                     let dest = key(b'f', &names(next.binding()))?;
                     if !lookup::<Record>(&inventory, &dest)?
                         .is_some_and(|rec| next.matches(&rec) && self.intact(&rec).unwrap_or(false))
+                        && let (Some((from, _)), Work::Copy(to)) = (r.file.clone(), next)
+                        && same_content(&from, &to)
+                        && self.intact(&r).unwrap_or(false)
                     {
-                        if let (Some((from, _)), Work::Copy(to)) = (r.file.clone(), next)
-                            && same_content(&from, &to)
-                            && self.intact(&r).unwrap_or(false)
-                        {
-                            queue::enqueue(&tx, &Work::Move { from, to })?;
-                        }
+                        queue::enqueue(&tx, &Work::Move { from, to })?;
                     }
                 }
                 queue::enqueue(&tx, &Work::Remove(r.binding))?;
@@ -233,28 +251,161 @@ impl Target {
         source: &mut BackupSource,
         cancel: &AtomicBool,
     ) -> Result<Progress, PublishError> {
+        self.sweep_observed(source, cancel, || {}).await
+    }
+
+    /// Report progress at each local page boundary, before acknowledging it.
+    pub async fn sweep_observed(
+        &mut self,
+        source: &mut BackupSource,
+        cancel: &AtomicBool,
+        observe: impl FnMut(),
+    ) -> Result<Progress, PublishError> {
+        self.coverage = None;
+        self.iteration(source, cancel, observe).await
+    }
+
+    /// Follow one ordered replay interval and service the oldest outstanding
+    /// jobs. Restart, ambiguous events and periodic checks require a full walk.
+    pub async fn poll(
+        &mut self,
+        source: &mut BackupSource,
+        cancel: &AtomicBool,
+    ) -> Result<Progress, PublishError> {
+        self.iteration(source, cancel, || {}).await
+    }
+
+    /// Run on a dedicated worker runtime. Report failures and back off up to
+    /// eight seconds while blocked. Dropping this future leaves no tasks.
+    pub async fn follow(
+        &mut self,
+        source: &mut BackupSource,
+        cancel: &AtomicBool,
+        mut report: impl FnMut(Result<Progress, PublishError>),
+    ) {
+        let mut delay = 1;
+        while !cancel.load(Ordering::Acquire) {
+            let outcome = self.poll(source, cancel).await;
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            let blocked = outcome.as_ref().map_or(true, |p| {
+                p.delivered == 0 && (p.deferred != 0 || !p.complete)
+            });
+            report(outcome);
+            if !blocked {
+                delay = 1
+            }
+            for _ in 0..delay {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            if blocked {
+                delay = (delay * 2).min(8)
+            }
+        }
+    }
+
+    /// Limit all file transfers together. Default 100 Mbit/s.
+    pub fn set_download_mbps(&self, rate: std::num::NonZeroU64) {
+        self.throttle.set_limits(None, Some(rate.get()))
+    }
+
+    fn delta(
+        &self,
+        source: &BackupSource,
+        after: i64,
+        cut: i64,
+        cancel: &AtomicBool,
+    ) -> io::Result<bool> {
+        let Some(changed) = source.changed_files(after) else {
+            return Ok(false);
+        };
+        if after < 0 || cut < after || self.cursor()? != after as u64 {
+            return Ok(false);
+        }
+        if cut == after {
+            return Ok(true);
+        }
+        let tx = self.db.begin_write().map_err(db_error)?;
+        let mut index = tx.open_table(INDEX).map_err(db_error)?;
+        for ino in changed {
+            active(cancel)?;
+            let mut ik = vec![b'a'];
+            ik.extend(ino.to_be_bytes());
+            if index.get(ik.as_slice()).map_err(db_error)?.is_some() {
+                return Ok(false);
+            }
+            ik[0] = b'i';
+            let Some(Work::Copy(previous)) = lookup::<Work>(&index, &ik)? else {
+                return Ok(false);
+            };
+            let path = names(&previous.binding);
+            let Ok(file) = source.file(&path) else {
+                return Ok(false);
+            };
+            if file.generation().binding != previous.binding {
+                return Ok(false);
+            }
+            if file.generation() != &previous {
+                let work = Work::Copy(file.generation().clone());
+                let bytes = encode(&work)?;
+                index
+                    .insert(ik.as_slice(), bytes.as_slice())
+                    .map_err(db_error)?;
+                index
+                    .insert(key(b'f', &path)?.as_slice(), bytes.as_slice())
+                    .map_err(db_error)?;
+                queue::enqueue(&tx, &work)?;
+            }
+        }
+        drop(index);
         active(cancel)?;
+        put(&tx, b"cursor", &(cut as u64))?;
+        tx.commit().map_err(db_error)?;
+        Ok(true)
+    }
+
+    async fn iteration(
+        &mut self,
+        source: &mut BackupSource,
+        cancel: &AtomicBool,
+        observe: impl FnMut(),
+    ) -> Result<Progress, PublishError> {
+        active(cancel)?;
+        let prior = self.coverage.take();
         self.check(0)?;
         self.recover()?;
         let cut = source.reconcile().await.map_err(|_| CopyError::Source)?;
         self.authorize(source)?;
-        let complete = self.scan(source, cut, cancel)?;
-        let mut progress = Progress {
-            complete,
-            ..Default::default()
-        };
-        let current = source.reconcile().await.map_err(|_| CopyError::Source)?;
-        if current != cut {
-            progress.complete = false;
-            return Ok(progress);
+        let mut progress = Progress::default();
+        if let Some((after, since)) = prior
+            && since.elapsed() < std::time::Duration::from_secs(300)
+            && self.delta(source, after, cut, cancel)?
+        {
+            self.coverage = Some((cut, since));
+            progress.complete = true;
+        } else {
+            progress.scanned = true;
+            progress.complete = self.scan(source, cut, cancel, observe)?;
+            let current = source.reconcile().await.map_err(|_| CopyError::Source)?;
+            if current != cut {
+                progress.complete = false;
+            }
+            if progress.complete {
+                self.coverage = Some((cut, std::time::Instant::now()))
+            }
         }
+        let complete = progress.complete;
         let mut refreshed = true;
         for job in self.pending(PAGE)? {
             active(cancel)?;
             if !self.current(&job)? {
                 continue;
             }
-            if !refreshed && matches!(job.work(), Work::Remove(_) | Work::Move { .. }) {
+            if complete && !refreshed && matches!(job.work(), Work::Remove(_) | Work::Move { .. }) {
                 if source.reconcile().await.map_err(|_| CopyError::Source)? != cut {
                     progress.complete = false;
                     break;
@@ -264,6 +415,16 @@ impl Target {
             let result: Result<(), PublishError> = match job.work() {
                 Work::Directory(b) => self.directory_at(source, b).map_err(Into::into),
                 Work::Copy(g) => {
+                    let path = names(&g.binding);
+                    if let Some(record) = self.read::<Record>(&key(b'f', &path)?)?
+                        && job.work().matches(&record)
+                        && self.intact(&record).unwrap_or(false)
+                    {
+                        let tx = self.db.begin_write().map_err(db_error)?;
+                        queue::delivered(&tx, &record)?;
+                        tx.commit().map_err(db_error)?;
+                        continue;
+                    }
                     refreshed = false;
                     self.copy(source, &names(&g.binding)).await.map(|_| ())
                 }
