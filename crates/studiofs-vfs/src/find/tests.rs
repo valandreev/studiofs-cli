@@ -1,0 +1,256 @@
+use super::*;
+
+fn attr() -> InodeAttr {
+    let mut attr = InodeAttr::new_file(5, 1, 0, 0, 0o600);
+    attr.size = 42;
+    attr.mtime = 20;
+    attr
+}
+
+#[test]
+fn glob_and_regex_normalize_both_sides_and_keep_separator_semantics() {
+    let filters = FindFilters {
+        name: Some("Café.*".into()),
+        iname: Some("CAFÉ.EXR".into()),
+        path: Some("**/Cafe\u{301}.*".into()),
+        regex: Some("é\\.ex".into()),
+        ..Default::default()
+    };
+    let m = filters.compile().unwrap();
+    let nfd = "Cafe\u{301}.exr".as_bytes();
+    assert!(m.matches(nfd, "a/b/Cafe\u{301}.exr".as_bytes(), 3, &attr()));
+    assert!(m.matches("Café.exr".as_bytes(), "a/Café.exr".as_bytes(), 2, &attr()));
+    assert!(!m.matches("café.exr".as_bytes(), "a/café.exr".as_bytes(), 2, &attr()));
+    assert!(!m.matches(nfd, b"other", 1, &attr()));
+    let path = FindFilters {
+        path: Some("a/*.exr".into()),
+        ..Default::default()
+    }
+    .compile()
+    .unwrap();
+    assert!(path.matches(b"frame.exr", b"a/frame.exr", 2, &attr()));
+    assert!(!path.matches(b"frame.exr", b"a/b/frame.exr", 3, &attr()));
+    let regex = FindFilters {
+        regex: Some("e\u{301}".into()),
+        ..Default::default()
+    }
+    .compile()
+    .unwrap();
+    assert!(regex.matches(b"x", "réel/x".as_bytes(), 2, &attr()));
+    assert!(!regex.matches(b"x", b"reel/x", 2, &attr()));
+}
+
+#[test]
+fn iname_uses_dentry_lowercase_and_raw_globs_accept_non_utf8() {
+    let m = FindFilters {
+        iname: Some("Δİ*.EXR".into()),
+        ..Default::default()
+    }
+    .compile()
+    .unwrap();
+    assert!(m.matches("δi\u{307}x.exr".as_bytes(), b".", 0, &attr()));
+    assert!(!m.matches("δix.exr".as_bytes(), b".", 0, &attr()));
+    let m = FindFilters {
+        name: Some("*.exr".into()),
+        ..Default::default()
+    }
+    .compile()
+    .unwrap();
+    assert!(m.matches(b"\xff\n.exr", b".", 0, &attr()));
+    assert!(!m.matches(b"\xff.exra", b".", 0, &attr()));
+}
+
+#[test]
+fn type_union_and_size_depth_and_strict_time_intersect() {
+    let m = FindFilters {
+        types: vec![FileType::RegularFile, FileType::Symlink],
+        min_depth: Some(1),
+        max_depth: Some(2),
+        min_size: Some(42),
+        max_size: Some(43),
+        newer_than_ns: Some(19),
+        older_than_ns: Some(21),
+        ..Default::default()
+    }
+    .compile()
+    .unwrap();
+    let mut a = attr();
+    assert_eq!(m.max_depth(), Some(2));
+    for depth in 0..=3 {
+        assert_eq!(m.matches(b"x", b"x", depth, &a), (1..=2).contains(&depth));
+    }
+    a.kind = FileType::Directory;
+    assert!(!m.matches(b"x", b"x", 1, &a));
+    a.kind = FileType::Symlink;
+    for size in 41..=44 {
+        a.size = size;
+        assert_eq!(m.matches(b"x", b"x", 1, &a), (42..=43).contains(&size));
+    }
+    a.size = 42;
+    for time in 19..=21 {
+        a.mtime = time;
+        assert_eq!(m.matches(b"x", b"x", 1, &a), time == 20);
+    }
+}
+
+#[test]
+fn size_units_are_exact_and_checked() {
+    for (s, n) in [
+        ("0", 0),
+        ("1K", 1000),
+        ("2M", 2_000_000),
+        ("1G", 1_000_000_000),
+        ("3KiB", 3072),
+        ("1MiB", 1 << 20),
+        ("2GiB", 2 << 30),
+        ("18446744073709551615", u64::MAX),
+    ] {
+        assert_eq!(parse_size(s).unwrap(), n);
+    }
+    for s in [
+        "",
+        "K",
+        "-1",
+        "+7",
+        "1.2",
+        "2KB",
+        "1 GiB",
+        "1g",
+        "18446744073709551616",
+        "18446744073709551615K",
+    ] {
+        assert!(parse_size(s).is_err(), "{s}");
+    }
+}
+
+#[test]
+fn relative_times_resolve_once_to_checked_unix_ns() {
+    let now = 1234;
+    for (s, seconds) in [
+        ("0s", 0),
+        ("1m", 60),
+        ("36h", 129600),
+        ("7d", 604800),
+        ("1w", 604800),
+    ] {
+        assert_eq!(resolve_time(s, now).unwrap(), now - seconds * 1_000_000_000);
+    }
+    assert_eq!(
+        resolve_time("1970-01-01T01:00:00.000000001+01:00", now).unwrap(),
+        1
+    );
+    assert_eq!(
+        resolve_time("1969-12-31T23:59:59.999999999Z", now).unwrap(),
+        -1
+    );
+    for s in [
+        "",
+        "-1h",
+        "1",
+        "1.5d",
+        "2mo",
+        "999999999999999999999999w",
+        "1970-01-01",
+        "2001-12-20T12:00:00",
+        "1970-01-01T00:00:00Z[UTC]",
+        "1970-01-01T00:00Z",
+        "9999-01-01T00:00:00Z",
+    ] {
+        assert!(resolve_time(s, now).is_err(), "{s}");
+    }
+    assert!(resolve_time("1s", i64::MIN).is_err());
+}
+
+#[test]
+fn invalid_expensive_and_deep_patterns_are_rejected() {
+    for re in [
+        "(".into(),
+        "a".repeat(MAX_PATTERN_BYTES + 1),
+        format!("{}x{}", "(".repeat(70), ")".repeat(70)),
+        r"\w{10000}".into(),
+    ] {
+        assert!(
+            FindFilters {
+                regex: Some(re),
+                ..Default::default()
+            }
+            .compile()
+            .is_err()
+        );
+    }
+    for pattern in ["[".into(), "*".repeat(MAX_PATTERN_BYTES + 1)] {
+        assert!(
+            FindFilters {
+                name: Some(pattern),
+                ..Default::default()
+            }
+            .compile()
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn wire_round_trip_preserves_resolved_filters_and_rejects_unknown_fields() {
+    let filters = FindFilters {
+        types: vec![FileType::Directory],
+        path: Some("**".into()),
+        newer_than_ns: Some(resolve_time("1h", 0).unwrap()),
+        ..Default::default()
+    };
+    let wire = serde_json::to_value(&filters).unwrap();
+    assert_eq!(wire["newer_than_ns"], -3_600_000_000_000i64);
+    let decoded: FindFilters = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(decoded, filters);
+    assert!(decoded.compile().is_ok());
+    let mut bad = wire;
+    bad["sync_state"] = "error".into();
+    assert!(serde_json::from_value::<FindFilters>(bad).is_err());
+}
+
+#[test]
+fn validate_both_before_sending_and_after_decoding() {
+    for invalid in [
+        FindFilters {
+            version: 2,
+            ..Default::default()
+        },
+        FindFilters {
+            min_depth: Some(3),
+            max_depth: Some(2),
+            ..Default::default()
+        },
+        FindFilters {
+            min_size: Some(2),
+            max_size: Some(1),
+            ..Default::default()
+        },
+        FindFilters {
+            newer_than_ns: Some(2),
+            older_than_ns: Some(1),
+            ..Default::default()
+        },
+        FindFilters {
+            regex: Some("[".into()),
+            ..Default::default()
+        },
+    ] {
+        assert!(invalid.compile().is_err());
+        let decoded: FindFilters =
+            serde_json::from_slice(&serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(decoded.compile().is_err());
+    }
+}
+
+#[test]
+fn path_normalizes_valid_components_even_below_a_raw_unix_name() {
+    let matcher = FindFilters {
+        path: Some("*/café".into()),
+        ..Default::default()
+    }
+    .compile()
+    .unwrap();
+    let mut path = b"\xff/".to_vec();
+    path.extend_from_slice("cafe\u{301}".as_bytes());
+    assert!(matcher.matches(b"x", &path, 2, &attr()));
+}

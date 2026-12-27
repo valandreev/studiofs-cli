@@ -14,7 +14,7 @@ later work.
 
 - [x] 2026-12-27 09:27 UTC. Verified a clean sfs/034-find-foundation at d88a95e, read Linear SFS-1070, SFS-1108, SFS-1110 and SFS-1109 and traced the serving paths.
 - [x] 2026-12-27 09:29 UTC. Verified 12 package and lock entries and local links. Recorded ADR 0021, matrix and workspace version 0.3.4.
-- [ ] Exercise the filter contract before implementing the model and matcher.
+- [x] 2026-12-27 09:34 UTC. Exercised and implemented the shared matcher.
 - [ ] Exercise ordered metadata and VFS parity before implementing traversal.
 - [ ] Check adjacent diagnostics, formatting, compilation and lints.
 
@@ -113,3 +113,11 @@ milestones before editing the contract.
 Revision 2026-12-27 09:29 UTC. The version and contract milestone is complete.
 The pre-change control `cargo test --locked -p studiofs-vfs --lib path_status::tests::subtree_barrier`
 passed 25 tests.
+
+Revision 2026-12-27 09:34 UTC. Eight filter tests failed on the empty matcher
+and parsers, then passed. A ninth test reproduced an invalid UTF-8 parent
+preventing normalization of a valid child. Normalize each valid span, keeping
+invalid bytes intact. All nine passed with the final model. The VFS check,
+all-target Clippy and formatting passed. The regex and unicode-normalization
+packages were already locked, so adding direct dependencies changed only
+studiofs-vfs's dependency list in Cargo.lock.

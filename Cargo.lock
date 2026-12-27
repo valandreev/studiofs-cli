@@ -5168,6 +5168,7 @@ dependencies = [
  "opendal",
  "parking_lot",
  "postcard",
+ "regex",
  "regex-automata",
  "serde",
  "serde_json",
@@ -5185,6 +5186,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "uuid",
 ]
 

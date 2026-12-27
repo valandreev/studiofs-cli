@@ -11,6 +11,7 @@ pub mod bridge;
 pub mod coherence;
 pub mod contract_harness;
 pub mod fetch;
+pub mod find;
 /// File incarnation and upload state tracking for durable VFS metadata.
 pub mod incarnation;
 mod landing_zone;
