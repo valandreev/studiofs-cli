@@ -198,7 +198,7 @@ pub(super) fn rolling_release(
     c: &mut Controller,
     pair: &mut ReleasePairReport,
 ) -> Result<(), ScenarioError> {
-    const A: &str = "peer-028";
+    const A: &str = "peer";
     const B: &str = "upgrade";
     const C: &str = "successor";
     const D: &str = "cold";
@@ -295,7 +295,13 @@ pub(super) fn rolling_release(
         write_marker(&a, "seed", b"updated")?;
         write_marker(&a, "post", b"post")?;
         wait_for_sync_safe(c, A)?;
-        for (cmd, path) in [("upgrade", &config.studiofs_bin), ("mupdate", bin)] {
+        // From 0.3.0 on, "upgrade" updates the program itself.
+        let old_cmd = if evidence.binaries.baseline_tag == "v0.2.8" {
+            "upgrade"
+        } else {
+            "mupdate"
+        };
+        for (cmd, path) in [(old_cmd, &config.studiofs_bin), ("mupdate", bin)] {
             c.set_client_bin_override(B, path.clone())?;
             let mut args = vec!["compatibility".into(), vol.clone()];
             if cmd == "mupdate" {
@@ -337,6 +343,11 @@ pub(super) fn rolling_release(
         expect_bytes(&a, "candidate", b"candidate")?;
         wait_for_sync_safe(c, B)?;
         c.unmount(B)?;
+        if evidence.binaries.candidate_release != "0.3.0" {
+            return Ok(format!(
+                "snapshot {snap}, object {object}, same-cache upgrade"
+            ));
+        }
         let after = fingerprint()?;
         let report = c.run_cli(
             B,

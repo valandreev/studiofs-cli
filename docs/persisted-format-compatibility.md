@@ -1000,6 +1000,34 @@ successor can fence it safely. "Current state" is what `main` does today.
 | 0.3.x | Keep every supported 0.2.x client on its backend read-write throughout 0.3.x. | Apply the rolling contract below to both existing and newly provisioned volumes. |
 | 0.4.x and later | Each minor line protects the immediately preceding line when changing schema or volume state. | 0.4.x may drop support for 0.2.x. Each release defines and tests its supported migration source versions. |
 
+### Forward verification for 0.3 patches
+
+For each 0.3.P candidate with P greater than zero, the
+[mounted release gate](tests.md#mounted-release-gate) upgrades the published
+0.3.0 baseline and the immediately preceding stable patch 0.3.(P−1) to the
+candidate. Run each distinct source once on PostgreSQL and once on Valkey,
+the Redis-compatible server used for this gate. Keep a peer on the source
+release mounted and writable while upgrading the other client's existing cache.
+
+| Candidate | Required published sources |
+|---|---|
+| 0.3.1 | 0.3.0 |
+| 0.3.2 | 0.3.0 and 0.3.1 |
+| 0.3.3 | 0.3.0 and 0.3.2 |
+| 0.3.4 | 0.3.0 and 0.3.3 |
+
+A missing stable release, host archive or matching published SHA-256 blocks
+verification. Never substitute a different patch. The initial 0.3.0 release
+has its own [rolling upgrade procedure](#030-rolling-upgrade) below.
+
+This selection leaves the [client support window](#scope-and-binding-decisions)
+unchanged. A known failure to upgrade any supported client still blocks release.
+A client downgrade alone is best effort and warrants only small, low-risk fixes.
+Data integrity remains mandatory in both directions. Historical 0.2.x
+migrations are separate manual checks. For 0.3.4 the owner runs the
+[official 0.2.8 migration](tests.md#rolling-upgrade-and-encrypted-payloads)
+once at final qualification, outside CI and the default forward gate.
+
 ### 0.3.0 rolling upgrade
 
 The two supported rows work in both directions. Any subset of their clients
@@ -1135,7 +1163,7 @@ revision or required encoding commits, refuse binary rollback across it.
 Use [disaster recovery](#rollback-limits). Never clear a cache or reinitialize
 a volume to resolve incompatibility.
 
-**Release verification.** On Windows/WinFSP exercise both backends with real
+**0.3.0 release verification.** On Windows/WinFSP exercise both backends with real
 baseline, 0.2.8 and 0.3.0 binaries. Race two first mounts. Separately, interrupt
 PostgreSQL expansion via `mupdate` before and after commit, retry, then roll
 back with pending uploads. Verify

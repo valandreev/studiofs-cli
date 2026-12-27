@@ -1,5 +1,4 @@
-//! Published 0.2.5 and the workspace release on a format-7 volume that 0.2.5 creates
-//! and populates earlier in the same run.
+//! Published clients and the workspace release on a format-7 volume created by the older client.
 
 use super::super::namespace_collision::bytes_sha256;
 use super::*;
@@ -12,7 +11,8 @@ use std::collections::BTreeMap;
 use studiofs_meta::{BootstrapCheckpointDescriptor, CheckpointEncoding};
 
 pub(super) const INPUTS_ENV: &str = "STUDIOFS_E2E_MIXED_RELEASE_INPUTS";
-pub(super) const PAIR_ID: &str = "0.2.5-published-vs-workspace";
+#[cfg(test)]
+const PAIR_ID: &str = "0.2.5-published-vs-workspace";
 const BASE: &str = "release-025";
 const CANDIDATE: &str = "workspace";
 const COLD_BASE: &str = "cold-025";
@@ -175,7 +175,7 @@ pub(super) fn run(
         bucket: config.s3.bucket.clone(),
         region: config.s3.region.clone(),
         client_settings: recorded_client_settings(&fast_sync_env()),
-        maintenance_fault: if baseline.client_release == "0.2.8" {
+        maintenance_fault: if baseline.client_release != "0.2.5" {
             FaultRecord {
                 name: "none".into(),
                 description: String::new(),
@@ -245,32 +245,35 @@ fn missing_gap_event_types(observed: &[String]) -> Vec<&'static str> {
         .collect()
 }
 
-/// Names every failed provenance check; empty when the pair is the expected
-/// published 0.2.5 and clean workspace build.
+fn release_patch(release: &str, prefix: &str) -> Option<u64> {
+    let patch = release.strip_prefix(prefix)?;
+    let number = patch.parse::<u64>().ok()?;
+    (number.to_string() == patch).then_some(number)
+}
+
 fn binary_check_failures(
     pair: &ReleasePairReport,
     provenance: &BinaryProvenance,
 ) -> Vec<&'static str> {
-    // The 0.3 line must keep 0.2.5+ clients working, so it pairs with the 0.2.5 baseline too.
-    let rolling = provenance.baseline_tag == "v0.2.8";
     let release = provenance.candidate_release.as_str();
-    let patch_above = |prefix: &str, floor: u64| {
-        release.strip_prefix(prefix).is_some_and(|patch| {
-            (patch == "0" || !patch.starts_with('0'))
-                && !patch.is_empty()
-                && patch.bytes().all(|byte| byte.is_ascii_digit())
-                && patch.parse::<u64>().is_ok_and(|patch| patch >= floor)
-        })
+    let candidate = release_patch(release, "0.3.");
+    let supported_successor =
+        release_patch(release, "0.2.").is_some_and(|n| n >= 6) || candidate.is_some();
+    let tag = provenance.baseline_tag.as_str();
+    let allowed = match tag {
+        "v0.2.5" => true,
+        "v0.2.8" => {
+            candidate.is_some()
+                && provenance.baseline_commit == "b4e2327c12dae232e92c3f31b35f7f37701fe451"
+        }
+        _ => release_patch(tag, "v0.3.")
+            .zip(candidate)
+            .is_some_and(|(base, patch)| patch > 0 && (base == 0 || base == patch - 1)),
     };
-    let supported_successor = patch_above("0.2.", 6) || patch_above("0.3.", 0);
     [
         (
-            pair.baseline.client_release == if rolling { "0.2.8" } else { "0.2.5" },
-            if rolling {
-                "baseline client_release is not 0.2.8"
-            } else {
-                "baseline client_release is not 0.2.5"
-            },
+            tag.strip_prefix('v') == Some(pair.baseline.client_release.as_str()),
+            "baseline client_release does not match the published tag",
         ),
         (
             pair.successor.client_release == provenance.candidate_release,
@@ -337,27 +340,16 @@ fn binary_check_failures(
             "baseline archive name is empty",
         ),
         (
-            provenance.baseline_tag == "v0.2.5"
-                || (rolling
-                    && patch_above("0.3.", 0)
-                    && provenance.baseline_commit == "b4e2327c12dae232e92c3f31b35f7f37701fe451"),
-            if rolling {
-                "v0.2.8 requires its pinned commit and a 0.3.x candidate"
-            } else {
-                "baseline tag is not v0.2.5"
-            },
+            allowed,
+            "unexpected published baseline tag, commit or candidate",
         ),
         (
-            if rolling {
-                provenance.baseline_redb == "5.0.0"
-            } else {
-                provenance.baseline_redb.starts_with("4.4.")
+            match tag {
+                "v0.2.5" => provenance.baseline_redb.starts_with("4.4."),
+                "v0.2.8" => provenance.baseline_redb == "5.0.0",
+                _ => provenance.baseline_redb.starts_with("5."),
             },
-            if rolling {
-                "baseline redb is not 5.0.0"
-            } else {
-                "baseline redb is not 4.4.x"
-            },
+            "unexpected published baseline redb version",
         ),
         (
             provenance.candidate_redb.starts_with("5."),
@@ -398,15 +390,10 @@ pub(super) fn validate(
         issues.push("mixed-release mode requires exactly one pair".into());
         return;
     };
-    let rolling = evidence.binaries.baseline_tag == "v0.2.8";
+    let rolling = evidence.binaries.baseline_tag != "v0.2.5";
     let pg = evidence.backend == MetaBackend::Postgres;
     if (!rolling && !pg)
-        || pair.pair_id
-            != if rolling {
-                "0.2.8-published-vs-workspace"
-            } else {
-                PAIR_ID
-            }
+        || pair.pair_id != format!("{}-published-vs-workspace", pair.baseline.client_release)
     {
         issues.push(format!("unexpected mixed-release pair id {}", pair.pair_id));
     }
@@ -520,7 +507,7 @@ fn exercise(
     pair: &mut ReleasePairReport,
 ) -> Result<(), ScenarioError> {
     verify_binaries(pair, &evidence.binaries)?;
-    if evidence.binaries.baseline_tag == "v0.2.8" {
+    if evidence.binaries.baseline_tag != "v0.2.5" {
         return rolling_release(context, config, compose, evidence, controller, pair);
     }
     if config.meta_backend() != MetaBackend::Postgres {
@@ -1603,6 +1590,34 @@ mod tests {
             cell.operations[0].name = name.into();
         }
         assert!(validate_matrix_report(&rolling).is_empty());
+        for (base, candidate, valid) in [
+            ("0.3.0", "0.3.1", true),
+            ("0.3.0", "0.3.4", true),
+            ("0.3.3", "0.3.4", true),
+            ("0.3.10", "0.3.11", true),
+            ("0.3.2", "0.3.4", false),
+            ("0.3.4", "0.3.4", false),
+            ("0.3.03", "0.3.4", false),
+            ("0.3.0", "0.3.0", false),
+        ] {
+            let mut patch = rolling.clone();
+            let pair = &mut patch.pairs[0];
+            pair.baseline.client_release = base.into();
+            pair.pair_id = format!("{base}-published-vs-workspace");
+            pair.successor.client_release = candidate.into();
+            let inputs = &mut patch.mixed_release.as_mut().unwrap().binaries;
+            inputs.baseline_tag = format!("v{base}");
+            inputs.baseline_redb = "5.0.1".into();
+            inputs.candidate_release = candidate.into();
+            let issues = validate_matrix_report(&patch);
+            assert_eq!(
+                issues.is_empty(),
+                valid,
+                "{base} -> {candidate}: {issues:?}"
+            );
+            patch.pairs[0].baseline.client_release = "0.2.8".into();
+            assert!(!validate_matrix_report(&patch).is_empty());
+        }
         let mut altered = rolling.clone();
         altered.mixed_release.as_mut().unwrap().backend = MetaBackend::Valkey;
         assert!(!validate_matrix_report(&altered).is_empty());
@@ -1711,7 +1726,8 @@ mod tests {
         assert!(
             issues
                 .iter()
-                .any(|issue| issue.contains("baseline client_release is not 0.2.5")),
+                .any(|issue| issue
+                    .contains("baseline client_release does not match the published tag")),
             "{issues:?}"
         );
         let mut no_settings = report.clone();

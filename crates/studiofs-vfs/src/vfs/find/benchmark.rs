@@ -2,13 +2,14 @@
 use super::*;
 use crate::find::FindFilters;
 use crate::vfs::tests::make_unstarted_test_vfs;
-use std::sync::Barrier;
-use std::thread;
+#[cfg(not(debug_assertions))]
+use std::{sync::Barrier, thread};
 use studiofs_meta::{MetaEvent, RedbMetaEngine, schema::DirEntryValue};
 
 const BASE: Ino = 1 << 32;
 const REPLACED: Ino = 1 << 40;
 const DIRS: usize = 3 + 19 * 4;
+#[cfg(not(debug_assertions))]
 const UNIT: usize = 10_000;
 
 fn replacement(i: usize) -> bool {
@@ -235,7 +236,7 @@ fn fixture_counts() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(debug_assertions)))]
 fn rss_kib(field: &str) -> usize {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     status
@@ -249,6 +250,7 @@ fn rss_kib(field: &str) -> usize {
         .unwrap()
 }
 
+#[cfg(not(debug_assertions))]
 fn with_peak(run: impl FnOnce()) {
     #[cfg(target_os = "linux")]
     let before = {
@@ -265,12 +267,14 @@ fn with_peak(run: impl FnOnce()) {
     );
 }
 
+#[cfg(not(debug_assertions))]
 #[derive(Default)]
 struct Samples {
     getattr: Vec<Duration>,
     readdir: Vec<Duration>,
 }
 
+#[cfg(not(debug_assertions))]
 impl Samples {
     fn report(&mut self, round: &str, workers: usize) {
         for (op, values) in [
@@ -289,6 +293,7 @@ impl Samples {
     }
 }
 
+#[cfg(not(debug_assertions))]
 fn foreground(vfs: &StudioVfs, dir: Ino, workers: usize) -> Samples {
     prepare_foreground(vfs, dir, UNIT);
     let gate = Barrier::new(workers + 1);
@@ -368,22 +373,22 @@ fn foreground(vfs: &StudioVfs, dir: Ino, workers: usize) -> Samples {
     })
 }
 
+#[cfg(not(debug_assertions))]
 #[test]
 #[ignore = "manual release benchmark on a disposable one-million-inode redb"]
 fn million_paths() {
     run_million(false);
 }
 
+#[cfg(not(debug_assertions))]
 #[test]
 #[ignore = "manual foreground-only rerun with a fresh million-inode fixture"]
 fn million_paths_foreground() {
     run_million(true);
 }
 
+#[cfg(not(debug_assertions))]
 fn run_million(foreground_only: bool) {
-    if cfg!(debug_assertions) {
-        panic!("run this performance probe with cargo test --release");
-    }
     let tmp = studiofs_test_support::workspace_target_tempdir("find-million-");
     let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "find-million");
     meta.set_remote_namespace_visibility_filter(true).unwrap();

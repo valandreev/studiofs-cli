@@ -18,7 +18,7 @@ import run_compat_matrix as rcm  # noqa: E402
 
 
 class CandidateLineTests(unittest.TestCase):
-    def test_patch_release_requires_both_baselines(self):
+    def test_rolling_matrix_applies_to_03_line(self):
         self.assertTrue(rcm.requires_rolling_matrix("0.3.1"))
         self.assertFalse(rcm.requires_rolling_matrix("0.2.17"))
 
@@ -273,7 +273,9 @@ class MixedPairTests(unittest.TestCase):
                 mock.patch.object(rcm, "workspace_redb", return_value="5.0.0"),
             ):
                 actual_baseline, provenance = rcm.mixed_pair_inputs(repo)
-            fetch.assert_called_once_with(repo, "v0.2.5", None, False)
+            fetch.assert_called_once_with(
+                repo, "v0.2.5", None, False, asset=rcm.PUBLISHED_ASSETS[("v0.2.5", "macos", "aarch64")]
+            )
             self.assertEqual(actual_baseline, baseline)
             self.assertEqual(provenance["candidate_release"], "0.2.17")
 
@@ -290,6 +292,173 @@ class MixedPairTests(unittest.TestCase):
                 prepare.assert_not_called()
                 self.assertEqual(caught.exception.code, 2)
                 self.assertIn("builds the candidate from the current locked workspace", stderr.getvalue())
+
+
+@unittest.skipIf(sys.version_info < (3, 11), "mixed release mode uses tomllib")
+class ForwardGateTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name)
+        self.workspace("0.3.4")
+        candidate = self.repo / "target/debug/studiofs"
+        candidate.parent.mkdir(parents=True)
+        candidate.write_bytes(b"candidate")
+        successor = self.repo / "target/test-successor/debug/studiofs"
+        successor.parent.mkdir(parents=True)
+        successor.write_bytes(b"successor")
+        self.manifest = self.repo / "target/test-successor/manifest.json"
+        self.manifest.write_text(json.dumps({
+            "verified": True, "source_dirty": False, "source_commit": "head",
+            "binary": "target/test-successor/debug/studiofs",
+            "binary_sha256": rcm.sha256_file(successor),
+            "baseline_binary": "target/debug/studiofs",
+            "baseline_binary_sha256": rcm.sha256_file(candidate),
+        }))
+        self.lock = LockedRedbTests.LOCK.replace('"redb"]', '"redb 5.0.1"]', 1).replace(
+            '"redb"]', '"redb 4.4.0", "redb 5.0.1"]'
+        ) + '\n[[package]]\nname = "redb"\nversion = "5.0.1"\n'
+        self.lookups = []
+        self.executed = []
+        self.missing = None
+        self.draft = False
+        self.prerelease = False
+        self.bad_checksum = False
+        self.omit_valkey = False
+        self.builds = []
+        self.enterContext(mock.patch.object(rcm, "__file__", str(self.repo / "tools/test_successor/run_compat_matrix.py")))
+        self.enterContext(mock.patch.object(rcm, "host_key", return_value=("windows", "x86_64")))
+        self.enterContext(mock.patch.object(rcm, "studiofs_exe_name", return_value="studiofs"))
+        self.enterContext(mock.patch.object(rcm, "libfuse3_soname_shim", return_value=None))
+        self.enterContext(mock.patch.object(rcm.subprocess, "check_output", side_effect=self.output))
+        self.enterContext(mock.patch.object(rcm.subprocess, "run", side_effect=self.run_command))
+
+    def workspace(self, release):
+        (self.repo / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{release}"\n')
+
+    def output(self, cmd, **kwargs):
+        if cmd[:3] == ["gh", "release", "view"]:
+            tag = cmd[3]
+            self.lookups.append(tag)
+            if tag == self.missing:
+                raise rcm.subprocess.CalledProcessError(1, cmd)
+            name = f"studiofs-{tag[1:]}-x86_64-pc-windows.zip"
+            info = {"source_commit": tag, "version": tag[1:], "binary_sha256": hashlib.sha256(tag.encode()).hexdigest(),
+                    "cargo_lock_sha256": hashlib.sha256(self.lock.encode()).hexdigest()}
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as archive:
+                archive.writestr("studiofs", tag.encode())
+                archive.writestr("BUILD-INFO.json", json.dumps(info))
+            self.archive = data.getvalue()
+            digest = "0" * 64 if self.bad_checksum else hashlib.sha256(self.archive).hexdigest()
+            self.checksum = f"{digest}  {name}\n".encode()
+            return json.dumps({"tagName": tag, "isDraft": self.draft, "isPrerelease": self.prerelease,
+                               "assets": [{"name": name}, {"name": name + ".sha256"}]}).encode()
+        if cmd[:3] == ["gh", "release", "download"]:
+            self.assertEqual(cmd[cmd.index("--pattern") + 1], self.checksum.decode().split()[1] + ".sha256")
+            return self.checksum
+        if cmd[:2] == ["cargo", "metadata"]:
+            return json.dumps(WorkspaceRedbTests.metadata({
+                "studiofs-cache": [("redb5", None)], "studiofs-meta": [("redb5", None)],
+            })).encode()
+        if cmd[:2] == ["git", "rev-parse"]:
+            return cmd[2].split("^")[0].removeprefix("refs/tags/").replace("HEAD", "head").encode()
+        if cmd[:2] == ["git", "show"]:
+            return self.lock.encode()
+        if cmd[:2] == ["git", "status"]:
+            return b""
+        self.fail(cmd)
+
+    def run_command(self, cmd, **kwargs):
+        if cmd[:3] == ["gh", "release", "download"]:
+            self.assertIn(cmd[3], self.lookups, "unexpected release download")
+            name = cmd[cmd.index("--pattern") + 1]
+            (Path(cmd[cmd.index("--dir") + 1]) / name).write_bytes(self.archive)
+        elif cmd[1] == "backend-matrix":
+            inputs = json.loads(kwargs["env"][rcm.MIXED_RELEASE_INPUTS_ENV])
+            self.executed.append(inputs["baseline_tag"])
+            prefix = cmd[cmd.index("--run-id-prefix") + 1]
+            root = self.repo / cmd[cmd.index("--root") + 1]
+            rows = []
+            for backend, count in [("postgres", 4), ("valkey", 3)]:
+                if self.omit_valkey and backend == "valkey":
+                    continue
+                directory = root / f"{prefix}-{backend}" / "artifacts/scenarios/mounted-forward-compat-matrix"
+                directory.mkdir(parents=True)
+                (directory / "mixed-release-final-tree.json").write_text("{}")
+                (directory / "forward-compat-matrix.json").write_text(json.dumps({
+                    "passed": True, "source_commit": "head",
+                    "mixed_release": {"binaries": inputs, "backend": backend},
+                    "summary": dict(total_cells=count, passed=count, failed=0, skipped=0),
+                }))
+                rows.append(dict(backend=backend, status="passed", executed=1))
+            (root / f"{prefix}-backend-matrix.json").write_text(json.dumps(dict(status="passed", backends=rows)))
+        elif cmd[0] in ("cargo", sys.executable):
+            self.builds.append(cmd)
+        else:
+            self.fail(cmd)
+        return rcm.subprocess.CompletedProcess(cmd, 0)
+
+    def gate(self, *args):
+        with mock.patch.object(sys, "argv", ["matrix", *args]):
+            return rcm.main()
+
+    def test_exact_stable_sources_on_both_backends(self):
+        for patch, tags in [(1, ["v0.3.0"]), (2, ["v0.3.0", "v0.3.1"]), (3, ["v0.3.0", "v0.3.2"]),
+                            (4, ["v0.3.0", "v0.3.3"]), (12, ["v0.3.0", "v0.3.11"])]:
+            with self.subTest(patch=patch):
+                self.workspace(f"0.3.{patch}")
+                self.lookups.clear()
+                self.executed.clear()
+                self.assertEqual(self.gate("--mixed-baseline-workspace", "--run-id", f"p{patch}"), 0)
+                self.assertEqual(self.lookups, tags)
+                self.assertEqual(self.executed, tags)
+
+    def test_release_forward_reuses_verified_build_only(self):
+        self.assertEqual(self.gate("--release-forward", "--skip-build"), 0)
+        self.assertEqual(self.executed, ["v0.3.0", "v0.3.3"])
+        self.assertEqual(self.builds, [])
+        (self.repo / "target/debug/studiofs").write_bytes(b"stale")
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            self.gate("--release-forward", "--skip-build", "--run-id", "stale")
+
+    def test_missing_previous_release_has_no_fallback(self):
+        self.missing = "v0.3.3"
+        with self.assertRaisesRegex(ValueError, "v0.3.3"):
+            self.gate("--mixed-baseline-workspace")
+        self.assertEqual(self.lookups, ["v0.3.0", "v0.3.3"])
+        self.assertEqual(self.executed, [])
+
+    def test_initial_release_has_no_automatic_published_pair(self):
+        self.assertEqual(rcm.forward_tags("0.3.0"), ())
+        self.assertEqual(rcm.forward_tags("0.3.0", mixed=True), ("v0.2.5", "v0.2.8"))
+        self.assertEqual(rcm.forward_tags("0.2.17", mixed=True), ("v0.2.5",))
+
+    def test_rejects_unpublished_sources_and_bad_checksum(self):
+        for self.draft, self.prerelease in [(True, False), (False, True)]:
+            with self.assertRaisesRegex(ValueError, "v0.3.0"):
+                self.gate("--mixed-baseline-workspace")
+        self.prerelease = False
+        self.bad_checksum = True
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            self.gate("--mixed-baseline-workspace")
+        self.assertEqual(self.executed, [])
+
+    def test_manual_migration_selects_only_028(self):
+        def inputs(repo, tag):
+            self.assertEqual(tag, "v0.2.8")
+            return repo / "published", dict(candidate_commit="head", candidate_dirty=False,
+                                            candidate_release="0.3.4", baseline_tag=tag,
+                                            candidate_sha256=rcm.sha256_file(repo / "target/debug/studiofs"))
+        with mock.patch.object(rcm, "mixed_pair_inputs", side_effect=inputs):
+            self.assertEqual(self.gate("--historical-028"), 0)
+        self.assertEqual(self.executed, ["v0.2.8"])
+
+    def test_requires_valkey_evidence(self):
+        self.omit_valkey = True
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(self.gate("--mixed-baseline-workspace"), 1)
+        self.assertIn("v0.3.0", stderr.getvalue())
 
 
 if __name__ == "__main__":
