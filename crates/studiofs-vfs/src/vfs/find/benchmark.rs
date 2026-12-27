@@ -137,6 +137,7 @@ fn warm(vfs: &StudioVfs, unit: usize, overlay: bool) {
             ..Default::default()
         }
     );
+    assert_eq!(ordinal, summary.visited as Ino);
     assert_eq!(files, summary.visited - DIRS);
     eprintln!(
         "warm overlay={overlay} visited={} replacements={replaced}",
@@ -157,6 +158,7 @@ fn measure(
     }
     .compile()
     .unwrap();
+    let mut predicate_calls = 0;
     let mut emitted = 0;
     let mut peak_rows = 0;
     let mut peak_bytes = 0;
@@ -167,7 +169,10 @@ fn measure(
             root,
             WalkOptions::default(),
             &cancel,
-            |name, path, depth, attr| matcher.matches(name, path, depth, attr),
+            |name, path, depth, attr| {
+                predicate_calls += 1;
+                matcher.matches(name, path, depth, attr)
+            },
             |batch| {
                 emitted += batch.len();
                 peak_rows = peak_rows.max(batch.len());
@@ -186,6 +191,7 @@ fn measure(
             truncated: false
         }
     );
+    assert_eq!(predicate_calls, visited);
     assert_eq!(emitted, matched);
     assert!(peak_rows <= READ_ROWS);
     eprintln!(
@@ -284,6 +290,7 @@ impl Samples {
 }
 
 fn foreground(vfs: &StudioVfs, dir: Ino, workers: usize) -> Samples {
+    prepare_foreground(vfs, dir, UNIT);
     let gate = Barrier::new(workers + 1);
     thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
@@ -294,17 +301,21 @@ fn foreground(vfs: &StudioVfs, dir: Ino, workers: usize) -> Samples {
                 })
             })
             .collect();
-        let mut calls = Vec::new();
+        let mut calls = Vec::with_capacity(UNIT + UNIT / 32);
         gate.wait();
         let start = Instant::now();
         let mut frame = 0;
-        loop {
+        let mut hits = 0;
+        let mut misses = 0;
+        // 7919 is coprime to 10,000. Stop before the first repeated frame.
+        for _ in 0..UNIT / 32 {
             if workers == 0 && start.elapsed() >= Duration::from_secs(3)
                 || handles.iter().any(|h| h.is_finished())
             {
                 break;
             }
             assert!(start.elapsed() < Duration::from_secs(120));
+            let before = vfs.attr_read_cache_metrics();
             for _ in 0..32 {
                 // Read attributes from a different sequence than readdir.
                 let base = dir + 1 + UNIT as Ino + 4 + frame as Ino;
@@ -319,6 +330,11 @@ fn foreground(vfs: &StudioVfs, dir: Ino, workers: usize) -> Samples {
                 assert_eq!(attr.ino, ino);
                 frame = (frame + 7919) % UNIT;
             }
+            let after = vfs.attr_read_cache_metrics();
+            hits += after.hits - before.hits;
+            assert_eq!(hits, 0);
+            assert_eq!(after.misses - before.misses, 32);
+            misses += after.misses - before.misses;
             let t = Instant::now();
             let entries = vfs.readdir(dir).unwrap();
             calls.push((t, Instant::now(), true));
@@ -342,7 +358,12 @@ fn foreground(vfs: &StudioVfs, dir: Ino, workers: usize) -> Samples {
                 series.push(finish - t);
             }
         }
+        assert!(!samples.getattr.is_empty());
         assert!(!samples.readdir.is_empty());
+        eprintln!(
+            "getattr_cache walks={workers} hits={hits} misses={misses} retained={}",
+            samples.getattr.len()
+        );
         samples
     })
 }
@@ -350,6 +371,19 @@ fn foreground(vfs: &StudioVfs, dir: Ino, workers: usize) -> Samples {
 #[test]
 #[ignore = "manual release benchmark on a disposable one-million-inode redb"]
 fn million_paths() {
+    run_million(false);
+}
+
+#[test]
+#[ignore = "manual foreground-only rerun with a fresh million-inode fixture"]
+fn million_paths_foreground() {
+    run_million(true);
+}
+
+fn run_million(foreground_only: bool) {
+    if cfg!(debug_assertions) {
+        panic!("run this performance probe with cargo test --release");
+    }
     let tmp = studiofs_test_support::workspace_target_tempdir("find-million-");
     let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "find-million");
     meta.set_remote_namespace_visibility_filter(true).unwrap();
@@ -358,7 +392,13 @@ fn million_paths() {
     let mut dir = 0;
     for overlay in [false, true] {
         dir = seed(&meta, UNIT, overlay);
+        if foreground_only && !overlay {
+            continue;
+        }
         warm(&vfs, UNIT, overlay);
+        if foreground_only {
+            break;
+        }
         for round in 0..5 {
             for i in 0..2 {
                 let (glob, hits) = if (round + i) % 2 == 0 {
@@ -379,11 +419,10 @@ fn million_paths() {
                 measure(&vfs, path.as_bytes(), "*", width + 1, width + 1);
             });
         }
-        assert_no_io(&vfs, capacity);
-        assert_eq!(vfs.dir_prefetch.debug_tracked_dir_count(), tracked);
     }
     // Ordinary readdir may train the foreground prefetcher. Run it last.
-    assert_eq!(vfs.readdir(dir).unwrap().len(), UNIT);
+    assert_no_io(&vfs, capacity);
+    assert_eq!(vfs.dir_prefetch.debug_tracked_dir_count(), tracked);
     let mut pooled = [Samples::default(), Samples::default(), Samples::default()];
     for round in 0..3 {
         for i in 0..3 {
@@ -398,4 +437,42 @@ fn million_paths() {
         samples.report("pooled", workers);
     }
     assert_no_io(&vfs, capacity);
+}
+
+fn prepare_foreground(vfs: &StudioVfs, dir: Ino, width: usize) {
+    // Each listing populates effective access levels. The two complete
+    // sequences fit together and have disjoint inode sets.
+    let second = dir + width as Ino + 4;
+    let targets = vfs.readdir(second).unwrap();
+    assert_eq!(targets.len(), width);
+    assert_eq!(vfs.readdir(dir).unwrap().len(), width);
+    vfs.invalidate_attr_read_cache(targets.iter().map(|e| e.ino));
+    for entry in targets {
+        assert!(vfs.effective_access_level_cached(entry.ino).is_some());
+    }
+}
+
+#[test]
+fn foreground_cache_state_is_repeatable() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("find-cache-");
+    let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "find-cache");
+    meta.set_remote_namespace_visibility_filter(true).unwrap();
+    seed(&meta, 10, false);
+    let dir = seed(&meta, 10, true);
+    let ino = dir + 10 + 4 + 1;
+    for _ in 0..2 {
+        prepare_foreground(&vfs, dir, 10);
+        assert!(vfs.effective_access_level_cached(ino).is_some(), "cold ACL");
+        assert!(
+            !vfs.state.namespace.attr_read_cache.lock().contains(ino),
+            "warm attr"
+        );
+        let before = vfs.attr_read_cache_metrics();
+        assert_eq!(vfs.getattr(ino).unwrap().ino, ino);
+        let after = vfs.attr_read_cache_metrics();
+        assert_eq!(
+            (after.hits - before.hits, after.misses - before.misses),
+            (0, 1)
+        );
+    }
 }

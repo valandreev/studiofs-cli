@@ -12,8 +12,11 @@ can reproduce the measurements without a mount, network or real volume.
 
 - [x] 2026-12-27 10:21 UTC. Read SFS-1112 and checked the accepted walker at 6fe72e75.
 - [x] 2026-12-27 10:26 UTC. Verified the 1,000-path fixture on both layers.
-- [ ] Run the committed probe and inspect any target miss.
-- [ ] Record repeatable evidence and limitations in docs/perf.
+- [x] 2026-12-27 10:39 UTC. Ran the probe at cd61cbf4a. All warm walks met the target.
+- [x] 2026-12-27 10:40 UTC. Checked the first log and drafted the results.
+- [x] 2026-12-27 10:42 UTC. Reproduced cold ACL and stale trial state in the original foreground setup. Verified repeatable ACL hits and attribute misses on the small fixture.
+- [ ] Reseed the same tree and run only the foreground comparison.
+- [ ] Record both commits, raw observations and limitations in docs/perf.
 
 ## Surprises & Discoveries
 
@@ -21,11 +24,22 @@ The default limit includes the root. The large test must visit precisely
 one million paths and reach end of input, which it checks independently
 of how many paths reach the sink.
 
+The initial foreground trial warmed only the readdir sequence. The other
+sequence had no effective ACLs cached, then retained ACLs across trials.
+Its attribute cache uses a one-second TTL. A focused test first failed
+with a cold ACL and then, after a preceding getattr, with a warm attribute.
+
 ## Decision Log
 
 Use a manual ignored test beside the walker, with a small regular test of
 the same generator. This accesses the existing unstarted VFS fixture and
 read counters without adding a benchmarking API to production.
+
+Use one explicit foreground cache state. Warm both sequences with readdir,
+invalidate attributes of the second one, and never repeat a frame within
+a trial. Require 32 misses and zero hits per group. The first run removed
+its disposable database, so the corrected probe reseeds the same fixture
+and skips the standalone timing and width probes.
 
 ## Outcomes & Retrospective
 
@@ -34,6 +48,13 @@ scaled shape check. The real event seeder passed with 1,000 visits and
 10 DPX hits before and after 275 replacements. The same smoke test
 also covers the no-hit matcher and all-hit subtree. Keep raw logs under
 target/sfs-1112.
+
+At cd61cbf4a, 20 standalone and nine loaded full walks passed, plus
+four all-match width checks. The slowest standalone walk took 1.209 s.
+No optimization was warranted. The first baseline getattr round had higher
+latency than the other two, and the loaded readdir tails have few samples.
+Keep the first standalone and width measurements. Supersede the foreground
+comparison after the rerun.
 
 ## Context and Orientation
 
@@ -80,5 +101,7 @@ Use the existing FindFilters matcher and StudioVfs::walk_serving_view.
 Use Linux process statistics for peak RSS and standard Rust timing.
 No additional dependencies.
 
-Initial plan written before fixture implementation to separate data
-generation, measurement and any evidence-driven optimization.
+The initial plan separated generation and measurement from any optimization.
+The original run needed no product optimization. Formatting, VFS check and all-target strict Clippy passed.
+The focused Find suite passed 35 tests each in debug and release. The ignored
+million-path probe ran separately and passed once.
