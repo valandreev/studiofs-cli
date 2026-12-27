@@ -1402,7 +1402,7 @@ impl DirAccessTracker {
     }
 
     #[cfg(test)]
-    fn debug_tracked_dir_count(&self) -> usize {
+    pub(crate) fn debug_tracked_dir_count(&self) -> usize {
         self.dirs.len()
     }
 

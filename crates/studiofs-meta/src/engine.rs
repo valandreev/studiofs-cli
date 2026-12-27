@@ -2180,6 +2180,19 @@ pub struct InodePayloadObjects {
     pub unpublished: HashSet<u64>,
 }
 
+/// One ordered resume point. Hidden rows still advance the cursor so callers
+/// can bound transactions even across long runs of tombstones.
+pub struct OrderedChild {
+    /// Original name bytes within this directory.
+    pub name: Vec<u8>,
+    /// Visible local inode, if any, before applying VFS in-memory state.
+    pub attr: Option<InodeAttr>,
+    /// Scratch has lower precedence than uncommitted creates.
+    pub scratch: bool,
+    /// Explicit principal or wildcard rule. None inherits from the parent.
+    pub access: Option<AccessLevel>,
+}
+
 /// Consistent local namespace and generation view for one diagnostic walk.
 /// Release before waiting for publication so old redb pages can be reclaimed.
 pub trait PathReadSnapshot: Send + Sync {
@@ -2193,6 +2206,29 @@ pub trait PathReadSnapshot: Send + Sync {
         parent: Ino,
         visit: &mut dyn FnMut(DirEntry) -> bool,
     ) -> MetaResult<()>;
+    /// Resolve one serving component (or "." for the volume root), returning
+    /// its stored spelling. Exact probes never follow a case-only rename.
+    fn walk_lookup(
+        &self,
+        _parent: Ino,
+        _name: &[u8],
+        _principal: &str,
+        _exact: bool,
+    ) -> MetaResult<OrderedChild> {
+        Err(MetaError::Storage("snapshot lookup unavailable".into()))
+    }
+    /// Merge local names strictly after `after` in byte order. Empty starts at
+    /// the first name. Drop the iterator before renewing the snapshot.
+    fn ordered_children<'a>(
+        &'a self,
+        _parent: Ino,
+        _after: &[u8],
+        _principal: &'a str,
+    ) -> MetaResult<Box<dyn Iterator<Item = MetaResult<OrderedChild>> + 'a>> {
+        Err(MetaError::Storage(
+            "ordered namespace scan unavailable".into(),
+        ))
+    }
     /// Includes retained deletion evidence for unlinked files.
     fn lifecycle(&self, ino: Ino) -> MetaResult<Option<InodeLifecycleRecord>>;
     /// Read the inode's evidence at the same generation as its name.

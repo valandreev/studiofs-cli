@@ -39,7 +39,7 @@ impl DentryCacheKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct DeferredNamespaceKey {
     pub(super) parent: Ino,
     pub(super) name: Arc<[u8]>,
@@ -106,7 +106,9 @@ impl DeferredNamespaceOp {
 
 #[derive(Debug, Default)]
 pub(super) struct DeferredNamespaceInner {
-    pub(super) entries: HashMap<DeferredNamespaceKey, Ino>,
+    // The primary map is already admission-bounded. Keep it in (parent, raw name)
+    // order so diagnostics can merge it without a second index or a directory sort.
+    pub(super) entries: std::collections::BTreeMap<DeferredNamespaceKey, Ino>,
     pub(super) attrs: HashMap<Ino, InodeAttr>,
     pub(super) pending_inodes: HashMap<Ino, usize>,
     pub(super) errors: HashMap<Ino, Arc<str>>,

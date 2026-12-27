@@ -1651,7 +1651,7 @@ impl RedbMetaEngine {
         Self::resolve_attr_with_preference_in_read_snapshot(txn, ino, prefer_current)
     }
 
-    fn resolve_attr_with_preference_in_read_snapshot(
+    pub(super) fn resolve_attr_with_preference_in_read_snapshot(
         txn: &redb::ReadTransaction,
         ino: Ino,
         prefer_current: bool,
