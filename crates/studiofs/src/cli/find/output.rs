@@ -13,7 +13,7 @@ pub(super) struct Output<'a> {
 fn native(base: &[u8], rel: &[u8], windows: bool) -> Vec<u8> {
     let mut path = base.to_vec();
     if !base.is_empty() && rel != b"." {
-        if !path.ends_with(b"/") && !(windows && path.ends_with(b"\\")) {
+        if !(path.ends_with(b"/") || (windows && path.ends_with(b"\\"))) {
             path.push(b'/');
         }
         path.extend_from_slice(rel);
