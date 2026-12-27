@@ -346,8 +346,7 @@ async fn consume(
     LocalDiagnosticsClient::new(d)
         .find(
             b".".to_vec(),
-            FindFilters::default(),
-            None,
+            FindQuery::new(FindFilters::default(), None)?,
             async |entries| {
                 output.extend(entries.into_iter().map(|entry| entry.rel_path));
                 Ok(())

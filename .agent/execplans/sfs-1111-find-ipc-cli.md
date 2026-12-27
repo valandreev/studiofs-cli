@@ -14,7 +14,8 @@ request JSON lines and distinguish complete, truncated and interrupted output.
 - [x] 2026-12-27 11:02 UTC. Verified clean base 6906de76, read both tickets and ADR 0021 and traced session shutdown, authentication and the VFS sink.
 - [x] 2026-12-27 11:07 UTC. Verified version selection, streaming, admission and cancellation over local sockets.
 - [x] 2026-12-27 11:11 UTC. Verified the tagged binary, diagnostics regressions, formatting, compilation and strict Clippy for SFS-1111.
-- [ ] Verify CLI resolution, output, exits and interrupt handling, then commit SFS-1113.
+- [x] 2026-12-27 11:13 UTC. Ran the CLI process tests before and after registering Find in read-only startup.
+- [x] 2026-12-27 11:16 UTC. Verified all formats, deadlines on test peers, target selection, request caps, interruption and loss of mount ownership.
 
 ## Surprises & Discoveries
 
@@ -28,6 +29,12 @@ server returned 5 for any offer below the maximum, which would break the
 released client after a simple version bump. The first simultaneous fixtures
 also exposed the short Unix endpoint fallback, which hashes only the mount
 name and process ID. Use a distinct name for each independent server.
+
+An extended Windows prefix can hide a drive-relative path. Check the drive
+after removing the prefix, before computing an absolute path. Also reject
+bad reply components before appending them to the local mount point. The
+server remains responsible for validating every root component before
+lookup. Tests exercise both boundaries.
 
 ## Decision Log
 
@@ -43,10 +50,19 @@ applies backpressure. The handler monitors the peer while draining, drops
 the receiver to unblock a stalled send and joins before returning its slot.
 Shutdown cancels the mount and drains both slots before retiring handlers.
 
+On 2026-12-27 the author reused the bounded status mount-record scan and
+the owner and identity checks. Compare prefixes by component to retain Unix
+bytes and Windows spelling. Check the owner again before reporting stats.
+FindQuery validates both time bounds against one clock sample before any
+discovery. Native interrupt handling closes the connection even if stdout
+blocks. A broken stdout pipe is distinct from a broken diagnostics pipe.
+
 ## Outcomes & Retrospective
 
-The synthetic socket covers the live serving view and v5/v6 compatibility. Native Windows and macOS
-acceptance require their respective test hosts.
+Linux socket tests exercise the real serving view and v5/v6 compatibility.
+Separate executable tests use a scripted peer to send exact byte paths,
+interrupt the stream or report a mounted error. No live volume was used.
+Native Windows and macOS acceptance require their respective test hosts.
 
 ## Context and Orientation
 
@@ -73,6 +89,10 @@ Start with failing protocol and CLI tests. Rerun after each implementation.
 
     cargo test -p studiofs --bin studiofs ipc_v7
     cargo test -p studiofs --bin studiofs cli::find
+    cargo test -p studiofs --test find_cli
+    cargo test -p studiofs --bin studiofs cli::tests
+    cargo test -p studiofs --bin studiofs cli::status
+    cargo test -p studiofs --bin studiofs cli::mounted_runtime
     cargo test -p studiofs --bin studiofs diagnostics
     cargo test -p studiofs --bin studiofs path_sync
     cargo check -p studiofs
@@ -129,3 +149,19 @@ The build script reads the outer Git identity for the version suffix. All
 passed. The diagnostics filter passed 129 with this one opt-in case skipped,
 the CLI regression passed six and the lint policy passed seven. A redundant
 clone in the frame test was removed before the successful strict lint run.
+
+Revision 2026-12-27. Recorded SFS-1113 process coverage and the checks
+added after observing the extended drive prefix and malformed reply failures.
+Initially seven tests failed with no Find command. Then three of four unit
+tests and nine of ten process tests passed. The new path checks fixed both
+failures. A focused long_root assertion then exposed the generic error for
+oversized encoded requests. Report the 64 KiB limit without request content.
+Keep Unix fixtures inside the test module so the production panic check can
+exclude them. All five Find unit tests and ten process tests now pass.
+
+The final Linux run also passed 129 diagnostics checks and the separate
+v0.3.3 binary case, 16 CLI parser checks, 33 status checks, 15 path-sync
+checks, four mounted-runtime checks, six path command integration tests and
+seven production policy checks. One status test also matches diagnostics.
+This gives 225 distinct passing tests. Package check, strict all-target
+Clippy, formatting and diff checks passed. See target/find-logs/final-linux.log.

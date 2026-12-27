@@ -1,4 +1,24 @@
 use super::*;
+use studiofs_vfs::find::{FilterError, FindFilters};
+
+/// Validate once before discovery, even when there is no running mount.
+pub(crate) struct FindQuery {
+    filters: FindFilters,
+    node_budget: Option<usize>,
+}
+
+impl FindQuery {
+    pub(crate) fn new(
+        filters: FindFilters,
+        node_budget: Option<usize>,
+    ) -> Result<Self, FilterError> {
+        filters.compile()?;
+        Ok(Self {
+            filters,
+            node_budget,
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct LocalDiagnosticsClient {
@@ -767,26 +787,23 @@ impl LocalDiagnosticsClient {
         Ok(stream)
     }
 
-    #[cfg_attr(
-        not(all(test, unix)),
-        expect(dead_code, reason = "v7 client for the subsequent find CLI")
-    )]
     pub(crate) async fn find(
         &self,
         root: Vec<u8>,
-        filters: studiofs_vfs::find::FindFilters,
-        node_budget: Option<usize>,
+        query: FindQuery,
         mut sink: impl AsyncFnMut(Vec<find::FindEntry>) -> Result<()>,
     ) -> Result<find::FindStats> {
-        filters.compile()?;
         let request = DiagnosticsRequest::Find(Box::new(find::FindRequest {
             auth_token: self.discovery.auth_token.clone(),
             root,
-            filters,
-            node_budget,
+            filters: query.filters,
+            node_budget: query.node_budget,
         }));
         let mut scratch = vec![0; MAX_DIAGNOSTICS_REQUEST_FRAME_BYTES];
-        let frame = find::encode(&request, &mut scratch).context("find request exceeds 64 KiB")?;
+        let frame = find::encode(&request, &mut scratch).ok_or_else(|| DiagnosticsClientError {
+            code: "request_too_large".into(),
+            message: "find request exceeds 64 KiB".into(),
+        })?;
         let mut stream = self.connect(Some(FIND_PROTOCOL_VERSION)).await?;
         stream.write_all(frame).await?;
         stream.flush().await?;
