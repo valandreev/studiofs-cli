@@ -1,5 +1,7 @@
 # Linux published-file mirror
 
+[Українська (draft)](backup.uk.md)
+
 Use a dedicated service account, a persistent private client root, and a separate empty local directory provisioned in advance. Run discovery once with the existing controller connection option. Protect the connection argument from shell history and process inspection. The backup service itself only needs the discovered state.
 
 ```sh
@@ -23,3 +25,9 @@ Each JSON line reports startup, work, degradation, catch-up or shutdown. A phase
 Send SIGTERM or SIGINT for shutdown. Restart with the same arguments and persistent directories. Interrupted copies are retried from the durable queue. A startup refusal exits nonzero. During operation the service retries failed cycles with bounded backoff.
 
 See [ADR 0022](adr/0022-headless-published-tree-mirror.md) for the published data contract and exclusions.
+
+## Local recovery check
+
+Stop the backup process before comparing a stable directory with an independent list of expected relative paths and SHA-256 hashes. Include empty directories and verify file types. Exclude only the root ownership marker `.studiofs-backup` from the user data comparison. Keep that marker for future restarts. The files are readable offline using ordinary tools such as `find` and `sha256sum`.
+
+The Linux executable currently links the FUSE runtime library even though backup needs no FUSE device. Include the library in the container image. No SMB or NFS qualification is implied. Direct FTP, FTPS and SFTP transfers are deferred.
