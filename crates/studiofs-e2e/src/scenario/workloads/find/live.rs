@@ -1,6 +1,15 @@
 //! Distinguish admission from local commit and publication through public observations.
 use super::*;
 
+pub(super) const DRAFT_COUNT: usize = 64;
+
+pub(super) fn local_draft(row: &Value) -> bool {
+    row["type"] == "f"
+        && row["size"] == 0
+        && row["sync_state"] == "local"
+        && row["detail"] == "pending_writes"
+}
+
 pub(super) fn deferred(row: &Value, admitted: u64, committed: u64) -> bool {
     row["type"] == "f"
         && row["size"] == 0
@@ -69,7 +78,7 @@ pub(super) fn writers(p: &Probe) -> Check {
     // Start the CLI on the first successful admission and keep creating.
     // Process startup can exceed the namespace worker's whole batch window.
     // A live walk may see a prefix. Check every observed name against the
-    // generator and require a local, uncommitted create in that same walk.
+    // generator. A post-open stat on macFUSE may already see the commit.
     let root = live.clone();
     let (doc, files) = thread::scope(|scope| -> Check<_> {
         let (admitted, ready) = mpsc::sync_channel(1);
@@ -85,7 +94,7 @@ pub(super) fn writers(p: &Probe) -> Check {
             )
         });
         let files = run_bounded_mounted_io("admit empty drafts", LIMIT, move || {
-            (0..64)
+            (0..DRAFT_COUNT)
                 .map(|i| {
                     let name = format!("new-{i:03}.exr");
                     let file = fs::File::create_new(root.join(&name))?;
@@ -124,13 +133,20 @@ pub(super) fn writers(p: &Probe) -> Check {
         return Err(fail("missing dirty writer evidence"));
     }
     // Both an admitted create and a committed empty draft can report
-    // pending_writes. Compare the admission mtime with the one assigned by
-    // the namespace commit. No write, rename or setattr touches these files.
+    // pending_writes. No write, rename or setattr touches these files.
     let files = run_bounded_mounted_io("drain namespace creates", LIMIT, move || {
         let Some((_, last, _)) = files.last() else {
             return Err(io::Error::other("empty draft fixture"));
         };
         last.sync_all()?;
+        let mut files = files;
+        if cfg!(target_os = "macos") {
+            // Measure the open handles after the barrier, independently of
+            // whether their first stat preceded the namespace commit.
+            for (_, file, stat) in &mut files {
+                *stat = file.metadata()?;
+            }
+        }
         Ok(files)
     })?;
     let all: Vec<_> = std::iter::once("comp/dirty.exr")
@@ -139,6 +155,12 @@ pub(super) fn writers(p: &Probe) -> Check {
     let settled = p.query("settled", "live", &["--type", "f"], &all, all.len() + 2)?;
     let mut witness = None;
     for ((row, after), (name, _, initial)) in rows[1..].iter().zip(&settled[1..]).zip(&files) {
+        if cfg!(target_os = "macos") {
+            if !local_draft(row) || row["inode"] != after["inode"] {
+                return Err(fail("live draft changed identity or state"));
+            }
+            continue;
+        }
         let admitted = modified(initial)?;
         let committed = after["mtime"]["ns"]
             .as_u64()
@@ -150,8 +172,9 @@ pub(super) fn writers(p: &Probe) -> Check {
             break;
         }
     }
-    let (name, after, admitted, committed) =
-        witness.ok_or_else(|| fail("no pending namespace create observed"))?;
+    if !cfg!(target_os = "macos") && witness.is_none() {
+        return Err(fail("no pending namespace create observed"));
+    }
     p.query(
         "no-false-synced",
         "live",
@@ -159,6 +182,25 @@ pub(super) fn writers(p: &Probe) -> Check {
         &[],
         files.len() + 3,
     )?;
+    let mut checked_open = 0;
+    if cfg!(target_os = "macos") {
+        // Check every open draft against the native handle. This is a separate
+        // claim from the pre-commit visibility exercised by the VFS tests.
+        let open = p.query(
+            "open-drafts",
+            "live",
+            &["--type", "f", "--sync-state", "local"],
+            &all,
+            all.len() + 2,
+        )?;
+        for ((row, after), (_, _, stat)) in open[1..].iter().zip(&settled[1..]).zip(&files) {
+            if !local_draft(row) || row["inode"] != after["inode"] {
+                return Err(fail("missing open draft evidence"));
+            }
+            check_file(row, stat, 0)?;
+            checked_open += 1;
+        }
+    }
     run_bounded_mounted_io("verify live bytes and close", LIMIT, move || {
         if fs::read(dirty)? != DIRTY {
             return Err(io::Error::other("wrong live bytes or EOF"));
@@ -166,6 +208,26 @@ pub(super) fn writers(p: &Probe) -> Check {
         drop((writer, files));
         Ok(())
     })?;
+    let Some((name, after, admitted, committed)) = witness else {
+        for (i, row) in settled[1..].iter().enumerate() {
+            let stat = bounded_mounted_metadata(
+                live.join(format!("new-{i:03}.exr")),
+                "stat released draft",
+                MOUNTED_WRITE_READBACK_TIMEOUT,
+            )?;
+            check_file(row, &stat, 0)?;
+        }
+        fs::write(
+            p.dir.join(OPEN_DRAFTS),
+            serde_json::to_vec_pretty(&json!({
+                "phase": "open-drafts",
+                "checked_open": checked_open,
+                "checked_released": settled.len() - 1,
+                "deferred_verified": false,
+            }))?,
+        )?;
+        return Ok(());
+    };
     // The open handle can still cache the create reply. Require the mounted
     // path to confirm the second timestamp after release, too.
     let path = live.join(&name);

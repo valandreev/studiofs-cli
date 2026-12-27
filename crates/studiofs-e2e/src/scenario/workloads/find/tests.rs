@@ -62,3 +62,30 @@ fn phase_names_alone_cannot_certify_an_interrupted_run() {
     }
     assert!(MountedFind.validate(&ctx).is_err());
 }
+
+#[test]
+fn mounted_draft_phase_identifies_the_evidence_actually_required() {
+    if cfg!(target_os = "macos") {
+        assert!(PHASES.contains(&"open-drafts"));
+        assert!(!PHASES.contains(&"deferred"));
+    } else {
+        assert!(PHASES.contains(&"deferred"));
+        assert!(!PHASES.contains(&"open-drafts"));
+    }
+}
+
+#[test]
+fn open_draft_requires_empty_local_file_and_pending_writes() {
+    let entry = json!({"type":"f","size":0,"sync_state":"local","detail":"pending_writes"});
+    assert!(live::local_draft(&entry));
+    for (key, wrong) in [
+        ("type", json!("d")),
+        ("size", json!(1)),
+        ("sync_state", json!("synced")),
+        ("detail", json!("local-only")),
+    ] {
+        let mut changed = entry.clone();
+        changed[key] = wrong;
+        assert!(!live::local_draft(&changed));
+    }
+}

@@ -34,7 +34,10 @@ const PHASES: &[&str] = &[
     "writers",
     "settled",
     "no-false-synced",
+    #[cfg(not(target_os = "macos"))]
     "deferred",
+    #[cfg(target_os = "macos")]
+    "open-drafts",
     "busy",
     "rename",
     "reclaimed",
@@ -46,6 +49,7 @@ const PHASES: &[&str] = &[
     "unmounted",
 ];
 const EVIDENCE: &str = "find.ndjson";
+const OPEN_DRAFTS: &str = "open-drafts.json";
 const LIMIT: Duration = Duration::from_secs(90);
 type Check<T = ()> = Result<T, ScenarioError>;
 
@@ -123,6 +127,14 @@ impl Scenario for MountedFind {
                 }
                 "published" => data["exit"] == 0 && result["result"] == "synced",
                 "budget" => data["exit"] == 5 && result["stats"]["truncated"] == true,
+                "open-drafts" => {
+                    data["exit"] == 0
+                        && result["stats"]["truncated"] == false
+                        && result["entries"].as_array().is_some_and(|entries| {
+                            entries.len() == live::DRAFT_COUNT + 1
+                                && entries[1..].iter().all(live::local_draft)
+                        })
+                }
                 "deferred" => data["admitted_ns"]
                     .as_u64()
                     .zip(data["committed_ns"].as_u64())
@@ -144,6 +156,8 @@ impl Scenario for MountedFind {
         Ok(vec![
             format!("artifacts/scenarios/{NAME}/{EVIDENCE}"),
             format!("artifacts/scenarios/{NAME}/paths.nul"),
+            #[cfg(target_os = "macos")]
+            format!("artifacts/scenarios/{NAME}/{OPEN_DRAFTS}"),
         ])
     }
 

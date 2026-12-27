@@ -517,7 +517,17 @@ Inspect `report.json`, `cleanup.json` and
 `artifacts/scenarios/mounted-find/{find.ndjson,paths.nul}` under
 `target/e2e-runs/<run-id>/`. The [Find gate](local-first-validation-matrix.md#metadata-search-gate-adr-0021)
 checks the local serving view against known bytes and mounted attributes,
-including a dirty child under a synced parent and an admitted create.
+including a dirty child under a synced parent. Linux and Windows require
+a deferred create with distinct admission and commit timestamps. On macFUSE,
+the first stat after open can already reflect the commit. The `open-drafts`
+phase checks all 64 live drafts against open handles and checks the settled
+attributes after release. The scenario lists `open-drafts.json` in
+`report.json` with both counts and `deferred_verified: false`. It does
+not establish pre-commit visibility.
+Run the VFS tests `serving_view_matches_mount_without_payload_demand` and
+`direct_roots_see_scratch_and_pending_creates_under_a_readable_parent`
+separately for that invariant.
+
 Look for the exact frame and alias sets, scratch inclusion, retained trash
 exclusion, a symlink without descendants, filter counts and a budget stop
 (exit 5). Unix passes the original bytes of the NUL records, including an
