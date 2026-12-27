@@ -844,9 +844,10 @@ acceptance. Use synthetic fixtures and keep automatic placement disabled.
 
 | Gate | Evidence required |
 | --- | --- |
-| Policy and traversal | Exercise file assignment, directory inheritance, reset, explicit recursion, stable existing children, rename replacement, aliases, ACL denial, skipped subtrees, budget truncation, cancellation and resume under concurrent changes. |
+| Policy and traversal | Exercise file assignment, directory inheritance, reset, recursion preserving explicit descendant selections, stable existing children, rename replacement, aliases, ACL denial, skipped subtrees, budget truncation, cancellation and resume under concurrent changes. |
 | Identity and protection | Resolve only published canonical fragments. Test shared slices, hot conflicts, retained snapshots, old untagged writes, dirty data, stale generations and policy changes in flight. Preserve payload identity, snapshot reads, unlink, janitor and GC behavior. |
 | Backend parity | Run the same two-client cases on PostgreSQL and Valkey with supported old and new writers. Check ordinary mount, remount, read, write and delete, policy survival across restart, replay, checkpoint and dump/load, missed notifications, stale revision rejection and unsupported tier versions. |
+| Mounted diagnostics | Negotiate with v5, v6 and v7 mounts and clients in both directions. Preserve supported legacy operations and reject unsupported tier requests before sending a new wire tag. |
 | Provider isolation | Verify unconfigured behavior, supported fresh classes, tag preservation, conflicting writers, rule drift, size thresholds and unsupported archive or migration requests. Prove no operator rule mutation, direct destination access or source deletion by StudioFS. |
 | Read and restore | Use rebuilt native clients and registered mounted scenarios. Compare exact encrypted full and range reads with warm and cold caches before and after transition, during restore, after renewal and through actual expiry. Exercise timeouts, outage, partial failure and late completion. |
 | Accounting STOP | Compare per-key HEAD against LIST, controlled destination isolation and independent restore-expiry evidence. Reconcile duplicate pages, mixed fragments, compressed lengths, shared references and concurrent old writes. Require unknown totals on gaps and no capacity claims. |

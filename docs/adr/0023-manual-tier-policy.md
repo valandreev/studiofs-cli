@@ -36,7 +36,9 @@ a namespace or needs credentials for the provider's destination.
   [status](0016-per-path-sync-status-and-barrier.md) and
   [search](0021-mounted-metadata-search.md). Honor ACLs and mutation authority.
   Keep search and sync status meanings unchanged. For explicit recursion,
-  preview scope and conflicts, walk in bounded batches, never follow symlinks,
+  preview scope and conflicts. Preserve and report explicitly selected descendant
+  policies, including hot protection. Change those selections only by targeting
+  the inode directly. Walk in bounded batches, never follow symlinks,
   deduplicate aliases and report skipped, failed and truncated work. Revalidate
   membership and revisions on resume. Cancel stops new work. Report committed
   changes and provider work already in flight. A live walk can miss changes.
@@ -106,11 +108,19 @@ Never append incompatible fields to strict formats, change baseline events,
 raise ordinary capability requirements or open redb from a second process.
 
 The [support window](../persisted-format-compatibility.md#scope-and-binding-decisions)
-includes 0.2.5+ on supported backends and earlier 0.3.x peers. They retain
+starts at 0.2.5 for PostgreSQL and 0.2.7 for Valkey and includes earlier
+0.3.x peers. They retain
 mount, remount, read, write and delete access without tier awareness. Missing
 or newer tier capabilities disable tier operations only. If an old writer or
 maintenance operation can erase policy or break reads, block feature activation.
 No additional requirement on an existing mount.
+
+Keep optional tier capabilities outside the safety-critical `event.`,
+`payload.` and `checkpoint.` namespaces. Keep Valkey's `P:{global}:layout`
+and `studiofs_meta_v1` frozen while 0.2.7 or 0.2.8 is supported. Follow
+ADR 0020's same-connection `WAITAOF 1 0` durability gate for durable writes,
+including any compatible `EVAL` extension. Include new per-volume keys in
+destroy cleanup and account for them in dump/load.
 
 ## Observed hot payload bytes remain unknown
 
