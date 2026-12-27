@@ -97,9 +97,14 @@ and output, including when a batch splits. Count only emitted paths in
 encoded frame size as well as entry count. Fail explicitly if one entry
 cannot fit.
 
+Keep the connection open in both directions through the terminal frame.
+After sending Find, send no further requests. Closing the write half signals
+cancellation, even if the client is still reading.
+
 Admit at most two searches per mount. Reject a third immediately as busy.
-Use owned IPC workers outside platform callbacks. Socket backpressure
-pauses production between batches without pinning a transaction. Check
+During shutdown, close the stream even when the mount holds both slots
+to drain workers. Use owned IPC workers outside platform callbacks. Socket
+backpressure pauses production between batches without pinning a transaction. Check
 cancellation between batches, cancel on disconnect or shutdown, and join
 workers before releasing VFS resources. Existing health collection stays
 independent. SFS-1111 implements this transport.

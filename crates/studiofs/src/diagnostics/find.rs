@@ -228,12 +228,17 @@ pub(super) async fn serve(
     reader: &mut (impl AsyncBufRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
 ) -> Result<()> {
-    let Ok(_slot) = paths.find_slots.try_acquire() else {
-        return write_reply(writer, error("busy", "mount search limit reached")).await;
-    };
+    // Shutdown drains both permits. Never report that drain as contention.
     if paths.cancel.is_cancelled() {
         return Ok(());
     }
+    let slot = paths.find_slots.try_acquire();
+    if paths.cancel.is_cancelled() {
+        return Ok(());
+    }
+    let Ok(_slot) = slot else {
+        return write_reply(writer, error("busy", "mount search limit reached")).await;
+    };
     let cancel = paths.cancel.child_token();
     let worker_cancel = cancel.clone();
     let vfs = paths.vfs.clone();

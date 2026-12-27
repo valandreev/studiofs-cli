@@ -377,6 +377,67 @@ fn stalled_streams_apply_backpressure_without_blocking_health_or_shutdown() {
 }
 
 #[test]
+fn shutdown_takes_precedence_over_saturated_find_slots() {
+    let fixture = ContractVfsFixture::new("find-admission").unwrap();
+    let paths = paths::PathDiagnostics::new(fixture.vfs());
+    // Start at dispatch. Cancellation during a frame read would close the
+    // connection before this already authenticated request reaches serve.
+    let request = find::FindRequest {
+        auth_token: String::new(),
+        root: b".".to_vec(),
+        filters: FindFilters::default(),
+        node_budget: None,
+    };
+    fixture.runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, server) = UnixStream::pair().unwrap();
+            paths.cancel.cancel();
+            let _idle = paths
+                .find_slots
+                .acquire_many(find::MAX_SEARCHES as u32)
+                .await
+                .unwrap();
+            {
+                let (read, mut write) = server.into_split();
+                find::serve(&paths, request, &mut BufReader::new(read), &mut write)
+                    .await
+                    .unwrap();
+            }
+            let error = read_response(&mut BufReader::new(client))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[tokio::test]
+async fn single_oversized_find_entry_is_rejected_over_a_socket() {
+    let (mut peer, client) = UnixStream::pair().unwrap();
+    let mut reader = BufReader::new(client);
+    // The octets alone expand to four bytes each, before the JSON envelope.
+    let mut bytes = br#"{"type":"find_batch","entries":[{"rel_path":["#.to_vec();
+    bytes.extend_from_slice(&b"255,".repeat(MAX_DIAGNOSTICS_RESPONSE_FRAME_BYTES / 4));
+    bytes.pop();
+    bytes.extend_from_slice(br#"],"inode":1,"type":"f","size":0,"mtime_ns":0}]}"#);
+    bytes.push(b'\n');
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (sent, reply) = tokio::join!(peer.write_all(&bytes), read_response(&mut reader));
+        sent.unwrap();
+        let error = reply.unwrap_err().to_string();
+        assert!(error.contains("exceeded"));
+        assert!(error.contains(&MAX_DIAGNOSTICS_RESPONSE_FRAME_BYTES.to_string()));
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
 fn request_limit_counts_json_escapes_octets_and_newline() {
     let fixture = ContractVfsFixture::new("find-limits").unwrap();
     serve(&fixture, async |d| {

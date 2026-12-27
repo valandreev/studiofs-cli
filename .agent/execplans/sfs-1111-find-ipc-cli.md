@@ -16,8 +16,14 @@ request JSON lines and distinguish complete, truncated and interrupted output.
 - [x] 2026-12-27 11:11 UTC. Verified the tagged binary, diagnostics regressions, formatting, compilation and strict Clippy for SFS-1111.
 - [x] 2026-12-27 11:13 UTC. Ran the CLI process tests before and after registering Find in read-only startup.
 - [x] 2026-12-27 11:16 UTC. Verified all formats, deadlines on test peers, target selection, request caps, interruption and loss of mount ownership.
+- [x] 2026-12-27 11:31 UTC. Verified shutdown during admission and an oversized single-entry reply on a Unix socket.
 
 ## Surprises & Discoveries
+
+A test that cancelled before sending the Find frame reached a broken pipe
+because the outer read loop already checks cancellation. Test the narrower
+race after authentication by dispatching a decoded request to Find while
+the mount holds both permits for shutdown.
 
 The server stops client handlers after a deadline. Dropping a blocking task
 handle lets work continue, so a Find must remain owned through shutdown.
@@ -165,3 +171,15 @@ checks, four mounted-runtime checks, six path command integration tests and
 seven production policy checks. One status test also matches diagnostics.
 This gives 225 distinct passing tests. Package check, strict all-target
 Clippy, formatting and diff checks passed. See target/find-logs/final-linux.log.
+
+Revision 2026-12-27 after SFS-1111 review. Reproduce with the command below.
+
+    cargo test -p studiofs --bin studiofs diagnostics::tests::ipc_v7:: -- --skip released_binary_status_and_wait_against_v7
+
+Before the change the dispatched request returned busy with both permits
+held during shutdown. Eleven tests passed and one failed. Check cancellation
+before and immediately after the permit attempt, including a failed attempt.
+All twelve tests now pass. The Unix socket test also rejects a single entry
+whose encoded octets exceed the response limit. ADR 0021 documents why
+clients keep both halves of the connection open. Local logs are under
+`target/find-logs/shutdown-*.log`.
