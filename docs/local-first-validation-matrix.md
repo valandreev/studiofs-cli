@@ -834,3 +834,20 @@ Local tests alone cannot establish mounted or throughput results.
 | Cancellation and refresh | Rename between batches without replaying names. Disconnect a blocked reader, cancel and join on shutdown, verify locks are released and old transactions end. |
 | Concurrency and compatibility | Hold two searches, reject a third immediately with 6, then reclaim capacity. Verify owner authentication, escape rejection, v5 collection, 0.3.3 v6 status and wait against v7, unsupported Find on v6 and mount loss with 3. |
 | Performance and mounted qualification | SFS-1112 measures warm 1M traversal (target ≤5 s), memory and foreground latency. SFS-1114 requires a registered Linux FUSE and WinFSP scenario and macFUSE smoke with rebuilt binaries. |
+
+## Tier policy gate (ADR 0022)
+
+[Manual tier policy](adr/0022-manual-tier-policy.md) is a contract.
+[SFS-1242](sfs-1242-provider-qualification.md) supplies limited disposable
+provider evidence. The following are required checks, not completed Stage A
+acceptance. Use synthetic fixtures and keep automatic placement disabled.
+
+| Gate | Evidence required |
+| --- | --- |
+| Policy and traversal | Exercise file assignment, directory inheritance, reset, explicit recursion, stable existing children, rename replacement, aliases, ACL denial, skipped subtrees, budget truncation, cancellation and resume under concurrent changes. |
+| Identity and protection | Resolve only published canonical fragments. Test shared slices, hot conflicts, retained snapshots, old untagged writes, dirty data, stale generations and policy changes in flight. Preserve payload identity, snapshot reads, unlink, janitor and GC behavior. |
+| Backend parity | Run the same two-client cases on PostgreSQL and Valkey with supported old and new writers. Check ordinary mount, remount, read, write and delete, policy survival across restart, replay, checkpoint and dump/load, missed notifications, stale revision rejection and unsupported tier versions. |
+| Provider isolation | Verify unconfigured behavior, supported fresh classes, tag preservation, conflicting writers, rule drift, size thresholds and unsupported archive or migration requests. Prove no operator rule mutation, direct destination access or source deletion by StudioFS. |
+| Read and restore | Use rebuilt native clients and registered mounted scenarios. Compare exact encrypted full and range reads with warm and cold caches before and after transition, during restore, after renewal and through actual expiry. Exercise timeouts, outage, partial failure and late completion. |
+| Accounting STOP | Compare per-key HEAD against LIST, controlled destination isolation and independent restore-expiry evidence. Reconcile duplicate pages, mixed fragments, compressed lengths, shared references and concurrent old writes. Require unknown totals on gaps and no capacity claims. |
+| Automatic gate | Reject activation while unqualified. Verify no automatic cold writes, whole-file recall on one-off demand, hard write admission or change to logical quota. Any future coordinator, hysteresis and selective recall need separate evidence. |
