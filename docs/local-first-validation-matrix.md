@@ -835,9 +835,9 @@ Local tests alone cannot establish mounted or throughput results.
 | Concurrency and compatibility | Hold two searches, reject a third immediately with 6, then reclaim capacity. Verify owner authentication, escape rejection, v5 collection, 0.3.3 v6 status and wait against v7, unsupported Find on v6 and mount loss with 3. |
 | Performance and mounted qualification | SFS-1112 measures warm 1M traversal (target ≤5 s), memory and foreground latency. SFS-1114 requires a registered Linux FUSE and WinFSP scenario and macFUSE smoke with rebuilt binaries. |
 
-## Tier policy gate (ADR 0022)
+## Tier policy gate (ADR 0023)
 
-[Manual tier policy](adr/0022-manual-tier-policy.md) is a contract.
+[Manual tier policy](adr/0023-manual-tier-policy.md) is a contract.
 [SFS-1242](sfs-1242-provider-qualification.md) supplies limited disposable
 provider evidence. The following are required checks, not completed Stage A
 acceptance. Use synthetic fixtures and keep automatic placement disabled.

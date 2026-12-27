@@ -4,7 +4,7 @@
 Stage A contract. Implementation and mounted acceptance are pending.
 [Provider qualification](../sfs-1242-provider-qualification.md) remains open
 for expiry and exact residency. Automatic placement stays disabled.
-See the [validation matrix](../local-first-validation-matrix.md#tier-policy-gate-adr-0022).
+See the [validation matrix](../local-first-validation-matrix.md#tier-policy-gate-adr-0023).
 
 ## Decision
 
