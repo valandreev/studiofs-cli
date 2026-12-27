@@ -882,11 +882,12 @@ fn backup_source_valkey_replays_without_writer() {
         .unwrap();
     writer.flush_metadata().unwrap();
     let before = live.head_version();
+    let private = TempDir::new_in(dir.path()).unwrap();
     let mut reader = live
         .rt
         .block_on(BackupSource::from_binding(
             live.format.clone(),
-            dir.path(),
+            private.path(),
             "*",
         ))
         .unwrap();

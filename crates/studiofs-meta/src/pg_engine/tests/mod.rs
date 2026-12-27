@@ -1038,16 +1038,44 @@ fn backup_source_pg_replays_without_writer() {
             checkpoint.checkpoint_version,
         )
         .unwrap();
+    let private = tempfile::tempdir_in(dir.path()).unwrap();
     let open = |who: &str| {
         rt.block_on(super::backup_source::BackupSource::open(
             &discovered,
-            dir.path(),
+            private.path(),
             who,
         ))
     };
     let mut reader = open("a").unwrap();
     assert!(open("a").is_err());
     let before = rt.block_on(reader.reconcile()).unwrap();
+    let rotate = |endpoint: &str| {
+        let mut fresh = info.clone();
+        fresh.endpoint = endpoint.to_owned();
+        fresh.access_key = "fixture-rotation".into();
+        let bytes = serde_json::to_vec(&fresh).unwrap();
+        let id = volume.volume_id;
+        run_async(with_pg_test_client(&dsn, |client| async move {
+            client
+                .execute(
+                    "UPDATE metadata_state SET format_info=$1 WHERE vol=$2",
+                    &[&bytes, &id],
+                )
+                .await
+                .map_err(|e| MetaError::Storage(pg_err(e)))?;
+            Ok(())
+        }))
+        .unwrap();
+    };
+    rotate("http://127.0.0.1:9011");
+    assert_eq!(rt.block_on(reader.reconcile()).unwrap(), before);
+    assert_eq!(reader.settings().unwrap().endpoint, "http://127.0.0.1:9011");
+    assert!(reader.settings().unwrap().access_key == "fixture-rotation");
+    rotate("ftp://invalid.test");
+    assert!(rt.block_on(reader.reconcile()).is_err());
+    assert!(reader.settings().is_err());
+    rotate(&info.endpoint);
+    assert_eq!(rt.block_on(reader.reconcile()).unwrap(), before);
     writer.create_dir(ROOT_INO, b"next", 0, 0, 0o755).unwrap();
     writer.flush_metadata().unwrap();
     let cut = rt.block_on(reader.reconcile()).unwrap();
@@ -1100,7 +1128,10 @@ fn backup_source_pg_replays_without_writer() {
     writer.flush_metadata().unwrap();
     let restricted = rt.block_on(reader.reconcile()).unwrap();
     assert!(reader.file(&path).is_err());
-    assert!(reader.children(restricted, &[], b"", 10).is_err());
+    let allowed = reader.children(restricted, &[], b"", 10).unwrap();
+    assert!(allowed.incomplete);
+    assert_eq!(allowed.entries.len(), 2);
+    assert_eq!(allowed.entries[1].chain[0].0, b"next");
     writer
         .set_acl_rule(ROOT_INO, "*", AccessLevel::NoAccess)
         .unwrap();
@@ -1115,4 +1146,13 @@ fn backup_source_pg_replays_without_writer() {
     volume.update_uuid(&Uuid::new_v4().to_string());
     assert!(rt.block_on(reader.reconcile()).is_err());
     assert!(reader.settings().is_err());
+}
+
+#[test]
+fn backup_source_rejects_writer_root() {
+    let dir = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+    let info = format_info("role", "uuid", "invalid", 1);
+    seed_local(&dir.path().join("client.redb"), &info);
+    assert!(super::backup_source::bind(dir.path(), &info, "*").is_err());
+    assert!(!dir.path().join("backup-role").exists());
 }

@@ -24,8 +24,26 @@ fn refused() -> MetaError {
     MetaError::Storage("backup source identity or access refused".into())
 }
 
-fn bind(root: &Path, info: &FormatInfo, who: &str) -> MetaResult<File> {
+pub(super) fn bind(root: &Path, info: &FormatInfo, who: &str) -> MetaResult<File> {
     let path = root.join("backup-role");
+    let existing = path.try_exists().map_err(|_| refused())?;
+    for entry in root.read_dir().map_err(|_| refused())? {
+        let entry = entry.map_err(|_| refused())?;
+        let kind = entry.file_type().map_err(|_| refused())?;
+        // Crashes can leave private replica directories. Never open or
+        // remove an old replica while establishing a new session.
+        if existing
+            && ((entry.file_name() == "backup-role" && kind.is_file())
+                || (kind.is_dir()
+                    && entry
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(b"backup-replica-")))
+        {
+            continue;
+        }
+        return Err(refused());
+    }
     let key = postcard::to_stdvec(&(
         "backup-v1",
         &info.uuid,
@@ -37,12 +55,12 @@ fn bind(root: &Path, info: &FormatInfo, who: &str) -> MetaResult<File> {
     let mut file = File::options()
         .read(true)
         .write(true)
-        .create(true)
+        .create_new(!existing)
         .truncate(false)
         .open(path)
         .map_err(|_| refused())?;
     file.try_lock().map_err(|_| refused())?;
-    if file.metadata().map_err(|_| refused())?.len() == 0 {
+    if !existing {
         file.write_all(&key)
             .and_then(|()| file.sync_all())
             .map_err(|_| refused())?;
@@ -129,7 +147,7 @@ impl BackupSource {
             || fresh.data_prefix != self.info.data_prefix
             || fresh.block_size != self.info.block_size
             || fresh.encryption != self.info.encryption
-            || fresh.endpoint.trim().is_empty()
+            || crate::s3_endpoint::normalize_s3_endpoint_transport(&fresh.endpoint).is_err()
         {
             return Err(refused());
         }
@@ -153,7 +171,10 @@ impl BackupSource {
             if desc.volume_uuid != fresh.uuid || desc.volume_id != id {
                 return Err(refused());
             }
-            let dir = tempfile::tempdir_in(&self.root).map_err(|_| refused())?;
+            let dir = tempfile::Builder::new()
+                .prefix("backup-replica-")
+                .tempdir_in(&self.root)
+                .map_err(|_| refused())?;
             let local = RedbMetaEngine::open(dir.path().join("published.redb"))?;
             local.import_serving_checkpoint(&checkpoint)?;
             local.set_format_info(&fresh)?;
@@ -241,12 +262,32 @@ use crate::schema::{
 use sha2::{Digest, Sha256};
 
 fn eligible(parent: u64, name: &[u8]) -> bool {
-    !matches!(name, b".DS_Store" | b"Thumbs.db" | b"desktop.ini")
-        && (parent != ROOT_INO
-            || !(matches!(
-                name,
-                b".Trashes" | b".Spotlight-V100" | b".fseventsd" | b".Trash" | b".studiofs"
-            ) || name.starts_with(b".Trash-")))
+    if matches!(name, b".DS_Store" | b"Thumbs.db" | b"desktop.ini") {
+        return false;
+    }
+    if parent != ROOT_INO {
+        return true;
+    }
+    let reserved: &[&[u8]] = &[
+        b".Trashes",
+        b".Spotlight-V100",
+        b".fseventsd",
+        b".Trash",
+        b".studiofs",
+        b".studiofs-retained",
+        b"$RECYCLE.BIN",
+        b".studiofs-runtime-stats",
+    ];
+    !reserved.iter().any(|r| name.eq_ignore_ascii_case(r))
+        && !name
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b".Trash-"))
+}
+
+fn unpublished(attr: &InodeAttr) -> bool {
+    attr.kind == FileType::RegularFile
+        && attr.committed_size == 0
+        && attr.committed_content_epoch == 0
 }
 
 /// Raw relative components, with the inode observed at each step.
@@ -273,22 +314,25 @@ pub struct Generation {
     pub mapping: [u8; 32],
 }
 
-/// A page is complete only at the requested cut and without a resume key.
+/// Accumulate incomplete coverage across all pages of a directory.
+/// A missing resume key means only that the cursor reached the end.
 pub struct Page {
+    /// True if a denied or unresolved row prevents proving absence.
+    pub incomplete: bool,
     /// Eligible children in raw name order.
     pub entries: Vec<Binding>,
     /// Last scanned key if another page is required.
     pub resume: Option<Vec<u8>>,
 }
 
-fn checked(row: crate::engine::OrderedChild) -> MetaResult<InodeAttr> {
+fn checked(row: crate::engine::OrderedChild) -> MetaResult<Option<InodeAttr>> {
     if row.access == Some(AccessLevel::NoAccess) {
         return Err(MetaError::Storage("backup subtree ACL denied".into()));
     }
     if row.scratch {
         return Err(refused());
     }
-    row.attr.ok_or_else(refused)
+    Ok(row.attr.filter(|attr| !unpublished(attr)))
 }
 
 impl BackupSource {
@@ -306,7 +350,8 @@ impl BackupSource {
             if attr.kind != FileType::Directory || !eligible(attr.ino, name) || !valid_name(name) {
                 return Err(refused());
             }
-            attr = checked(snap.walk_lookup(attr.ino, name, &self.who, true)?)?;
+            attr =
+                checked(snap.walk_lookup(attr.ino, name, &self.who, true)?)?.ok_or_else(refused)?;
             if attr.ino == ROOT_INO || chain.iter().any(|(_, ino)| *ino == attr.ino) {
                 return Err(refused());
             }
@@ -341,10 +386,12 @@ impl BackupSource {
         let snap = replica.local.open_path_snapshot(true)?;
         let mut rows = snap.ordered_children(attr.ino, after, &self.who)?;
         let mut entries = Vec::new();
+        let mut incomplete = false;
         let mut resume = None;
         for _ in 0..limit {
             let Some(row) = rows.next() else {
                 return Ok(Page {
+                    incomplete,
                     entries,
                     resume: None,
                 });
@@ -358,10 +405,16 @@ impl BackupSource {
             if !eligible(attr.ino, &name) || row.scratch {
                 continue;
             }
-            let child = checked(row)?;
-            if child.is_unpublished_empty_draft() {
+            if row.access == Some(AccessLevel::NoAccess) {
+                incomplete = true;
                 continue;
             }
+            let Some(child) = checked(row)? else {
+                // The serving cursor cannot distinguish filtered rows
+                // from dangling inode references. Never infer absence.
+                incomplete = true;
+                continue;
+            };
             if child.ino == ROOT_INO || parent.chain.iter().any(|(_, ino)| *ino == child.ino) {
                 return Err(refused());
             }
@@ -373,14 +426,18 @@ impl BackupSource {
                 kind: child.kind,
             });
         }
-        Ok(Page { entries, resume })
+        Ok(Page {
+            incomplete,
+            entries,
+            resume,
+        })
     }
 
     /// Borrow the immutable replica for the duration of one copy attempt.
     /// The mutable reconcile operation cannot run while this view is in use.
     pub fn file(&self, path: &[Vec<u8>]) -> MetaResult<PublishedFile<'_>> {
         let (binding, attr) = self.resolve(path)?;
-        if attr.kind != FileType::RegularFile || attr.is_unpublished_empty_draft() {
+        if attr.kind != FileType::RegularFile {
             return Err(refused());
         }
         let mut file = PublishedFile {
@@ -480,4 +537,39 @@ fn backup_source_exclusions() {
     assert!(!eligible(42, b".DS_Store"));
     assert!(eligible(42, b"\xff"));
     assert!(eligible(42, b".Trashes"));
+}
+
+#[test]
+fn backup_source_private_roots() {
+    for name in [
+        b".studiofs-retained".as_slice(),
+        b".StudioFS-Retained",
+        b"$Recycle.Bin",
+        b".studiofs-runtime-stats",
+        b".TRASHES",
+    ] {
+        assert!(!eligible(ROOT_INO, name));
+    }
+}
+#[test]
+fn backup_source_filtered_row() {
+    assert!(
+        checked(crate::engine::OrderedChild {
+            name: b"pending".to_vec(),
+            scratch: false,
+            attr: None,
+            access: None
+        })
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[test]
+fn backup_source_unpublished() {
+    let mut attr = InodeAttr::new_file(42, ROOT_INO, 0, 0, 0o644);
+    attr.upload_state = crate::schema::UploadState::Updating;
+    assert!(unpublished(&attr));
+    attr.committed_content_epoch = 1;
+    assert!(!unpublished(&attr));
 }
