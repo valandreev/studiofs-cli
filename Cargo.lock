@@ -4991,6 +4991,7 @@ version = "0.3.5"
 dependencies = [
  "aws-sdk-s3",
  "aws-smithy-http-client",
+ "base64 0.22.1",
  "bitflags 2.13.2",
  "bytes",
  "chacha20poly1305",
@@ -4999,6 +5000,8 @@ dependencies = [
  "futures",
  "hkdf",
  "http",
+ "httpdate",
+ "md-5",
  "opendal",
  "opendal-http-transport-reqwest",
  "quick-xml 0.42.0",

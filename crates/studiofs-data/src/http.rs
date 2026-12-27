@@ -51,6 +51,15 @@ pub fn client_tls_config() -> std::io::Result<ClientConfig> {
 }
 
 pub(crate) fn s3_transport() -> opendal::Result<HttpTransporter> {
+    build_transport(false)
+}
+
+/// Signed control requests must never follow a redirect to another resource.
+pub(crate) fn tier_transport() -> opendal::Result<HttpTransporter> {
+    build_transport(true)
+}
+
+fn build_transport(no_redirect: bool) -> opendal::Result<HttpTransporter> {
     let default_redirect = reqwest::redirect::Policy::default();
     let tls = client_tls_config().map_err(|error| {
         Error::new(ErrorKind::ConfigInvalid, "could not load S3 TLS roots").set_source(error)
@@ -58,6 +67,9 @@ pub(crate) fn s3_transport() -> opendal::Result<HttpTransporter> {
     let client = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if no_redirect {
+                return attempt.stop();
+            }
             if is_https_downgrade(attempt.previous().last(), attempt.url()) {
                 return attempt.error("S3 redirect would downgrade HTTPS to HTTP");
             }
@@ -149,7 +161,10 @@ impl HttpTransport for S3ResponseGuard {
     }
 }
 
-async fn read_bounded_body(mut body: HttpBody, limit: usize) -> opendal::Result<Option<Bytes>> {
+pub(crate) async fn read_bounded_body(
+    mut body: HttpBody,
+    limit: usize,
+) -> opendal::Result<Option<Bytes>> {
     let mut buffered = BytesMut::new();
     loop {
         let chunk = body.read().await?;

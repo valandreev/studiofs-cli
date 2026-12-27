@@ -1,5 +1,6 @@
 //! DataStore — S3 storage abstraction via OpenDAL.
 
+pub mod tier;
 use crate::compression::{EncodedFragment, StoreRawReason, compress_fragment_admitted};
 use crate::crypto::{self, ObjectCipher, VolumeMasterKey};
 use crate::envelope::{
