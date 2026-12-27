@@ -79,6 +79,11 @@ fn at(dir: &File, name: &[u8], flags: O) -> io::Result<File> {
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Id(u64, u64, u64);
+// A bind mount can expose the same directory under another mount ID.
+// Keep full Id equality for availability checks after binding.
+fn same_directory(a: Id, b: Id) -> bool {
+    a.0 == b.0 && a.1 == b.1
+}
 fn id(f: &File) -> io::Result<Id> {
     let m = f.metadata()?;
     let st = fs::statx(f, "", fs::AtFlags::EMPTY_PATH, fs::StatxFlags::MNT_ID)?;
@@ -135,7 +140,7 @@ impl Target {
         let target_path = path.canonicalize()?;
         if state_path.starts_with(&target_path)
             || target_path.starts_with(&state_path)
-            || id(&local)? == id(&dir)?
+            || same_directory(id(&local)?, id(&dir)?)
             || volume.is_empty()
             || principal.trim().is_empty()
         {
@@ -223,6 +228,21 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backup_target_bind_alias() {
+        let target = Id(7, 42, 1);
+        let alias = Id(7, 42, 2);
+        assert!(same_directory(target, alias));
+        assert_ne!(
+            target, alias,
+            "a remount must still invalidate an active binding"
+        );
+        assert!(!same_directory(target, Id(8, 42, 1)));
+        assert!(!same_directory(target, Id(7, 43, 1)));
+        let (_d, _, t) = fixture();
+        assert!(Target::open(&t, &t, "vol", "alice").is_err());
+        assert_eq!(std::fs::read_dir(t).unwrap().count(), 0);
+    }
     #[test]
     fn backup_target_names() {
         for name in [
