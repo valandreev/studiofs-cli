@@ -15,8 +15,8 @@ can reproduce the measurements without a mount, network or real volume.
 - [x] 2026-12-27 10:39 UTC. Ran the probe at cd61cbf4a. All warm walks met the target.
 - [x] 2026-12-27 10:40 UTC. Checked the first log and drafted the results.
 - [x] 2026-12-27 10:42 UTC. Reproduced cold ACL and stale trial state in the original foreground setup. Verified repeatable ACL hits and attribute misses on the small fixture.
-- [ ] Reseed the same tree and run only the foreground comparison.
-- [ ] Record both commits, raw observations and limitations in docs/perf.
+- [x] 2026-12-27 10:55 UTC. Reseeded the tree and ran only the corrected foreground comparison at 16d752f4c.
+- [x] 2026-12-27 10:56 UTC. Recorded both commits, measurements and limitations in docs/perf.
 
 ## Surprises & Discoveries
 
@@ -53,8 +53,11 @@ At cd61cbf4a, 20 standalone and nine loaded full walks passed, plus
 four all-match width checks. The slowest standalone walk took 1.209 s.
 No optimization was warranted. The first baseline getattr round had higher
 latency than the other two, and the loaded readdir tails have few samples.
-Keep the first standalone and width measurements. Supersede the foreground
-comparison after the rerun.
+The [performance note](../../docs/perf/sfs-1112-find-benchmark.md)
+keeps the first standalone and width measurements. The corrected run at
+16d752f4c measured zero attribute cache hits and 25,472 misses. All nine
+loaded walks completed with 10,000 matches and a million predicate calls.
+The rerun used the same generator and verified 299,975 replacement inodes.
 
 ## Context and Orientation
 
@@ -103,5 +106,7 @@ No additional dependencies.
 
 The initial plan separated generation and measurement from any optimization.
 The original run needed no product optimization. Formatting, VFS check and all-target strict Clippy passed.
-The focused Find suite passed 35 tests each in debug and release. The ignored
-million-path probe ran separately and passed once.
+The focused Find suite passed 35 tests in each profile on the original
+commit and 36 in each after correction. Both ignored probes ran separately
+and passed once each, the full probe before correction and only the
+foreground probe afterward.
