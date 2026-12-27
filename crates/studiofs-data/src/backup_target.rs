@@ -517,7 +517,7 @@ impl Target {
         let name = path.last().ok_or_else(conflict)?;
         let k = key(b'f', &path)?;
         let flags = match (self.read::<Record>(&k)?, existing(&dest, name)?) {
-            (None, None) => fs::RenameFlags::NOREPLACE,
+            (_, None) => fs::RenameFlags::NOREPLACE,
             (Some(prior), Some(f)) if prior.file.is_some() && record.file.is_some() => {
                 verify(&f, &prior)?;
                 fs::RenameFlags::empty()
@@ -564,28 +564,28 @@ impl Target {
         source: &mut BackupSource,
         binding: &Binding,
     ) -> io::Result<()> {
+        source.reconcile().await.map_err(|_| conflict())?;
+        self.directory_at(source, binding)
+    }
+    fn directory_at(&self, source: &BackupSource, binding: &Binding) -> io::Result<()> {
         self.recover()?;
         let path = names(binding);
-        source.reconcile().await.map_err(|_| conflict())?;
         self.authorize(source)?;
         if binding.kind != FileType::Directory
             || source.attributes(&path).map_err(|_| conflict())?.0 != *binding
         {
             return Err(conflict());
         }
-        if let Some(prior) = self.read::<Record>(&key(b'f', &path)?)? {
-            if prior.binding != *binding {
+        if let Some(mut prior) = self.read::<Record>(&key(b'f', &path)?)?
+            && let Some(f) = existing(&self.parent(&path)?, path.last().ok_or_else(conflict)?)?
+        {
+            if prior.file.is_some() {
                 return Err(conflict());
             }
-            verify(
-                &at(
-                    &self.parent(&path)?,
-                    path.last().ok_or_else(conflict)?,
-                    O::RDONLY | O::DIRECTORY,
-                )?,
-                &prior,
-            )?;
+            verify(&f, &prior)?;
+            prior.binding = binding.clone();
             let tx = self.db.begin_write().map_err(db_error)?;
+            put(&tx, &key(b'f', &path)?, &prior)?;
             queue::delivered(&tx, &prior)?;
             return tx.commit().map_err(db_error);
         }
@@ -651,6 +651,10 @@ impl Target {
         old: &Generation,
         new: &Generation,
     ) -> io::Result<()> {
+        source.reconcile().await.map_err(|_| conflict())?;
+        self.move_at(source, old, new)
+    }
+    fn move_at(&self, source: &BackupSource, old: &Generation, new: &Generation) -> io::Result<()> {
         self.recover()?;
         if !same_content(old, new) {
             return Err(conflict());
@@ -664,7 +668,6 @@ impl Target {
         if prior != old {
             return Err(conflict());
         }
-        source.reconcile().await.map_err(|_| conflict())?;
         self.authorize(source)?;
         if !source.vacated(&old.binding).map_err(|_| conflict())?
             || source
@@ -814,3 +817,16 @@ mod queue;
 pub use queue::*;
 
 mod recovery;
+
+#[test]
+fn backup_target_repair_missing() {
+    let (_d, s, t) = tests::fixture();
+    let a = Target::open(&s, &t, "vol", "a").unwrap();
+    let g = generation(b"f", 1);
+    publication_tests::install(&a, g.clone(), b"good").unwrap();
+    std::fs::remove_file(t.join("f")).unwrap();
+    publication_tests::install(&a, g, b"good").unwrap();
+    assert_eq!(std::fs::read(t.join("f")).unwrap(), b"good");
+}
+mod reconcile;
+pub use reconcile::*;

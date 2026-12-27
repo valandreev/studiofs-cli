@@ -441,21 +441,34 @@ impl BackupSource {
         self.resolve(path)
     }
 
-    /// Verify a move's old parent and exact raw name at the current cut.
-    /// A filtered or inaccessible row must never count as a removal.
+    /// Prove absence at the first missing raw component. An inaccessible
+    /// or replaced ancestor cannot authorize removing its descendants.
     pub fn vacated(&self, old: &Binding) -> MetaResult<bool> {
-        let ((name, _), parents) = old.chain.split_last().ok_or_else(refused)?;
-        let path: Vec<_> = parents.iter().map(|(name, _)| name.clone()).collect();
-        let (parent, attr) = self.resolve(&path)?;
-        if old.volume != parent.volume
-            || parent.chain != parents
-            || attr.kind != FileType::Directory
-            || !valid_name(name)
-            || !eligible(attr.ino, name)
-        {
+        let replica = self.view()?;
+        if old.volume != self.info.uuid || old.chain.is_empty() {
             return Err(refused());
         }
-        self.view()?.local.backup_name_absent(attr.ino, name)
+        let snap = replica.local.open_path_snapshot(true)?;
+        let mut parent = ROOT_INO;
+        for (i, (name, ino)) in old.chain.iter().enumerate() {
+            if !valid_name(name) || !eligible(parent, name) {
+                return Err(refused());
+            }
+            if replica.local.backup_name_absent(parent, name)? {
+                return Ok(true);
+            }
+            if i + 1 == old.chain.len() {
+                return Ok(false);
+            }
+            let Some(attr) = checked(snap.walk_lookup(parent, name, &self.who, true)?)? else {
+                return Ok(false);
+            };
+            if attr.ino != *ino || attr.kind != FileType::Directory {
+                return Ok(false);
+            }
+            parent = attr.ino;
+        }
+        Ok(false)
     }
 
     /// Page one directory locally. Restart coverage if a reconcile changed the cut.

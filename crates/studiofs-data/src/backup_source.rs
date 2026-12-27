@@ -28,9 +28,23 @@ pub enum CopyError {
     /// Staging failed independently of the source.
     #[error("staging stream failed")]
     Sink,
+    /// Staging exhausted target capacity.
+    #[error("mirror target full")]
+    Full,
+    /// Staging lost write access.
+    #[error("mirror target read-only")]
+    ReadOnly,
     /// Coalesce the work and return to it later.
     #[error("published generation keeps changing")]
     Busy,
+}
+
+fn sink(e: std::io::Error) -> CopyError {
+    match e.kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => CopyError::Full,
+        std::io::ErrorKind::ReadOnlyFilesystem => CopyError::ReadOnly,
+        _ => CopyError::Sink,
+    }
 }
 
 async fn object(store: &DataStore, id: u64) -> Result<Vec<u8>, CopyError> {
@@ -84,13 +98,13 @@ async fn span(
         let range = bytes
             .get(reference.offset as usize..end as usize)
             .ok_or(CopyError::Corrupt)?;
-        out.write_all(range).map_err(|_| CopyError::Sink)?;
+        out.write_all(range).map_err(sink)?;
     } else {
         const ZERO: &[u8] = &[0; 65536];
         let mut remaining = len as usize;
         while remaining > 0 {
             let count = remaining.min(ZERO.len());
-            out.write_all(&ZERO[..count]).map_err(|_| CopyError::Sink)?;
+            out.write_all(&ZERO[..count]).map_err(sink)?;
             remaining -= count;
         }
     }
@@ -123,7 +137,7 @@ async fn retry<G: Eq, W>(
     mut attempt: impl AsyncFnMut(&mut W) -> Result<(G, G, Result<(), CopyError>), CopyError>,
 ) -> Result<(G, W), CopyError> {
     for index in 0..3 {
-        let mut out = stage().map_err(|_| CopyError::Sink)?;
+        let mut out = stage().map_err(sink)?;
         let (expected, current, result) = attempt(&mut out).await?;
         if current != expected || (index == 0 && result == Err(CopyError::Unavailable)) {
             continue;
@@ -152,8 +166,8 @@ pub async fn copy_latest<W: Write>(
             Ok(store) => stream(&store, &file, out).await,
             Err(_) => Err(CopyError::Unavailable),
         };
-        if result == Err(CopyError::Sink) {
-            return Err(CopyError::Sink);
+        if let Err(e @ (CopyError::Sink | CopyError::Full | CopyError::ReadOnly)) = result {
+            return Err(e);
         }
         source.reconcile().await.map_err(|_| CopyError::Source)?;
         let latest = source.file(path).map_err(|_| CopyError::Source)?;
@@ -267,4 +281,15 @@ mod tests {
         .await;
         assert_eq!(busy, Err(CopyError::Busy));
     }
+}
+
+#[tokio::test]
+async fn backup_source_capacity() {
+    let error = retry::<u64, Vec<u8>>(
+        || Err(std::io::ErrorKind::StorageFull.into()),
+        async |_| Ok((1, 1, Ok(()))),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "mirror target full");
 }

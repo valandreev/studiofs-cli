@@ -13,6 +13,14 @@ use studiofs_meta::{
 #[test]
 #[ignore = "requires dedicated disposable PostgreSQL and RustFS on loopback"]
 fn backup_source_live_retirement() {
+    run(false)
+}
+#[test]
+#[ignore = "requires dedicated disposable Valkey and RustFS on loopback and studiofs-meta/redis"]
+fn backup_source_live_valkey() {
+    run(true)
+}
+fn run(valkey: bool) {
     let port = |name: &str| env::var(name).unwrap().parse::<u16>().unwrap();
     let pg = port("BACKUP_FIXTURE_PG_PORT");
     let s3 = port("BACKUP_FIXTURE_PORT");
@@ -38,14 +46,20 @@ fn backup_source_live_retirement() {
     )
     .unwrap();
     rt.block_on(async {
-        let dsn = studiofs_meta::prepare_shared_metadata_dsn(&format!(
-            "postgres://postgres@127.0.0.1:{pg}/postgres"
-        ))
-        .await
-        .unwrap();
+        let url = if valkey {
+            format!("redis://127.0.0.1:{}", port("BACKUP_FIXTURE_VALKEY_PORT"))
+        } else {
+            format!("postgres://postgres@127.0.0.1:{pg}/postgres")
+        };
+        let dsn = studiofs_meta::prepare_shared_metadata_dsn(&url)
+            .await
+            .unwrap();
         let mut admin = studiofs_meta::open_shared_metadata_admin(&dsn)
             .await
             .unwrap();
+        if valkey {
+            admin.provision_schema().await.unwrap();
+        }
         let crypto =
             validate_volume_crypto_provisioning(info.block_size, &info.encryption).unwrap();
         let id = admin
@@ -79,6 +93,7 @@ fn backup_source_live_retirement() {
         .unwrap();
     let store = DataStore::new(&DataStoreConfig::from(&info)).unwrap();
     let key = |id| format_object_fragment_keys(store.data_prefix(), id)[0].clone();
+    let ids = writer.next_object_ids(64).unwrap();
     let mut publish = |epoch: u64| {
         attr = writer.get_attr(attr.ino).unwrap();
         attr.content_epoch = epoch;
@@ -86,10 +101,11 @@ fn backup_source_live_retirement() {
         writer.set_attr(&attr).unwrap();
         let mut slices = Vec::new();
         for n in 0..2u32 {
-            let id = epoch * 10 + u64::from(n);
+            let tag = epoch * 10 + u64::from(n);
+            let id = ids[tag as usize];
             let key = key(id);
             rt.block_on(async {
-                let bytes = vec![id as u8; 65536];
+                let bytes = vec![tag as u8; 65536];
                 let prepared = store
                     .prepare_payload_with_policy(
                         &key,
@@ -113,7 +129,8 @@ fn backup_source_live_retirement() {
         writer
             .flush_regular_file_overlay_slices(attr.ino, &[(ChunkId(0), slices)])
             .unwrap();
-        for id in [epoch * 10, epoch * 10 + 1] {
+        for tag in [epoch * 10, epoch * 10 + 1] {
+            let id = ids[tag as usize];
             assert!(
                 writer
                     .mark_regular_file_overlay_object_uploaded_if_matches(attr.ino, epoch, id)
@@ -140,7 +157,7 @@ fn backup_source_live_retirement() {
                 scope
                     .spawn(|| {
                         publish(2);
-                        rt.block_on(store.delete_by_key(&key(11))).unwrap();
+                        rt.block_on(store.delete_by_key(&key(ids[11]))).unwrap();
                     })
                     .join()
                     .unwrap()
@@ -166,14 +183,18 @@ fn backup_source_live_retirement() {
             "*",
         )
         .unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
         assert_eq!(
-            rt.block_on(target.copy(&mut source, &path)).unwrap(),
-            generation
+            rt.block_on(target.sweep(&mut source, &cancel))
+                .unwrap()
+                .delivered,
+            1
         );
+        assert_eq!(target.committed(&path).unwrap(), Some(generation.clone()));
         assert_eq!(std::fs::read(output.path().join("packed")).unwrap(), bytes);
         (target, output, inventory)
     };
-    rt.block_on(store.delete_by_key(&key(21))).unwrap();
+    rt.block_on(store.delete_by_key(&key(ids[21]))).unwrap();
     assert_eq!(
         rt.block_on(copy_latest(&mut source, &path, || Ok(Vec::new())))
             .unwrap_err(),
@@ -186,42 +207,89 @@ fn backup_source_live_retirement() {
         assert!(rt.block_on(target.copy(&mut source, &path)).is_err());
         let saved = output.path().join("packed");
         assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let idle = rt.block_on(target.sweep(&mut source, &cancel)).unwrap();
+        assert!(idle.complete);
+        assert_eq!((idle.delivered, idle.deferred), (0, 0));
+        publish(3);
+        rt.block_on(store.delete_by_key(&key(ids[31]))).unwrap();
+        let empty = writer.create_dir(ROOT_INO, b"empty", 0, 0, 0o755).unwrap();
+        writer.flush_metadata().unwrap();
+        let failed = rt.block_on(target.sweep(&mut source, &cancel)).unwrap();
+        assert_eq!((failed.delivered, failed.deferred), (1, 1));
+        assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+        assert!(output.path().join("empty").is_dir());
+        drop(target);
+        let mut target = studiofs_data::backup_target::Target::open(
+            _inventory.path(),
+            output.path(),
+            &generation.binding.volume,
+            "*",
+        )
+        .unwrap();
+        assert_eq!(target.pending(10).unwrap().len(), 1);
+        publish(4);
+        assert_eq!(
+            rt.block_on(target.sweep(&mut source, &cancel))
+                .unwrap()
+                .delivered,
+            1
+        );
+        let bytes = [40, 40, 40, 40, 0, 0, 0, 0, 41, 41, 41, 41, 0, 0, 0, 0];
+        assert_eq!(std::fs::read(&saved).unwrap(), bytes);
         let ino = std::fs::metadata(&saved).unwrap().ino();
-        writer.create_dir(ROOT_INO, b"empty", 0, 0, 0o755).unwrap();
+        rt.block_on(store.delete_by_key(&key(ids[41]))).unwrap();
         writer
             .rename(ROOT_INO, b"packed", ROOT_INO, b"moved")
             .unwrap();
         writer.flush_metadata().unwrap();
-        rt.block_on(source.reconcile()).unwrap();
-        let empty = source.attributes(&[b"empty".to_vec()]).unwrap().0;
-        rt.block_on(target.directory(&mut source, &empty)).unwrap();
-        assert!(output.path().join("empty").is_dir());
-        let next = source
-            .file(&[b"moved".to_vec()])
-            .unwrap()
-            .generation()
-            .clone();
-        use studiofs_data::backup_target::Work;
-        target
-            .receive(
-                0,
-                1,
-                &[
-                    Work::Directory(empty.clone()),
-                    Work::Move {
-                        from: generation.clone(),
-                        to: next.clone(),
-                    },
-                ],
-            )
-            .unwrap();
-        rt.block_on(target.directory(&mut source, &empty)).unwrap();
-        rt.block_on(target.move_file(&mut source, &generation, &next))
-            .unwrap();
+        assert_eq!(
+            rt.block_on(target.sweep(&mut source, &cancel))
+                .unwrap()
+                .delivered,
+            1
+        );
         assert!(target.pending(10).unwrap().is_empty());
         assert!(!saved.exists());
         let moved = output.path().join("moved");
         assert_eq!(std::fs::metadata(&moved).unwrap().ino(), ino);
         assert_eq!(std::fs::read(&moved).unwrap(), bytes);
+        writer.unlink(ROOT_INO, b"moved").unwrap();
+        writer
+            .set_acl_rule(empty.ino, "*", AccessLevel::NoAccess)
+            .unwrap();
+        writer.flush_metadata().unwrap();
+        let cursor = target.cursor().unwrap();
+        assert!(
+            !rt.block_on(target.sweep(&mut source, &cancel))
+                .unwrap()
+                .complete
+        );
+        assert_eq!(target.cursor().unwrap(), cursor);
+        assert!(moved.exists());
+        writer.remove_acl_rule(empty.ino, "*").unwrap();
+        writer.rmdir(ROOT_INO, b"empty").unwrap();
+        writer.flush_metadata().unwrap();
+        let top = writer.create_dir(ROOT_INO, b"top", 0, 0, 0o755).unwrap();
+        writer.create_dir(top.ino, b"child", 0, 0, 0o755).unwrap();
+        writer.flush_metadata().unwrap();
+        assert_eq!(
+            rt.block_on(target.sweep(&mut source, &cancel))
+                .unwrap()
+                .delivered,
+            4
+        );
+        assert!(output.path().join("top/child").is_dir());
+        writer.rmdir(top.ino, b"child").unwrap();
+        writer.rmdir(ROOT_INO, b"top").unwrap();
+        writer.flush_metadata().unwrap();
+        let foreign = output.path().join("foreign");
+        std::fs::write(&foreign, b"untouched").unwrap();
+        let done = rt.block_on(target.sweep(&mut source, &cancel)).unwrap();
+        assert_eq!(done.delivered, 2);
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"untouched");
+        assert!(!moved.exists());
+        assert!(!output.path().join("empty").exists());
+        assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 2);
     }
 }

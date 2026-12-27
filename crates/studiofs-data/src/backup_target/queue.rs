@@ -20,13 +20,13 @@ pub enum Work {
     Remove(Binding),
 }
 impl Work {
-    fn binding(&self) -> &Binding {
+    pub(super) fn binding(&self) -> &Binding {
         match self {
             Self::Copy(g) | Self::Move { to: g, .. } => &g.binding,
             Self::Directory(b) | Self::Remove(b) => b,
         }
     }
-    fn matches(&self, r: &Record) -> bool {
+    pub(super) fn matches(&self, r: &Record) -> bool {
         match self {
             Self::Copy(g) | Self::Move { to: g, .. } => {
                 r.file.as_ref().is_some_and(|(prior, _)| g == prior)
@@ -39,7 +39,7 @@ impl Work {
 /// A revision-specific handle. Coalescing or deferral invalidates old handles.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Job {
-    sequence: u64,
+    pub(super) sequence: u64,
     work: Work,
 }
 impl Job {
@@ -48,14 +48,17 @@ impl Job {
         &self.work
     }
 }
-fn order(seq: u64) -> [u8; 9] {
+pub(super) fn order(seq: u64) -> [u8; 9] {
     let mut bytes = [b'w'; 9];
     bytes[1..].copy_from_slice(&seq.to_be_bytes());
     bytes
 }
-fn enqueue(tx: &WriteTransaction, work: &Work) -> io::Result<()> {
+pub(super) fn enqueue(tx: &WriteTransaction, work: &Work) -> io::Result<()> {
     let k = key(b'q', &names(work.binding()))?;
     if let Some(old) = get::<Job>(tx, &k)? {
+        if old.work == *work {
+            return Ok(());
+        }
         remove(tx, &order(old.sequence))?
     }
     let sequence = get::<u64>(tx, b"sequence")?
@@ -167,6 +170,8 @@ impl Target {
             return Err(conflict());
         }
         let tx = self.db.begin_write().map_err(db_error)?;
+        remove(&tx, &key(b'q', &names(job.work.binding()))?)?;
+        remove(&tx, &order(job.sequence))?;
         enqueue(&tx, &job.work)?;
         tx.commit().map_err(db_error)
     }
