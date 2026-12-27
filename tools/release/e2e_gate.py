@@ -3,7 +3,7 @@
 
 Run it once on each release platform (Windows/WinFSP, Linux/FUSE, macOS/macFUSE).
 It needs Cargo, Python 3, Docker Compose, the native mount driver and an
-authenticated `gh` CLI (for the published v0.2.4/v0.2.2 binaries).
+authenticated `gh` CLI for published binaries. Forward upgrades need Python 3.11+.
 
 Steps:
 1. Refuses a dirty worktree (release evidence must name a clean commit) unless
@@ -15,9 +15,9 @@ Steps:
    another OS are reported as skipped.
    `valkey`: the Valkey-only release scenarios (`VALKEY_SCENARIOS`) in a run
    with `--meta-backend valkey`.
-4. `forward`: the forward-compat matrix in its own sandbox, because the
-   successor migrates the shared PostgreSQL irreversibly.
-5. `crash`: the same matrix with crash/rollback fault injection.
+4. `forward`: for 0.3 patches, upgrade from 0.3.0 and the preceding stable
+   patch on PostgreSQL and Valkey, in separate sandboxes.
+5. `crash`: the synthetic successor matrix with crash/rollback fault injection.
 
 Each step gets its own run id `<prefix>-<step>`. Every step runs even when an
 earlier one fails; the gate writes `<root>/<prefix>-summary.json` and exits 1
@@ -45,7 +45,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 EXE = ".exe" if sys.platform == "win32" else ""
 STEPS = ("scenarios", "valkey", "forward", "crash")
-SCENARIO_STEPS = ("scenarios", "valkey", "forward")
+SCENARIO_STEPS = ("scenarios", "valkey")
 # Scenarios the PostgreSQL `release-gate` run would only skip.
 VALKEY_SCENARIOS = ("mounted-metadata-access-revocation-valkey",)
 MATRIX_ARTIFACT = Path("artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json")
@@ -92,8 +92,7 @@ def step_command(step: str, args: argparse.Namespace, run_id: str) -> list[str]:
             *common_args(args, run_id),
         ]
     cmd = [sys.executable, "tools/test_successor/run_compat_matrix.py", "--skip-build"]
-    if step == "crash":
-        cmd.append("--crash-rollback")
+    cmd.append("--crash-rollback" if step == "crash" else "--release-forward")
     return cmd + common_args(args, run_id)
 
 
@@ -115,6 +114,18 @@ def summarize(step: str, run_dir: Path, exit_code: int) -> dict:
         result["matrix"] = json.loads(matrix_path.read_text(encoding="utf-8")).get("summary")
         # A skipped cell (no published binary for this host) passes but is incomplete evidence.
         result["complete"] = result["matrix"].get("skipped", 0) == 0
+    elif step == "forward":
+        matrices = {
+            path.relative_to(run_dir).parts[0]: json.loads(path.read_bytes())["summary"]
+            for path in sorted(run_dir.glob(f"*/{MATRIX_ARTIFACT.as_posix()}"))
+        }
+        result["complete"] = False
+        if matrices:
+            result["matrix"] = {
+                key: sum(m[key] for m in matrices.values()) for key in ("total_cells", "passed", "failed", "skipped")
+            }
+            result["runs"] = matrices
+            result["complete"] = exit_code == 0 and result["matrix"]["skipped"] == 0
     return result
 
 
@@ -176,7 +187,7 @@ def main() -> int:
     parser.add_argument(
         "--scenarios-only",
         action="store_true",
-        help="run every E2E scenario (the scenarios, valkey and forward steps) on any worktree; skips the crash matrix",
+        help="run only the scenarios and valkey steps on any worktree, omitting forward and crash",
     )
     parser.add_argument(
         "--repeat",
@@ -260,7 +271,7 @@ def main() -> int:
         if r.get("matrix"):
             line += f"  cells={r['matrix']}"
             if not r["complete"]:
-                line += "  INCOMPLETE (skipped cells)"
+                line += "  INCOMPLETE"
         print(line)
         for failed in r.get("failed", []):
             print(f"    failed: {failed['name']}: {failed['error']}")

@@ -39,6 +39,8 @@ class StepCommandTests(unittest.TestCase):
         forward = e2e_gate.step_command("forward", gate_args(), "p-forward")
         crash = e2e_gate.step_command("crash", gate_args(), "p-crash")
         self.assertIn("--skip-build", forward)
+        self.assertIn("--release-forward", forward)
+        self.assertNotIn("--release-forward", crash)
         self.assertNotIn("--crash-rollback", forward)
         self.assertIn("--crash-rollback", crash)
         self.assertNotIn("--timeout", forward)
@@ -61,7 +63,7 @@ class RepeatTests(unittest.TestCase):
         self.assertEqual(e2e_gate.run_id_for("p", "forward", 3, 10), "p-r3-forward")
 
     def test_failed_iteration_stops_the_loop(self) -> None:
-        outcomes = iter([0, 0, 0, 1, 0, 0])  # iteration 2's scenarios step fails
+        outcomes = iter([0, 0, 1, 0])  # iteration 2's scenarios step fails
         calls = []
 
         def fake_run(cmd: list[str]) -> int:
@@ -76,9 +78,10 @@ class RepeatTests(unittest.TestCase):
             self.assertEqual(e2e_gate.main(), 1)
             summary = json.loads(next(Path(tmp).glob("*-summary.json")).read_text(encoding="utf-8"))
 
-        self.assertEqual(len(calls), 6)  # all three steps of iterations 1 and 2, nothing after
+        self.assertEqual([r["step"] for r in summary["steps"]], ["scenarios", "valkey"] * 2)
+        self.assertEqual(len(calls), 4)
         self.assertEqual(summary["iterations_run"], 2)
-        self.assertEqual([r["passed"] for r in summary["steps"]], [True, True, True, False, True, True])
+        self.assertEqual([r["passed"] for r in summary["steps"]], [True, True, False, True])
 
     def test_cleanup_removes_passed_iterations_and_keeps_the_last(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -99,11 +102,11 @@ class RepeatTests(unittest.TestCase):
             remaining = sorted(p.name for p in Path(tmp).iterdir() if p.is_dir())
             summary = json.loads(next(Path(tmp).glob("*-summary.json")).read_text(encoding="utf-8"))
 
-        self.assertEqual(len(remaining), 3)
+        self.assertEqual(len(remaining), 2)
         self.assertTrue(all("-r3-" in name for name in remaining))
-        self.assertEqual([r.get("cleaned") for r in summary["steps"]], [True] * 6 + [None] * 3)
-        self.assertTrue(all("report" not in r for r in summary["steps"][:6]))
-        self.assertTrue(all("report" in r for r in summary["steps"][6:]))
+        self.assertEqual([r.get("cleaned") for r in summary["steps"]], [True] * 4 + [None] * 2)
+        self.assertTrue(all("report" not in r for r in summary["steps"][:4]))
+        self.assertTrue(all("report" in r for r in summary["steps"][4:]))
 
     def test_cleanup_keeps_a_run_dir_that_still_holds_a_mount(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -138,6 +141,22 @@ class RepeatTests(unittest.TestCase):
 
 
 class SummarizeTests(unittest.TestCase):
+    def test_published_forward_reports_count_all_backends_and_require_completion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "p-forward"
+            self.assertFalse(e2e_gate.summarize("forward", run_dir, 1).get("complete", True))
+            for tag in ("030", "033"):
+                for backend, count in (("postgres", 4), ("valkey", 3)):
+                    path = run_dir / f"p-forward-{tag}-{backend}" / e2e_gate.MATRIX_ARTIFACT
+                    path.parent.mkdir(parents=True)
+                    summary = dict(total_cells=count, passed=count, failed=0, skipped=0)
+                    path.write_text(json.dumps({"summary": summary}), encoding="utf-8")
+            result = e2e_gate.summarize("forward", run_dir, 0)
+            self.assertEqual(result["matrix"], dict(total_cells=14, passed=14, failed=0, skipped=0))
+            self.assertEqual(len(result["runs"]), 4)
+            self.assertTrue(result["complete"])
+            self.assertFalse(e2e_gate.summarize("forward", run_dir, 1)["complete"])
+
     def test_reports_failed_and_skipped_scenarios_and_incomplete_matrix(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp) / "p-forward"

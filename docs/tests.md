@@ -359,8 +359,9 @@ Before a release, run `tools/release/e2e_gate.py` once on each release platform:
 Windows/WinFSP, Linux/FUSE and macOS/macFUSE. Run it from a clean commit,
 because the summary records the source commit. The script refuses uncommitted
 changes unless `--allow-dirty` is passed, and such a run is not release evidence.
-It needs Cargo, Python 3, Docker Compose, the native mount driver and an
-authenticated `gh` CLI. On Windows, run `python` instead of `python3`.
+It needs Cargo, Python 3.11+, Docker Compose, the native mount driver, an
+authenticated `gh` CLI and local Git tags for the required published sources.
+On Windows, run `python` instead of `python3`.
 
 ```sh
 python3 tools/release/e2e_gate.py
@@ -368,14 +369,22 @@ python3 tools/release/e2e_gate.py
 
 The gate first builds `target/release/studiofs`, `studiofs-e2e` and the verified
 compiled test successor (`tools/test_successor/build.py --require-complete`).
-Then it runs three steps, each with its own run id `<prefix>-<step>`:
+Then it runs four steps, each with its own run id `<prefix>-<step>`:
 
 | Step | What runs | Notes |
 |---|---|---|
 | `scenarios` | `studiofs-e2e run --scenario release-gate` with the release binary | Excludes fixture capture, the Janitor benchmark, the forward-compat matrix and Valkey-only scenarios. Scenarios for another OS, such as `mounted-macos-mmap-exec` off macOS, are reported as `skipped`. |
 | `valkey` | `studiofs-e2e run --scenario mounted-metadata-access-revocation-valkey --meta-backend valkey` | The Valkey-only release scenarios (`VALKEY_SCENARIOS` in the gate), which the PostgreSQL `release-gate` run would only skip. Part of `--scenarios-only`. |
-| `forward` | `tools/test_successor/run_compat_matrix.py` | The matrix gets its own sandbox because the successor migrates the shared PostgreSQL irreversibly. The published `v0.2.4` binary for the host is downloaded and SHA-256-verified, so its fenced-client cell must run. |
-| `crash` | the same matrix with `--crash-rollback` | The crash and rollback fault-injection matrix, including the `v0.2.2` format-5 adoption pair. |
+| `forward` | `tools/test_successor/run_compat_matrix.py --release-forward` | For 0.3 patches, upgrade from [the two required sources](persisted-format-compatibility.md#forward-verification-for-03-patches) on PostgreSQL and Valkey. Count 0.3.0 once for 0.3.1. |
+| `crash` | `tools/test_successor/run_compat_matrix.py --crash-rollback` | Separate synthetic successor and fault-injection controls, including the fenced `v0.2.4` and format-5 `v0.2.2` cases. |
+
+The forward step reads the workspace version from `Cargo.toml`. For 0.3.4
+it requires published `v0.3.0` and `v0.3.3` and their host archive checksums.
+It verifies each archive, binary, tagged lockfile and build provenance before
+starting the backend runs. A missing release fails the step. Each source has
+a backend summary and separate PostgreSQL and Valkey sandboxes under
+`<root>/<prefix>-forward/`. Require four PostgreSQL cells and three Valkey
+cells per source, with no skips and a final tree for each run.
 
 Before it builds, the gate checks that `cargo`, `docker` and `gh` are on `PATH`
 and that `docker info` reaches a running engine. On macOS that engine is
@@ -400,6 +409,8 @@ other than `HEAD`:
 python3 tools/release/e2e_gate.py --skip-build --step forward --run-id-prefix release-gate-retry
 ```
 
+`--scenarios-only` selects just `scenarios` and `valkey`. Use it for repeated
+runs, then run `--step forward` separately or include it in the full final gate.
 `--repeat N` builds once and runs the selected steps N times, with run ids
 `<prefix>-r<i>-<step>`, and stops after the first iteration with a failed step.
 One iteration's sandboxes take a lot of disk space, so `--cleanup` deletes the
@@ -415,9 +426,8 @@ python3 tools/release/e2e_gate.py --scenarios-only --repeat 10 --cleanup
 ```
 
 `v0.2.4` and `v0.2.2` publish no Intel macOS binary. On that host the
-published-client cells are reported as `skipped`, and the summary marks the
-step and the gate `"complete": false` (`INCOMPLETE` in the printed summary)
-while `passed` stays true.
+historical crash cells are reported as `skipped`, which makes that step
+incomplete. A missing required forward archive fails the gate.
 
 Selecting the forward-compat matrix outside the gate, for example through a
 numbered range that covers every registered scenario, fails it immediately when
@@ -633,7 +643,7 @@ no regressions.
 ### Supported-Release Forward-Compatibility Matrix
 
 `mounted-forward-compat-matrix` (alias `forward-compat-matrix`) is the opt-in
-mounted compatibility matrix. It runs the 0.2.5 baseline binary, the compiled
+mounted compatibility matrix. Its standalone synthetic mode runs the workspace baseline binary, the compiled
 `test-successor` binary (successor build, verified via
 `python3 tools/test_successor/build.py --require-complete`), and the published
 `v0.2.4` binary against isolated Docker Compose PostgreSQL and RustFS services
@@ -709,34 +719,38 @@ coverage and outstanding platform gates.
 
 ### Rolling upgrade and encrypted payloads
 
-The Linux FUSE run is recorded below. The macOS macFUSE command remains separate.
+For a 0.3 patch, `--mixed-baseline-workspace` builds the locked workspace
+and runs the same published sources as [the forward step](#mounted-release-gate).
+Use the release gate for final evidence. The optional historical command below
+runs only the official 0.2.8 source on PostgreSQL and Valkey. For 0.3.4 the
+owner runs it once at final qualification. Use a fresh run ID.
 
 ```sh
-python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --platform linux-fuse --run-id mixed-linux --retain always
-python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --platform macos-fuse --run-id mixed-macos --retain always
+python3 tools/test_successor/run_compat_matrix.py --historical-028 --run-id manual-028-to-034 --retain always
 ```
 
-For workspace 0.3.x the same mixed command also runs published 0.2.8 on
-PostgreSQL and Valkey in separate Compose projects. This selection is opt-in.
-Keep the 0.2.8 peer mounted while the other client upgrades and rolls back on
-its original cache. Verify a cold snapshot and pending upload recovery after
-forced termination. The PostgreSQL run also interrupts and retries automatic
-core expansion with the compiled successor. While the retry is blocked before
-commit, the 0.2.8 peer must publish a marker that the successor then reads.
-Valkey fingerprints the entire volume namespace and checks that adding and
-removing a snapshot proof changes and restores the digest. Valkey has no product expansion
-mechanism in 0.3.0. The release introducing one must add mounted coverage.
+Keep the published peer mounted while the other client upgrades on its
+original cache. Check writes in both directions, peer remount, a cold snapshot
+and pending upload recovery after forced termination. The PostgreSQL run also
+interrupts and retries automatic core expansion with the compiled successor.
+While the retry is blocked before commit, the published peer must publish a
+marker that the successor then reads. Valkey fingerprints the volume namespace
+and verifies that adding and removing a snapshot proof changes and restores
+the digest. Valkey has no product expansion mechanism in 0.3.0. The release
+introducing one must add mounted coverage.
 
 The PostgreSQL run uploads immutable SFEC v1 captures from v0.2.0 and v0.2.4
 to RustFS. It checks full and selective reads, authentication failures and
 restoration. The manifest in crates/studiofs-data/tests/fixtures/cross-release
 pins both producers. Never regenerate these objects in CI.
 
-Use a fresh run ID. Retain forward-compat-matrix.json and mixed-release-final-tree.json
-under each run's artifacts/scenarios/mounted-forward-compat-matrix directory
-for the original ID, its -028-postgres and -028-valkey variants, and the
--028-backend-matrix.json summary alongside the run directories. A skipped
-operation or missing report fails the gate.
+Retain `forward-compat-matrix.json` and `mixed-release-final-tree.json` under
+each run's `artifacts/scenarios/mounted-forward-compat-matrix/`. For the
+manual command, the run ID suffixes are `-028-postgres` and `-028-valkey`.
+Keep the `-028-backend-matrix.json` summary alongside those directories.
+A skipped operation or missing report fails verification.
+
+The following historical evidence used the initial 0.3.0 selection.
 
 On 2026-12-15, clean commit `db2b93ac45c83864db457c03217ad39fcec99c30`
 passed on Windows x64 with WinFSP 2.2.26286.14d6e02, postgres:18-alpine,
@@ -754,8 +768,11 @@ contents. They do not fingerprint every metadata relation or session.
 
 ### Published 0.2.5 and Workspace Release Matrix
 
-Run the same registered scenario in its released-client mode with Python 3.11+
-and a native host with Docker Compose and a supported mount driver.
+This historical selection applies to 0.2.x candidates after 0.2.5 and to the
+initial 0.3.0 rollout. For 0.3.0 the explicit command also exercises 0.2.8
+on both backends. Later 0.3 patches use the [patch selection](#mounted-release-gate)
+instead. Use Python 3.11+ and a native host with Docker Compose and a supported
+mount driver.
 
 ```sh
 python3 tools/test_successor/run_compat_matrix.py --mixed-baseline-workspace --run-id mixed-release-matrix --retain always

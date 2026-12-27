@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run the supported-release forward-compatibility mounted E2E matrix.
 
-1. Builds and verifies the 0.2.5 baseline and compiled `test-successor` binaries
+Standalone synthetic mode:
+1. Builds and verifies the workspace and compiled `test-successor` binaries
    via `tools/test_successor/build.py --require-complete`.
 2. Builds `studiofs-e2e`.
 3. Downloads and SHA-256-verifies the host's published `v0.2.4` binary for
@@ -11,9 +12,10 @@
 4. Runs `studiofs-e2e run mounted-forward-compat-matrix --infra compose` and
    prints the path to the published `forward-compat-matrix.json` artifact.
 
-With --mixed-baseline-workspace, run published v0.2.5 and the current
-workspace build. For 0.3.x also run v0.2.8 against that build on PostgreSQL
-and Valkey. --mixed-025-026 is an alias for this mode.
+For 0.3 patch candidates, --release-forward and --mixed-baseline-workspace
+upgrade published 0.3.0 and the preceding patch on PostgreSQL and Valkey.
+--historical-028 selects only the optional 0.2.8 migration. These modes
+require Python 3.11+, authenticated gh and the corresponding local Git tags.
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ from pathlib import Path
 V025_TAG = "v0.2.5"
 V024_TAG = "v0.2.4"
 V022_TAG = "v0.2.2"
-# JSON provenance for the published 0.2.5 and workspace pair.
+# JSON provenance for one published release and workspace pair.
 MIXED_RELEASE_INPUTS_ENV = "STUDIOFS_E2E_MIXED_RELEASE_INPUTS"
 
 # Published release assets per (tag, OS, CPU) with their release SHA-256 digests.
@@ -172,7 +174,34 @@ def download_release_asset(repo: Path, tag: str, name: str, work_dir: Path) -> N
             time.sleep(delay)
 
 
-def ensure_published_binary(repo: Path, tag: str, explicit: str | None, skip: bool) -> Path | None:
+def published_patch_asset(repo: Path, tag: str) -> tuple[str, str]:
+    os_name, cpu = host_key()
+    suffix = {"linux": "linux-gnu.tar.gz", "macos": "apple-darwin.tar.gz", "windows": "pc-windows.zip"}
+    if os_name not in suffix or cpu not in ("x86_64", "aarch64"):
+        raise ValueError(f"unsupported host for {tag}: {host_key()}")
+    name = f"studiofs-{tag[1:]}-{cpu}-{suffix[os_name]}"
+    sidecar = name + ".sha256"
+    try:
+        release = json.loads(subprocess.check_output(
+            ["gh", "release", "view", tag, "--json", "tagName,isDraft,isPrerelease,assets"], cwd=repo
+        ))
+        if release["tagName"] != tag or release["isDraft"] is not False or release["isPrerelease"] is not False:
+            raise ValueError(f"required stable release {tag} is not published")
+        if not {name, sidecar} <= {asset["name"] for asset in release["assets"]}:
+            raise ValueError(f"required release {tag} lacks {name} or its checksum")
+        checksum = subprocess.check_output(
+            ["gh", "release", "download", tag, "--pattern", sidecar, "--output", "-"], cwd=repo
+        ).decode("ascii").split()
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"cannot read required published release {tag} and checksum for {name}") from error
+    if len(checksum) != 2 or checksum[1] != name or not re.fullmatch("[0-9a-f]{64}", checksum[0]):
+        raise ValueError(f"invalid published SHA-256 for {name}")
+    return name, checksum[0]
+
+
+def ensure_published_binary(
+    repo: Path, tag: str, explicit: str | None, skip: bool, *, asset: tuple[str, str] | None = None,
+) -> Path | None:
     """Return a SHA-256-verified published `studiofs` for this host, downloading it once.
 
     Returns None when skipped or when the release has no asset for this host.
@@ -185,7 +214,7 @@ def ensure_published_binary(repo: Path, tag: str, explicit: str | None, skip: bo
             raise FileNotFoundError(f"{tag} binary not found: {path}")
         return path
 
-    asset = PUBLISHED_ASSETS.get((tag, *host_key()))
+    asset = asset or PUBLISHED_ASSETS.get((tag, *host_key()))
     if asset is None:
         print(f"note: {tag} publishes no binary for {host_key()}; its cells are skipped", file=sys.stderr)
         return None
@@ -250,11 +279,11 @@ def libfuse3_soname_shim(binary: Path, shim_dir: Path) -> Path | None:
 PRODUCTION_REDB_CRATES = ("studiofs-cache", "studiofs-meta")
 
 
-def locked_redb(lock_text: str) -> str:
+def locked_redb(lock_text: str, *, patch_release: bool = False) -> str:
     """Return the one redb version every production crate locks in `lock_text`.
 
-    Cargo.lock does not mark dev-dependencies, so each crate must lock exactly
-    one redb; use `workspace_redb` for a checkout with dev-only redb pins.
+    Cargo.lock does not mark dev-dependencies. Only the known 0.3 metadata
+    test pin is excluded here. Use `workspace_redb` for the current checkout.
     """
     import tomllib
 
@@ -264,6 +293,9 @@ def locked_redb(lock_text: str) -> str:
     for crate in PRODUCTION_REDB_CRATES:
         package = next(package for package in packages if package["name"] == crate)
         deps = [dep for dep in package.get("dependencies", []) if dep.split()[0] == "redb"]
+        # The 0.3 line pins redb 4.4.0 only for studiofs-meta interoperability tests.
+        if patch_release and crate == "studiofs-meta" and len(deps) == 2 and "redb 4.4.0" in deps:
+            deps.remove("redb 4.4.0")
         if len(deps) != 1:
             raise ValueError(f"{crate} locks {len(deps)} redb versions; resolve it with cargo metadata")
         dep, = deps
@@ -320,30 +352,45 @@ def requires_rolling_matrix(release: str) -> bool:
     return match[1] == "3"
 
 
-def mixed_pair_inputs(repo: Path, tag: str = V025_TAG) -> tuple[Path, dict]:
+def workspace_release(repo: Path) -> str:
     import tomllib
 
     with (repo / "Cargo.toml").open("rb") as manifest:
-        candidate_release = tomllib.load(manifest)["workspace"]["package"]["version"]
-    rolling = requires_rolling_matrix(candidate_release)
-    baseline = ensure_published_binary(repo, tag, None, False)
-    if baseline is None:
+        return tomllib.load(manifest)["workspace"]["package"]["version"]
+
+
+def forward_tags(release: str, *, mixed: bool = False) -> tuple[str, ...]:
+    """Only explicit mixed runs include the historical initial-release pairs."""
+    if not requires_rolling_matrix(release):
+        return (V025_TAG,) if mixed else ()
+    if release == "0.3.0":
+        return (V025_TAG, "v0.2.8") if mixed else ()
+    patch = int(release.split(".")[2])
+    return ("v0.3.0",) if patch == 1 else ("v0.3.0", f"v0.3.{patch - 1}")
+
+
+def mixed_pair_inputs(repo: Path, tag: str = V025_TAG) -> tuple[Path, dict]:
+    candidate_release = workspace_release(repo)
+    patch = tag.startswith("v0.3.")
+    published = published_patch_asset(repo, tag) if patch else PUBLISHED_ASSETS.get((tag, *host_key()))
+    baseline = ensure_published_binary(repo, tag, None, False, asset=published)
+    if baseline is None or published is None:
         raise ValueError(f"the required {tag} release asset is unavailable for {host_key()}")
+    asset, archive_sha = published
     candidate = repo / "target" / "debug" / studiofs_exe_name()
-    if tag == V025_TAG:
-        command = (["cargo", "build", "-p", "studiofs", "--bin", "studiofs", "--locked",
-                    "--target-dir", str(repo / "target")] if not rolling else
-                   [sys.executable, str(repo / "tools/test_successor/build.py"), "--require-complete"])
-        subprocess.run(command, cwd=repo, check=True)
 
     def git(*args: str) -> bytes:
         return subprocess.check_output(["git", *args], cwd=repo)
 
-    asset, archive_sha = PUBLISHED_ASSETS[(tag, *host_key())]
-    baseline_commit = git("rev-parse", tag + "^{commit}").decode().strip()
-    baseline_lock = git("show", tag + ":Cargo.lock")
+    try:
+        baseline_commit = git("rev-parse", f"refs/tags/{tag}^{{commit}}").decode().strip()
+        baseline_lock = git("show", baseline_commit + ":Cargo.lock")
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"required local Git tag {tag} or its Cargo.lock is missing") from error
     baseline_sha = sha256_file(baseline)
     build_info = json.loads(read_archive_member(baseline.parent.parent / asset, "BUILD-INFO.json"))
+    if patch and build_info["version"] != tag[1:]:
+        raise ValueError(f"published BUILD-INFO.json version does not match {tag}")
     if (build_info["source_commit"], build_info["cargo_lock_sha256"], build_info["binary_sha256"]) != (
         baseline_commit, hashlib.sha256(baseline_lock).hexdigest(), baseline_sha
     ):
@@ -365,8 +412,8 @@ def mixed_pair_inputs(repo: Path, tag: str = V025_TAG) -> tuple[Path, dict]:
         "baseline_commit": baseline_commit,
         "baseline_archive": asset,
         "baseline_archive_sha256": archive_sha,
-        "baseline_redb": (locked_redb(baseline_lock.decode()) if tag == V025_TAG else
-                          redb_028(baseline_commit, hashlib.sha256(baseline_lock).hexdigest())),
+        "baseline_redb": (redb_028(baseline_commit, hashlib.sha256(baseline_lock).hexdigest())
+                          if tag == "v0.2.8" else locked_redb(baseline_lock.decode(), patch_release=patch)),
     }
     return baseline, provenance
 
@@ -395,13 +442,17 @@ def main() -> int:
     parser.add_argument(
         "--crash-rollback", action="store_true", help="enable crash and rollback fault injection"
     )
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--release-forward", action="store_true", help="run the release gate forward checks")
+    modes.add_argument("--historical-028", action="store_true", help="manually upgrade only v0.2.8 to 0.3.x")
+    modes.add_argument(
         "--mixed-baseline-workspace", "--mixed-025-026", action="store_true",
-        help="run published 0.2.5 and, for 0.3.x, 0.2.8 against the workspace (requires Python 3.11+)",
+        help="build and check published releases against the workspace (requires Python 3.11+)",
     )
     args = parser.parse_args()
-    if args.mixed_baseline_workspace and any((args.crash_rollback, args.v024_bin, args.v022_bin, args.skip_v024, args.skip_v022)):
-        parser.error("--mixed-baseline-workspace runs independently of the synthetic and legacy cells")
+    published = args.mixed_baseline_workspace or args.release_forward or args.historical_028
+    if published and any((args.crash_rollback, args.v024_bin, args.v022_bin, args.skip_v024, args.skip_v022)):
+        parser.error("published release mode runs independently of the synthetic and legacy cells")
     if args.mixed_baseline_workspace and args.skip_build:
         parser.error("--mixed-baseline-workspace builds the candidate from the current locked workspace")
 
@@ -410,141 +461,137 @@ def main() -> int:
 
     env = os.environ.copy()
     env.pop(MIXED_RELEASE_INPUTS_ENV, None)
-    published_binaries = []
-    if args.mixed_baseline_workspace:
-        baseline_bin, provenance = mixed_pair_inputs(repo)
-        if provenance["candidate_dirty"]:
-            raise ValueError("FAIL: mixed releases require a clean commit")
-        env[MIXED_RELEASE_INPUTS_ENV] = json.dumps(provenance)
-        published_binaries.append(baseline_bin)
-    else:
-        if not args.skip_build:
-            subprocess.run(
-                [sys.executable, str(repo / "tools" / "test_successor" / "build.py"), "--require-complete"],
-                cwd=repo,
-                check=True,
-            )
-        if not manifest_path.is_file():
-            print(f"missing test-successor manifest: {manifest_path}", file=sys.stderr)
-            return 1
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("verified") is not True:
-            print("test-successor manifest is not verified", file=sys.stderr)
-            return 1
-        baseline_bin = repo / manifest["baseline_binary"]
-        env["STUDIOFS_E2E_SUCCESSOR_MANIFEST"] = str(manifest_path)
-        env["STUDIOFS_E2E_SUCCESSOR_BIN"] = str(repo / manifest["binary"])
-        v024_bin = ensure_published_binary(repo, V024_TAG, args.v024_bin, args.skip_v024)
-        if v024_bin is not None:
-            env["STUDIOFS_E2E_V024_BIN"] = str(v024_bin)
-            env["STUDIOFS_E2E_REQUIRE_V024"] = "1"
-            published_binaries.append(v024_bin)
-        if args.crash_rollback:
-            env["STUDIOFS_E2E_CRASH_ROLLBACK"] = "1"
-            v022_bin = ensure_published_binary(repo, V022_TAG, args.v022_bin, args.skip_v022)
-            if v022_bin is not None:
-                env["STUDIOFS_E2E_V022_BIN"] = str(v022_bin.resolve(strict=True))
-                published_binaries.append(v022_bin)
+    tags = ()
+    if published:
+        release = workspace_release(repo)
+        if args.historical_028:
+            if not requires_rolling_matrix(release):
+                parser.error("--historical-028 requires a 0.3.x candidate")
+            tags = ("v0.2.8",)
+        else:
+            tags = forward_tags(release, mixed=args.mixed_baseline_workspace)
+        if args.release_forward and tags:
+            # Keep all backend sandboxes within the gate's per-step cleanup boundary.
+            args.root = str(Path(args.root) / args.run_id)
 
     if not args.skip_build:
+        if tags == (V025_TAG,):
+            subprocess.run(["cargo", "build", "-p", "studiofs", "--bin", "studiofs", "--locked",
+                            "--target-dir", str(repo / "target")], cwd=repo, check=True)
+        else:
+            subprocess.run(
+                [sys.executable, str(repo / "tools" / "test_successor" / "build.py"), "--require-complete"],
+                cwd=repo, check=True,
+            )
         subprocess.run(
             ["cargo", "build", "-p", "studiofs-e2e", "--locked", "--target-dir", str(repo / "target")],
-            cwd=repo,
-            check=True,
+            cwd=repo, check=True,
         )
 
     e2e_exe = repo / "target" / "debug" / ("studiofs-e2e.exe" if sys.platform == "win32" else "studiofs-e2e")
-    cmd = [
-        str(e2e_exe),
-        "run",
-        "mounted-forward-compat-matrix",
-        "--studiofs-bin",
-        str(baseline_bin),
-        "--root",
-        args.root,
-        "--run-id",
-        args.run_id,
-        "--platform",
-        args.platform,
-        "--infra",
-        "compose",
-        "--retain",
-        args.retain,
-    ]
+    common = ["--root", args.root, "--platform", args.platform, "--infra", "compose", "--retain", args.retain]
     if args.port_range:
-        cmd.extend(["--port-range", args.port_range])
+        common.extend(["--port-range", args.port_range])
     if args.timeout:
-        cmd.extend(["--timeout", args.timeout])
+        common.extend(["--timeout", args.timeout])
 
-    # The runner's client processes inherit this; current binaries link libfuse3.so.4 and ignore it.
-    # Kept under target/ so an explicit --v024-bin/--v022-bin never gets a library written beside it.
     shim_dir = repo / "target" / "sfs-1002-published" / "lib"
+    scenario = "mounted-forward-compat-matrix"
+    root = repo / args.root
+
+    def require_report(run_id: str, count: int, inputs: dict, backend: str) -> None:
+        directory = root / run_id / "artifacts/scenarios" / scenario
+        report = json.loads((directory / "forward-compat-matrix.json").read_bytes())
+        evidence = report["mixed_release"]
+        if (report["passed"] is not True or report["source_commit"] != inputs["candidate_commit"]
+                or evidence["binaries"] != inputs or evidence["backend"] != backend
+                or report["summary"] != dict(total_cells=count, passed=count, failed=0, skipped=0)
+                or not (directory / "mixed-release-final-tree.json").is_file()):
+            raise ValueError(f"FAIL: incomplete matrix {run_id}")
+
+    # Resolve both required releases against the same clean build before starting Compose.
+    pairs = [mixed_pair_inputs(repo, tag) for tag in tags]
+    if any(inputs["candidate_dirty"] for _, inputs in pairs):
+        raise ValueError("FAIL: mixed releases require a clean commit")
+    if any(tag != V025_TAG for tag in tags):
+        manifest = json.loads(manifest_path.read_bytes())
+        successor = repo / manifest["binary"]
+        if (manifest["verified"] is not True or manifest["source_dirty"] is not False or
+                manifest["binary_sha256"] != sha256_file(successor) or
+                any(manifest["source_commit"] != inputs["candidate_commit"] or
+                    manifest["baseline_binary_sha256"] != inputs["candidate_sha256"] or
+                    inputs["candidate_release"] != release for _, inputs in pairs)):
+            raise ValueError("FAIL: successor provenance mismatch")
+        env["STUDIOFS_E2E_SUCCESSOR_MANIFEST"] = str(manifest_path)
+        env["STUDIOFS_E2E_SUCCESSOR_BIN"] = str(successor)
+
+    for baseline, inputs in pairs:
+        tag = inputs["baseline_tag"]
+        pair_env = {**env, MIXED_RELEASE_INPUTS_ENV: json.dumps(inputs)}
+        if libfuse3_soname_shim(baseline, shim_dir):
+            pair_env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [str(shim_dir), env.get("LD_LIBRARY_PATH")]))
+        if tag == V025_TAG:
+            cmd = [str(e2e_exe), "run", scenario, "--studiofs-bin", str(baseline), "--run-id", args.run_id]
+            result = subprocess.run(cmd + common, cwd=repo, env=pair_env)
+            if result.returncode:
+                return result.returncode
+            require_report(args.run_id, 4, inputs, "postgres")
+            continue
+
+        prefix = args.run_id + "-" + tag[1:].replace(".", "")
+        cmd = [str(e2e_exe), "backend-matrix", "--scenario", scenario, "--studiofs-bin", str(baseline),
+               "--run-id-prefix", prefix]
+        result = subprocess.run(cmd + common, cwd=repo, env=pair_env)
+        summary_path = root / f"{prefix}-backend-matrix.json"
+        if result.returncode or not summary_path.is_file():
+            print(f"FAIL: {tag} backend matrix did not complete", file=sys.stderr)
+            return result.returncode or 1
+        summary = json.loads(summary_path.read_bytes())
+        if summary["status"] != "passed" or [
+            row["backend"] for row in summary["backends"] if row["status"] == "passed" and row["executed"] == 1
+        ] != ["postgres", "valkey"]:
+            print(f"FAIL: {tag} backend matrix", file=sys.stderr)
+            return 1
+        require_report(prefix + "-postgres", 4, inputs, "postgres")
+        require_report(prefix + "-valkey", 3, inputs, "valkey")
+    if pairs:
+        print("PASS: mixed releases", *tags)
+        return 0
+
+    published_binaries = []
+    if not manifest_path.is_file():
+        print(f"missing test-successor manifest: {manifest_path}", file=sys.stderr)
+        return 1
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("verified") is not True:
+        print("test-successor manifest is not verified", file=sys.stderr)
+        return 1
+    baseline_bin = repo / manifest["baseline_binary"]
+    env["STUDIOFS_E2E_SUCCESSOR_MANIFEST"] = str(manifest_path)
+    env["STUDIOFS_E2E_SUCCESSOR_BIN"] = str(repo / manifest["binary"])
+    v024_bin = ensure_published_binary(repo, V024_TAG, args.v024_bin, args.skip_v024)
+    if v024_bin is not None:
+        env["STUDIOFS_E2E_V024_BIN"] = str(v024_bin)
+        env["STUDIOFS_E2E_REQUIRE_V024"] = "1"
+        published_binaries.append(v024_bin)
+    if args.crash_rollback:
+        env["STUDIOFS_E2E_CRASH_ROLLBACK"] = "1"
+        v022_bin = ensure_published_binary(repo, V022_TAG, args.v022_bin, args.skip_v022)
+        if v022_bin is not None:
+            env["STUDIOFS_E2E_V022_BIN"] = str(v022_bin.resolve(strict=True))
+            published_binaries.append(v022_bin)
+
+    cmd = [str(e2e_exe), "run", scenario, "--studiofs-bin", str(baseline_bin), "--run-id", args.run_id, *common]
     # A list, not a generator: any() would stop at the first shimmed binary, and
     # every published binary must be probed so the shim covers all of them.
     if any([libfuse3_soname_shim(binary, shim_dir) for binary in published_binaries]):
         env["LD_LIBRARY_PATH"] = os.pathsep.join([str(shim_dir), *filter(None, [env.get("LD_LIBRARY_PATH")])])
 
     proc = subprocess.run(cmd, cwd=repo, env=env)
-    artifact = (
-        repo
-        / args.root
-        / args.run_id
-        / "artifacts"
-        / "scenarios"
-        / "mounted-forward-compat-matrix"
-        / "forward-compat-matrix.json"
-    )
+    artifact = root / args.run_id / "artifacts/scenarios" / scenario / "forward-compat-matrix.json"
     if artifact.is_file():
         print(f"matrix artifact: {artifact}")
-    if args.mixed_baseline_workspace and proc.returncode:
-        print("FAIL: 0.2.5 mixed-release matrix", file=sys.stderr)
-    if not args.mixed_baseline_workspace or proc.returncode:
-        return proc.returncode
-
-    def require_report(run_id, count):
-        directory = repo / args.root / run_id / "artifacts/scenarios/mounted-forward-compat-matrix"
-        report = json.loads((directory / artifact.name).read_bytes())
-        if (report["passed"] is not True or report["source_commit"] != provenance["candidate_commit"]
-                or report["summary"] != dict(total_cells=count, passed=count, failed=0, skipped=0)
-                or not (directory / "mixed-release-final-tree.json").is_file()):
-            raise ValueError(f"FAIL: incomplete matrix {run_id}")
-
-    require_report(args.run_id, 4)
-    if requires_rolling_matrix(provenance["candidate_release"]):
-        baseline, inputs = mixed_pair_inputs(repo, "v0.2.8")
-        manifest = json.loads(manifest_path.read_bytes())
-        successor = repo / manifest["binary"]
-        if (manifest["verified"] is not True or manifest["source_dirty"] is not False or
-                provenance["candidate_sha256"] != inputs["candidate_sha256"] or
-                provenance["candidate_commit"] != inputs["candidate_commit"] or
-                manifest["source_commit"] != inputs["candidate_commit"] or
-                manifest["baseline_binary_sha256"] != inputs["candidate_sha256"] or
-                manifest["binary_sha256"] != sha256_file(successor)):
-            raise ValueError("FAIL: successor provenance mismatch")
-        env[MIXED_RELEASE_INPUTS_ENV] = json.dumps(inputs)
-        env["STUDIOFS_E2E_SUCCESSOR_MANIFEST"] = str(manifest_path)
-        env["STUDIOFS_E2E_SUCCESSOR_BIN"] = str(successor)
-        if libfuse3_soname_shim(baseline, shim_dir):
-            env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [str(shim_dir), env.get("LD_LIBRARY_PATH")]))
-        prefix = args.run_id + "-028"
-        cmd[1:5] = ["backend-matrix", "--scenario", cmd[2], "--studiofs-bin", str(baseline)]
-        index = cmd.index("--run-id")
-        cmd[index:index+2] = ["--run-id-prefix", prefix]
-        result = subprocess.run(cmd, cwd=repo, env=env)
-        summary_path = repo / args.root / f"{prefix}-backend-matrix.json"
-        if result.returncode or not summary_path.is_file():
-            print("FAIL: cross-release backend matrix did not complete", file=sys.stderr)
-            return result.returncode or 1
-        summary = json.loads(summary_path.read_bytes())
-        if summary["status"] != "passed" or [
-            row["backend"] for row in summary["backends"] if row["status"] == "passed" and row["executed"] == 1
-        ] != ["postgres", "valkey"]:
-            print("FAIL: cross-release backend matrix", file=sys.stderr)
-            return 1
-        require_report(prefix + "-postgres", 4)
-        require_report(prefix + "-valkey", 3)
-    print("PASS: mixed releases")
-    return 0
+    return proc.returncode
 
 
 if __name__ == "__main__":

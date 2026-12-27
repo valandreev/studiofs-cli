@@ -392,13 +392,9 @@ Then run the suite:
 cargo test --workspace --all-targets -- --ignored --nocapture --test-threads=1
 ```
 
-Run every real mounted E2E scenario. The command builds the release binary,
-the E2E runner and the compiled test successor, downloads the verified
-published `v0.2.4` binary, and runs all scenarios, including the
-forward-compatibility matrix. `--repeat 10` builds once and runs the scenarios
-10 times in a row. It stops after the first run that fails. Add `--cleanup` to
-delete each passed run's sandboxes before the next one, because one run takes a
-lot of disk space:
+Repeat the mounted `scenarios` and `valkey` steps without running the forward
+or crash matrices. The gate builds once and stops after the first failed
+iteration. Add `--cleanup` to delete passed sandboxes before the next iteration.
 
 ```bash
 python3 tools/release/e2e_gate.py --scenarios-only --repeat 10 --cleanup
@@ -406,17 +402,18 @@ python3 tools/release/e2e_gate.py --scenarios-only --repeat 10 --cleanup
 
 Every StudioFS release starting with 0.2.5 passes the release E2E gate on
 Windows/WinFSP, Linux/FUSE and macOS/macFUSE before it is published. The gate
-runs on each platform from a clean commit. It adds the crash/rollback matrix
-with the published `v0.2.2` binary to the scenario run above:
+runs on each platform from a clean commit. It includes the forward and crash
+matrices. For 0.3 patches, it verifies upgrades from 0.3.0 and the previous
+stable patch on PostgreSQL and Valkey.
 
 ```bash
 python3 tools/release/e2e_gate.py
 ```
 
-It needs Cargo, Python 3, Docker Compose, the native mount driver and an
+It needs Cargo, Python 3.11+, Docker Compose, the native mount driver and an
 authenticated `gh` CLI. On Windows, run `python` instead of `python3`. The
 summary lands in `target/e2e-runs/<prefix>-summary.json`. See
-[Release E2E Gate](docs/tests.md#release-e2e-gate) for steps and reruns.
+[Mounted release gate](docs/tests.md#mounted-release-gate) for steps and reruns.
 
 The E2E runner starts `docker/compose.e2e.yml` by default. The compose stack
 contains PostgreSQL 18, RustFS, and a Toxiproxy placeholder, waits for healthy
