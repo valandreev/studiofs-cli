@@ -1,0 +1,13 @@
+[advisories]
+# RUSTSEC-2026-0724 expires at 2027-02-15 00:00 UTC in the Linux CI audit job.
+# Remove this exception and its CI guard when updating the tray dependencies.
+# https://linear.app/valandreev/issue/SFS-1349
+#
+# Linux uses zbus on the user's session D-Bus in a separate tray helper.
+# A local peer can interrupt tray updates and leave sync status stale. Mount
+# I/O runs separately. The advisory reports no confidentiality or integrity impact.
+#
+# tray-icon 0.26.1 -> ksni 0.3.7 -> zbus 5.19.0. Even the latest tray-icon
+# release (0.29.0) requires ksni 0.3.x and zbus 5. The fix requires zbus >= 6.9.0.
+# Track ksni 0.4 support at https://github.com/tauri-apps/tray-icon/pull/422
+ignore = ["RUSTSEC-2026-0724"]
