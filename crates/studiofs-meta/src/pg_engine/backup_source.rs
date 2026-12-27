@@ -25,6 +25,15 @@ fn refused() -> MetaError {
 }
 
 pub(super) fn bind(root: &Path, info: &FormatInfo, who: &str) -> MetaResult<File> {
+    bind_with(root, info, who, || {})
+}
+
+pub(super) fn bind_with(
+    root: &Path,
+    info: &FormatInfo,
+    who: &str,
+    before_lock: impl FnOnce(),
+) -> MetaResult<File> {
     let path = root.join("backup-role");
     let existing = path.try_exists().map_err(|_| refused())?;
     for entry in root.read_dir().map_err(|_| refused())? {
@@ -52,35 +61,43 @@ pub(super) fn bind(root: &Path, info: &FormatInfo, who: &str) -> MetaResult<File
         who,
     ))
     .map_err(|_| refused())?;
-    let mut file = File::options()
+    if !existing {
+        // Publish only a complete, already locked identity. Competing creators
+        // must never replace the winner or lock an empty role marker.
+        let mut pending = tempfile::NamedTempFile::new_in(root).map_err(|_| refused())?;
+        before_lock();
+        pending.as_file().try_lock().map_err(|_| refused())?;
+        pending
+            .write_all(&key)
+            .and_then(|()| pending.as_file().sync_all())
+            .map_err(|_| refused())?;
+        // A same-directory link fails if another creator already published.
+        // Keep the locked handle and drop only our temporary name.
+        let (file, staging) = pending.into_parts();
+        std::fs::hard_link(&staging, path).map_err(|_| refused())?;
+        return Ok(file);
+    }
+
+    use std::io::Read;
+    let file = File::options()
         .read(true)
         .write(true)
-        .create_new(!existing)
-        .truncate(false)
         .open(path)
         .map_err(|_| refused())?;
     file.try_lock().map_err(|_| refused())?;
-    if !existing {
-        file.write_all(&key)
-            .and_then(|()| file.sync_all())
-            .map_err(|_| refused())?;
-    } else {
-        use std::io::Read;
-        let mut actual = Vec::new();
-        (&file)
-            .take(key.len() as u64 + 1)
-            .read_to_end(&mut actual)
-            .map_err(|_| refused())?;
-        if actual != key {
-            return Err(refused());
-        }
+    let mut actual = Vec::new();
+    (&file)
+        .take(key.len() as u64 + 1)
+        .read_to_end(&mut actual)
+        .map_err(|_| refused())?;
+    if actual != key {
+        return Err(refused());
     }
     Ok(file)
 }
 
 struct Replica {
     local: RedbMetaEngine,
-    _dir: tempfile::TempDir,
     version: i64,
 }
 
@@ -171,16 +188,11 @@ impl BackupSource {
             if desc.volume_uuid != fresh.uuid || desc.volume_id != id {
                 return Err(refused());
             }
-            let dir = tempfile::Builder::new()
-                .prefix("backup-replica-")
-                .tempdir_in(&self.root)
-                .map_err(|_| refused())?;
-            let local = RedbMetaEngine::open(dir.path().join("published.redb"))?;
+            let local = RedbMetaEngine::open_private_replica(&self.root)?;
             local.import_serving_checkpoint(&checkpoint)?;
             local.set_format_info(&fresh)?;
             replacement = Some(Replica {
                 local,
-                _dir: dir,
                 version: desc.checkpoint_version,
             });
         }

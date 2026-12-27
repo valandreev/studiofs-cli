@@ -1299,6 +1299,32 @@ impl RedbMetaEngine {
         }
         .map_err(format::redb_open_error)?;
 
+        Self::initialize_database(db, path, durability_interval, format_upgrade)
+    }
+
+    /// The OS releases the anonymous checkpoint even when the process exits
+    /// without running destructors. Never reopen or sweep a previous replica.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn open_private_replica(root: &Path) -> MetaResult<Self> {
+        let file = tempfile::tempfile_in(root)
+            .map_err(|_| MetaError::Storage("cannot create private replica".into()))?;
+        let db = Database::builder()
+            .create_with_backend(redb::backends::FileBackend::new(file))
+            .map_err(format::redb_open_error)?;
+        Self::initialize_database(
+            db,
+            &root.join("published.redb"),
+            Duration::from_millis(REDB_VOLATILE_DURABILITY_BARRIER_INTERVAL_MS),
+            false,
+        )
+    }
+
+    fn initialize_database(
+        db: Database,
+        path: &Path,
+        durability_interval: Duration,
+        format_upgrade: bool,
+    ) -> MetaResult<Self> {
         let persisted_format = {
             let txn = db
                 .begin_read()

@@ -71,6 +71,9 @@ fn backup_source_pg_replays_without_writer() {
     };
     let mut reader = open("a").unwrap();
     assert!(open("a").is_err());
+    // Unix unlinks the open file immediately. Windows uses delete-on-close.
+    #[cfg(unix)]
+    assert_eq!(private.path().read_dir().unwrap().count(), 1);
     let before = rt.block_on(reader.reconcile()).unwrap();
     let rotate = |endpoint: &str| {
         let mut fresh = info.clone();
@@ -178,4 +181,42 @@ fn backup_source_rejects_writer_root() {
     seed_local(&dir.path().join("client.redb"), &info);
     assert!(super::backup_source::bind(dir.path(), &info, "*").is_err());
     assert!(!dir.path().join("backup-role").exists());
+}
+
+#[test]
+fn backup_source_first_open_hides_unlocked_marker() {
+    use super::backup_source::{bind, bind_with};
+    let root = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+    let info = format_info("role", "uuid", "invalid", 1);
+    let marker = root.path().join("backup-role");
+    // Pause the creator at the exact boundary where another opener can win the lock.
+    let mut contender = None;
+    let owner = bind_with(root.path(), &info, "a", || {
+        if let Ok(file) = std::fs::File::open(&marker) {
+            file.try_lock().unwrap();
+            contender = Some(file);
+        }
+    });
+    drop(contender);
+    assert!(owner.is_ok());
+    assert!(bind(root.path(), &info, "a").is_err());
+    drop(owner);
+    assert!(bind(root.path(), &info, "b").is_err());
+    assert!(bind(root.path(), &info, "a").is_ok());
+}
+
+#[test]
+fn backup_source_preserves_unproven_replica_and_rejects_empty_marker() {
+    use super::backup_source::bind;
+    let root = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+    let info = format_info("role", "uuid", "invalid", 1);
+    drop(bind(root.path(), &info, "a").unwrap());
+    let stale = root.path().join("backup-replica-unproven");
+    std::fs::create_dir(&stale).unwrap();
+    let sentinel = stale.join("published.redb");
+    std::fs::write(&sentinel, b"fixture").unwrap();
+    drop(bind(root.path(), &info, "a").unwrap());
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"fixture");
+    std::fs::write(root.path().join("backup-role"), []).unwrap();
+    assert!(bind(root.path(), &info, "a").is_err());
 }
