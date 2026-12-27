@@ -42,6 +42,7 @@ fn production_rust_sources() -> Vec<PathBuf> {
     // adopted the no-panic policy and their production/test boundaries are
     // represented by an AST-based checker.
     [
+        "crates/studiofs/src/diagnostics/find.rs",
         "crates/studiofs/src/tray/hover.rs",
         "crates/studiofs/src/tray/menu.rs",
         "crates/studiofs/src/tray/overview.rs",

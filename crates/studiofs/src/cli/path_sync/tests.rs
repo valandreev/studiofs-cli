@@ -56,7 +56,7 @@ impl Mount {
             let mut line = String::new();
             stream.read_line(&mut line).await.unwrap();
             let offer: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(offer["max_protocol_version"], 6);
+            assert_eq!(offer["max_protocol_version"], 7);
             let hello = json!({"type":"session_info","session":self.session});
             stream
                 .write_all(format!("{hello}\n").as_bytes())

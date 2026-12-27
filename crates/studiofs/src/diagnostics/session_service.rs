@@ -823,13 +823,15 @@ pub(super) fn dispatch_protocol(
             auth_token,
             || service.session_info(),
             |mut session| {
-                if max_protocol_version.is_none_or(|max| max < DIAGNOSTICS_PROTOCOL_VERSION) {
-                    session.protocol_version =
-                        session.protocol_version.min(DIAGNOSTICS_DISCOVERY_VERSION);
-                }
+                let offered = max_protocol_version.unwrap_or(DIAGNOSTICS_DISCOVERY_VERSION);
+                session.protocol_version = session.protocol_version.min(
+                    offered.clamp(DIAGNOSTICS_DISCOVERY_VERSION, DIAGNOSTICS_PROTOCOL_VERSION),
+                );
                 DiagnosticsResponse::SessionInfo { session }
             },
         ),
+        // Only the connection handler can serve a negotiated stream.
+        DiagnosticsRequest::Find(_) => find::unsupported(),
         DiagnosticsRequest::PathStatus {
             auth_token: provided,
             path,
@@ -1281,7 +1283,7 @@ pub(super) fn dispatch_protocol(
     }
 }
 
-fn unauthorized_response() -> DiagnosticsResponse {
+pub(super) fn unauthorized_response() -> DiagnosticsResponse {
     DiagnosticsResponse::Error {
         code: "unauthorized".to_string(),
         message: "diagnostics auth token did not match".to_string(),

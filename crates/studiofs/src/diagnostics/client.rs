@@ -676,33 +676,46 @@ impl LocalDiagnosticsClient {
             request,
             DiagnosticsRequest::PathStatus { .. } | DiagnosticsRequest::WaitSynced { .. }
         );
-        let result = self.exchange(request, path_request).await;
-        if path_request
-            && let Err(error) = &result
-            && error.is::<std::io::Error>()
-        {
-            return Ok(paths::PathError::MountGone.response());
+        if matches!(request, DiagnosticsRequest::Find(_)) {
+            anyhow::bail!("find requires a streaming connection");
+        }
+        let result = async {
+            let stream = self
+                .connect(path_request.then_some(PATH_PROTOCOL_VERSION))
+                .await?;
+            send_request(stream, request).await
+        }
+        .await;
+        if path_request && let Err(error) = &result {
+            if let Some(err) = error.downcast_ref::<DiagnosticsClientError>() {
+                return Ok(DiagnosticsResponse::Error {
+                    code: err.code.clone(),
+                    message: err.message.clone(),
+                });
+            }
+            if error.is::<std::io::Error>() {
+                return Ok(paths::PathError::MountGone.response());
+            }
         }
         result
     }
 
-    async fn exchange(
+    async fn connect(
         &self,
-        request: DiagnosticsRequest,
-        path_request: bool,
-    ) -> Result<DiagnosticsResponse> {
+        required: Option<u32>,
+    ) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> {
         let d = &self.discovery;
         #[cfg(unix)]
         let mut stream = {
             let LocalDiagnosticsEndpoint::UnixSocket { path } = &d.endpoint;
             let stream = connect_unix_with_retry(path).await?;
-            if path_request
+            if required.is_some()
                 && stream
                     .peer_cred()?
                     .pid()
                     .is_some_and(|pid| u32::try_from(pid).ok() != Some(d.pid))
             {
-                return Ok(paths::PathError::MountGone.response());
+                return Err(paths::PathError::MountGone.client_error().into());
             }
             stream
         };
@@ -712,7 +725,7 @@ impl LocalDiagnosticsClient {
             connect_named_pipe_with_retry(name).await?
         };
 
-        if path_request {
+        if let Some(min) = required {
             // A deployed v5 server ignores the offer and returns a normal v5
             // session. Never send an unrecognized tag to that server.
             let offer = DiagnosticsRequest::SessionInfo {
@@ -728,17 +741,76 @@ impl LocalDiagnosticsClient {
                         || d.volume.is_empty()
                         || d.volume_uuid.is_empty()
                     {
-                        return Ok(paths::PathError::MountGone.response());
+                        return Err(paths::PathError::MountGone.client_error().into());
                     }
-                    if session.protocol_version != DIAGNOSTICS_PROTOCOL_VERSION {
-                        return Ok(paths::PathError::Unsupported.response());
+                    if !(min..=DIAGNOSTICS_PROTOCOL_VERSION).contains(&session.protocol_version) {
+                        return Err(DiagnosticsClientError {
+                            code: "unsupported".into(),
+                            message: format!(
+                                "{} requires diagnostics protocol v{min}",
+                                if min == FIND_PROTOCOL_VERSION {
+                                    "find"
+                                } else {
+                                    "path diagnostics"
+                                }
+                            ),
+                        }
+                        .into());
                     }
                 }
-                DiagnosticsResponse::Error { .. } => return Ok(reply),
-                _ => return Ok(paths::PathError::Unavailable.response()),
+                DiagnosticsResponse::Error { code, message } => {
+                    return Err(DiagnosticsClientError { code, message }.into());
+                }
+                _ => return Err(paths::PathError::Unavailable.client_error().into()),
             }
         }
-        send_request(stream, request).await
+        Ok(stream)
+    }
+
+    #[cfg_attr(
+        not(all(test, unix)),
+        expect(dead_code, reason = "v7 client for the subsequent find CLI")
+    )]
+    pub(crate) async fn find(
+        &self,
+        root: Vec<u8>,
+        filters: studiofs_vfs::find::FindFilters,
+        node_budget: Option<usize>,
+        mut sink: impl AsyncFnMut(Vec<find::FindEntry>) -> Result<()>,
+    ) -> Result<find::FindStats> {
+        filters.compile()?;
+        let request = DiagnosticsRequest::Find(Box::new(find::FindRequest {
+            auth_token: self.discovery.auth_token.clone(),
+            root,
+            filters,
+            node_budget,
+        }));
+        let mut scratch = vec![0; MAX_DIAGNOSTICS_REQUEST_FRAME_BYTES];
+        let frame = find::encode(&request, &mut scratch).context("find request exceeds 64 KiB")?;
+        let mut stream = self.connect(Some(FIND_PROTOCOL_VERSION)).await?;
+        stream.write_all(frame).await?;
+        stream.flush().await?;
+        let mut reader = BufReader::new(stream);
+        let mut count = 0usize;
+        loop {
+            match read_response(&mut reader).await? {
+                DiagnosticsResponse::FindBatch { entries } if !entries.is_empty() => {
+                    count = count
+                        .checked_add(entries.len())
+                        .context("invalid find count")?;
+                    sink(entries).await?;
+                }
+                DiagnosticsResponse::FindDone(stats)
+                    if stats.matched == count && count <= stats.visited =>
+                {
+                    return Ok(stats);
+                }
+                DiagnosticsResponse::Error { code, message } => {
+                    return Err(DiagnosticsClientError { code, message }.into());
+                }
+                _ => anyhow::bail!("invalid find response"),
+            }
+        }
     }
 }
 
