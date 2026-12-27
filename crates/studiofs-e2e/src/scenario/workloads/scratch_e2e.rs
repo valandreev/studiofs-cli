@@ -1045,7 +1045,7 @@ impl Scenario for ScratchAppleDouble {
     }
 }
 
-fn run_with_controller<F>(
+pub(super) fn run_with_controller<F>(
     context: &ScenarioContext,
     scenario_name: &str,
     body: F,

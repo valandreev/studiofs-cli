@@ -113,6 +113,7 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
             SnapshotV2Scenario::new(SnapshotV2Kind::NewFirst).definition(),
             PathSync::Publication.definition(),
             PathSync::Xattrs.definition(),
+            find::MountedFind.definition(),
         ]
     })
 }
@@ -196,6 +197,7 @@ pub(crate) fn resolve_scenario(name: &str) -> Option<Box<dyn Scenario>> {
     match name {
         PATH_SYNC => Some(Box::new(PathSync::Publication)),
         SYNC_XATTRS => Some(Box::new(PathSync::Xattrs)),
+        find::NAME => Some(Box::new(find::MountedFind)),
         "mounted-compression" => Some(Box::new(MountedCompression)),
         MOUNTED_FORWARD_COMPAT_MATRIX | FORWARD_COMPAT_MATRIX_ALIAS => {
             Some(Box::new(MountedForwardCompatMatrix))
