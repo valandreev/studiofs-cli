@@ -67,9 +67,9 @@ pipe `\\.\pipe\studiofs-<base_name>-<pid>-diagnostics` from discovery.
 The CLI checks the session and volume identity before searching. An older
 session cannot serve Find. There is no offline database fallback.
 
-On Windows, use a drive-rooted path such as `P:\seq01`, a path below
-a discovered UNC mount such as `\\server\share\seq01`, or a volume and
-relative subpath such as `projectfs seq01/sh010`. Both separators work in
+WinFSP mounts use drive letters. Specify a drive-rooted path such as
+`P:\seq01` or a volume name and relative subpath such as
+`projectfs seq01/sh010`. Both separators work in
 Windows input paths. Use `.\seq01` for a directory relative to the working
 directory. Bare `seq01` selects a volume. Drive-relative forms such as
 `P:seq01` and parent components (`..`) are rejected. Path mode selects
