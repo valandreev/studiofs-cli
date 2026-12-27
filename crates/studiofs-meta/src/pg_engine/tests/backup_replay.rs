@@ -73,7 +73,7 @@ fn backup_source_pg_replays_without_writer() {
     assert!(open("a").is_err());
     // Unix unlinks the open file immediately. Windows uses delete-on-close.
     #[cfg(unix)]
-    assert_eq!(private.path().read_dir().unwrap().count(), 1);
+    assert_eq!(private.path().read_dir().unwrap().count(), 2);
     let before = rt.block_on(reader.reconcile()).unwrap();
     let rotate = |endpoint: &str| {
         let mut fresh = info.clone();
@@ -191,12 +191,21 @@ fn backup_source_first_open_hides_unlocked_marker() {
     let marker = root.path().join("backup-role");
     // Pause the creator at the exact boundary where another opener can win the lock.
     let mut contender = None;
-    let owner = bind_with(root.path(), &info, "a", || {
-        if let Ok(file) = std::fs::File::open(&marker) {
-            file.try_lock().unwrap();
-            contender = Some(file);
-        }
-    });
+    let owner = bind_with(
+        root.path(),
+        &info,
+        "a",
+        || {
+            if let Ok(file) = std::fs::File::open(&marker) {
+                file.try_lock().unwrap();
+                contender = Some(file);
+            }
+        },
+        |from, to| {
+            assert!(bind(root.path(), &info, "b").is_err());
+            std::fs::hard_link(from, to)
+        },
+    );
     drop(contender);
     assert!(owner.is_ok());
     assert!(bind(root.path(), &info, "a").is_err());
@@ -219,4 +228,135 @@ fn backup_source_preserves_unproven_replica_and_rejects_empty_marker() {
     assert_eq!(std::fs::read(sentinel).unwrap(), b"fixture");
     std::fs::write(root.path().join("backup-role"), []).unwrap();
     assert!(bind(root.path(), &info, "a").is_err());
+}
+
+fn interrupted_bind(stage: &str) {
+    use super::backup_source::{bind, bind_with};
+    let info = format_info("role", "uuid", "invalid", 1);
+    let exe = std::env::current_exe().unwrap();
+    const CHILD: &str = "STUDIOFS_TEST_BIND_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(stage) {
+        let root = std::env::current_dir().unwrap();
+        assert_eq!(root.parent(), exe.parent());
+        let _owner = bind_with(
+            &root,
+            &info,
+            "a",
+            || {
+                if stage == "created" {
+                    std::process::exit(73);
+                }
+            },
+            |from, to| {
+                if stage == "prepared" {
+                    std::process::exit(73);
+                }
+                std::fs::hard_link(from, to)?;
+                std::process::exit(73);
+            },
+        )
+        .unwrap();
+        panic!("missing interruption point");
+    }
+    let root = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+    let status = std::process::Command::new(exe)
+        .arg(std::thread::current().name().unwrap())
+        .arg("--exact")
+        .env(CHILD, stage)
+        .current_dir(root.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    let marker = root.path().join("backup-role");
+    assert_eq!(marker.exists(), stage == "published");
+    if stage != "created" {
+        assert!(bind(root.path(), &info, "b").is_err());
+    }
+    drop(bind(root.path(), &info, "a").unwrap());
+    let expected = postcard::to_stdvec(&(
+        "backup-v1",
+        &info.uuid,
+        &info.bucket,
+        &info.data_prefix,
+        "a",
+    ))
+    .unwrap();
+    assert_eq!(std::fs::read(marker).unwrap(), expected);
+    assert!(bind(root.path(), &info, "b").is_err());
+    assert!(bind(root.path(), &info, "a").is_ok());
+}
+
+#[test]
+fn backup_source_exit_before_link() {
+    interrupted_bind("prepared");
+}
+
+#[test]
+fn backup_source_exit_after_link() {
+    interrupted_bind("published");
+}
+
+#[test]
+fn backup_source_exit_before_write() {
+    interrupted_bind("created");
+}
+
+#[test]
+fn backup_source_unavailable_link_preserves_reserved_identity() {
+    use super::backup_source::{bind, bind_with};
+    let root = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+    let info = format_info("role", "uuid", "invalid", 1);
+    let fail = bind_with(
+        root.path(),
+        &info,
+        "a",
+        || {},
+        |_, _| Err(std::io::ErrorKind::Unsupported.into()),
+    );
+    assert!(fail.is_err());
+    assert!(!root.path().join("backup-role").exists());
+    assert!(bind(root.path(), &info, "b").is_err());
+    assert!(bind(root.path(), &info, "a").is_ok());
+}
+
+#[test]
+fn backup_source_refuses_unproven_staging_and_aliases() {
+    use super::backup_source::bind;
+    let parent = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+    let info = format_info("role", "uuid", "invalid", 1);
+    for name in [".tmpUnowned", "backup-role.init", "backup-role.init.extra"] {
+        let root = tempfile::tempdir_in(parent.path()).unwrap();
+        let sentinel = root.path().join(name);
+        std::fs::write(&sentinel, b"fixture").unwrap();
+        assert!(bind(root.path(), &info, "a").is_err());
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"fixture");
+    }
+    let root = tempfile::tempdir_in(parent.path()).unwrap();
+    let outside = parent.path().join("sentinel");
+    std::fs::write(&outside, []).unwrap();
+    std::fs::hard_link(&outside, root.path().join("backup-role.init")).unwrap();
+    assert!(bind(root.path(), &info, "a").is_err());
+    assert!(std::fs::read(outside).unwrap().is_empty());
+}
+
+#[test]
+fn backup_source_resumes_partial_key_and_accepts_original_marker() {
+    use super::backup_source::bind;
+    let root = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+    let info = format_info("role", "uuid", "invalid", 1);
+    let key = postcard::to_stdvec(&(
+        "backup-v1",
+        &info.uuid,
+        &info.bucket,
+        &info.data_prefix,
+        "a",
+    ))
+    .unwrap();
+    std::fs::write(root.path().join("backup-role.init"), &key[..5]).unwrap();
+    drop(bind(root.path(), &info, "a").unwrap());
+    assert_eq!(std::fs::read(root.path().join("backup-role")).unwrap(), key);
+    let legacy = tempfile::tempdir_in(root.path().parent().unwrap()).unwrap();
+    std::fs::write(legacy.path().join("backup-role"), key).unwrap();
+    assert!(bind(legacy.path(), &info, "b").is_err());
+    assert!(bind(legacy.path(), &info, "a").is_ok());
 }

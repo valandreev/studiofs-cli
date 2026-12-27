@@ -25,7 +25,38 @@ fn refused() -> MetaError {
 }
 
 pub(super) fn bind(root: &Path, info: &FormatInfo, who: &str) -> MetaResult<File> {
-    bind_with(root, info, who, || {})
+    bind_with(
+        root,
+        info,
+        who,
+        || {},
+        |from, to| std::fs::hard_link(from, to),
+    )
+}
+
+// Only resume a singly linked reservation. Once published, both names must
+// refer to the locked file. Never infer ownership from a filename prefix.
+fn role_links(file: &File) -> MetaResult<(u64, u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata().map_err(|_| refused())?;
+        Ok((m.dev(), m.ino(), m.nlink()))
+    }
+    #[cfg(windows)]
+    {
+        let m = winapi_util::file::information(file).map_err(|_| refused())?;
+        Ok((
+            m.volume_serial_number(),
+            m.file_index(),
+            m.number_of_links(),
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(refused())
+    }
 }
 
 pub(super) fn bind_with(
@@ -33,14 +64,21 @@ pub(super) fn bind_with(
     info: &FormatInfo,
     who: &str,
     before_lock: impl FnOnce(),
+    publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> MetaResult<File> {
+    use std::io::Read;
     let path = root.join("backup-role");
+    let staging = root.join("backup-role.init");
     let existing = path.try_exists().map_err(|_| refused())?;
+    let mut reserved = false;
     for entry in root.read_dir().map_err(|_| refused())? {
         let entry = entry.map_err(|_| refused())?;
         let kind = entry.file_type().map_err(|_| refused())?;
-        // Crashes can leave private replica directories. Never open or
-        // remove an old replica while establishing a new session.
+        if entry.file_name() == "backup-role.init" && kind.is_file() {
+            reserved = true;
+            continue;
+        }
+        // Never open or remove an old replica.
         if existing
             && ((entry.file_name() == "backup-role" && kind.is_file())
                 || (kind.is_dir()
@@ -61,38 +99,52 @@ pub(super) fn bind_with(
         who,
     ))
     .map_err(|_| refused())?;
-    if !existing {
-        // Publish only a complete, already locked identity. Competing creators
-        // must never replace the winner or lock an empty role marker.
-        let mut pending = tempfile::NamedTempFile::new_in(root).map_err(|_| refused())?;
-        before_lock();
-        pending.as_file().try_lock().map_err(|_| refused())?;
-        pending
-            .write_all(&key)
-            .and_then(|()| pending.as_file().sync_all())
-            .map_err(|_| refused())?;
-        // A same-directory link fails if another creator already published.
-        // Keep the locked handle and drop only our temporary name.
-        let (file, staging) = pending.into_parts();
-        std::fs::hard_link(&staging, path).map_err(|_| refused())?;
-        return Ok(file);
-    }
 
-    use std::io::Read;
-    let file = File::options()
+    // A fixed reservation serializes creators even across process exit.
+    // Never truncate, replace or delete either name.
+    let mut options = File::options();
+    options
         .read(true)
         .write(true)
-        .open(path)
+        .create_new(!existing && !reserved);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(if existing { &path } else { &staging })
         .map_err(|_| refused())?;
+    before_lock();
     file.try_lock().map_err(|_| refused())?;
+    let links = role_links(&file)?;
+    if existing && reserved {
+        let init = File::open(&staging).map_err(|_| refused())?;
+        if links.2 != 2 || role_links(&init)? != links {
+            return Err(refused());
+        }
+    } else if links.2 != 1 {
+        return Err(refused());
+    }
     let mut actual = Vec::new();
     (&file)
         .take(key.len() as u64 + 1)
         .read_to_end(&mut actual)
         .map_err(|_| refused())?;
-    if actual != key {
-        return Err(refused());
+    if existing {
+        return if actual == key {
+            Ok(file)
+        } else {
+            Err(refused())
+        };
     }
+    // Interrupted writes can leave only a prefix. A complete serialized
+    // identity cannot be a proper prefix of another length-delimited key.
+    let remaining = key.strip_prefix(actual.as_slice()).ok_or_else(refused)?;
+    file.write_all(remaining)
+        .and_then(|()| file.sync_all())
+        .map_err(|_| refused())?;
+    publish(&staging, &path).map_err(|_| refused())?;
     Ok(file)
 }
 
