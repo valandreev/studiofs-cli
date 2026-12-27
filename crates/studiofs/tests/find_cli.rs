@@ -212,7 +212,9 @@ mod socket {
                             .success()
                     );
                 }
-                if matches!(action, "interrupt" | "pipe") {
+                // For malformed batches, keep the peer open without FindDone.
+                // The client must reject the batch and close the stream first.
+                if matches!(action, "interrupt" | "pipe" | "reject") {
                     assert!(peer.fill_buf().await.unwrap().is_empty());
                 }
                 drop(peer);
@@ -320,8 +322,8 @@ mod socket {
             let (_, out) = m
                 .run(
                     &["shots", "--sync-state", "synced", "--json"],
-                    &[bad, done(false)],
-                    "",
+                    &[bad],
+                    "reject",
                 )
                 .await;
             assert_eq!(out.status.code(), Some(1));
@@ -538,9 +540,7 @@ mod socket {
         for rel in [b"../outside".as_slice(), b"/outside", b"x\0y", b"a//b"] {
             let mut message = batch();
             message["entries"][1]["rel_path"] = json!(rel);
-            let (_, out) = m
-                .run(&["shots", "--json"], &[message, done(false)], "")
-                .await;
+            let (_, out) = m.run(&["shots", "--json"], &[message], "reject").await;
             assert_eq!(out.status.code(), Some(1));
             assert!(out.stdout.is_empty());
         }
