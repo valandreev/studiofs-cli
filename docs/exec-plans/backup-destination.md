@@ -7,7 +7,7 @@ Implement the destination side of ADR 0022 after the verified source reader. A u
 ## Progress
 
 - [x] SFS-1263 root identity, ownership and containment
-- [ ] SFS-1264 verified publication and managed rename
+- [x] SFS-1264 verified publication and managed rename
 - [ ] SFS-1265 persistent inventory, obligations and recovery
 
 ## Plan of work and interfaces
@@ -25,3 +25,5 @@ Use the existing verified copy factory with an owned staging writer. The mounted
 ## Outcomes
 
 Name guard failed before implementation. Three binding, component and capacity tests passed after the fix.
+
+Rename identity initially rejected the same published content under a different name. Six local tests now pass. The live PostgreSQL and RustFS backup_source test verified ordinary packed and sparse bytes, missing source preservation, empty directories and a move reusing the same inode with one payload already retired.

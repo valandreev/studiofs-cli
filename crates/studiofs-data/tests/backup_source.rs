@@ -155,10 +155,57 @@ fn backup_source_live_retirement() {
         bytes,
         [20, 20, 20, 20, 0, 0, 0, 0, 21, 21, 21, 21, 0, 0, 0, 0]
     );
+    #[cfg(target_os = "linux")]
+    let (mut target, output, _inventory) = {
+        let output = tempfile::tempdir_in(dir.path()).unwrap();
+        let inventory = tempfile::tempdir_in(dir.path()).unwrap();
+        let mut target = studiofs_data::backup_target::Target::open(
+            inventory.path(),
+            output.path(),
+            &generation.binding.volume,
+            "*",
+        )
+        .unwrap();
+        assert_eq!(
+            rt.block_on(target.copy(&mut source, &path)).unwrap(),
+            generation
+        );
+        assert_eq!(std::fs::read(output.path().join("packed")).unwrap(), bytes);
+        (target, output, inventory)
+    };
     rt.block_on(store.delete_by_key(&key(21))).unwrap();
     assert_eq!(
         rt.block_on(copy_latest(&mut source, &path, || Ok(Vec::new())))
             .unwrap_err(),
         CopyError::Missing
     );
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert!(rt.block_on(target.copy(&mut source, &path)).is_err());
+        let saved = output.path().join("packed");
+        assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+        let ino = std::fs::metadata(&saved).unwrap().ino();
+        writer.create_dir(ROOT_INO, b"empty", 0, 0, 0o755).unwrap();
+        writer
+            .rename(ROOT_INO, b"packed", ROOT_INO, b"moved")
+            .unwrap();
+        writer.flush_metadata().unwrap();
+        rt.block_on(source.reconcile()).unwrap();
+        let empty = source.attributes(&[b"empty".to_vec()]).unwrap().0;
+        rt.block_on(target.directory(&mut source, &empty)).unwrap();
+        assert!(output.path().join("empty").is_dir());
+        let next = source
+            .file(&[b"moved".to_vec()])
+            .unwrap()
+            .generation()
+            .clone();
+        rt.block_on(target.move_file(&mut source, &generation, &next))
+            .unwrap();
+        assert!(!saved.exists());
+        let moved = output.path().join("moved");
+        assert_eq!(std::fs::metadata(&moved).unwrap().ino(), ino);
+        assert_eq!(std::fs::read(&moved).unwrap(), bytes);
+    }
 }

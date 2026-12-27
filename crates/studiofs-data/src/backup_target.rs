@@ -234,7 +234,7 @@ mod tests {
         }
         assert!(component(b"\xff").is_ok());
     }
-    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    pub(super) fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let d = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
         let s = d.path().join("state");
         let t = d.path().join("output");
@@ -279,4 +279,428 @@ mod tests {
             io::ErrorKind::StorageFull
         );
     }
+}
+
+#[cfg(test)]
+fn generation(name: &[u8], epoch: u64) -> Generation {
+    Generation {
+        binding: Binding {
+            volume: "vol".into(),
+            chain: vec![(name.to_vec(), 2)],
+            kind: studiofs_meta::schema::FileType::RegularFile,
+        },
+        epoch,
+        length: 4,
+        mapping: [epoch as u8; 32],
+    }
+}
+#[test]
+fn backup_target_rename_identity() {
+    assert!(same_content(&generation(b"a", 1), &generation(b"b", 1)));
+    assert!(!same_content(&generation(b"a", 1), &generation(b"b", 2)));
+}
+
+use crate::backup_source::{CopyError, copy_latest};
+use sha2::{Digest, Sha256};
+use studiofs_meta::{
+    pg_engine::backup_source::{BackupSource, Binding, Generation},
+    schema::FileType,
+};
+
+/// Raw component sequence. Never interpret a source name as a host path.
+pub type Names = Vec<Vec<u8>>;
+
+fn names(b: &Binding) -> Names {
+    b.chain.iter().map(|(n, _)| n.clone()).collect()
+}
+fn same_content(a: &Generation, b: &Generation) -> bool {
+    a.binding.volume == b.binding.volume
+        && a.binding.kind == FileType::RegularFile
+        && b.binding.kind == FileType::RegularFile
+        && a.binding.chain.last().map(|x| x.1) == b.binding.chain.last().map(|x| x.1)
+        && a.length == b.length
+        && a.epoch == b.epoch
+        && a.mapping == b.mapping
+}
+fn key(prefix: u8, path: &[Vec<u8>]) -> io::Result<Vec<u8>> {
+    if path.is_empty() {
+        return Err(conflict());
+    }
+    let mut k = vec![prefix];
+    for name in path {
+        component(name)?;
+        k.extend(name);
+        k.push(0)
+    }
+    Ok(k)
+}
+fn remove(tx: &WriteTransaction, k: &[u8]) -> io::Result<()> {
+    tx.open_table(TABLE)
+        .map_err(db_error)?
+        .remove(k)
+        .map_err(db_error)?;
+    Ok(())
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct Record {
+    id: Id,
+    binding: Binding,
+    file: Option<(Generation, [u8; 32])>,
+}
+fn existing(dir: &File, name: &[u8]) -> io::Result<Option<File>> {
+    match at(dir, name, O::RDONLY) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+fn verify(f: &File, r: &Record) -> io::Result<()> {
+    if id(f)? != r.id {
+        return Err(conflict());
+    }
+    let m = f.metadata()?;
+    match &r.file {
+        None if m.is_dir() => Ok(()),
+        Some((g, digest)) if m.is_file() && m.nlink() == 1 && m.len() == g.length => {
+            let mut hash = Sha256::new();
+            let mut buf = [0; 65536];
+            let mut reader = f;
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+            }
+            if hash.finalize()[..] != digest[..] {
+                return Err(conflict());
+            }
+            Ok(())
+        }
+        _ => Err(conflict()),
+    }
+}
+/// A private, unpublished sibling. Drop only removes the exact inode created
+/// by this attempt while its parent is still bound.
+struct Stage<'a> {
+    target: &'a Target,
+    parent: File,
+    path: Names,
+    name: Vec<u8>,
+    file: File,
+    hash: Sha256,
+    directory: bool,
+}
+impl Write for Stage<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.target.check(0)?;
+        let n = self.file.write(b)?;
+        self.hash.update(&b[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+impl Drop for Stage<'_> {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+impl Stage<'_> {
+    fn cleanup(&self) -> io::Result<()> {
+        let p = self.target.parent(&self.path)?;
+        if id(&p)? != id(&self.parent)? {
+            return Err(conflict());
+        }
+        if let Some(found) = existing(&p, &self.name)?
+            && id(&found)? == id(&self.file)?
+        {
+            let flags = if self.directory {
+                fs::AtFlags::REMOVEDIR
+            } else {
+                fs::AtFlags::empty()
+            };
+            fs::unlinkat(&p, self.name.as_slice(), flags)?;
+        }
+        Ok(())
+    }
+}
+impl Target {
+    fn read<T: DeserializeOwned>(&self, k: &[u8]) -> io::Result<Option<T>> {
+        let tx = self.db.begin_read().map_err(db_error)?;
+        let table = tx.open_table(TABLE).map_err(db_error)?;
+        table
+            .get(k)
+            .map_err(db_error)?
+            .map(|v| decode(v.value()))
+            .transpose()
+    }
+    fn parent(&self, path: &[Vec<u8>]) -> io::Result<File> {
+        self.check(0)?;
+        key(b'f', path)?;
+        let mut dir = self.dir.try_clone()?;
+        for i in 0..path.len() - 1 {
+            let rec = self
+                .read::<Record>(&key(b'f', &path[..=i])?)?
+                .ok_or_else(conflict)?;
+            dir = at(&dir, &path[i], O::RDONLY | O::DIRECTORY)?;
+            verify(&dir, &rec)?;
+        }
+        Ok(dir)
+    }
+    fn stage(&self, path: &[Vec<u8>], directory: bool) -> io::Result<Stage<'_>> {
+        let parent = self.parent(path)?;
+        let name = format!(".sfs-tmp-{}", uuid::Uuid::new_v4()).into_bytes();
+        let file = if directory {
+            fs::mkdirat(&parent, name.as_slice(), Mode::RWXU)?;
+            at(&parent, &name, O::RDONLY | O::DIRECTORY)?
+        } else {
+            at(&parent, &name, O::RDWR | O::CREATE | O::EXCL)?
+        };
+        Ok(Stage {
+            target: self,
+            parent,
+            path: path.to_vec(),
+            name,
+            file,
+            hash: Sha256::new(),
+            directory,
+        })
+    }
+    fn replace(
+        &self,
+        from: &File,
+        src: &[u8],
+        record: &Record,
+        old: Option<&[Vec<u8>]>,
+    ) -> io::Result<()> {
+        let path = names(&record.binding);
+        let dest = self.parent(&path)?;
+        let name = path.last().ok_or_else(conflict)?;
+        let k = key(b'f', &path)?;
+        let flags = match (self.read::<Record>(&k)?, existing(&dest, name)?) {
+            (None, None) => fs::RenameFlags::NOREPLACE,
+            (Some(prior), Some(f)) if prior.file.is_some() && record.file.is_some() => {
+                verify(&f, &prior)?;
+                fs::RenameFlags::empty()
+            }
+            _ => return Err(conflict()),
+        };
+        let file = at(from, src, O::RDONLY)?;
+        verify(&file, record)?;
+        if id(&self.parent(old.unwrap_or(&path))?)? != id(from)?
+            || id(&self.parent(&path)?)? != id(&dest)?
+        {
+            return Err(conflict());
+        }
+        fs::renameat_with(from, src, &dest, name.as_slice(), flags)?;
+        dest.sync_all()?;
+        from.sync_all()?;
+        let tx = self.db.begin_write().map_err(db_error)?;
+        if let Some(old) = old {
+            remove(&tx, &key(b'f', old)?)?;
+        }
+        put(&tx, &k, record)?;
+        tx.commit().map_err(db_error)
+    }
+    fn authorize(&self, source: &BackupSource) -> io::Result<()> {
+        if source.principal() != self.owner.principal
+            || source.settings().map_err(|_| conflict())?.uuid != self.owner.volume
+        {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+    /// Materialize a validated directory under already managed parents. New
+    /// directories are owner-only. Directory times change as children arrive.
+    pub async fn directory(
+        &mut self,
+        source: &mut BackupSource,
+        binding: &Binding,
+    ) -> io::Result<()> {
+        let path = names(binding);
+        source.reconcile().await.map_err(|_| conflict())?;
+        self.authorize(source)?;
+        if binding.kind != FileType::Directory
+            || source.attributes(&path).map_err(|_| conflict())?.0 != *binding
+        {
+            return Err(conflict());
+        }
+        if let Some(prior) = self.read::<Record>(&key(b'f', &path)?)? {
+            if prior.binding != *binding {
+                return Err(conflict());
+            }
+            return verify(
+                &at(
+                    &self.parent(&path)?,
+                    path.last().ok_or_else(conflict)?,
+                    O::RDONLY | O::DIRECTORY,
+                )?,
+                &prior,
+            );
+        }
+        let stage = self.stage(&path, true)?;
+        stage.file.sync_all()?;
+        self.replace(
+            &stage.parent,
+            &stage.name,
+            &Record {
+                id: id(&stage.file)?,
+                binding: binding.clone(),
+                file: None,
+            },
+            None,
+        )
+    }
+    /// Copy into private staging, sync and revalidate before atomic publication.
+    /// Restrict mode to owner read/write, retaining owner execute and file mtime.
+    pub async fn copy(
+        &mut self,
+        source: &mut BackupSource,
+        path: &[Vec<u8>],
+    ) -> Result<Generation, PublishError> {
+        self.authorize(source)?;
+        let (generation, stage) = copy_latest(source, path, || self.stage(path, false)).await?;
+        let (_, attr) = source.attributes(path).map_err(|_| CopyError::Source)?;
+        let mtime = if attr.mtime >= 0 {
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(attr.mtime as u64))
+        } else {
+            std::time::UNIX_EPOCH
+                .checked_sub(std::time::Duration::from_nanos(attr.mtime.unsigned_abs()))
+        }
+        .ok_or_else(conflict)?;
+        stage.file.set_modified(mtime)?;
+        if attr.mode & 0o100 != 0 {
+            fs::fchmod(&stage.file, Mode::RWXU).map_err(io::Error::from)?;
+        }
+        stage.file.sync_all()?;
+        source.reconcile().await.map_err(|_| CopyError::Source)?;
+        self.authorize(source)?;
+        if source
+            .file(path)
+            .map_err(|_| CopyError::Source)?
+            .generation()
+            != &generation
+        {
+            return Err(CopyError::Busy.into());
+        }
+        let record = Record {
+            id: id(&stage.file)?,
+            binding: generation.binding.clone(),
+            file: Some((generation.clone(), stage.hash.clone().finalize().into())),
+        };
+        self.replace(&stage.parent, &stage.name, &record, None)?;
+        Ok(generation)
+    }
+    /// Reuse a managed file only for a verified source move with no successor
+    /// at the old name. Ambiguous moves require separate copy and reconciliation.
+    pub async fn move_file(
+        &mut self,
+        source: &mut BackupSource,
+        old: &Generation,
+        new: &Generation,
+    ) -> io::Result<()> {
+        if !same_content(old, new) {
+            return Err(conflict());
+        }
+        let path = names(&old.binding);
+        let parent = self.parent(&path)?;
+        let mut rec = self
+            .read::<Record>(&key(b'f', &path)?)?
+            .ok_or_else(conflict)?;
+        let (prior, _) = rec.file.as_mut().ok_or_else(conflict)?;
+        if prior != old {
+            return Err(conflict());
+        }
+        source.reconcile().await.map_err(|_| conflict())?;
+        self.authorize(source)?;
+        if !source.vacated(&old.binding).map_err(|_| conflict())?
+            || source
+                .file(&names(&new.binding))
+                .map_err(|_| conflict())?
+                .generation()
+                != new
+        {
+            return Err(conflict());
+        }
+        *prior = new.clone();
+        rec.binding = new.binding.clone();
+        self.replace(
+            &parent,
+            path.last().ok_or_else(conflict)?,
+            &rec,
+            Some(&path),
+        )
+    }
+}
+/// Redacted distinction between staging/target errors and verified reads.
+#[derive(Debug, thiserror::Error)]
+pub enum PublishError {
+    /// Source, integrity or staging failure.
+    #[error(transparent)]
+    Copy(#[from] CopyError),
+    /// Target identity, state, sync or atomic rename failure.
+    #[error("mirror target operation failed")]
+    Target(#[from] io::Error),
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use std::fs as disk;
+    use tests::fixture;
+
+    fn install(t: &Target, g: Generation, bytes: &[u8]) -> io::Result<()> {
+        let mut stage = t.stage(&names(&g.binding), false)?;
+        stage.write_all(bytes)?;
+        stage.file.sync_all()?;
+        let r = Record {
+            id: id(&stage.file)?,
+            binding: g.binding.clone(),
+            file: Some((g, stage.hash.clone().finalize().into())),
+        };
+        t.replace(&stage.parent, &stage.name, &r, None)
+    }
+    #[test]
+    fn backup_target_atomic() {
+        let (_d, s, t) = fixture();
+        let a = Target::open(&s, &t, "vol", "a").unwrap();
+        let path = t.join("f");
+        install(&a, generation(b"f", 1), b"good").unwrap();
+        let mut prior = File::open(&path).unwrap();
+        assert!(install(&a, generation(b"f", 2), b"ba").is_err());
+        assert_eq!(disk::read(&path).unwrap(), b"good");
+        install(&a, generation(b"f", 2), b"next").unwrap();
+        let mut bytes = vec![];
+        prior.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"good");
+        assert_eq!(disk::read(&path).unwrap(), b"next");
+        disk::write(&path, b"user").unwrap();
+        assert!(install(&a, generation(b"f", 3), b"nope").is_err());
+        assert_eq!(disk::read(&path).unwrap(), b"user");
+        assert_eq!(disk::read_dir(t).unwrap().count(), 2);
+    }
+    #[test]
+    fn backup_target_escape_and_collisions() {
+        let (d, s, t) = fixture();
+        let a = Target::open(&s, &t, "vol", "a").unwrap();
+        let sentinel = d.path().join("sentinel");
+        disk::write(&sentinel, b"safe").unwrap();
+        std::os::unix::fs::symlink(&sentinel, t.join("f")).unwrap();
+        assert!(install(&a, generation(b"f", 1), b"oops").is_err());
+        std::os::unix::fs::symlink(d.path(), t.join("parent")).unwrap();
+        assert!(
+            a.stage(&[b"parent".to_vec(), b"sentinel".to_vec()], false)
+                .is_err()
+        );
+        assert_eq!(disk::read(&sentinel).unwrap(), b"safe");
+        let stage = a.stage(&[b"x".to_vec()], false).unwrap();
+        let name = t.join(std::ffi::OsStr::from_bytes(&stage.name));
+        disk::remove_file(&name).unwrap();
+        disk::write(&name, b"foreign").unwrap();
+        drop(stage);
+        assert_eq!(disk::read(name).unwrap(), b"foreign");
+    }
+    use std::os::unix::ffi::OsStrExt;
 }

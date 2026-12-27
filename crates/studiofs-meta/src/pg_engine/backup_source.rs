@@ -355,7 +355,7 @@ fn unpublished(attr: &InodeAttr) -> bool {
 }
 
 /// Raw relative components, with the inode observed at each step.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Binding {
     /// Immutable source UUID.
     pub volume: String,
@@ -366,7 +366,7 @@ pub struct Binding {
 }
 
 /// Identity independent of unrelated changes to the replay cursor.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Generation {
     /// Published path identity.
     pub binding: Binding,
@@ -429,6 +429,33 @@ impl BackupSource {
             },
             attr,
         ))
+    }
+
+    /// Effective principal used by this replica and its destination.
+    pub fn principal(&self) -> &str {
+        &self.who
+    }
+
+    /// Resolve an exact published binding and its portable attributes.
+    pub fn attributes(&self, path: &[Vec<u8>]) -> MetaResult<(Binding, InodeAttr)> {
+        self.resolve(path)
+    }
+
+    /// Verify a move's old parent and exact raw name at the current cut.
+    /// A filtered or inaccessible row must never count as a removal.
+    pub fn vacated(&self, old: &Binding) -> MetaResult<bool> {
+        let ((name, _), parents) = old.chain.split_last().ok_or_else(refused)?;
+        let path: Vec<_> = parents.iter().map(|(name, _)| name.clone()).collect();
+        let (parent, attr) = self.resolve(&path)?;
+        if old.volume != parent.volume
+            || parent.chain != parents
+            || attr.kind != FileType::Directory
+            || !valid_name(name)
+            || !eligible(attr.ino, name)
+        {
+            return Err(refused());
+        }
+        self.view()?.local.backup_name_absent(attr.ino, name)
     }
 
     /// Page one directory locally. Restart coverage if a reconcile changed the cut.
