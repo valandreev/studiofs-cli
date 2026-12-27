@@ -976,3 +976,52 @@ fn format_info(name: &str, uuid: &str, dsn: &str, volume_id: i64) -> FormatInfo 
         block_size: DEFAULT_BLOCK_SIZE,
     }
 }
+
+#[test]
+#[ignore = "isolated PostgreSQL"]
+fn backup_source_pg_replays_without_writer() {
+    let dsn = pg_dsn().expect("isolated postgres");
+    let volume = PgTestVolume::new(&dsn, "backup");
+    let info = volume.format_info();
+    let dir = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+    let db = dir.path().join("writer");
+    seed_local(&db, &info);
+    let writer = PgMetaEngine::open_with_options(
+        &db,
+        PgOpenOptions {
+            background_poll: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    writer
+        .create_dir(ROOT_INO, b"initial", 0, 0, 0o755)
+        .unwrap();
+    writer.flush_metadata().unwrap();
+    writer.write_checkpoint_with_lease().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let discovered = dir.path().join("discovered");
+    seed_local(&discovered, &info);
+    let open = |who: &str| {
+        rt.block_on(super::backup_source::BackupSource::open(
+            &discovered,
+            dir.path(),
+            who,
+        ))
+    };
+    let mut reader = open("a").unwrap();
+    assert!(open("a").is_err());
+    let before = rt.block_on(reader.reconcile()).unwrap();
+    writer.create_dir(ROOT_INO, b"next", 0, 0, 0o755).unwrap();
+    writer.flush_metadata().unwrap();
+    assert!(rt.block_on(reader.reconcile()).unwrap() > before);
+    drop(reader);
+    assert!(open("b").is_err());
+    let mut reader = open("a").unwrap();
+    volume.update_uuid(&Uuid::new_v4().to_string());
+    assert!(rt.block_on(reader.reconcile()).is_err());
+    assert!(reader.settings().is_err());
+}
