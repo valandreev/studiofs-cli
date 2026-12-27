@@ -53,3 +53,8 @@ aws-smithy-http-client = { version = "1", features = ["rustls-aws-lc"] }
 [[bench]]
 name = "compression"
 harness = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+redb.workspace = true
+postcard.workspace = true
