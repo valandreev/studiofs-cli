@@ -11,7 +11,7 @@ pub struct WalkOptions {
     /// The root is at depth zero. Directories at the limit are never opened.
     pub max_depth: Option<u32>,
     #[cfg(test)]
-    batch_rows: Option<usize>,
+    pub(super) batch_rows: Option<usize>,
 }
 
 /// An owned match. No redb or VFS guards survive into the sink.
@@ -95,7 +95,7 @@ impl Walk {
     }
 }
 
-fn excluded(parent: Ino, name: &[u8]) -> bool {
+pub(super) fn excluded(parent: Ino, name: &[u8]) -> bool {
     parent == ROOT_INO
         && (is_probable_trash_component(name)
             || is_blocked_root_macos_metadata(name)

@@ -26,6 +26,7 @@ pub mod mount_profile;
 pub mod mount_profile_stub;
 pub mod mounted_runtime;
 pub mod mupdate;
+mod tier;
 #[cfg(not(unix))]
 pub use self::mount_profile_stub as mount_profile;
 #[cfg(unix)]
@@ -191,6 +192,7 @@ pub(crate) fn argument_error_exit() -> Option<i32> {
 impl Cli {
     pub(crate) fn read_only_exit(&self) -> anyhow::Result<Option<i32>> {
         match &self.command {
+            Commands::Tier(args) => args.execute().map(Some),
             Commands::Find(args) => args.execute().map(Some),
             Commands::Status(args) => args.execute().map(Some),
             Commands::WaitSynced(args) => path_sync::Query::Wait(args).execute().map(Some),
@@ -262,6 +264,7 @@ enum Commands {
     Dashboard(dashboard::DashboardArgs),
     /// Diagnose a volume without mounting or repairing it
     Doctor(doctor::DoctorArgs),
+    Tier(tier::TierArgs),
     Find(find::FindArgs),
     Status(status::StatusArgs),
     WaitSynced(path_sync::WaitArgs),
@@ -297,6 +300,7 @@ impl Commands {
             Self::Scratch(args) => args.dispatch(),
             Self::Dashboard(args) => args.dispatch(),
             Self::Doctor(_) => anyhow::bail!("doctor requires read-only startup"),
+            Self::Tier(_) => anyhow::bail!("tier requires diagnostics startup"),
             Self::Find(_) => anyhow::bail!("find requires read-only startup"),
             Self::Status(_) | Self::WaitSynced(_) => {
                 anyhow::bail!("status and wait-synced require read-only startup")

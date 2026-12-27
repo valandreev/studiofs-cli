@@ -178,3 +178,17 @@ async fn preserve_metadata_on_existing_ordinary_object() {
         adapter.verify(&object).await.unwrap();
     }
 }
+
+#[test]
+fn malformed_class_is_never_treated_as_omitted_standard() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert("content-length", http::HeaderValue::from_static("42"));
+    headers.insert(
+        "x-amz-storage-class",
+        http::HeaderValue::from_static("invalid class"),
+    );
+    assert!(matches!(
+        head_fields(&headers, SystemTime::now()),
+        Err(TierError::Unknown)
+    ));
+}

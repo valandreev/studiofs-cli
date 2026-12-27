@@ -14,8 +14,10 @@ use std::time::{Duration, SystemTime};
 use studiofs_meta::trash::CompressionPolicy;
 use tokio::time::timeout;
 
+mod inspect;
 #[cfg(test)]
 mod tests;
+pub use inspect::InspectedObject;
 mod xml;
 
 /// Only immediate-read classes, never a named remote tier.
@@ -416,24 +418,11 @@ impl TierProvider<'_> {
             )
             .await?;
         let at = SystemTime::now();
-        let field = |name: &str| {
-            let mut values = headers.get_all(name).iter();
-            let value = values
-                .next()
-                .map(|s| s.to_str())
-                .transpose()
-                .map_err(|_| TierError::Unknown)?;
-            if values.next().is_some() {
-                return Err(TierError::Unknown);
-            }
-            Ok(value)
-        };
-        if field("content-length")?.and_then(|v| v.parse::<u64>().ok()) != Some(object.encoded_len)
-            || field("x-amz-version-id")?.is_some_and(|v| v != "null")
-        {
+        let (len, class, restore) = head_fields(&headers, at)?;
+        if len != object.encoded_len {
             return Err(TierError::Identity);
         }
-        let placement = match field("x-amz-storage-class")? {
+        let placement = match class {
             Some("STANDARD") => Placement::Standard,
             None if self.caps.rustfs.is_some() => Placement::Standard,
             Some("REDUCED_REDUNDANCY") => Placement::ReducedRedundancy,
@@ -445,7 +434,7 @@ impl TierProvider<'_> {
         Ok(Observation {
             at,
             placement,
-            restore: RestoreState::parse(field("x-amz-restore")?, at),
+            restore,
             selected: Err(TierError::Unsupported),
         })
     }
@@ -561,4 +550,39 @@ impl TierProvider<'_> {
         .await?;
         Ok(RequestState::Accepted)
     }
+}
+
+fn head_fields(
+    headers: &http::HeaderMap,
+    at: SystemTime,
+) -> Result<(u64, Option<&str>, RestoreState)> {
+    let field = |name: &str| {
+        let mut values = headers.get_all(name).iter();
+        let value = values
+            .next()
+            .map(|s| s.to_str())
+            .transpose()
+            .map_err(|_| TierError::Unknown)?;
+        if values.next().is_some() {
+            return Err(TierError::Unknown);
+        }
+        Ok(value)
+    };
+    let len = field("content-length")?
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v != 0)
+        .ok_or(TierError::Identity)?;
+    if field("x-amz-version-id")?.is_some_and(|v| v != "null") {
+        return Err(TierError::Identity);
+    }
+    let class = field("x-amz-storage-class")?;
+    if class.is_some_and(|v| {
+        !(1..=64).contains(&v.len())
+            || !v
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    }) {
+        return Err(TierError::Unknown);
+    }
+    Ok((len, class, RestoreState::parse(field("x-amz-restore")?, at)))
 }

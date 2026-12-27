@@ -313,6 +313,7 @@ impl<M: ?Sized + UploadedFragmentLedger> UploadedFragmentLedger for RuntimeMetaH
 }
 
 impl<M: ?Sized + MetaEngineCore> MetaEngineCore for RuntimeMetaHandle<M> {
+    forward_method!(fn tier_policy_store(&self) -> Option<&dyn studiofs_meta::tier::TierPolicyStore>);
     forward_method!(fn create_scratch_entry(&self, parent: Ino, name: &[u8], attr: &InodeAttr) -> MetaResult<()>);
     forward_method!(fn create_scratch_symlink(&self, parent: Ino, name: &[u8], target: &[u8], attr: &InodeAttr) -> MetaResult<()>);
     forward_method!(fn lookup_scratch_entry(&self, parent: Ino, name: &[u8]) -> MetaResult<Option<Ino>>);

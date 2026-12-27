@@ -137,6 +137,7 @@ fn contract(source: &str, target: &str) {
         Some(1)
     );
     assert_eq!(published.published_epoch(), Some(1));
+    assert!(ta.published_objects(&published, 8).unwrap().is_empty());
     assert_eq!(published.choice(), Some(&TierChoice::Hot));
     file.content_epoch = 2;
     file.committed_content_epoch = 2;
@@ -149,6 +150,7 @@ fn contract(source: &str, target: &str) {
     b.flush_metadata().unwrap();
     a.sync_metadata().unwrap();
     assert_eq!(ta.sample(file_key).unwrap().published_epoch(), Some(2));
+    assert!(ta.published_objects(&published, 8).is_err());
     let d = b.create_dir(ROOT_INO, b"child", 0, 0, 0o755).unwrap();
     let pending = tb
         .sample(TierTarget::entry(ROOT_INO, b"child", d.ino))

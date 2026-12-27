@@ -46,6 +46,7 @@ mod namespace_ops;
 mod os_cache;
 mod overlay;
 mod path_status;
+pub mod tier;
 pub use path_status::{
     BarrierError, BarrierOutcome, BarrierProgress, BarrierToken, CacheGranularity,
     DEFAULT_SUBTREE_NODE_BUDGET, PathByteCounts, PathSyncDetail, PathSyncState, PathSyncStatus,

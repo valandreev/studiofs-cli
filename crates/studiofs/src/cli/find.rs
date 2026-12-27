@@ -244,6 +244,22 @@ impl FindArgs {
     }
 }
 
+/// Resolve a tier request using the same mount discovery and owner check as find.
+pub(super) async fn mounted_target(
+    target: &std::path::Path,
+    subpath: Option<&std::path::Path>,
+) -> anyhow::Result<(LocalDiagnosticsClient, Vec<u8>)> {
+    let root = utils::get_client_root()?;
+    let (discovery, path) = target::resolve(&root, target, subpath)
+        .await
+        .map_err(|_| anyhow::anyhow!("tier target unavailable"))?;
+    let owner = LocalEvidenceReader::new(&root, &discovery.volume, &discovery.volume_uuid, None);
+    if owner.select().await.as_ref() != Some(&discovery) {
+        return Err(Failure::Gone.into());
+    }
+    Ok((LocalDiagnosticsClient::new(discovery), path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

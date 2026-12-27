@@ -614,3 +614,5 @@ fn released_binary_status_and_wait_against_v7() {
     );
     fixture.runtime().block_on(host.stop());
 }
+
+mod tier;

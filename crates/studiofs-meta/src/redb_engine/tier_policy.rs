@@ -82,6 +82,62 @@ impl RedbMetaEngine {
         write(tx, &event)
     }
 
+    pub(super) fn promoted_tier(tx: &redb::WriteTransaction, attr: &InodeAttr) -> MetaResult<()> {
+        // A tracked inode can temporarily move to scratch and return.
+        // Never replace an existing selection on that round trip.
+        match read(tx, attr.ino) {
+            Ok(old) if old.revision == 0 => Self::inherit_tier(tx, attr.parent, attr),
+            Err(TierError::Metadata(e)) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    // Serving checkpoint import mirrors the published base into the overlay.
+    // Accept only exact published mirrors, never an independently edited row.
+    // Keep comparison bounded even when only sampling policy.
+    fn tier_overlay_matches_base(
+        tx: &RedbWriteTransaction<'_>,
+        ino: Ino,
+    ) -> Result<bool, TierError> {
+        let overlay = tx
+            .open_table(REGULAR_FILE_OVERLAY_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let base = tx
+            .open_table(REGULAR_FILE_BASE_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let prefix = regular_file_chunk_prefix(ino);
+        let mut remaining = 512 * 1024usize;
+        for (index, row) in overlay
+            .range(prefix.as_ref()..)
+            .map_err(MetaError::from)?
+            .enumerate()
+        {
+            let (key, value) = row.map_err(MetaError::from)?;
+            if !key.value().starts_with(prefix.as_ref()) {
+                break;
+            }
+            if index >= 256
+                || value.value().len() > remaining
+                || base
+                    .get(key.value())
+                    .map_err(MetaError::from)?
+                    .is_none_or(|b| b.value() != value.value())
+            {
+                return Ok(false);
+            }
+            remaining -= value.value().len();
+            let state: RegularFileChunkState = decode(value.value())?;
+            if state
+                .slices
+                .values()
+                .any(|s| s.payload.is_some() && s.payload_state != PayloadRefState::Published)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn tier_snapshot(
         tx: &RedbWriteTransaction<'_>,
         target: TierTarget,
@@ -132,7 +188,8 @@ impl RedbMetaEngine {
                     && a.content_epoch == a.committed_content_epoch
                     && a.size == a.committed_size
             })
-            && !Self::has_local_regular_file_overlay_in_write_txn(tx, ino)?
+            && (!Self::has_local_regular_file_overlay_in_write_txn(tx, ino)?
+                || (shared && Self::tier_overlay_matches_base(tx, ino)?))
             && (!shared
                 || Self::get_base_attr_in_write_txn(tx, ino)?.is_some_and(|base| {
                     attr.as_ref().is_some_and(|a| {
@@ -170,6 +227,67 @@ impl TierPolicyStore for RedbMetaEngine {
     fn sample(&self, target: TierTarget) -> Result<TierSnapshot, TierError> {
         Self::tier_snapshot(&self.begin_write_txn()?, target)
     }
+    fn published_objects(
+        &self,
+        expected: &TierSnapshot,
+        limit: usize,
+    ) -> Result<Vec<u64>, TierError> {
+        let tx = self.begin_write_txn()?;
+        if !expected.published() || &Self::tier_snapshot(&tx, expected.target.clone())? != expected
+        {
+            return Err(TierError::Stale);
+        }
+        let attr = expected.attr.as_ref().ok_or(TierError::Stale)?;
+        // Bound input before materializing the same visible span resolution
+        // used by inode_sync_evidence. Sparse EOF never determines scan cost.
+        let table = tx
+            .open_table(REGULAR_FILE_BASE_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let prefix = regular_file_chunk_prefix(attr.ino);
+        let mut base = BTreeMap::new();
+        let mut remaining_bytes = 512 * 1024usize;
+        let mut remaining_slices = 1024usize;
+        for row in table.range(prefix.as_ref()..).map_err(MetaError::from)? {
+            let (key, value) = row.map_err(MetaError::from)?;
+            if !key.value().starts_with(prefix.as_ref()) {
+                break;
+            }
+            remaining_bytes = remaining_bytes
+                .checked_sub(value.value().len())
+                .ok_or(TierError::Unsupported)?;
+            if base.len() >= 256 {
+                return Err(TierError::Unsupported);
+            }
+            let (_, chunk) = decode_regular_file_chunk_key(key.value())?;
+            let state: RegularFileChunkState = decode(value.value())?;
+            remaining_slices = remaining_slices
+                .checked_sub(state.slices.len())
+                .ok_or(TierError::Unsupported)?;
+            if state
+                .slices
+                .values()
+                .any(|s| s.payload.is_some() && s.payload_state != PayloadRefState::Published)
+            {
+                return Err(TierError::Stale);
+            }
+            base.insert(chunk, state);
+        }
+        let mut unique = BTreeSet::new();
+        for span in Self::resolve_stored_regular_file_slices(&BTreeMap::new(), &base, 0, attr.size)?
+        {
+            if let Some(payload) = span.payload {
+                if payload.flags.bits() & !BlockFlags::PARTIAL_BLOCK.bits() != 0 {
+                    return Err(TierError::Unsupported);
+                }
+                unique.insert(payload.object_id);
+                if unique.len() > limit {
+                    return Err(TierError::Unsupported);
+                }
+            }
+        }
+        Ok(unique.into_iter().collect())
+    }
+
     fn compare_and_set(
         &self,
         expected: &TierSnapshot,

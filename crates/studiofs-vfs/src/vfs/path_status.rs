@@ -147,6 +147,11 @@ impl StudioVfs {
 
     // Follow handoffs from the writer through local stage, namespace and upload.
     // Each observation releases its guard before looking at another owner.
+    // The tier walker already checked the selected path for excluded roots.
+    pub(super) fn tier_sync_state(&self, ino: Ino) -> PathSyncState {
+        self.observe_in_view(ino, None, None, false).status().state
+    }
+
     fn observe_inode(&self, ino: Ino, pending: Option<&mut PendingBytes>) -> Observation {
         self.observe_in_view(ino, pending, None, true)
     }

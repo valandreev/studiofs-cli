@@ -115,6 +115,17 @@ pub struct TierSnapshot {
 }
 
 impl TierSnapshot {
+    /// Compare the selected inode, binding and policy after other batch commits.
+    /// Never substitutes for comparing the complete fresh sample during CAS.
+    pub fn same_subject(&self, other: &Self) -> bool {
+        self.target == other.target
+            && self.uuid == other.uuid
+            && self.attr == other.attr
+            && self.volume == other.volume
+            && self.inode == other.inode
+            && self.published == other.published
+            && self.binding_published == other.binding_published
+    }
     /// None also covers an older client's unclassified creation.
     pub fn choice(&self) -> Option<&TierChoice> {
         self.inode.choice.as_ref()
@@ -214,7 +225,8 @@ impl TierSnapshot {
     }
 }
 
-fn valid_mapping(name: &str) -> bool {
+/// Validate an operator label without granting any provider capability.
+pub fn valid_mapping(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
@@ -275,6 +287,13 @@ impl Record {
 pub trait TierPolicyStore: Send + Sync {
     /// Read local metadata without contacting a controller.
     fn sample(&self, target: TierTarget) -> Result<TierSnapshot, TierError>;
+    /// Resolve visible published payload IDs for this exact local sample.
+    /// Reject incomplete or over-budget graphs without returning a partial set.
+    fn published_objects(
+        &self,
+        expected: &TierSnapshot,
+        limit: usize,
+    ) -> Result<Vec<u64>, TierError>;
     /// Reject a stale snapshot. Re-read after a transport error before retrying.
     fn compare_and_set(
         &self,

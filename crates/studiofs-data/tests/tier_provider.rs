@@ -89,6 +89,10 @@ async fn native_transition_and_restore() {
         .await
         .unwrap();
     assert!(object.encoded_len < 131072);
+    let probe = store.inspect_published_object(id).await.unwrap();
+    assert_eq!(probe.payload.key, key);
+    assert_eq!(probe.payload.encoded_len, object.encoded_len);
+    assert_eq!(probe.payload.stfs_sha256, object.stfs_sha256);
     assert!(matches!(
         adapter
             .create_fresh(
@@ -159,6 +163,9 @@ async fn native_transition_and_restore() {
     .unwrap();
     assert_eq!(other.observe(&object).await.unwrap().selected, Ok(true));
     check(&store, &key, &data).await;
+    let remote = store.inspect_published_object(id).await.unwrap();
+    assert_eq!(remote.class.as_deref(), Some("ARCH1242"));
+    assert_eq!(remote.payload.encoded_len, object.encoded_len);
     let mut expiry = None;
     for days in [1, 3] {
         adapter.restore(&object, days, expiry).await.unwrap();
@@ -200,6 +207,15 @@ async fn native_transition_and_restore() {
         adapter.observe(&object).await.unwrap().placement,
         Placement::Transitioned
     );
+    let legacy = studiofs_data::object::format_object_key(store.data_prefix(), id);
+    adapter
+        .create_fresh(&legacy, data.clone(), "STANDARD", CompressionPolicy::off())
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.inspect_published_object(id).await,
+        Err(TierError::Conflict)
+    ));
     println!(
         "key {key}, stored {} bytes, renewed {expiry:?}",
         object.encoded_len
