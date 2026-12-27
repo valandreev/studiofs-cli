@@ -1,0 +1,115 @@
+# Search the namespace seen by a running StudioFS mount
+
+Maintain this living ExecPlan under [.agent/PLANS.md](../PLANS.md).
+
+## Purpose / Big Picture
+
+A tool should be able to find a newly written frame before upload, including
+a file that has no committed directory row yet. This batch defines the
+command and implements its filters and traversal. Focused Rust tests exercise
+both in a disposable local filesystem. The public command and transport are
+later work.
+
+## Progress
+
+- [x] 2026-12-27 09:27 UTC. Verified a clean sfs/034-find-foundation at d88a95e, read Linear SFS-1070, SFS-1108, SFS-1110 and SFS-1109 and traced the serving paths.
+- [x] 2026-12-27 09:29 UTC. Verified 12 package and lock entries and local links. Recorded ADR 0021, matrix and workspace version 0.3.4.
+- [ ] Exercise the filter contract before implementing the model and matcher.
+- [ ] Exercise ordered metadata and VFS parity before implementing traversal.
+- [ ] Check adjacent diagnostics, formatting, compilation and lints.
+
+## Surprises & Discoveries
+
+The issue notes predate ADRs 0017 through 0020 and the release of status.
+The current diagnostics discovery version is 5 and the session maximum is 6.
+The status walk holds one read transaction and uses a queue. It counts inode
+aliases once for byte totals and excludes scratch from descent. Ordinary
+readdir also teaches the prefetcher which files are adjacent.
+
+## Decision Log
+
+On 2026-12-27 the author chose ADR 0021, a separate live depth-first loop and
+a shared filter module in studiofs-vfs. This preserves status and wait while
+letting the CLI and mount compile the same wire model. No callback, persisted
+format or IPC version change belongs here.
+
+## Outcomes & Retrospective
+
+The initial proof is local. SFS-1112 measures performance, SFS-1111 owns
+transport and admission, SFS-1113 adds the CLI and SFS-1114 verifies mounts.
+
+## Context and Orientation
+
+In crates/studiofs-meta/src/redb_engine/path_snapshot.rs a read transaction
+pins a local database generation. Base rows hold replicated names, overlay
+rows replace them and tombstones hide deleted names. Scratch has its own
+local tables. In crates/studiofs-vfs/src/vfs/namespace_ops.rs readdir merges
+these with admitted creates still in memory and applies StudioFS access
+rules. In crates/studiofs-vfs/src/vfs/read_path.rs getattr_unchecked combines
+local writes and pending parent changes. The released status implementation
+is in crates/studiofs-vfs/src/vfs/path_status/subtree.rs.
+
+## Plan of Work
+
+First change the workspace version in Cargo.toml and Cargo.lock, write the
+accepted contract in docs/adr/0021-mounted-metadata-search.md and add planned
+checks to docs/local-first-validation-matrix.md. Inspect version counts and
+links. Next implement serializable filters and bounded pattern compilation in
+crates/studiofs-vfs/src/find.rs. Invalid patterns and unknown versions must
+fail before traversal. Finally add resumable ordered enumeration to the
+metadata read capability in crates/studiofs-meta/src/engine.rs and implement
+StudioVfs::walk_serving_view in crates/studiofs-vfs/src/vfs/find.rs.
+Remember one last raw name per directory, descend immediately and renew the
+read transaction on the entry or elapsed-time limit. Drop the read before
+blocking on output. Reuse serving attributes and avoid the readdir hint path.
+
+## Concrete Steps
+
+From the repository root use the default target directory. Run each focused
+test first against the prior implementation, then against the change.
+
+    export CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=5 CARGO_NET_OFFLINE=true
+    cargo test -p studiofs-vfs --lib find::
+    cargo test -p studiofs-meta --lib ordered_children
+    cargo test -p studiofs-vfs --lib path_status
+    cargo test -p studiofs --bin studiofs ipc_v6
+    cargo fmt --all -- --check
+    cargo check -p studiofs-meta -p studiofs-vfs -p studiofs
+    cargo clippy -p studiofs-meta -p studiofs-vfs -p studiofs --all-targets -- -D warnings
+    git diff --check
+
+## Validation and Acceptance
+
+Compare the same fixture through readdir and getattr and through the live
+walker. Require early nested scratch results, both aliases of a hardlink,
+no trashed names, correct pending sizes and no payload or prefetch activity.
+Force cancellation and rename at observable batch boundaries. Check exact
+budget versus overflow and pruning at the depth limit. All test selections
+must run at least one test. Native platform and service gates remain separate.
+
+## Idempotence and Recovery
+
+Repeat tests with new disposable directories under target. No credentials,
+live mounts, services or shared database changes are needed. Keep each
+milestone in a separate local commit. On failure inspect the focused output,
+correct that milestone and rerun without resetting unrelated files.
+
+## Artifacts and Notes
+
+Local build and test transcripts go under target/find-proof. The final
+handoff records the commit ranges, trees and observed counts.
+
+## Interfaces and Dependencies
+
+Use serde for the versioned FindFilters, a compiled FindMatcher and the
+existing studiofs_meta::fold_dentry_name for insensitive matching. Use
+PathReadSnapshot for the local generation and CancellationToken for stopping
+the caller-owned walk. Feed a predicate and a fallible sink, returning visited
+and matched counts and an explicit truncation flag.
+
+Revision 2026-12-27. Recorded the released implementation and the three
+milestones before editing the contract.
+
+Revision 2026-12-27 09:29 UTC. The version and contract milestone is complete.
+The pre-change control `cargo test --locked -p studiofs-vfs --lib path_status::tests::subtree_barrier`
+passed 25 tests.
