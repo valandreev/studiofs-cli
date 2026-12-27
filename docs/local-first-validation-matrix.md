@@ -834,3 +834,30 @@ Local tests alone cannot establish mounted or throughput results.
 | Cancellation and refresh | Rename between batches without replaying names. Disconnect a blocked reader, cancel and join on shutdown, verify locks are released and old transactions end. |
 | Concurrency and compatibility | Hold two searches, reject a third immediately with 6, then reclaim capacity. Verify owner authentication, escape rejection, v5 collection, 0.3.3 v6 status and wait against v7, unsupported Find on v6 and mount loss with 3. |
 | Performance and mounted qualification | SFS-1112 measures warm 1M traversal (target ≤5 s), memory and foreground latency. SFS-1114 requires a registered Linux FUSE and WinFSP scenario and macFUSE smoke with rebuilt binaries. |
+
+## Headless backup gate (ADR 0022)
+
+[Current published-tree mirror](adr/0022-headless-published-tree-mirror.md)
+is a design contract. These are required future checks. A documentation
+check or an existing mount test cannot establish headless behavior.
+
+Use the same synthetic publications and expected byte tree on PostgreSQL
+and one of Valkey or Redis OSS. Use isolated disposable controllers and
+object storage, a private client home and an ordinary disposable local
+directory beside the test binary under `target/release/`. Use unique
+fixture roots, project names and loopback ports. Run on Linux and in an
+unprivileged container without a FUSE device. No production data, remote
+target or SMB/NFS qualification. Defer native smoke to the final platform
+gate. Coordinate faults at observable boundaries with bounded waits.
+
+After contract review, take the first three rows in order as a source-only
+batch. Keep destination, scheduler and CLI implementation separate.
+
+| Gate | Focused experiment and required evidence |
+|---|---|
+| SFS-1260 read-only session | Discover, open, catch up, disconnect and reconnect. Compare head and applied batches on both backends. Trace port calls and object requests to rule out writes, leases and writer startup. Reject a second redb owner, revoked access and same-name UUID replacement. An unavailable head preserves state. Verify existing supported clients still publish normally. |
+| SFS-1261 published enumeration | Compare exact raw paths, bindings and ordered spans for empty directories, empty and sparse files, dirty overwrites, unpublished creates, aliases, moves, same-size rewrites and recreate. Check exclusions in ADR 0022. Inject a corrupt dentry, stale page, exhausted budget, ACL loss and rebootstrap. Require incomplete coverage and zero destructive decisions. Count controller calls to exclude per-entry remote reads. |
+| SFS-1262 generation stream | Compare exact bytes for multi-object, partial-span, sparse, compressed and encrypted files under bounded buffering. Change a same-size generation between reads and retire the old object. Require a clean retry of the newest generation. Separately fault an unchanged object, integrity check and connection. Require distinct errors, no zero substitution, no automatic promotion and independent progress on another file. |
+| Destination safety | Exercise missing or swapped roots, marker loss, changed filesystem identity via a test double, traversal, symlink swaps, name collisions, unmanaged entries and unsupported types. Assert an adjacent sentinel is untouched. Check independent hard-link copies, empty folders, attribute limitations and plaintext readability with StudioFS and all services stopped. |
+| Commit and recovery | Interrupt before and after cursor commit, during streaming, after file sync and after atomic replacement before manifest commit. Inject full disk and replace failure. Observe only complete old or new bytes at the final path. Restart, verify pending work survives, recover owned temporaries and converge without rewriting unchanged files. |
+| Reconciliation | Race an ancestor move, rename over a managed file, unlink/recreate and a busy writer against initial traversal. Drop notifications and prune the tail. Prove outage, partial or empty replies and lost authority preserve output. Restore coverage and verify only confirmed managed removals propagate, including after restart. Check lag and pending work separately and inspect redacted shutdown diagnostics. |
