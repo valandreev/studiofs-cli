@@ -334,6 +334,7 @@ struct SelfBatchPrepareInput<'a> {
 }
 
 pub(crate) struct RemoteApplyCoordinator<'a> {
+    published_replica: bool,
     pub(crate) local: &'a RedbMetaEngine,
     local_event_ack_barrier: Option<u64>,
     local_event_overlay_exclusions: Vec<LocalEventRange>,
@@ -343,8 +344,17 @@ pub(crate) struct RemoteApplyCoordinator<'a> {
 }
 
 impl<'a> RemoteApplyCoordinator<'a> {
+    /// An isolated backup replica never owns unpublished writer ranges.
+    pub(crate) fn for_published_replica(local: &'a RedbMetaEngine) -> Self {
+        Self {
+            published_replica: true,
+            ..Self::new(local)
+        }
+    }
+
     pub(crate) fn new(local: &'a RedbMetaEngine) -> Self {
         Self {
+            published_replica: false,
             local,
             local_event_ack_barrier: None,
             local_event_overlay_exclusions: Vec::new(),
@@ -1883,7 +1893,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
         batch_events: &[MetaEvent],
         overlay: &OverlayConflictSets,
         base_protected_regular_file_inodes: &HashSet<Ino>,
-        replays_own_history: bool,
+        replays_complete_graph: bool,
     ) -> MetaResult<RemoteApplyBatchOutcome> {
         let batch_events =
             self.preserve_published_content_state_for_attr_only_events_in_txn(txn, batch_events)?;
@@ -1932,9 +1942,9 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 .copied()
                 .filter(|ino| removed_inodes.contains(ino)),
         );
-        // A publication carries the sender's whole graph, and own history replays onto a rebuilt
-        // base in PostgreSQL order, so it replaces base instead of merging as a partial update.
-        let mut partial_publish_indices = if replays_own_history {
+        // A publication carries the sender's whole graph. Both a private backup replica
+        // and rebuilt own history lack writer ranges to protect in sparse holes.
+        let mut partial_publish_indices = if replays_complete_graph {
             HashSet::new()
         } else {
             Self::partial_regular_file_publish_indices(&batch_events)
@@ -1954,7 +1964,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             &batch_events,
             &protected_regular_file_inodes,
         )?;
-        if replays_own_history {
+        if replays_complete_graph {
             base_range_preserve_inodes.clear();
             partial_publish_indices.clear();
             partial_publish_inodes.clear();
@@ -3031,7 +3041,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                         &events,
                         &effective_overlay,
                         protected_base_inodes,
-                        batch.is_self_batch,
+                        batch.is_self_batch || self.published_replica,
                     )?;
                     applied_any |= outcome.changed;
                     Self::extend_overlay_conflicts(

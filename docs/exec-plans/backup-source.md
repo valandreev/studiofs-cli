@@ -35,3 +35,11 @@ The exclusion test failed on .Trashes before filtering. The same metadata comman
 A closed ordinary writer database initially passed the discovery check. Requiring the fresh discovery counter made the PostgreSQL fixture reject it and accept a real discovered checkpoint. The metadata suite returned to 4 passing tests.
 
 The payload test initially failed on encrypted bytes and the retirement test accepted stale work (2 failures). Both passed after implementing verified reads and bounded retry. The tests use encrypted OpenDAL memory objects and synthetic generation transitions. They do not prove a live object store, destination durability or a complete mounted workflow.
+
+## Review corrections
+
+The first review identified four reproducible failures. The metadata tests failed for mixed writer roots, private names, filtered rows and denied siblings. A second red run also detected an unpublished zero-byte update and unsafe silent endpoint rotation. The corrected suite passed seven library tests and one Valkey test. Pages retain a separate incomplete flag even at end of traversal. Backup and the data client share endpoint validation.
+
+The first live encrypted test exposed an additional failure. A sparse same-size rewrite advanced the published epoch while mounted foreign replay preserved old object references. In the isolated writer-free replica, use the complete-graph replay rule already used for rebuilding own history. Ordinary clients keep the original protection. The test now reads the exact second generation in two attempts, including packed offsets and holes, and returns Missing for an unchanged missing object.
+
+Run cargo test -p studiofs-data --test backup_source -- --ignored only with dedicated disposable loopback PostgreSQL and RustFS instances. Pre-create the backup-fixture bucket. Supply their ports in BACKUP_FIXTURE_PG_PORT and BACKUP_FIXTURE_PORT and disposable object credentials through BACKUP_FIXTURE_ACCESS and BACKUP_FIXTURE_SECRET. The fixture publishes a unique volume, replaces its objects and deletes selected fixture objects. Destroy those disposable instances after the test. No mount, live Janitor, destination replacement or queue is involved.

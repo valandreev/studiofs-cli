@@ -217,7 +217,7 @@ impl BackupSource {
             }
             let txn = replica.local.begin_write_txn()?;
             let execution = RemoteReplayExecution::new(ctx.deadline, &|| false);
-            let outcome = RemoteApplyCoordinator::new(&replica.local)
+            let outcome = RemoteApplyCoordinator::for_published_replica(&replica.local)
                 .apply_decoded_batches_in_txn(
                     &txn,
                     batches,

@@ -40,6 +40,7 @@ zeroize.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 dotenvy.workspace = true
