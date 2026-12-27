@@ -15,7 +15,8 @@ later work.
 - [x] 2026-12-27 09:27 UTC. Verified a clean sfs/034-find-foundation at d88a95e, read Linear SFS-1070, SFS-1108, SFS-1110 and SFS-1109 and traced the serving paths.
 - [x] 2026-12-27 09:29 UTC. Verified 12 package and lock entries and local links. Recorded ADR 0021, matrix and workspace version 0.3.4.
 - [x] 2026-12-27 09:34 UTC. Exercised and implemented the shared matcher.
-- [ ] Exercise ordered metadata and VFS parity before implementing traversal.
+- [x] 2026-12-27 09:39 UTC. Reproduced missing ordered enumeration and VFS traversal, then passed the two cursor and five walker tests.
+- [ ] Check review clarifications for budget, matching, roots and framing.
 - [ ] Check adjacent diagnostics, formatting, compilation and lints.
 
 ## Surprises & Discoveries
@@ -26,12 +27,25 @@ The status walk holds one read transaction and uses a queue. It counts inode
 aliases once for byte totals and excludes scratch from descent. Ordinary
 readdir also teaches the prefetcher which files are adjacent.
 
+A second observation came from the parity test. The metadata engine can
+represent both precomposed and decomposed spellings of Café.mov. The first
+filter must see both even when there is a new read transaction for each
+name. The emitted byte strings and inode numbers must remain distinct.
+
 ## Decision Log
 
 On 2026-12-27 the author chose ADR 0021, a separate live depth-first loop and
 a shared filter module in studiofs-vfs. This preserves status and wait while
 letting the CLI and mount compile the same wire model. No callback, persisted
 format or IPC version change belongs here.
+
+On 2026-12-27 the author chose a primary ordered map for pending creates.
+Admission already caps it at 4,096 operations. Capturing the bounded names
+before opening redb avoids a gap during settlement. Three ordered redb ranges
+plus those names can then be merged without sorting a wide directory. Match
+callbacks run on a caller-owned synchronous worker and output runs after
+the read transaction is released. A blocking worker can be joined before
+teardown. The IPC layer is responsible for spawning, cancelling and joining it.
 
 ## Outcomes & Retrospective
 
@@ -121,3 +135,29 @@ invalid bytes intact. All nine passed with the final model. The VFS check,
 all-target Clippy and formatting passed. The regex and unicode-normalization
 packages were already locked, so adding direct dependencies changed only
 studiofs-vfs's dependency list in Cargo.lock.
+
+Revision 2026-12-27 09:43 UTC. Initial cursor tests failed twice with
+ordered scans unavailable. All five VFS tests failed against a walk
+returning no entries, after fixing a test-only trait import. The added
+normalization assertion also failed against the empty result. They passed
+after implementing the merge and walk. The focused regression run passed
+six metadata, 122 VFS and 26 CLI tests. The first combined Clippy run flagged
+the ACL lookup return type. Named its result and reran the gate. Keep the
+latest counts below as the final acceptance evidence.
+
+Revision 2026-12-27 09:45 UTC. The budget boundary test reproduced a request
+raising the mount limit and the raw root test reproduced an empty root being
+accepted. Match the existing v6 ceiling of one million and accept the single
+dot as the volume root. The six traversal tests pass, including a parity
+walk joined while a writer session is held. The following controls passed
+on the updated sources.
+
+    cargo test --locked -p studiofs-vfs --lib find::                            15 passed
+    cargo test --locked -p studiofs-meta --lib -- ordered_children path_snapshot_preserves redb_engine::acl::tests
+        6 passed
+    cargo test --locked -p studiofs-vfs --lib -- path_status:: deferred_namespace getattr_unchecked
+        108 passed
+
+Cargo check and all-target Clippy with warnings denied passed for studiofs,
+studiofs-vfs and studiofs-meta together. The broader VFS and last diagnostics
+rerun are still in progress at this milestone.

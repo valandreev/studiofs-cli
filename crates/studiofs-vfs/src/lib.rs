@@ -94,5 +94,5 @@ pub use vfs::{
 };
 pub use vfs::{
     BarrierError, BarrierOutcome, BarrierProgress, BarrierToken, DEFAULT_SUBTREE_NODE_BUDGET,
-    SubtreeEntry, SubtreeStatus,
+    SubtreeEntry, SubtreeStatus, WalkEntry, WalkOptions, WalkSummary,
 };

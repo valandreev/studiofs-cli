@@ -29,9 +29,11 @@ mod commit;
 mod config;
 mod deletion_cleanup;
 mod file_session;
+mod find;
 mod handle_table;
 mod ignore_rules;
 mod ignored_entries;
+pub use find::{WalkEntry, WalkOptions, WalkSummary};
 mod io_ops;
 #[path = "local_dirty.rs"]
 mod local_dirty;

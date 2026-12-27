@@ -1,5 +1,49 @@
 use super::*;
 
+type AclRuleResult = MetaResult<Option<AccessLevel>>;
+
+/// Use the same principal, wildcard and tombstone rules in readdir and Find.
+pub(super) fn open_acl_lookup(
+    txn: &ReadTransaction,
+) -> MetaResult<Option<impl Fn(Ino, &str) -> AclRuleResult>> {
+    use redb::ReadableTableMetadata;
+    let rules = txn
+        .open_table(ACL_RULES_TABLE)
+        .map_err(|e| MetaError::Storage(e.to_string()))?;
+    let base = txn
+        .open_table(BASE_ACL_RULES_TABLE)
+        .map_err(|e| MetaError::Storage(e.to_string()))?;
+    // Test both layers in the same snapshot as the lookups. Tombstones alone grant nothing.
+    if rules.is_empty()? && base.is_empty()? {
+        return Ok(None);
+    }
+    let tombstones = txn
+        .open_table(ACL_RULE_TOMBSTONES_TABLE)
+        .map_err(|e| MetaError::Storage(e.to_string()))?;
+    let lookup = move |ino, who: &str| -> AclRuleResult {
+        let key = encode_acl_rule_key(ino, who);
+        if tombstones.get(key.as_slice())?.is_some() {
+            return Ok(None);
+        }
+        let value = match rules.get(key.as_slice())? {
+            Some(value) => Some(value),
+            None => base.get(key.as_slice())?,
+        };
+        value
+            .map(|v| {
+                AccessLevel::from_u8(v.value())
+                    .ok_or_else(|| MetaError::Serialization("invalid ACL access_level".into()))
+            })
+            .transpose()
+    };
+    Ok(Some(move |ino, principal: &str| {
+        match lookup(ino, principal)? {
+            None if principal != "*" => lookup(ino, "*"),
+            level => Ok(level),
+        }
+    }))
+}
+
 impl MetaAcl for RedbMetaEngine {
     fn set_acl_rule(&self, ino: Ino, principal: &str, access_level: AccessLevel) -> MetaResult<()> {
         let _ = self.get_attr(ino)?;
@@ -62,49 +106,16 @@ impl MetaAcl for RedbMetaEngine {
         inos: &[Ino],
         principal: &str,
     ) -> MetaResult<HashMap<Ino, AccessLevel>> {
-        use redb::ReadableTableMetadata;
-
         let mut result = HashMap::new();
         if inos.is_empty() {
             return Ok(result);
         }
         let txn = self.begin_read_txn()?;
-        let rules = txn
-            .open_table(ACL_RULES_TABLE)
-            .map_err(|e| MetaError::Storage(e.to_string()))?;
-        let base = txn
-            .open_table(BASE_ACL_RULES_TABLE)
-            .map_err(|e| MetaError::Storage(e.to_string()))?;
-        // Test both layers in the same snapshot as the lookups. Tombstones alone grant nothing.
-        if rules.is_empty()? && base.is_empty()? {
-            return Ok(result);
-        }
-        let tombstones = txn
-            .open_table(ACL_RULE_TOMBSTONES_TABLE)
-            .map_err(|e| MetaError::Storage(e.to_string()))?;
-        let lookup = |ino, who: &str| -> MetaResult<Option<AccessLevel>> {
-            let key = encode_acl_rule_key(ino, who);
-            if tombstones.get(key.as_slice())?.is_some() {
-                return Ok(None);
-            }
-            let value = match rules.get(key.as_slice())? {
-                Some(value) => Some(value),
-                None => base.get(key.as_slice())?,
-            };
-            value
-                .map(|v| {
-                    AccessLevel::from_u8(v.value())
-                        .ok_or_else(|| MetaError::Serialization("invalid ACL access_level".into()))
-                })
-                .transpose()
-        };
-        for &ino in inos {
-            let level = match lookup(ino, principal)? {
-                None if principal != "*" => lookup(ino, "*")?,
-                level => level,
-            };
-            if let Some(level) = level {
-                result.insert(ino, level);
+        if let Some(lookup) = open_acl_lookup(&txn)? {
+            for &ino in inos {
+                if let Some(level) = lookup(ino, principal)? {
+                    result.insert(ino, level);
+                }
             }
         }
         Ok(result)

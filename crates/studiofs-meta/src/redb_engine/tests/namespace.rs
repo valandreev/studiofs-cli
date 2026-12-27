@@ -1394,3 +1394,88 @@ fn path_snapshot_preserves_base_and_overlay_across_rename_and_stops_early() {
     };
     assert_eq!(names(visible), names(before));
 }
+
+#[test]
+fn ordered_children_merge_resume_and_hide_tombstones() {
+    let source = temp_engine();
+    for name in [b"b", b"c", b"e", b"g"] {
+        let f = source.create_file(ROOT_INO, name, 0, 0, 0o644).unwrap();
+        mark_empty_file_published(&source, f.ino);
+    }
+    let meta = temp_engine();
+    meta.import_snapshot(&source.export_snapshot().unwrap())
+        .unwrap();
+    meta.rename(ROOT_INO, b"b", ROOT_INO, b"a").unwrap();
+    meta.remove_entry(ROOT_INO, b"e").unwrap();
+    let replacement = meta.create_file(ROOT_INO, b"d", 0, 0, 0o600).unwrap();
+    meta.rename(ROOT_INO, b"d", ROOT_INO, b"c").unwrap();
+    let mut changed = meta.get_attr(replacement.ino).unwrap();
+    changed.size = 123;
+    meta.set_attr(&changed).unwrap();
+    let scratch = InodeAttr::new_file(meta.next_inode().unwrap(), ROOT_INO, 0, 0, 0o600);
+    meta.create_scratch_entry(ROOT_INO, b"f", &scratch).unwrap();
+    meta.create_file(ROOT_INO, b"\xff", 0, 0, 0o644).unwrap();
+    let view = meta.path_snapshot().unwrap();
+    let scan = |after: &[u8]| {
+        view.ordered_children(ROOT_INO, after, "artist")
+            .unwrap()
+            .map(|row| row.unwrap())
+            .filter(|row| row.attr.is_some())
+            .collect::<Vec<_>>()
+    };
+    let rows = scan(b"");
+    assert_eq!(
+        rows.iter().map(|r| r.name.as_slice()).collect::<Vec<_>>(),
+        [b"a", b"c", b"f", b"g", b"\xff"]
+    );
+    assert_eq!(rows[1].attr.as_ref().unwrap().ino, replacement.ino);
+    assert_eq!(rows[1].attr.as_ref().unwrap().size, 123);
+    assert!(rows[2].scratch);
+    assert_eq!(rows[2].attr.as_ref().unwrap().ino, scratch.ino);
+    for (i, row) in rows.iter().enumerate() {
+        let rest = scan(&row.name);
+        assert_eq!(
+            rest.iter().map(|r| &r.name).collect::<Vec<_>>(),
+            rows[i + 1..].iter().map(|r| &r.name).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn ordered_children_use_snapshot_acl_and_parent_bounds() {
+    let meta = temp_engine();
+    let dir = meta.create_dir(ROOT_INO, b"dir", 0, 0, 0o755).unwrap().ino;
+    meta.create_file(dir, b"child", 0, 0, 0o644).unwrap();
+    meta.set_acl_rule(dir, "*", AccessLevel::NoAccess).unwrap();
+    meta.set_acl_rule(dir, "artist", AccessLevel::ReadOnly)
+        .unwrap();
+    let view = meta.path_snapshot().unwrap();
+    meta.remove_acl_rule(dir, "artist").unwrap();
+    for (principal, expected) in [
+        ("artist", AccessLevel::ReadOnly),
+        ("other", AccessLevel::NoAccess),
+    ] {
+        let mut rows = view.ordered_children(ROOT_INO, b"", principal).unwrap();
+        assert_eq!(rows.next().unwrap().unwrap().access, Some(expected));
+        assert!(rows.next().is_none());
+    }
+    let new_view = meta.path_snapshot().unwrap();
+    let row = new_view
+        .ordered_children(ROOT_INO, b"", "artist")
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.access, Some(AccessLevel::NoAccess));
+}
+
+#[test]
+fn ordered_children_do_not_expose_an_unpublished_replica_draft() {
+    let (replica, dir, _) = replica_with_hidden_base_child();
+    let view = replica.path_snapshot().unwrap();
+    let mut rows = view.ordered_children(dir, b"", "artist").unwrap();
+    let hidden = rows.next().unwrap().unwrap();
+    assert_eq!(hidden.name, b"draft");
+    assert!(hidden.attr.is_none());
+    assert!(rows.next().is_none());
+}

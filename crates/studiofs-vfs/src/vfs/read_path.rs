@@ -1562,9 +1562,9 @@ impl<'a> ReadMetadataResolver<'a> {
             return Ok(None);
         };
 
-        if self.vfs.is_scratch_inode(self.ino)?
-            || self.vfs.local_attr_refresh_decision(self.ino, &dirty_attr)
-                == MetadataRefreshDecision::UseLocal
+        if self
+            .vfs
+            .prefer_dirty_attr(&dirty_attr, self.vfs.is_scratch_inode(self.ino)?)
         {
             return Ok(Some(dirty_attr));
         }
@@ -1611,9 +1611,9 @@ impl<'a> ReadMetadataResolver<'a> {
             return Ok(None);
         };
 
-        if self.vfs.is_scratch_inode(self.ino)?
-            || self.vfs.local_attr_refresh_decision(self.ino, &dirty_attr)
-                == MetadataRefreshDecision::UseLocal
+        if self
+            .vfs
+            .prefer_dirty_attr(&dirty_attr, self.vfs.is_scratch_inode(self.ino)?)
         {
             return Ok(Some(dirty_attr));
         }
@@ -2066,6 +2066,29 @@ impl StudioVfs {
             || self.inode_has_pending_uploads(ino)
             || self.has_pending_incarnation_newer_than(ino, committed_epoch)
             || self.has_deferred_namespace_metadata(ino)
+    }
+
+    fn prefer_dirty_attr(&self, dirty: &InodeAttr, scratch: bool) -> bool {
+        scratch
+            || self.local_attr_refresh_decision(dirty.ino, dirty)
+                == MetadataRefreshDecision::UseLocal
+    }
+
+    /// Apply getattr's in-memory precedence to an already resolved local row.
+    /// Enumeration observes supersession without retiring writer or payload state.
+    pub(super) fn walk_attr(&self, stored: InodeAttr, scratch: bool) -> InodeAttr {
+        let ino = stored.ino;
+        let attr = if let Some(deferred) = self.deferred_namespace_attr(ino) {
+            deferred
+        } else if let Some(dirty) = self.peek_dirty_attr(ino)
+            && (self.prefer_dirty_attr(&dirty, scratch)
+                || !self.ready_attr_supersedes_local_regular_file_state(ino, &stored))
+        {
+            dirty
+        } else {
+            stored
+        };
+        self.with_deferred_parent_updates(attr)
     }
 
     pub(super) fn getattr_unchecked(&self, ino: Ino) -> VfsResult<InodeAttr> {

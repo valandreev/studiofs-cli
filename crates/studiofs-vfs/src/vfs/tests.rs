@@ -3816,7 +3816,11 @@ fn unlink_without_open_handles_does_not_append_redundant_cleanup_events() {
     );
 }
 
-fn enqueue_deferred_namespace_create(vfs: &Arc<StudioVfs>, attr: &InodeAttr, name: &[u8]) {
+pub(super) fn enqueue_deferred_namespace_create(
+    vfs: &Arc<StudioVfs>,
+    attr: &InodeAttr,
+    name: &[u8],
+) {
     vfs.enqueue_deferred_namespace_op(
         Some(super::namespace::DeferredNamespaceKey::new(ROOT_INO, name)),
         attr.clone(),
