@@ -13,18 +13,28 @@ use studiofs_meta::{
 #[test]
 #[ignore = "requires dedicated disposable PostgreSQL and RustFS on loopback"]
 fn backup_source_live_retirement() {
-    run(false)
+    run(false, None)
 }
 #[test]
 #[ignore = "requires dedicated disposable Valkey and RustFS on loopback and studiofs-meta/redis"]
 fn backup_source_live_valkey() {
-    run(true)
+    run(true, None)
 }
-fn run(valkey: bool) {
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires disposable controllers, RustFS and BACKUP_FIXTURE_BINARY"]
+fn backup_cli_live() {
+    let binary = std::path::PathBuf::from(env::var_os("BACKUP_FIXTURE_BINARY").unwrap());
+    for backend in [false, true] {
+        run(backend, Some(&binary))
+    }
+}
+fn run(valkey: bool, binary: Option<&std::path::Path>) {
     let port = |name: &str| env::var(name).unwrap().parse::<u16>().unwrap();
     let pg = port("BACKUP_FIXTURE_PG_PORT");
     let s3 = port("BACKUP_FIXTURE_PORT");
-    let dir = tempfile::tempdir_in(env::current_exe().unwrap().parent().unwrap()).unwrap();
+    let exe = env::current_exe().unwrap();
+    let dir = tempfile::tempdir_in(binary.unwrap_or(&exe).parent().unwrap()).unwrap();
     let state = tempfile::tempdir_in(dir.path()).unwrap();
     let db = dir.path().join("writer.redb");
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -45,12 +55,12 @@ fn run(valkey: bool) {
         4,
     )
     .unwrap();
+    let url = if valkey {
+        format!("redis://127.0.0.1:{}", port("BACKUP_FIXTURE_VALKEY_PORT"))
+    } else {
+        format!("postgres://postgres@127.0.0.1:{pg}/postgres")
+    };
     rt.block_on(async {
-        let url = if valkey {
-            format!("redis://127.0.0.1:{}", port("BACKUP_FIXTURE_VALKEY_PORT"))
-        } else {
-            format!("postgres://postgres@127.0.0.1:{pg}/postgres")
-        };
         let dsn = studiofs_meta::prepare_shared_metadata_dsn(&url)
             .await
             .unwrap();
@@ -105,12 +115,19 @@ fn run(valkey: bool) {
             let id = ids[tag as usize];
             let key = key(id);
             rt.block_on(async {
-                let bytes = vec![tag as u8; 65536];
+                // The CLI-only fourth generation holds the second GET in the
+                // transfer limiter long enough to observe and interrupt staging.
+                let slow = binary.is_some() && tag == 41;
+                let bytes = vec![tag as u8; if slow { 1_048_576 } else { 65536 }];
                 let prepared = store
                     .prepare_payload_with_policy(
                         &key,
                         bytes.into(),
-                        CompressionPolicy::zstd_default(),
+                        if slow {
+                            CompressionPolicy::off()
+                        } else {
+                            CompressionPolicy::zstd_default()
+                        },
                     )
                     .await
                     .unwrap();
@@ -145,6 +162,16 @@ fn run(valkey: bool) {
         writer.flush_metadata().unwrap();
     };
     publish(1);
+    #[cfg(target_os = "linux")]
+    if let Some(binary) = binary {
+        process::exercise(binary, dir.path(), &info.name, &url, |epoch| {
+            publish(epoch);
+            if epoch == 2 {
+                rt.block_on(store.delete_by_key(&key(ids[21]))).unwrap();
+            }
+        });
+        return;
+    }
     let mut source = rt
         .block_on(BackupSource::from_binding(info.clone(), state.path(), "*"))
         .unwrap();
@@ -409,5 +436,177 @@ fn run(valkey: bool) {
         target.receive(cursor, head + 1, &[]).unwrap();
         assert!(rt.block_on(target.poll(&mut source, &cancel)).is_err());
         assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 131);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod process {
+    use serde_json::Value;
+    use std::{
+        io::{BufRead, BufReader},
+        path::Path,
+        process::{Child, Command, Stdio},
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    struct Service(
+        Child,
+        mpsc::Receiver<String>,
+        Option<std::thread::JoinHandle<()>>,
+    );
+    impl Drop for Service {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            self.2.take().unwrap().join().unwrap();
+        }
+    }
+    impl Service {
+        fn start(cmd: &mut Command) -> Self {
+            let mut child = cmd.stdout(Stdio::piped()).spawn().unwrap();
+            let stream = child.stdout.take().unwrap();
+            let (send, recv) = mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                for line in BufReader::new(stream).lines() {
+                    if send.send(line.unwrap()).is_err() {
+                        break;
+                    }
+                }
+            });
+            Self(child, recv, Some(reader))
+        }
+        fn until(&self, accept: impl Fn(&Value) -> bool) -> Value {
+            let end = Instant::now() + Duration::from_secs(60);
+            loop {
+                let line = self
+                    .1
+                    .recv_timeout(end.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                for name in ["BACKUP_FIXTURE_ACCESS", "BACKUP_FIXTURE_SECRET"] {
+                    assert!(!line.contains(&std::env::var(name).unwrap()));
+                }
+                assert!(!line.contains("://"));
+                let value: Value = serde_json::from_str(&line).unwrap();
+                if accept(&value) {
+                    return value;
+                }
+            }
+        }
+        fn stop(mut self) {
+            assert!(
+                Command::new("kill")
+                    .args(["-TERM", &self.0.id().to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let stopped = self.until(|v| v["status"] == "stopped");
+            assert_eq!(stopped["current_files"], 0);
+            let end = Instant::now() + Duration::from_secs(15);
+            while self.0.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < end);
+                std::thread::yield_now()
+            }
+            assert!(self.0.wait().unwrap().success());
+        }
+    }
+    pub fn exercise(
+        binary: &Path,
+        base: &Path,
+        volume: &str,
+        url: &str,
+        mut publish: impl FnMut(u64),
+    ) {
+        let root = base.join("client");
+        let target = base.join("mirror");
+        let cli = || {
+            let mut cmd = Command::new(binary);
+            cmd.env_clear()
+                .env("HOME", base)
+                .env("STUDIOFS_CLIENT_ROOT", &root)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null());
+            cmd
+        };
+        assert!(
+            cli()
+                .args(["discover", volume, "--meta", url])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let command = |rate: &str| {
+            let mut cmd = cli();
+            cmd.args(["backup", volume])
+                .arg(&target)
+                .args(["--download-mbps", rate]);
+            cmd
+        };
+        let backup = || command("30");
+        assert!(!backup().output().unwrap().status.success());
+        assert!(!target.exists());
+        std::fs::create_dir(&target).unwrap();
+        let file = target.join("packed");
+        let first = Service::start(&mut backup());
+        let good = first.until(|v| v["status"] == "current");
+        assert_eq!(good["pending_jobs"], 0);
+        assert_eq!(good["delivered_cut"], good["source_cut"]);
+        let expected = [10, 10, 10, 10, 0, 0, 0, 0, 11, 11, 11, 11, 0, 0, 0, 0];
+        assert_eq!(std::fs::read(&file).unwrap(), expected);
+        let saved = base.join("saved");
+        std::fs::rename(&target, &saved).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let outage = first.until(|v| v["status"] == "degraded" && v["target"] == "unavailable");
+        assert!(!outage["error"].as_str().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        assert_eq!(std::fs::read(saved.join("packed")).unwrap(), expected);
+        first.stop();
+        assert!(!backup().output().unwrap().status.success());
+        std::fs::remove_dir(&target).unwrap();
+        std::fs::rename(&saved, &target).unwrap();
+        publish(2);
+        let second = Service::start(&mut backup());
+        let lag = second.until(|v| v["status"] == "degraded" && v["pending_files"] == 1);
+        assert_eq!(lag["pending_bytes"], 16);
+        assert!(lag["retries"].as_u64().unwrap() > 0);
+        assert_eq!(lag["error"], "published payload missing");
+        assert_eq!(lag["delivered_cut"], good["delivered_cut"]);
+        assert!(lag["lag_versions"].as_u64().unwrap() > 0);
+        assert_eq!(std::fs::read(&file).unwrap(), expected);
+        publish(3);
+        second.until(|v| v["status"] == "current" && v["lag_versions"] == 0);
+        second.stop();
+        assert!(
+            !backup()
+                .arg("--principal")
+                .arg("other")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            [30, 30, 30, 30, 0, 0, 0, 0, 31, 31, 31, 31, 0, 0, 0, 0]
+        );
+        publish(4);
+        let limited = Service::start(&mut command("1"));
+        let writing = limited.until(|v| v["current_files"] == 1 && v["written_bytes"] == 8);
+        assert_eq!(writing["current_bytes"], 16);
+        assert_eq!(writing["pending_files"], 1);
+        limited.stop();
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            [30, 30, 30, 30, 0, 0, 0, 0, 31, 31, 31, 31, 0, 0, 0, 0]
+        );
+        let resumed = Service::start(&mut backup());
+        resumed.until(|v| v["status"] == "current");
+        resumed.stop();
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            [40, 40, 40, 40, 0, 0, 0, 0, 41, 41, 41, 41, 0, 0, 0, 0]
+        );
+        assert_eq!(std::fs::read_dir(target).unwrap().count(), 2);
     }
 }

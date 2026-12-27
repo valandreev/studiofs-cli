@@ -128,6 +128,7 @@ pub struct Target {
     dir: File,
     owner: Owner,
     _marker: File,
+    metrics: tokio::sync::watch::Sender<Metrics>,
     coverage: Option<(i64, std::time::Instant)>,
     throttle: std::sync::Arc<crate::payload_throttle::PayloadThrottle>,
 }
@@ -190,6 +191,7 @@ impl Target {
         }
         let marker = at(&dir, MARK, O::RDONLY)?;
         marker.try_lock().map_err(|_| conflict())?;
+        queue::initialize(&tx)?;
         tx.commit().map_err(db_error)?;
         local.sync_all()?;
         let this = Self {
@@ -200,11 +202,13 @@ impl Target {
             dir,
             owner,
             _marker: marker,
+            metrics: tokio::sync::watch::Sender::new(Metrics::default()),
             coverage: None,
             throttle: std::sync::Arc::new(crate::payload_throttle::PayloadThrottle::new(0, 100)),
         };
         this.check(0)?;
         this.recover()?;
+        this.refresh_counts()?;
         Ok(this)
     }
     /// Revalidate the configured path and marker, including free space.
@@ -425,6 +429,9 @@ impl Write for Stage<'_> {
         self.target.check(0)?;
         let n = self.file.write(b)?;
         self.hash.update(&b[..n]);
+        self.target
+            .metrics
+            .send_modify(|m| m.written_bytes = m.written_bytes.saturating_add(n as u64));
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -483,6 +490,7 @@ impl Target {
         Ok(dir)
     }
     fn stage(&self, path: &[Vec<u8>], directory: bool) -> io::Result<Stage<'_>> {
+        self.metrics.send_modify(|m| m.written_bytes = 0);
         let parent = self.parent(path)?;
         let name = format!(".sfs-tmp-{}", uuid::Uuid::new_v4()).into_bytes();
         let file = if directory {

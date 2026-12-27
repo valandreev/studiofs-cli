@@ -59,8 +59,10 @@ pub(super) fn enqueue(tx: &WriteTransaction, work: &Work) -> io::Result<()> {
         if old.work == *work {
             return Ok(());
         }
+        adjust(tx, &old.work, false)?;
         remove(tx, &order(old.sequence))?
     }
+    adjust(tx, work, true)?;
     let sequence = get::<u64>(tx, b"sequence")?
         .unwrap_or(0)
         .checked_add(1)
@@ -81,6 +83,7 @@ pub(super) fn moved(tx: &WriteTransaction, prior: &Record) -> io::Result<()> {
     if let Some(job) = get::<Job>(tx, &k)?
         && matches!(job.work,Work::Remove(ref binding) if binding==&prior.binding)
     {
+        adjust(tx, &job.work, false)?;
         remove(tx, &order(job.sequence))?;
         remove(tx, &k)?;
     }
@@ -91,6 +94,7 @@ pub(super) fn delivered(tx: &WriteTransaction, r: &Record) -> io::Result<()> {
     if let Some(job) = get::<Job>(tx, &k)?
         && job.work.matches(r)
     {
+        adjust(tx, &job.work, false)?;
         remove(tx, &order(job.sequence))?;
         remove(tx, &k)?;
     }
@@ -171,6 +175,7 @@ impl Target {
             return Err(conflict());
         }
         let tx = self.db.begin_write().map_err(db_error)?;
+        adjust(&tx, &job.work, false)?;
         remove(&tx, &key(b'q', &names(job.work.binding()))?)?;
         remove(&tx, &order(job.sequence))?;
         enqueue(&tx, &job.work)?;
@@ -215,4 +220,80 @@ fn backup_target_receive() {
     assert_eq!(a.committed(&names(&new.binding)).unwrap(), Some(new));
     assert_eq!(a.pending(8).unwrap().len(), 1);
     assert_eq!(a.cursor().unwrap(), 3);
+}
+
+#[test]
+fn backup_target_metrics() {
+    let (_d, s, t) = tests::fixture();
+    let mut target = Target::open(&s, &t, "vol", "a").unwrap();
+    let mut new = generation(b"a", 2);
+    new.length = 9;
+    target
+        .receive(
+            0,
+            4,
+            &[
+                Work::Copy(generation(b"a", 1)),
+                Work::Copy(new.clone()),
+                Work::Copy(generation(b"b", 2)),
+            ],
+        )
+        .unwrap();
+    let job = target.pending(1).unwrap().remove(0);
+    target.defer(&job).unwrap();
+    assert_eq!(target.backlog().unwrap(), (2, 2, 13));
+    drop(target);
+    let target = Target::open(&s, &t, "vol", "a").unwrap();
+    publication_tests::install(&target, new, b"123456789").unwrap();
+    assert_eq!(target.backlog().unwrap(), (1, 1, 4));
+}
+impl Target {
+    /// Pending jobs, file publications and logical bytes.
+    pub fn backlog(&self) -> io::Result<(u64, u64, u64)> {
+        self.read(b"backlog")?.ok_or_else(conflict)
+    }
+}
+
+// Keep the counters in the same transaction as the coalescing index.
+// A move counts its logical file length even when it avoids a download.
+type Totals = (u64, u64, u64);
+fn update(total: Totals, work: &Work, add: bool) -> io::Result<Totals> {
+    let length = match work {
+        Work::Copy(g) | Work::Move { to: g, .. } => Some(g.length),
+        _ => None,
+    };
+    let change = |n: u64, by: u64| {
+        if add {
+            n.checked_add(by)
+        } else {
+            n.checked_sub(by)
+        }
+        .ok_or_else(conflict)
+    };
+    Ok((
+        change(total.0, 1)?,
+        change(total.1, u64::from(length.is_some()))?,
+        change(total.2, length.unwrap_or_default())?,
+    ))
+}
+pub(super) fn adjust(tx: &WriteTransaction, work: &Work, add: bool) -> io::Result<()> {
+    let total = get(tx, b"backlog")?.ok_or_else(conflict)?;
+    put(tx, b"backlog", &update(total, work, add)?)
+}
+pub(super) fn initialize(tx: &WriteTransaction) -> io::Result<()> {
+    if get::<Totals>(tx, b"backlog")?.is_some() {
+        return Ok(());
+    }
+    let mut total = Totals::default();
+    {
+        let table = tx.open_table(TABLE).map_err(db_error)?;
+        for row in table
+            .range(b"q".as_slice()..b"r".as_slice())
+            .map_err(db_error)?
+        {
+            let (_, v) = row.map_err(db_error)?;
+            total = update(total, decode::<Job>(v.value())?.work(), true)?;
+        }
+    }
+    put(tx, b"backlog", &total)
 }

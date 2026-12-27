@@ -11,6 +11,8 @@ pub struct Progress {
     pub complete: bool,
     /// Whether this iteration needed a full inventory walk.
     pub scanned: bool,
+    /// First failed job, excluding names and configuration.
+    pub failure: Option<PublishError>,
 }
 use std::sync::atomic::Ordering;
 const INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("coverage-v1");
@@ -37,6 +39,7 @@ fn lookup<T: DeserializeOwned>(
 }
 fn discard(tx: &WriteTransaction, k: &[u8]) -> io::Result<()> {
     if let Some(job) = get::<Job>(tx, k)? {
+        queue::adjust(tx, job.work(), false)?;
         remove(tx, &queue::order(job.sequence))?;
         remove(tx, k)?;
     }
@@ -272,7 +275,20 @@ impl Target {
         source: &mut BackupSource,
         cancel: &AtomicBool,
     ) -> Result<Progress, PublishError> {
-        self.iteration(source, cancel, || {}).await
+        self.metrics.send_modify(|m| {
+            m.active = true;
+            m.source_cut = None;
+            m.current_bytes = None;
+            m.written_bytes = 0;
+        });
+        let outcome = self.iteration(source, cancel, || {}).await;
+        self.metrics.send_modify(|m| {
+            m.active = false;
+            m.current_bytes = None;
+            m.written_bytes = 0;
+        });
+        self.refresh_counts()?;
+        outcome
     }
 
     /// Run on a dedicated worker runtime. Report failures and back off up to
@@ -380,6 +396,11 @@ impl Target {
         self.recover()?;
         let cut = source.reconcile().await.map_err(|_| CopyError::Source)?;
         self.authorize(source)?;
+        self.metrics.send_modify(|m| {
+            m.source_cut = u64::try_from(cut).ok();
+            m.initial = m.delivered_cut.is_none();
+            m.scanned = false;
+        });
         let mut progress = Progress::default();
         if let Some((after, since)) = prior
             && since.elapsed() < std::time::Duration::from_secs(300)
@@ -389,8 +410,11 @@ impl Target {
             progress.complete = true;
         } else {
             progress.scanned = true;
+            self.metrics.send_modify(|m| m.scanned = true);
             progress.complete = self.scan(source, cut, cancel, observe)?;
             let current = source.reconcile().await.map_err(|_| CopyError::Source)?;
+            self.metrics
+                .send_modify(|m| m.source_cut = u64::try_from(current).ok());
             if current != cut {
                 progress.complete = false;
             }
@@ -398,6 +422,7 @@ impl Target {
                 self.coverage = Some((cut, std::time::Instant::now()))
             }
         }
+        self.refresh_counts()?;
         let complete = progress.complete;
         let mut refreshed = true;
         for job in self.pending(PAGE)? {
@@ -425,6 +450,8 @@ impl Target {
                         tx.commit().map_err(db_error)?;
                         continue;
                     }
+                    self.metrics
+                        .send_modify(|m| m.current_bytes = Some(g.length));
                     refreshed = false;
                     self.copy(source, &names(&g.binding)).await.map(|_| ())
                 }
@@ -437,6 +464,10 @@ impl Target {
                     continue;
                 }
             };
+            self.metrics.send_modify(|m| {
+                m.current_bytes = None;
+                m.written_bytes = 0;
+            });
             match result {
                 Ok(()) => progress.delivered += 1,
                 Err(e) => {
@@ -449,10 +480,67 @@ impl Target {
                         return Err(e);
                     }
                     self.defer(&job)?;
+                    progress.failure.get_or_insert(e);
                     progress.deferred += 1;
                 }
             }
+            self.refresh_counts()?;
+        }
+        if progress.complete && progress.deferred == 0 && self.backlog()?.0 == 0 {
+            if progress.delivered != 0 {
+                let head = source.reconcile().await.map_err(|_| CopyError::Source)?;
+                self.metrics
+                    .send_modify(|m| m.source_cut = u64::try_from(head).ok());
+                progress.complete = head == cut;
+            }
+            if progress.complete && self.metrics.borrow().delivered_cut != Some(cut as u64) {
+                self.check(0)?;
+                self.persist(b"delivered", &(cut as u64))?;
+            }
         }
         Ok(progress)
+    }
+}
+
+/// Aggregate, credential-free progress for a single following worker.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Metrics {
+    /// Most recently checked authorized controller head.
+    pub source_cut: Option<u64>,
+    /// Persisted intake position.
+    pub received_cut: u64,
+    /// Last completely delivered and verified cut.
+    pub delivered_cut: Option<u64>,
+    /// Outstanding operations, files and logical file bytes.
+    pub pending: (u64, u64, u64),
+    /// Logical length of the active staging stream.
+    pub current_bytes: Option<u64>,
+    /// Logical bytes written in the current attempt.
+    pub written_bytes: u64,
+    /// No fully delivered baseline yet.
+    pub initial: bool,
+    /// Walking the local replica this cycle.
+    pub scanned: bool,
+    /// A poll is in progress.
+    pub active: bool,
+}
+impl Target {
+    /// Observe the follow worker without opening its database again.
+    pub fn metrics(&self) -> tokio::sync::watch::Receiver<Metrics> {
+        self.metrics.subscribe()
+    }
+    pub(super) fn refresh_counts(&self) -> io::Result<()> {
+        let pending = self.backlog()?;
+        let received = self.cursor()?;
+        let delivered = self.read::<u64>(b"delivered")?;
+        self.metrics.send_modify(|m| {
+            m.pending = pending;
+            m.received_cut = received;
+            m.delivered_cut = delivered;
+            if m.source_cut.is_none() {
+                m.initial = delivered.is_none();
+            }
+        });
+        Ok(())
     }
 }
