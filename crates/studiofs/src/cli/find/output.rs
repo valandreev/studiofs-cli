@@ -88,9 +88,22 @@ impl<'a> Output<'a> {
             {
                 return Err(Failure::Search);
             }
+            if !self.args.sync_states.is_empty()
+                && !entry
+                    .sync_state
+                    .is_some_and(|state| self.args.sync_states.contains(&state))
+            {
+                return Err(Failure::Search);
+            }
             let path = native(&self.base, &entry.rel_path, cfg!(windows));
             if self.args.json || self.args.jsonl {
                 let mut value = structured(&path, &entry)?;
+                if !self.args.sync_states.is_empty() {
+                    value["sync_state"] = json!(entry.sync_state);
+                    if let Some(detail) = entry.detail {
+                        value["detail"] = json!(detail);
+                    }
+                }
                 if self.args.json {
                     self.entries.push(value);
                 } else {

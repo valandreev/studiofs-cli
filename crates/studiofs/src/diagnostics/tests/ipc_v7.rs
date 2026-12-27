@@ -182,6 +182,75 @@ fn streams_raw_filtered_matches_and_partial_counts() {
 }
 
 #[test]
+fn sync_state_filters_live_local_and_unconfirmed_paths_before_counting_matches() {
+    use studiofs_meta::engine::{MetaFsOps, MetaInodes, MetaPayloadObjects};
+    use studiofs_meta::schema::counters::NEXT_EVENT_SEQ;
+    let fixture = ContractVfsFixture::new("find-state").unwrap();
+    let meta = fixture.meta();
+    let published = meta.create_file(ROOT_INO, b"a.exr", 0, 0, 0o644).unwrap();
+    assert!(
+        meta.publish_regular_file_overlay_to_base_if_matches(published.ino, 0)
+            .unwrap()
+    );
+    let events = meta
+        .read_events_range(1, meta.get_counter(NEXT_EVENT_SEQ).unwrap())
+        .unwrap();
+    meta.apply_replica_events_to_base(&events).unwrap();
+    let vfs = fixture.vfs();
+    let draft = vfs.create(ROOT_INO, b"b.exr", 0, 0, 0o644).unwrap();
+    vfs.create(ROOT_INO, b"skip", 0, 0, 0o644).unwrap();
+    serve(&fixture, async |d| {
+        for (states, budget, expected) in [
+            (
+                json!(["local"]),
+                4,
+                vec![(draft.ino, "local", "pending_writes")],
+            ),
+            (json!(["synced"]), 4, vec![]),
+            (
+                json!(["local", "unknown", "local"]),
+                4,
+                vec![
+                    (published.ino, "unknown", "status_unavailable"),
+                    (draft.ino, "local", "pending_writes"),
+                ],
+            ),
+            (json!(["local"]), 2, vec![]),
+        ] {
+            let mut peer = connect(&d, Some(7)).await;
+            let mut search = request(b".");
+            search["filters"]["name"] = json!("*.exr");
+            search["filters"]["sync_states"] = states;
+            search["node_budget"] = json!(budget);
+            write(&mut peer, &d, search).await;
+            let mut actual = Vec::new();
+            loop {
+                let frame = reply(&mut peer).await;
+                if frame["type"] == "find_done" {
+                    assert_eq!(
+                        frame,
+                        json!({"type":"find_done","visited":budget,"matched":expected.len(),"truncated":budget<4})
+                    );
+                    break;
+                }
+                assert_eq!(frame["type"], "find_batch");
+                let entries = frame["entries"].as_array().unwrap();
+                assert!(!entries.is_empty());
+                for entry in entries {
+                    assert!(entry.get("cached_bytes").is_none());
+                    actual.push(json!([
+                        entry["inode"],
+                        entry["sync_state"],
+                        entry["detail"]
+                    ]));
+                }
+            }
+            assert_eq!(json!(actual), json!(expected));
+        }
+    });
+}
+
+#[test]
 fn rejects_escapes_excluded_roots_invalid_filters_and_bad_auth() {
     let fixture = ContractVfsFixture::new("find-escape").unwrap();
     fixture
@@ -214,6 +283,7 @@ fn rejects_escapes_excluded_roots_invalid_filters_and_bad_auth() {
         for (field, value) in [
             ("version", json!(2)),
             ("regex", json!("[")),
+            ("sync_states", json!(["pending"])),
             ("marker-secret", json!(true)),
         ] {
             let mut peer = connect(&d, Some(7)).await;

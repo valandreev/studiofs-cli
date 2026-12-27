@@ -8,6 +8,7 @@ use crate::diagnostics::{
 };
 use std::{io, path::PathBuf};
 use studiofs_meta::schema::FileType;
+use studiofs_vfs::PathSyncState;
 use studiofs_vfs::find::{FindFilters, parse_size, resolve_time};
 
 #[derive(Debug, clap::Args)]
@@ -22,6 +23,9 @@ drive-relative paths are invalid. Links are reported and never followed.
 Search visits the selected root (.) first, then children in byte-name order.
 This is a live view. Concurrent changes may appear under a new name or be missed.
 Filters combine with AND. Patterns are limited to 16 KiB each.
+Only --sync-state requests sync_state and optional detail in JSON or JSONL.
+Specify all four states to include them on every match. State is sampled live
+for each path. A directory reports its own state. Unknown never matches synced.
 
 The default is one absolute native path per line. Unix text and NUL output
 preserve original bytes. JSON schema 1 includes path, rel_path, inode, type,
@@ -52,6 +56,9 @@ pub(super) struct FindArgs {
     /// File (f), directory (d) or symlink (l). Repeat to accept any listed type
     #[arg(long = "type", value_parser = parse_type, value_name = "f|d|l")]
     types: Vec<FileType>,
+    /// Match any listed outbound state. Repeat to select more than one
+    #[arg(long = "sync-state", value_parser = parse_sync_state, value_name = "local|synced|error|unknown")]
+    sync_states: Vec<PathSyncState>,
     /// Inclusive minimum bytes (also K/M/G or KiB/MiB/GiB)
     #[arg(long, value_parser = parse_size, value_name = "N")]
     min_size: Option<u64>,
@@ -85,6 +92,16 @@ pub(super) struct FindArgs {
     /// Stream JSON lines with an entry event per match and one final stats event
     #[arg(long, group = "format")]
     jsonl: bool,
+}
+
+fn parse_sync_state(value: &str) -> Result<PathSyncState, &'static str> {
+    match value {
+        "local" => Ok(PathSyncState::Local),
+        "synced" => Ok(PathSyncState::Synced),
+        "error" => Ok(PathSyncState::Error),
+        "unknown" => Ok(PathSyncState::Unknown),
+        _ => Err("expected local, synced, error or unknown"),
+    }
 }
 
 fn parse_type(value: &str) -> Result<FileType, &'static str> {
@@ -160,6 +177,7 @@ impl FindArgs {
             path: self.path.clone(),
             regex: self.regex.clone(),
             types: self.types.clone(),
+            sync_states: self.sync_states.clone(),
             min_size: self.min_size,
             max_size: self.max_size,
             newer_than_ns: bound(&self.newer_than)?,

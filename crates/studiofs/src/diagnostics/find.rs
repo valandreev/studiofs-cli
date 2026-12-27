@@ -2,7 +2,10 @@
 use super::*;
 use std::io;
 use studiofs_meta::schema::FileType;
-use studiofs_vfs::{VfsError, WalkEntry, WalkOptions, find::FindFilters};
+use studiofs_vfs::{
+    PathSyncDetail, PathSyncState, VfsError, WalkEntry, WalkOptions,
+    find::{FindFilters, SyncMatch},
+};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -38,7 +41,9 @@ pub(crate) struct FindEntry {
     pub size: u64,
     pub mtime_ns: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sync_state: Option<String>,
+    pub sync_state: Option<PathSyncState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<PathSyncDetail>,
 }
 
 impl From<&WalkEntry> for FindEntry {
@@ -54,6 +59,7 @@ impl From<&WalkEntry> for FindEntry {
             size: entry.attr.size,
             mtime_ns: entry.attr.mtime,
             sync_state: None,
+            detail: None,
         }
     }
 }
@@ -97,33 +103,57 @@ pub(super) fn encode<'a>(value: &impl Serialize, scratch: &'a mut [u8]) -> Optio
     Some(&scratch[..len])
 }
 
-fn batches(
-    rows: &[WalkEntry],
+fn send_batch(
+    entries: Vec<FindEntry>,
     scratch: &mut [u8],
     send: &mut impl FnMut(&[u8]) -> Result<(), paths::PathError>,
 ) -> Result<(), paths::PathError> {
+    let batch = DiagnosticsResponse::FindBatch { entries };
+    if let Some(frame) = encode(&batch, scratch) {
+        send(frame)
+    } else if let DiagnosticsResponse::FindBatch { mut entries } = batch
+        && entries.len() > 1
+    {
+        // Split owned observations so encoding retries never resample a path.
+        let right = entries.split_off(entries.len() / 2);
+        send_batch(entries, scratch, send)?;
+        send_batch(right, scratch, send)
+    } else {
+        Err(paths::PathError::TooLarge)
+    }
+}
+
+fn batches(
+    rows: &[WalkEntry],
+    scratch: &mut [u8],
+    mut select: impl FnMut(u64) -> Result<SyncMatch, paths::PathError>,
+    send: &mut impl FnMut(&[u8]) -> Result<(), paths::PathError>,
+) -> Result<usize, paths::PathError> {
+    let mut matched = 0;
     for chunk in rows.chunks(MAX_ENTRIES) {
-        if chunk
-            .iter()
-            .any(|entry| entry.rel_path.len() > scratch.len())
-        {
-            return Err(paths::PathError::TooLarge);
+        let mut entries = Vec::with_capacity(chunk.len());
+        for row in chunk {
+            let status = match select(row.attr.ino)? {
+                SyncMatch::Plain => None,
+                SyncMatch::Selected(status) => Some(status),
+                SyncMatch::Rejected => continue,
+            };
+            if row.rel_path.len() > scratch.len() {
+                return Err(paths::PathError::TooLarge);
+            }
+            let mut entry = FindEntry::from(row);
+            if let Some(status) = status {
+                entry.sync_state = Some(status.state);
+                entry.detail = status.detail;
+            }
+            entries.push(entry);
         }
-        let batch = DiagnosticsResponse::FindBatch {
-            entries: chunk.iter().map(FindEntry::from).collect(),
-        };
-        if let Some(frame) = encode(&batch, scratch) {
-            send(frame)?;
-        } else if chunk.len() == 1 {
-            return Err(paths::PathError::TooLarge);
-        } else {
-            // Strictly smaller, disjoint halves. At most log2(MAX_ENTRIES) splits.
-            let (left, right) = chunk.split_at(chunk.len() / 2);
-            batches(left, scratch, send)?;
-            batches(right, scratch, send)?;
+        if !entries.is_empty() {
+            matched += entries.len();
+            send_batch(entries, scratch, send)?;
         }
     }
-    Ok(())
+    Ok(matched)
 }
 
 fn walk(
@@ -141,6 +171,7 @@ fn walk(
     };
     let mut scratch = Vec::new();
     let mut sink_error = None;
+    let mut matched = 0;
     let result = vfs.walk_serving_view(
         &request.root,
         options,
@@ -148,17 +179,30 @@ fn walk(
         |name, rel, depth, attr| matcher.matches(name, rel, depth, attr),
         |rows| {
             scratch.resize(MAX_DIAGNOSTICS_RESPONSE_FRAME_BYTES, 0);
-            batches(rows, &mut scratch, &mut |frame| {
-                if cancel.is_cancelled() {
-                    return Err(paths::PathError::MountGone);
-                }
-                tx.blocking_send(frame.to_vec())
-                    .map_err(|_| paths::PathError::MountGone)
-            })
+            // The walker has released its snapshot. Sample live local state
+            // here, without asking for object counts or a publication barrier.
+            matched += batches(
+                rows,
+                &mut scratch,
+                |ino| {
+                    if !request.filters.sync_states.is_empty() && cancel.is_cancelled() {
+                        return Err(paths::PathError::MountGone);
+                    }
+                    Ok(matcher.select_sync(|| vfs.inode_sync_status(ino)))
+                },
+                &mut |frame| {
+                    if cancel.is_cancelled() {
+                        return Err(paths::PathError::MountGone);
+                    }
+                    tx.blocking_send(frame.to_vec())
+                        .map_err(|_| paths::PathError::MountGone)
+                },
+            )
             .map_err(|err| {
                 sink_error = Some(err);
-                io::Error::from(io::ErrorKind::Interrupted).into()
-            })
+                io::Error::from(io::ErrorKind::Interrupted)
+            })?;
+            Ok(())
         },
     );
     if let Some(err) = sink_error {
@@ -167,7 +211,7 @@ fn walk(
     match result {
         Ok(stats) => DiagnosticsResponse::FindDone(FindStats {
             visited: stats.visited,
-            matched: stats.matched,
+            matched,
             truncated: stats.truncated,
         }),
         Err(VfsError::InvalidName(_) | VfsError::NameTooLong(_)) => {
@@ -230,6 +274,57 @@ mod tests {
     use studiofs_meta::schema::InodeAttr;
 
     #[test]
+    fn sync_state_splitting_samples_once_per_alias_and_omits_unselected_entries() {
+        use studiofs_vfs::PathSyncStatus;
+        let matcher = FindFilters {
+            sync_states: vec![PathSyncState::Local],
+            ..Default::default()
+        }
+        .compile()
+        .unwrap();
+        let rows = [(1, b'a'), (2, b'b'), (1, b'c')].map(|(ino, name)| WalkEntry {
+            attr: InodeAttr::new_file(ino, 1, 0, 0, 0o600),
+            rel_path: vec![name],
+        });
+        let mut sampled = Vec::new();
+        let mut paths = Vec::new();
+        // Two selected entries fit separately, never together.
+        let matched = batches(
+            &rows,
+            &mut [0; 180],
+            |ino| {
+                Ok(matcher.select_sync(|| {
+                    sampled.push(ino);
+                    PathSyncStatus {
+                        state: if ino == 1 {
+                            PathSyncState::Local
+                        } else {
+                            PathSyncState::Unknown
+                        },
+                        detail: (ino == 1).then_some(PathSyncDetail::LocalOnly),
+                    }
+                }))
+            },
+            &mut |frame| {
+                let DiagnosticsResponse::FindBatch { entries } =
+                    serde_json::from_slice(frame).unwrap()
+                else {
+                    panic!("expected a batch")
+                };
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].sync_state, Some(PathSyncState::Local));
+                assert_eq!(entries[0].detail, Some(PathSyncDetail::LocalOnly));
+                paths.push(entries[0].rel_path.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(sampled, [1, 2, 1]);
+        assert_eq!(matched, 2);
+        assert_eq!(paths, [b"a", b"c"]);
+    }
+
+    #[test]
     fn ipc_v7_exact_encoded_boundary_splits_once_and_rejects_one_oversize() {
         let rows = [1, 2].map(|ino| WalkEntry {
             attr: InodeAttr::new_file(ino, 1, 0, 0, 0o600),
@@ -248,10 +343,15 @@ mod tests {
         let mut frames = Vec::new();
         for cap in [pair.len(), pair.len() - 1, first.len()] {
             frames.clear();
-            batches(&rows, &mut vec![0; cap], &mut |frame| {
-                frames.push(frame.to_vec());
-                Ok(())
-            })
+            batches(
+                &rows,
+                &mut vec![0; cap],
+                |_| Ok(SyncMatch::Plain),
+                &mut |frame| {
+                    frames.push(frame.to_vec());
+                    Ok(())
+                },
+            )
             .unwrap();
             if cap == pair.len() {
                 assert_eq!(frames, std::slice::from_ref(&pair));
@@ -260,9 +360,12 @@ mod tests {
             }
         }
         assert!(matches!(
-            batches(&rows[..1], &mut vec![0; first.len() - 1], &mut |_| panic!(
-                "must not emit"
-            )),
+            batches(
+                &rows[..1],
+                &mut vec![0; first.len() - 1],
+                |_| Ok(SyncMatch::Plain),
+                &mut |_| panic!("must not emit")
+            ),
             Err(paths::PathError::TooLarge)
         ));
     }

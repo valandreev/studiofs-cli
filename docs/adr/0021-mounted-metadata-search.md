@@ -48,9 +48,17 @@ visible path remains. Depth-pruned descendants and hidden names cost no budget.
 metadata and access primitives. Released status and barrier walks hold a
 snapshot, enumerate breadth first, prune local-only subtrees and aggregate
 by inode. Find has its own traversal and never computes publication or
-payload totals. A future decision can add `--sync-state`. There are no new
-tables, secondary indexes, or persisted-format changes. Measure a warm
-million-inode walk against a five-second target before considering indexes.
+payload totals. When requested, it samples the ADR 0016 state of each
+matching path's inode after releasing the walk snapshot. Directories report
+their own state. Aliases count separately. A sample describes outbound work
+at observation time and makes no guarantee about subsequent writes or peer
+visibility. Known failures and local work keep their ADR 0016 precedence.
+Without either, missing confirmation yields `unknown`. Find never waits for
+publication or looks up object residency.
+
+There are no new tables, secondary indexes, or persisted-format changes.
+Measure a warm million-inode walk against a five-second target before
+considering indexes.
 
 ## Diagnostics v7
 
@@ -80,8 +88,12 @@ Validate filter schema v1 and compile the same limits on both ends.
 Unknown fields, versions and invalid values fail closed.
 Stream zero or more `FindBatch { entries }` frames, then exactly one
 `FindDone { visited, matched, truncated }` or a typed error. Each entry
-carries `rel_path`, `inode`, `type`, `size` and `mtime_ns`. Reserve optional
-`sync_state` for later. Preserve raw path bytes end to end. Bound batches by
+carries `rel_path`, `inode`, `type`, `size` and `mtime_ns`. Only a nonempty
+`filters.sync_states` array requests `sync_state` and optional `detail`.
+Omitting the array or sending an empty array skips classification entirely.
+Apply the other filters first, then use one live observation for selection
+and output, including when a batch splits. Count only emitted paths in
+`matched`. Preserve raw path bytes end to end. Bound batches by
 encoded frame size as well as entry count. Fail explicitly if one entry
 cannot fit.
 
@@ -119,6 +131,7 @@ emits NUL-terminated absolute paths to recent frames.
 | `--path GLOB` | Match the whole search-relative path with slash separators. Use `*` within a component and `**` across components. |
 | `--regex RE` | Unanchored Rust regex on that relative path. Limit pattern input to 16 KiB, nesting to 64 and compiled size to 1 MiB. |
 | `--type f`, `--type d`, `--type l` | Regular file, directory or symlink. Repetition selects any listed type. |
+| `--sync-state STATE` | Select `local`, `synced`, `error` or `unknown`. Repeat to match any listed state. `unknown` never matches `synced`. |
 | `--min-size N`, `--max-size N` | Inclusive unsigned integer bytes, decimal K/M/G or binary KiB/MiB/GiB. |
 | `--newer-than T`, `--older-than T` | Strict mtime bounds. Accept RFC 3339 with Z or numeric offset (hours 00–23, minutes 00–59) or an unsigned duration in s, m, h, d or w. Resolve both durations against a single client time and send absolute Unix nanoseconds. |
 | `--mindepth N`, `--maxdepth N` | Inclusive depth bounds. The minimum suppresses output only. The maximum prunes descent. |
@@ -190,6 +203,15 @@ An entry contains `path` (selected native form), `rel_path` (slash form),
 signed Unix `ns` fields. For each invalid UTF-8 path emit a replacement-text
 display string and an additional `path_bytes` or `rel_path_bytes` array
 of unsigned octets for that field. The array is authoritative and reversible.
+
+Only `--sync-state` adds `sync_state` to JSON and JSONL entries. When the
+classifier supplies a reason, include its ADR 0016 `detail` alongside the
+state, for example `"sync_state":"error","detail":"sync_failed"`. Text and
+NUL output remain paths only. To see state on every result, select all four
+values explicitly.
+
+    studiofs find shots --sync-state local --sync-state synced --sync-state error --sync-state unknown --jsonl
+
 Stream as results arrive except for the single JSON document. Ctrl+C closes
 the connection. A broken stdout pipe exits quietly.
 

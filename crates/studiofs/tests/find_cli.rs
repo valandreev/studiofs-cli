@@ -28,6 +28,9 @@ fn find_help_describes_targets_formats_and_completion() {
         "--path",
         "--regex",
         "--type",
+        "--sync-state",
+        "local|synced|error|unknown",
+        "detail",
         "--min-size",
         "--max-size",
         "--newer-than",
@@ -64,7 +67,11 @@ fn invalid_find_arguments_are_private_and_never_exit_two() {
         &["shots", "--regex", "(marker-secret"],
         &["shots", "--iname", "["],
         &["shots", "--path", "a\\"],
-        &["shots", "--sync-state", "local"],
+        &["shots", "--sync-state", "pending"],
+        &["shots", "--sync-state", "Synced"],
+        &["shots", "--sync-state", "local,error"],
+        &["shots", "--cached"],
+        &["shots", "--remote-only"],
         &["shots", "/escape"],
         &["shots", "a/../b"],
         &["./shots", "a"],
@@ -242,6 +249,87 @@ mod socket {
     }
 
     #[tokio::test]
+    async fn sync_state_repeats_and_only_annotates_structured_entries() {
+        for state in ["local", "synced", "error", "unknown"] {
+            assert_eq!(
+                run(&["shots", "--sync-state", state]).status.code(),
+                Some(3)
+            );
+        }
+        let m = Mount::new();
+        let mut annotated = batch();
+        annotated["entries"][0]["sync_state"] = json!("synced");
+        annotated["entries"][1]["sync_state"] = json!("error");
+        annotated["entries"][1]["detail"] = json!("sync_failed");
+        for format in ["--json", "--jsonl", "--print0"] {
+            let (request, out) = m
+                .run(
+                    &[
+                        "shots",
+                        "--relative",
+                        "--sync-state",
+                        "error",
+                        "--sync-state",
+                        "synced",
+                        format,
+                    ],
+                    &[annotated.clone(), done(false)],
+                    "",
+                )
+                .await;
+            assert_eq!(
+                request["filters"]["sync_states"],
+                json!(["error", "synced"])
+            );
+            assert_eq!(out.status.code(), Some(0));
+            if format == "--print0" {
+                assert_eq!(out.stdout, b".\0\xff\n\"\\\0");
+                continue;
+            }
+            let mut lines = serde_json::Deserializer::from_slice(&out.stdout)
+                .into_iter::<Value>()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>();
+            let (entries, stats) = if format == "--json" {
+                (
+                    lines[0]["entries"].as_array().unwrap().clone(),
+                    lines[0]["stats"].clone(),
+                )
+            } else {
+                let stats = lines.pop().unwrap();
+                assert_eq!(stats["event"], "stats");
+                (lines, stats)
+            };
+            assert_eq!(entries[0]["sync_state"], "synced");
+            assert!(entries[0].get("detail").is_none());
+            assert_eq!(entries[1]["sync_state"], "error");
+            assert_eq!(entries[1]["detail"], "sync_failed");
+            assert!(entries[1].get("cached_bytes").is_none());
+            assert!(stats.get("sync_state").is_none());
+            assert_eq!(stats["matched"], 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_state_missing_or_unselected_is_not_a_successful_match() {
+        let m = Mount::new();
+        for state in [Value::Null, json!("unknown")] {
+            let mut bad = batch();
+            bad["entries"][0]["sync_state"] = state;
+            bad["entries"][1]["sync_state"] = json!("synced");
+            let (_, out) = m
+                .run(
+                    &["shots", "--sync-state", "synced", "--json"],
+                    &[bad, done(false)],
+                    "",
+                )
+                .await;
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn native_and_nul_preserve_raw_bytes_and_subpath() {
         let m = Mount::new();
         let raw = std::ffi::OsStr::from_bytes(b"/render//seq/./a\xfe/");
@@ -268,9 +356,10 @@ mod socket {
     #[tokio::test]
     async fn structured_output_is_reversible_and_marks_truncation() {
         let m = Mount::new();
-        let (_, out) = m
+        let (request, out) = m
             .run(&["shots", "--json"], &[batch(), done(false)], "")
             .await;
+        assert!(request["filters"].get("sync_states").is_none());
         assert_eq!(out.status.code(), Some(0));
         let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(doc["schema_version"], 1);
@@ -303,6 +392,8 @@ mod socket {
                     .collect::<Vec<_>>();
                 assert_eq!(lines.len(), 3);
                 assert_eq!(lines[0]["event"], "entry");
+                assert!(lines[0].get("sync_state").is_none());
+                assert!(lines[0].get("detail").is_none());
                 assert_eq!(lines[1]["schema_version"], 1);
                 assert_eq!(lines[1]["type"], "f");
                 assert_eq!(lines[1]["path_bytes"], json!([255, 10, 34, 92]));
