@@ -505,6 +505,9 @@ cargo build --locked -p studiofs -p studiofs-e2e
 target/debug/studiofs-e2e run mounted-find --studiofs-bin "$PWD/target/debug/studiofs" --platform linux-fuse --infra compose --meta-backend postgres --retain always
 ```
 
+For a separate Valkey run, replace `--meta-backend postgres` with
+`--meta-backend valkey` and use a new run ID.
+
 Linux requires libfuse3, a usable `/dev/fuse` and `fusermount3`. Unix
 runs also require `xargs -0` and `stat`. On Windows run the same scenario
 with the two `.exe` paths and `--platform windows-winfsp`. For macOS smoke,
@@ -528,10 +531,32 @@ Run the VFS tests `serving_view_matches_mount_without_payload_demand` and
 `direct_roots_see_scratch_and_pending_creates_under_a_readable_parent`
 separately for that invariant.
 
-Look for the exact frame and alias sets, scratch inclusion, retained trash
-exclusion, a symlink without descendants, filter counts and a budget stop
-(exit 5). Unix passes the original bytes of the NUL records, including an
+Linux FUSE and macFUSE must create both links. Find must return both hard
+link names with one inode and list the directory symlink without descending
+into it. Unix passes the original NUL-delimited path bytes, including an
 invalid UTF-8 name, through `xargs -0 stat` outside the UTF-8 tree validator.
+
+Windows attempts both native operations and records their outcomes in
+`windows-links.json` beside `find.ndjson`. A successful creation requires
+the same link checks as Unix. The scenario accepts two fallback cases.
+
+- `distinct_file_os_error` 50 (`ERROR_NOT_SUPPORTED`) for a hard link.
+  The scenario creates a separate file with the same bytes and requires a
+  different inode.
+- `missing_symlink_os_error` 31 (`ERROR_GEN_FAILURE`), 50 or 1314
+  (`ERROR_PRIVILEGE_NOT_HELD`) for a directory symlink. On error 31 the
+  scenario first verifies the target frame is readable and retries once.
+  If creation still fails with an accepted error, the tree must omit the
+  link and `--type l` must return no matches.
+
+On WinFSP 2.2.26286.14d6e02, both the PostgreSQL and Valkey runs recorded
+error 50 for the hard link and error 31 for the directory symlink. Both
+operations succeeded on the same host's local drive. The mounted runs
+verified the separate file and empty symlink result. They do not establish
+native link support on that WinFSP mount.
+
+Check the exact frame paths, scratch inclusion, retained trash exclusion,
+filter counts and a budget stop (exit 5).
 Two paused readers must finish across a rename, while the third search
 gets 6. Check the sticky upload error and exclusion from synced results,
 then exit 3 after unmount.

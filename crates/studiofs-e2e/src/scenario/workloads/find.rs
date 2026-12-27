@@ -117,6 +117,11 @@ impl Scenario for MountedFind {
             let result = &data["result"];
             let valid = match phase {
                 "retention" => data["exit"] == 0,
+                #[cfg(windows)]
+                "link" => {
+                    tree::validate_links(&ctx.scenario_dir, result)?;
+                    data["exit"] == 0
+                }
                 "print0" => {
                     let paths = fs::read(ctx.scenario_dir.join("paths.nul"))?;
                     let count = if cfg!(unix) { 6 } else { 5 };
@@ -156,6 +161,8 @@ impl Scenario for MountedFind {
         Ok(vec![
             format!("artifacts/scenarios/{NAME}/{EVIDENCE}"),
             format!("artifacts/scenarios/{NAME}/paths.nul"),
+            #[cfg(windows)]
+            format!("artifacts/scenarios/{NAME}/{}", tree::LINK_EVIDENCE),
             #[cfg(target_os = "macos")]
             format!("artifacts/scenarios/{NAME}/{OPEN_DRAFTS}"),
         ])

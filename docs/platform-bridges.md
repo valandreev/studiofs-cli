@@ -1227,10 +1227,15 @@ cross-platform name-semantics changes.
 | Mount point | Drive letter (`Z:`) only | Directory |
 | Case sensitivity | Configurable (default: sensitive) | Always sensitive |
 | Windows attrs | `win_attrs` field in `InodeAttr` | Ignored |
-| Hardlinks | Limited by NTFS | Full support |
-| Symlinks | Supported via reparse points | Full support |
+| Hard links | Native creation on the tested WinFSP 2.2 mount returned error 50 (`ERROR_NOT_SUPPORTED`). | Native creation verified. Both names share one inode. |
+| Symlinks | The bridge reads reparse points. Native directory symlink creation on the tested WinFSP 2.2 mount returned error 31 (`ERROR_GEN_FAILURE`) after retry. | Native creation verified. Find lists the link without descending into it. |
 | Extended attrs | Unavailable. Use [`status --path`](configuration.md#mounted-path-status) and [`wait-synced`](configuration.md#wait-synced) on Windows. | FUSE callbacks include [read-only status attributes](#per-inode-status-on-linux-fuse-and-macfuse). |
 | File locking | Via WinFSP mechanisms | `flock()` support |
+
+[Mounted Find](tests.md#mounted-find) requires real hard links and directory
+symlinks on Linux FUSE and macFUSE. On Windows it records native creation
+results in `windows-links.json`. A pass using a distinct file and an empty
+symlink result leaves native link creation unverified on that mount.
 
 `mounted-symlink-attribute-convergence` validates only behavior exposed through
 the mounted filesystem. It treats symlink creation and read-only file attributes

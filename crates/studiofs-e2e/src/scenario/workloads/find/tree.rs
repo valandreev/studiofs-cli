@@ -57,7 +57,77 @@ fn retain_deleted_take(mount: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn seed(mount: &Path) -> io::Result<()> {
+// A successful native create always requires the real link checks. Only
+// WinFSP can report a capability gap, recorded separately from Find output.
+#[cfg_attr(windows, derive(Serialize, Deserialize))]
+struct Links {
+    distinct_file_os_error: Option<i32>,
+    missing_symlink_os_error: Option<i32>,
+}
+
+impl Links {
+    fn symlinks(&self) -> &'static [&'static str] {
+        if self.missing_symlink_os_error.is_some() {
+            &[]
+        } else {
+            &[LINK]
+        }
+    }
+
+    fn tree(&self) -> Vec<&'static str> {
+        TREE.iter()
+            .copied()
+            .filter(|&name| name != LINK || self.missing_symlink_os_error.is_none())
+            .collect()
+    }
+}
+
+#[cfg(windows)]
+pub(super) const LINK_EVIDENCE: &str = "windows-links.json";
+
+#[cfg(windows)]
+const ERROR_NOT_SUPPORTED: i32 = 50;
+#[cfg(windows)]
+const ERROR_GEN_FAILURE: i32 = 31;
+#[cfg(windows)]
+const SYMLINK_ERRORS: [i32; 3] = [
+    ERROR_GEN_FAILURE,
+    ERROR_NOT_SUPPORTED,
+    1314, /* privilege not held */
+];
+
+#[cfg(windows)]
+pub(super) fn validate_links(dir: &Path, result: &Value) -> Check {
+    let links: Links = serde_json::from_slice(&fs::read(dir.join(LINK_EVIDENCE))?)?;
+    if links
+        .distinct_file_os_error
+        .is_some_and(|e| e != ERROR_NOT_SUPPORTED)
+        || links
+            .missing_symlink_os_error
+            .is_some_and(|e| !SYMLINK_ERRORS.contains(&e))
+    {
+        return Err(fail("unexpected WinFSP link error"));
+    }
+    check_rows(result, links.symlinks(), links.tree().len(), false)
+}
+
+#[cfg(windows)]
+fn directory_symlink(show: &Path) -> io::Result<()> {
+    let create = || std::os::windows::fs::symlink_dir("plates", show.join(LINK));
+    match create() {
+        // ERROR_GEN_FAILURE can also signal a mount that is not ready.
+        // Confirm the target is still readable before one bounded retry.
+        Err(e) if e.raw_os_error() == Some(ERROR_GEN_FAILURE) => {
+            if fs::read(show.join(FIRST))? != FIRST_FRAME {
+                return Err(io::Error::other("unreadable symlink target tree"));
+            }
+            create()
+        }
+        result => result,
+    }
+}
+
+fn seed(mount: &Path) -> io::Result<Links> {
     let show = mount.join(SHOW);
     fs::create_dir_all(show.join(PLATES))?;
     for &(name, bytes) in FILES {
@@ -71,29 +141,61 @@ fn seed(mount: &Path) -> io::Result<()> {
     file.set_modified(UNIX_EPOCH + Duration::from_secs(946_684_800))?;
     file.sync_all()?;
     drop(file);
-    fs::hard_link(show.join(FIRST), show.join(ALIAS))?;
+    let distinct_file_os_error = match fs::hard_link(show.join(FIRST), show.join(ALIAS)) {
+        Ok(()) => None,
+        // WinFSP does not implement hard links (ERROR_NOT_SUPPORTED).
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(ERROR_NOT_SUPPORTED) => {
+            let mut file = fs::File::create_new(show.join(ALIAS))?;
+            file.write_all(FIRST_FRAME)?;
+            file.sync_all()?;
+            e.raw_os_error()
+        }
+        Err(e) => return Err(e),
+    };
     if fs::read(show.join(ALIAS))? != FIRST_FRAME {
-        return Err(io::Error::other("wrong hard link payload"));
+        return Err(io::Error::other("wrong hero frame payload"));
     }
     #[cfg(unix)]
-    std::os::unix::fs::symlink("plates", show.join(LINK))?;
+    let symlink = std::os::unix::fs::symlink("plates", show.join(LINK));
     #[cfg(windows)]
-    std::os::windows::fs::symlink_dir("plates", show.join(LINK))?;
-    if !fs::symlink_metadata(show.join(LINK))?.is_symlink() {
+    let symlink = directory_symlink(&show);
+    let missing_symlink_os_error = match symlink {
+        Ok(()) => None,
+        #[cfg(windows)]
+        Err(e)
+            if e.raw_os_error()
+                .is_some_and(|code| SYMLINK_ERRORS.contains(&code)) =>
+        {
+            e.raw_os_error()
+        }
+        Err(e) => return Err(e),
+    };
+    if missing_symlink_os_error.is_none() && !fs::symlink_metadata(show.join(LINK))?.is_symlink() {
         return Err(io::Error::other("missing directory symlink"));
     }
-    retain_deleted_take(mount)
+    retain_deleted_take(mount)?;
+    Ok(Links {
+        distinct_file_os_error,
+        missing_symlink_os_error,
+    })
 }
 
 pub(super) fn exercise(p: &Probe) -> Check {
     let mount = p.mount.clone();
-    run_bounded_mounted_io("build Find tree and verify bytes", LIMIT, move || {
+    let links = run_bounded_mounted_io("build Find tree and verify bytes", LIMIT, move || {
         seed(&mount)
     })?;
+    #[cfg(windows)]
+    fs::write(
+        p.dir.join(LINK_EVIDENCE),
+        serde_json::to_vec_pretty(&links)?,
+    )?;
+    let tree = links.tree();
     // Search the whole volume so that the retained payload and private trash
     // container would both be counted if the traversal leaked either one.
     let mut volume = vec![".".to_owned(), SHOW.to_owned()];
-    volume.extend(TREE[1..].iter().map(|path| format!("{SHOW}/{path}")));
+    volume.extend(tree[1..].iter().map(|path| format!("{SHOW}/{path}")));
     p.query(
         "volume",
         ".",
@@ -101,15 +203,20 @@ pub(super) fn exercise(p: &Probe) -> Check {
         &volume.iter().map(String::as_str).collect::<Vec<_>>(),
         volume.len(),
     )?;
-    let rows = p.query("tree", SHOW, &[], TREE, TREE.len())?;
+    let rows = p.query("tree", SHOW, &[], &tree, tree.len())?;
     let entry = |name: &str| {
         rows.iter()
             .find(|r| r["rel_path"] == name)
             .ok_or_else(|| fail(name))
     };
-    let alias = &entry(ALIAS)?["inode"];
-    if !alias.is_u64() || alias != &entry(FIRST)?["inode"] {
-        return Err(fail("hard links did not share an inode"));
+    let alias = entry(ALIAS)?;
+    let first = entry(FIRST)?;
+    if alias["type"] != "f"
+        || !alias["inode"].is_u64()
+        || !first["inode"].is_u64()
+        || (alias["inode"] == first["inode"]) != links.distinct_file_os_error.is_none()
+    {
+        return Err(fail("wrong hero frame inode identity"));
     }
     for &(name, bytes) in FILES {
         let attr = bounded_mounted_metadata(
@@ -127,7 +234,7 @@ pub(super) fn exercise(p: &Probe) -> Check {
             &["--regex", r"^seq01/sh010/plates/comp\.100[12]\."],
             &[FIRST, SECOND],
         ),
-        ("link", &["--type", "l"], &[LINK]),
+        ("link", &["--type", "l"], links.symlinks()),
         ("dirs", &["--type", "d"], &[".", "seq01", SHOT, PLATES]),
         (
             "size",
@@ -156,7 +263,7 @@ pub(super) fn exercise(p: &Probe) -> Check {
         ),
     ];
     for &(label, flags, expected) in cases {
-        p.query(label, SHOW, flags, expected, TREE.len())?;
+        p.query(label, SHOW, flags, expected, tree.len())?;
     }
     p.query(
         "depth",
@@ -170,7 +277,7 @@ pub(super) fn exercise(p: &Probe) -> Check {
         SHOW,
         &["--name", "._preview", "--sync-state", "local"],
         &[SCRATCH],
-        TREE.len(),
+        tree.len(),
     )?;
     if scratch[0]["sync_state"] != "local" || scratch[0]["detail"] != "local-only" {
         return Err(fail("scratch was not excluded from publication"));

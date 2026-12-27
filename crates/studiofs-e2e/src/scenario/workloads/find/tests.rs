@@ -89,3 +89,29 @@ fn open_draft_requires_empty_local_file_and_pending_writes() {
         assert!(!live::local_draft(&changed));
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_link_evidence_must_explain_empty_symlink_results() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("find-links-");
+    let empty = json!({"schema_version":1,"entries":[],
+        "stats":{"matched":0,"visited":9,"truncated":false}});
+    let created = json!({"schema_version":1,"entries":[{"rel_path":"seq01/sh010/latest"}],
+        "stats":{"matched":1,"visited":10,"truncated":false}});
+    let validate = |result| tree::validate_links(tmp.path(), result).is_ok();
+    assert!(!validate(&empty));
+    let record = |hard: Option<i32>, symlink: Option<i32>| {
+        let evidence = json!({"distinct_file_os_error":hard,"missing_symlink_os_error":symlink});
+        fs::write(tmp.path().join(tree::LINK_EVIDENCE), evidence.to_string()).unwrap();
+    };
+    record(None, None);
+    assert!(validate(&created));
+    assert!(!validate(&empty));
+    record(Some(50), Some(31));
+    assert!(validate(&empty));
+    assert!(!validate(&created));
+    record(Some(31), Some(31));
+    assert!(!validate(&empty));
+    record(Some(50), Some(2));
+    assert!(!validate(&empty));
+}
