@@ -1004,7 +1004,40 @@ fn backup_source_pg_replays_without_writer() {
         .build()
         .unwrap();
     let discovered = dir.path().join("discovered");
-    seed_local(&discovered, &info);
+    let ordinary = dir.path().join("ordinary");
+    seed_local(&ordinary, &info);
+    assert!(
+        rt.block_on(super::backup_source::BackupSource::open(
+            &ordinary,
+            dir.path(),
+            "a"
+        ))
+        .is_err()
+    );
+    let (backend, id) =
+        PgMetaEngine::shared_backend(&info, 1, Duration::from_secs(10), Duration::from_secs(10))
+            .unwrap();
+    let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
+        Duration::from_secs(10),
+        Default::default(),
+    );
+    let (checkpoint, _) = rt
+        .block_on(
+            crate::shared_metadata::checkpoints::selection::read_serving_checkpoint_via_port(
+                backend.ports().as_ref(),
+                id,
+                &ctx,
+            ),
+        )
+        .unwrap();
+    RedbMetaEngine::open(&discovered)
+        .unwrap()
+        .initialize_discovered_checkpoint(
+            &info,
+            &checkpoint.checkpoint_bytes,
+            checkpoint.checkpoint_version,
+        )
+        .unwrap();
     let open = |who: &str| {
         rt.block_on(super::backup_source::BackupSource::open(
             &discovered,

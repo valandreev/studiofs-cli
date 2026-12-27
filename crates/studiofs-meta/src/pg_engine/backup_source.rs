@@ -78,7 +78,12 @@ pub struct BackupSource {
 impl BackupSource {
     /// Read only the discovered binding. Never replay into a writer database.
     pub async fn open(discovered: &Path, root: &Path, who: &str) -> MetaResult<Self> {
-        let info = RedbMetaEngine::open_read_only(discovered)?.get_format_info()?;
+        let db = RedbMetaEngine::open_read_only(discovered)?;
+        if db.get_counter(super::LOCAL_PG_FRESH_CLIENT_PENDING_COUNTER)? != 1 {
+            return Err(refused());
+        }
+        let info = db.get_format_info()?;
+        drop(db);
         Self::from_binding(info, root, who).await
     }
 
