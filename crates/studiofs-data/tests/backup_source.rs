@@ -201,8 +201,24 @@ fn backup_source_live_retirement() {
             .unwrap()
             .generation()
             .clone();
+        use studiofs_data::backup_target::Work;
+        target
+            .receive(
+                0,
+                1,
+                &[
+                    Work::Directory(empty.clone()),
+                    Work::Move {
+                        from: generation.clone(),
+                        to: next.clone(),
+                    },
+                ],
+            )
+            .unwrap();
+        rt.block_on(target.directory(&mut source, &empty)).unwrap();
         rt.block_on(target.move_file(&mut source, &generation, &next))
             .unwrap();
+        assert!(target.pending(10).unwrap().is_empty());
         assert!(!saved.exists());
         let moved = output.path().join("moved");
         assert_eq!(std::fs::metadata(&moved).unwrap().ino(), ino);

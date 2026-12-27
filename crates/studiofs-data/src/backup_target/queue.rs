@@ -1,0 +1,212 @@
+//! A single immediate redb commit covers a received cut, coalesced bindings
+//! and their fair scheduling index. No independent "delivered" watermark.
+use super::*;
+/// One outstanding obligation. A removal is only a candidate. Consumers
+/// must independently verify source authority before acting on it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Work {
+    /// Deliver this generation.
+    Copy(Generation),
+    /// Materialize a directory.
+    Directory(Binding),
+    /// Prefer a local move when both bindings still match.
+    Move {
+        /// Last delivered identity.
+        from: Generation,
+        /// Newly published identity.
+        to: Generation,
+    },
+    /// Reconcile a previously managed binding.
+    Remove(Binding),
+}
+impl Work {
+    fn binding(&self) -> &Binding {
+        match self {
+            Self::Copy(g) | Self::Move { to: g, .. } => &g.binding,
+            Self::Directory(b) | Self::Remove(b) => b,
+        }
+    }
+    fn matches(&self, r: &Record) -> bool {
+        match self {
+            Self::Copy(g) | Self::Move { to: g, .. } => {
+                r.file.as_ref().is_some_and(|(prior, _)| g == prior)
+            }
+            Self::Directory(b) => b == &r.binding && r.file.is_none(),
+            Self::Remove(_) => false,
+        }
+    }
+}
+/// A revision-specific handle. Coalescing or deferral invalidates old handles.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Job {
+    sequence: u64,
+    work: Work,
+}
+impl Job {
+    /// The pending action.
+    pub fn work(&self) -> &Work {
+        &self.work
+    }
+}
+fn order(seq: u64) -> [u8; 9] {
+    let mut bytes = [b'w'; 9];
+    bytes[1..].copy_from_slice(&seq.to_be_bytes());
+    bytes
+}
+fn enqueue(tx: &WriteTransaction, work: &Work) -> io::Result<()> {
+    let k = key(b'q', &names(work.binding()))?;
+    if let Some(old) = get::<Job>(tx, &k)? {
+        remove(tx, &order(old.sequence))?
+    }
+    let sequence = get::<u64>(tx, b"sequence")?
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(conflict)?;
+    put(tx, b"sequence", &sequence)?;
+    put(
+        tx,
+        &k,
+        &Job {
+            sequence,
+            work: work.clone(),
+        },
+    )?;
+    put(tx, &order(sequence), &k)
+}
+pub(super) fn moved(tx: &WriteTransaction, prior: &Record) -> io::Result<()> {
+    let k = key(b'q', &names(&prior.binding))?;
+    if let Some(job) = get::<Job>(tx, &k)?
+        && matches!(job.work,Work::Remove(ref binding) if binding==&prior.binding)
+    {
+        remove(tx, &order(job.sequence))?;
+        remove(tx, &k)?;
+    }
+    Ok(())
+}
+pub(super) fn delivered(tx: &WriteTransaction, r: &Record) -> io::Result<()> {
+    let k = key(b'q', &names(&r.binding))?;
+    if let Some(job) = get::<Job>(tx, &k)?
+        && job.work.matches(r)
+    {
+        remove(tx, &order(job.sequence))?;
+        remove(tx, &k)?;
+    }
+    Ok(())
+}
+impl Target {
+    /// Last received cut, including work still awaiting publication.
+    pub fn cursor(&self) -> io::Result<u64> {
+        Ok(self.read(b"cursor")?.unwrap_or(0))
+    }
+    /// Accept one complete ordered input range. A repeated cut can enqueue
+    /// reconciliation repairs. Backpressure is the caller's responsibility.
+    pub fn receive(&mut self, after: u64, through: u64, work: &[Work]) -> io::Result<()> {
+        if through < after || after != self.cursor()? || work.len() > 4096 {
+            return Err(conflict());
+        }
+        let tx = self.db.begin_write().map_err(db_error)?;
+        for item in work {
+            if item.binding().volume != self.owner.volume {
+                return Err(conflict());
+            }
+            match item {
+                Work::Directory(b) if b.kind != FileType::Directory => return Err(conflict()),
+                Work::Copy(g) if g.binding.kind != FileType::RegularFile => return Err(conflict()),
+                Work::Move { from, to } => {
+                    if !same_content(from, to) || names(&from.binding) == names(&to.binding) {
+                        return Err(conflict());
+                    }
+                    // Keep the old name independently recoverable if a later event
+                    // supersedes the destination before the move completes.
+                    enqueue(&tx, item)?;
+                    enqueue(&tx, &Work::Remove(from.binding.clone()))?;
+                    continue;
+                }
+                _ => {}
+            }
+            enqueue(&tx, item)?;
+        }
+        put(&tx, b"cursor", &through)?;
+        tx.commit().map_err(db_error)
+    }
+    /// Return the oldest obligations without claiming or losing them.
+    pub fn pending(&self, limit: usize) -> io::Result<Vec<Job>> {
+        if !(1..=4096).contains(&limit) {
+            return Err(conflict());
+        }
+        let tx = self.db.begin_read().map_err(db_error)?;
+        let table = tx.open_table(TABLE).map_err(db_error)?;
+        let mut jobs = Vec::new();
+        for row in table
+            .range(b"w".as_slice()..b"x".as_slice())
+            .map_err(db_error)?
+            .take(limit)
+        {
+            let (_, value) = row.map_err(db_error)?;
+            let k: Vec<u8> = decode(value.value())?;
+            jobs.push(decode(
+                table
+                    .get(k.as_slice())
+                    .map_err(db_error)?
+                    .ok_or_else(conflict)?
+                    .value(),
+            )?);
+        }
+        Ok(jobs)
+    }
+    /// Check again before acting. This never confers source delete authority.
+    pub fn current(&self, job: &Job) -> io::Result<bool> {
+        Ok(self
+            .read::<Job>(&key(b'q', &names(job.work.binding()))?)?
+            .as_ref()
+            == Some(job))
+    }
+    /// Move a failed item behind unrelated work without changing the cursor.
+    pub fn defer(&mut self, job: &Job) -> io::Result<()> {
+        if !self.current(job)? {
+            return Err(conflict());
+        }
+        let tx = self.db.begin_write().map_err(db_error)?;
+        enqueue(&tx, &job.work)?;
+        tx.commit().map_err(db_error)
+    }
+    /// Last delivered file identity. Verify physical contents before reuse.
+    pub fn committed(&self, path: &[Vec<u8>]) -> io::Result<Option<Generation>> {
+        Ok(self
+            .read::<Record>(&key(b'f', path)?)?
+            .and_then(|r| r.file.map(|(g, _)| g)))
+    }
+}
+#[test]
+fn backup_target_receive() {
+    let (_d, s, t) = tests::fixture();
+    let mut a = Target::open(&s, &t, "vol", "a").unwrap();
+    let first = Work::Copy(generation(b"a", 1));
+    let second = Work::Copy(generation(b"b", 1));
+    assert!(
+        a.receive(0, 1, &[first.clone(), Work::Copy(generation(b"..", 1))])
+            .is_err()
+    );
+    assert_eq!(a.cursor().unwrap(), 0);
+    assert!(a.pending(2).unwrap().is_empty());
+    a.receive(0, 1, &[first, second.clone()]).unwrap();
+    drop(a);
+    let mut a = Target::open(&s, &t, "vol", "a").unwrap();
+    assert_eq!(a.cursor().unwrap(), 1);
+    let jobs = a.pending(2).unwrap();
+    assert_eq!(jobs.len(), 2);
+    a.defer(&jobs[0]).unwrap();
+    assert_eq!(a.pending(1).unwrap()[0].work, second);
+    let old = generation(b"a", 1);
+    a.receive(1, 2, &[Work::Remove(old.binding)]).unwrap();
+    let stale = a.pending(2).unwrap().pop().unwrap();
+    let new = generation(b"a", 2);
+    a.receive(2, 3, &[Work::Copy(new.clone())]).unwrap();
+    assert!(!a.current(&stale).unwrap());
+    assert!(a.defer(&stale).is_err());
+    assert!(a.receive(1, 2, &[]).is_err());
+    publication_tests::install(&a, new.clone(), b"next").unwrap();
+    assert_eq!(a.committed(&names(&new.binding)).unwrap(), Some(new));
+    assert_eq!(a.pending(8).unwrap().len(), 1);
+    assert_eq!(a.cursor().unwrap(), 3);
+}

@@ -116,6 +116,8 @@ struct Owner {
 }
 /// Exclusive handle to an already provisioned local filesystem directory.
 pub struct Target {
+    #[cfg(test)]
+    fault: Option<Fault>,
     db: Database,
     path: PathBuf,
     dir: File,
@@ -184,6 +186,8 @@ impl Target {
         tx.commit().map_err(db_error)?;
         local.sync_all()?;
         let this = Self {
+            #[cfg(test)]
+            fault: None,
             db,
             path,
             dir,
@@ -191,6 +195,7 @@ impl Target {
             _marker: marker,
         };
         this.check(0)?;
+        this.recover()?;
         Ok(this)
     }
     /// Revalidate the configured path and marker, including free space.
@@ -404,6 +409,10 @@ impl Write for Stage<'_> {
 }
 impl Drop for Stage<'_> {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if self.target.fault == Some(Fault::InterruptedWrite) {
+            return;
+        }
         let _ = self.cleanup();
     }
 }
@@ -458,7 +467,13 @@ impl Target {
         } else {
             at(&parent, &name, O::RDWR | O::CREATE | O::EXCL)?
         };
-        Ok(Stage {
+        let temporary = recovery::Temporary {
+            path: path.to_vec(),
+            name: name.clone(),
+            id: id(&file)?,
+            directory,
+        };
+        let stage = Stage {
             target: self,
             parent,
             path: path.to_vec(),
@@ -466,7 +481,9 @@ impl Target {
             file,
             hash: Sha256::new(),
             directory,
-        })
+        };
+        self.persist(b"temporary", &temporary)?;
+        Ok(stage)
     }
     fn replace(
         &self,
@@ -494,15 +511,23 @@ impl Target {
         {
             return Err(conflict());
         }
+        #[cfg(test)]
+        if self.fault == Some(Fault::Unsupported) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let intent = recovery::Intent {
+            record: record.clone(),
+            old: old.map(|p| p.to_vec()),
+        };
+        self.persist(b"intent", &intent)?;
         fs::renameat_with(from, src, &dest, name.as_slice(), flags)?;
         dest.sync_all()?;
         from.sync_all()?;
-        let tx = self.db.begin_write().map_err(db_error)?;
-        if let Some(old) = old {
-            remove(&tx, &key(b'f', old)?)?;
+        #[cfg(test)]
+        if self.fault == Some(Fault::AfterRename) {
+            return Err(io::Error::other("interrupted"));
         }
-        put(&tx, &k, record)?;
-        tx.commit().map_err(db_error)
+        self.finish(&intent)
     }
     fn authorize(&self, source: &BackupSource) -> io::Result<()> {
         if source.principal() != self.owner.principal
@@ -519,6 +544,7 @@ impl Target {
         source: &mut BackupSource,
         binding: &Binding,
     ) -> io::Result<()> {
+        self.recover()?;
         let path = names(binding);
         source.reconcile().await.map_err(|_| conflict())?;
         self.authorize(source)?;
@@ -531,14 +557,17 @@ impl Target {
             if prior.binding != *binding {
                 return Err(conflict());
             }
-            return verify(
+            verify(
                 &at(
                     &self.parent(&path)?,
                     path.last().ok_or_else(conflict)?,
                     O::RDONLY | O::DIRECTORY,
                 )?,
                 &prior,
-            );
+            )?;
+            let tx = self.db.begin_write().map_err(db_error)?;
+            queue::delivered(&tx, &prior)?;
+            return tx.commit().map_err(db_error);
         }
         let stage = self.stage(&path, true)?;
         stage.file.sync_all()?;
@@ -560,6 +589,7 @@ impl Target {
         source: &mut BackupSource,
         path: &[Vec<u8>],
     ) -> Result<Generation, PublishError> {
+        self.recover()?;
         self.authorize(source)?;
         let (generation, stage) = copy_latest(source, path, || self.stage(path, false)).await?;
         let (_, attr) = source.attributes(path).map_err(|_| CopyError::Source)?;
@@ -601,6 +631,7 @@ impl Target {
         old: &Generation,
         new: &Generation,
     ) -> io::Result<()> {
+        self.recover()?;
         if !same_content(old, new) {
             return Err(conflict());
         }
@@ -651,7 +682,7 @@ mod publication_tests {
     use std::fs as disk;
     use tests::fixture;
 
-    fn install(t: &Target, g: Generation, bytes: &[u8]) -> io::Result<()> {
+    pub(super) fn install(t: &Target, g: Generation, bytes: &[u8]) -> io::Result<()> {
         let mut stage = t.stage(&names(&g.binding), false)?;
         stage.write_all(bytes)?;
         stage.file.sync_all()?;
@@ -704,3 +735,62 @@ mod publication_tests {
     }
     use std::os::unix::ffi::OsStrExt;
 }
+
+#[cfg(test)]
+#[derive(PartialEq, Eq)]
+enum Fault {
+    Unsupported,
+    InterruptedWrite,
+    AfterRename,
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn backup_target_recover_interrupted_stage() {
+        let (_d, s, t) = tests::fixture();
+        let mut a = Target::open(&s, &t, "vol", "a").unwrap();
+        publication_tests::install(&a, generation(b"f", 1), b"good").unwrap();
+        a.receive(0, 1, &[Work::Copy(generation(b"f", 2))]).unwrap();
+        a.fault = Some(Fault::InterruptedWrite);
+        let mut stage = a.stage(&[b"f".to_vec()], false).unwrap();
+        stage.write_all(b"ba").unwrap();
+        drop(stage);
+        drop(a);
+        assert_eq!(std::fs::read_dir(&t).unwrap().count(), 3);
+        let mut a = Target::open(&s, &t, "vol", "a").unwrap();
+        assert_eq!(std::fs::read_dir(&t).unwrap().count(), 2);
+        a.fault = Some(Fault::Unsupported);
+        assert_eq!(
+            publication_tests::install(&a, generation(b"f", 2), b"next")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(std::fs::read(t.join("f")).unwrap(), b"good");
+        assert_eq!(a.pending(2).unwrap().len(), 1);
+    }
+    #[test]
+    fn backup_target_recover_post_rename() {
+        let (_d, s, t) = tests::fixture();
+        let mut a = Target::open(&s, &t, "vol", "a").unwrap();
+        let g = generation(b"f", 1);
+        a.receive(0, 1, &[Work::Copy(g.clone())]).unwrap();
+        a.fault = Some(Fault::AfterRename);
+        assert!(publication_tests::install(&a, g.clone(), b"good").is_err());
+        assert_eq!(std::fs::read(t.join("f")).unwrap(), b"good");
+        drop(a);
+        let a = Target::open(&s, &t, "vol", "a").unwrap();
+        assert!(a.pending(2).unwrap().is_empty());
+        assert!(
+            a.read::<Record>(&key(b'f', &names(&g.binding)).unwrap())
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+mod queue;
+pub use queue::*;
+
+mod recovery;
