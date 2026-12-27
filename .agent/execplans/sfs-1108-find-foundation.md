@@ -18,6 +18,7 @@ later work.
 - [x] 2026-12-27 09:39 UTC. Reproduced missing ordered enumeration and VFS traversal, then passed the two cursor and five walker tests.
 - [x] 2026-12-27 09:46 UTC. Verified budget, matching, roots and framing against the contract review.
 - [x] 2026-12-27 09:46 UTC. Checked adjacent diagnostics, formatting, compilation and lints.
+- [x] 2026-12-27 09:56 UTC. Reproduced SFS-1110 review cases on d331cd93, corrected glob translation and offset validation and passed 21 focused tests.
 
 ## Surprises & Discoveries
 
@@ -31,6 +32,12 @@ A second observation came from the parity test. The metadata engine can
 represent both precomposed and decomposed spellings of Café.mov. One normalized
 filter must see both even when there is a new read transaction for each
 name. The emitted byte strings and inode numbers must remain distinct.
+
+The original ADR specified a byte for `?`. The old matcher followed that
+rule but also let `[éè]` match a lone 0xC3. Folding the raw pattern first
+turned `[Z-a]` into a descending range. The backslash cases passed on
+Linux. The locked globset 0.4.22 source uses the host separator predicate
+in parse_star even with escaping enabled. No Windows execution is claimed.
 
 ## Decision Log
 
@@ -53,6 +60,16 @@ paths use the working directory. This avoids probing a possibly unmounted
 volume as a path. The new filter assertions verify invalid-byte handling
 against the implementation. The Unix NUL round trip belongs in the future
 registered Find scenario.
+
+On 2026-12-27 the author aligned wildcard and class semantics on Unicode
+scalars. The Find-only translator in crates/studiofs-vfs/src/find/glob.rs
+compiles to the existing regex engine. Only path patterns have recursive
+stars. Parse ranges before folding, bound explicit folded membership and
+reject negated classes containing multi-scalar folds. Give each invalid
+byte one wildcard position in a temporary copy. Keep regex input and raw
+identity intact. The locked regex engine already limits its lazy DFA cache
+to 2 MiB separately from the 1 MiB compiled pattern limit. No cache tuning
+or dependency change was needed.
 
 ## Outcomes & Retrospective
 
@@ -190,3 +207,25 @@ could not select Cargo. Restoring the installed toolchain path fixed setup.
 Revision 2026-12-27 09:48 UTC. Local validation is complete. Native mounts,
 live controllers, object storage, v7 transport and the million-inode
 benchmark remain separate gates. No service or mounted acceptance is claimed.
+
+Revision 2026-12-27 09:56 UTC. The matcher source on d331cd93 had the same
+Git blob as the reviewed be5abb153. The focused command
+`cargo test --locked -p studiofs-vfs --lib find::tests::` first failed
+four tests, then six with the isolated basename and rejection controls
+(15 passed). The old time parser accepted +24:00, +25:00, -24:00 and -25:59.
+The first fix passed 21 tests. Named ASCII class controls then caught three
+regressions. Restoring the classes brought all 21 back to green. Final
+commands use the same local environment and target as above.
+
+    cargo test --locked -p studiofs-vfs --lib find::                        21 passed
+    cargo fmt --all -- --check                                             passed
+    cargo check --locked -p studiofs-vfs -p studiofs                       passed
+    cargo clippy --locked -p studiofs-vfs -p studiofs --all-targets -- -D warnings
+        passed
+    cargo test --locked -p studiofs --bin studiofs -- ipc_v6 cli::path_sync::
+        26 passed
+    cargo test --locked -p studiofs-vfs -- --test-threads=4
+        1,811 passed, 0 failed, 141 ignored across unit, integration and doc tests
+
+Revision 2026-12-27 09:58 UTC. Verified eight local ADR links, the staged
+diff and the package suite. No native mounts or remote services were used.

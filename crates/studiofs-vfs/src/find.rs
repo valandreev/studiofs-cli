@@ -7,6 +7,8 @@ use studiofs_meta::fold_dentry_name;
 use studiofs_meta::schema::{FileType, InodeAttr};
 use unicode_normalization::{UnicodeNormalization, is_nfc};
 
+mod glob;
+
 pub const FILTER_VERSION: u32 = 1;
 const MAX_PATTERN_BYTES: usize = 16 * 1024;
 
@@ -117,25 +119,12 @@ fn pattern(field: &'static str, raw: Option<&str>) -> Result<Option<Regex>, Filt
         return Err(invalid());
     }
     let normalized: String = raw.nfc().collect();
-    let mut builder = if field == "regex" {
-        RegexBuilder::new(&normalized)
+    let expression = if field == "regex" {
+        normalized
     } else {
-        let folded;
-        let glob = if field == "iname" {
-            folded = fold_dentry_name(normalized.as_bytes());
-            std::str::from_utf8(&folded).map_err(|_| invalid())?
-        } else {
-            &normalized
-        };
-        // Match slash-separated bytes directly, independent of the host OS.
-        let glob = globset::GlobBuilder::new(glob)
-            .literal_separator(true)
-            .backslash_escape(true)
-            .build()
-            .map_err(|_| invalid())?;
-        RegexBuilder::new(glob.regex())
+        glob::expression(&normalized, field == "path", field == "iname").ok_or_else(invalid)?
     };
-    builder
+    RegexBuilder::new(&expression)
         .dot_matches_new_line(field != "regex")
         .size_limit(1 << 20)
         .nest_limit(64)
@@ -177,7 +166,7 @@ impl FindMatcher {
         }
         if self.name.is_some() || self.iname.is_some() {
             let name = nfc(name);
-            if self.name.as_ref().is_some_and(|glob| !glob.is_match(&name))
+            if self.name.as_ref().is_some_and(|g| !glob::matches(g, &name))
                 || self
                     .iname
                     .as_ref()
@@ -190,7 +179,7 @@ impl FindMatcher {
             return true;
         }
         let rel = nfc(rel);
-        self.path.as_ref().is_none_or(|g| g.is_match(&rel))
+        self.path.as_ref().is_none_or(|g| glob::matches(g, &rel))
             && self.regex.as_ref().is_none_or(|re| re.is_match(&rel))
     }
 }
@@ -235,7 +224,7 @@ pub fn resolve_time(raw: &str, now_ns: i64) -> Result<i64, FilterError> {
     }
     // Jiff also accepts broader Temporal syntax, including omitted seconds and zones.
     let rfc3339 = regex::Regex::new(
-        r"(?i-u)^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$",
+        r"(?i-u)^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$",
     )
     .map_err(|_| FilterError::Time)?;
     if !rfc3339.is_match(raw) {

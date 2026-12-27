@@ -120,7 +120,7 @@ emits NUL-terminated absolute paths to recent frames.
 | `--regex RE` | Unanchored Rust regex on that relative path. Limit pattern input to 16 KiB, nesting to 64 and compiled size to 1 MiB. |
 | `--type f`, `--type d`, `--type l` | Regular file, directory or symlink. Repetition selects any listed type. |
 | `--min-size N`, `--max-size N` | Inclusive unsigned integer bytes, decimal K/M/G or binary KiB/MiB/GiB. |
-| `--newer-than T`, `--older-than T` | Strict mtime bounds. Accept RFC 3339 with offset or an unsigned duration in s, m, h, d or w. Resolve both durations against a single client time and send absolute Unix nanoseconds. |
+| `--newer-than T`, `--older-than T` | Strict mtime bounds. Accept RFC 3339 with Z or numeric offset (hours 00–23, minutes 00–59) or an unsigned duration in s, m, h, d or w. Resolve both durations against a single client time and send absolute Unix nanoseconds. |
 | `--mindepth N`, `--maxdepth N` | Inclusive depth bounds. The minimum suppresses output only. The maximum prunes descent. |
 | `--node-budget N` | Unsigned visible path limit. Zero truncates immediately after root validation. Values above 1,000,000 are capped. |
 
@@ -130,16 +130,44 @@ component of a selected subpath (including a file or link) and `.` for the
 synthetic volume root.
 
 Only matching normalizes text. Normalize patterns and each valid UTF-8 span
-of the candidate to NFC, retaining intervening invalid bytes. For `--iname`
-then apply [dentry folding](../../crates/studiofs-meta/src/redb_engine/layout.rs)
-to both sides. This lowercases ASCII or uses Unicode lowercase after lossy
-UTF-8 decoding (invalid sequences become U+FFFD). Name and path globs match
-whole byte strings, including invalid bytes and newlines. A `?` consumes
-one non-separator byte. Rust byte regexes default to Unicode mode, so a
-Unicode atom cannot consume invalid UTF-8. An explicit byte group such as
-`(?-u:\xFF)` can. Matches never change lookup keys, resume keys, path bytes
-or inode identity. Both `Cafe` plus U+0301 and `Café` can match one pattern
-and still produce distinct paths in raw order.
+of the candidate to NFC, retaining intervening invalid bytes. Never change
+lookup keys, resume keys, path bytes or inode identity. Both `Cafe` plus U+0301
+and `Café` can match one pattern and still produce distinct paths in raw order.
+
+Globs match the whole basename or relative path, including newlines. Use
+the following rules on every host.
+
+- `?` matches one Unicode scalar after normalization and any folding. `*`
+  matches zero or more. For `--name` and `--path`, each invalid byte occupies
+  one wildcard position, matches a negated class and is distinct from a
+  literal U+FFFD. Neither wildcard nor a class consumes `/`.
+- Only `--path` treats a whole `**` component as recursive. A leading or
+  interior `**/` matches zero or more directories. A final `**` can span
+  separators. Elsewhere consecutive stars act as `*`. Thus `--path '**/foo'`
+  matches `foo` and `a/foo`, while `--name '**/foo'` cannot match a basename.
+- Backslash quotes the next character, including inside classes. It never
+  denotes a separator. For example, `**\foo` matches `xfoo` within one
+  component and `a\\**` matches a literal `a\` followed by a component
+  suffix. Use `{a,b}` for alternatives. Reject NUL, dangling escapes,
+  unclosed classes, unmatched braces and descending ranges.
+- `[éè]` selects a member, `[à-é]` selects an inclusive scalar range and
+  leading `!` or `^` negates a class. POSIX named classes such as
+  `[[:digit:]]` use ASCII definitions.
+
+For `--iname` apply [dentry folding](../../crates/studiofs-meta/src/redb_engine/layout.rs)
+to the whole candidate after NFC. This uses ASCII lowercase or Unicode
+lowercase after lossy UTF-8 decoding (invalid sequences become U+FFFD).
+Parse glob syntax before folding literal runs and individual class members.
+Expand ranges in their original order, so `[Z-a]` includes `_`. Limit the
+total number of explicit members after range expansion to 16,384 per
+`--iname` pattern. A positive class member can fold to a sequence. `[İ]`
+matches `i` plus U+0307 together. Reject such members in negated classes,
+which must exclude single scalars.
+
+Glob and regex inputs are limited to 16 KiB each and compiled with the
+same nesting and size limits. Rust byte regexes default to Unicode mode,
+so a Unicode atom cannot consume invalid UTF-8. An explicit byte group
+such as `(?-u:\xFF)` can.
 
 Default output is one absolute path through the mountpoint per line with
 native separators. `--relative` selects paths relative to the search root.

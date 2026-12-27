@@ -266,3 +266,154 @@ fn path_normalizes_valid_components_even_below_a_raw_unix_name() {
     path.extend_from_slice("cafe\u{301}".as_bytes());
     assert!(matcher.matches(b"x", &path, 2, &attr()));
 }
+
+#[test]
+fn glob_atoms_use_normalized_scalars_or_single_invalid_bytes() {
+    for (pattern, name, expected) in [
+        ("caf?.exr", "cafe\u{301}.exr".as_bytes(), true),
+        ("caf[éè]", "café".as_bytes(), true),
+        ("caf[à-é]", "cafè".as_bytes(), true),
+        ("caf[!x]", "café".as_bytes(), true),
+        ("caf[éè]", b"caf\xc3", false),
+        ("caf[à-é]", b"caf\xa0", false),
+        ("caf??", "café".as_bytes(), false),
+        ("caf[!x]?", "café".as_bytes(), false),
+        ("??", b"\xff\xfe", true),
+        ("?", b"\xf0\x9f", false),
+        ("[!x]", b"\xff", true),
+        ("[[:digit:]]", b"7", true),
+        ("[[:cntrl:]]", b"\n", true),
+        ("[[:cntrl:]]", b"\xff", false),
+        ("[![:cntrl:]]", b"\xff", true),
+        ("[�]", b"\xff", false),
+        ("[é]?", b"\xc3\xa9\xff", true),
+        ("?", "🎥".as_bytes(), true),
+    ] {
+        let matcher = FindFilters {
+            name: Some(pattern.into()),
+            ..Default::default()
+        }
+        .compile()
+        .unwrap();
+        assert_eq!(
+            matcher.matches(name, name, 1, &attr()),
+            expected,
+            "{pattern} on {name:?}"
+        );
+    }
+}
+
+#[test]
+fn iname_folds_members_after_interpreting_ranges() {
+    for (pattern, name, expected) in [
+        ("[Z-a]", "Z", true),
+        ("[Z-a]", "_", true),
+        ("[Z-a]", "b", false),
+        ("[A-f]", "Z", true),
+        ("[A-f]", "_", true),
+        ("[!A-f]", "_", false),
+        ("[À-É]", "è", true),
+        ("[[:upper:]]", "A", true),
+        ("[İ]", "İ", true),
+        ("[İ]", "i", false),
+        ("[İ]", "\u{307}", false),
+        ("[xİ]", "X", true),
+        ("[xİ]", "i\u{307}", true),
+    ] {
+        let matcher = FindFilters {
+            iname: Some(pattern.into()),
+            ..Default::default()
+        }
+        .compile()
+        .unwrap();
+        assert_eq!(
+            matcher.matches(name.as_bytes(), b".", 0, &attr()),
+            expected,
+            "{pattern} on {name}"
+        );
+    }
+}
+
+#[test]
+fn recursive_stars_require_whole_slash_delimited_path_components() {
+    for (pattern, path, expected) in [
+        (r"**\foo", "xfoo", true),
+        (r"**\foo", "x/foo", false),
+        (r"a\\**", r"a\child", true),
+        (r"a\\**", "a/child", false),
+        (r"a\\**", r"a\dir/child", false),
+        (r"*\*a\?", "x*a?", true),
+        ("**/foo", "foo", true),
+        ("**/foo", "a/b/foo", true),
+        ("a/**/foo", "a/foo", true),
+        ("a/**/foo", "a/b/c/foo", true),
+        ("a/**", "a/b/c", true),
+        ("a**b", "a/b", false),
+        ("a/{x,y}.*", "a/x.mov", true),
+        ("a/{x,y}.*", "a/z.mov", false),
+        (r"a/[\]\-]", "a/]", true),
+        (r"a/[\]\-]", "a/-", true),
+        ("a[!x]b", "a/b", false),
+        ("a[.-0]b", "a/b", false),
+        ("a[[:punct:]]b", "a/b", false),
+        ("a[[:punct:]]b", "a.b", true),
+        ("**/caf[é]", "sub/cafe\u{301}", true),
+    ] {
+        let m = FindFilters {
+            path: Some(pattern.into()),
+            ..Default::default()
+        }
+        .compile()
+        .unwrap();
+        assert_eq!(
+            m.matches(b"foo", path.as_bytes(), 1, &attr()),
+            expected,
+            "{pattern} on {path}"
+        );
+    }
+}
+
+#[test]
+fn recursive_path_syntax_never_skips_a_separator_in_basename_filters() {
+    for field in ["name", "iname"] {
+        let m = FindFilters {
+            name: (field == "name").then(|| "**/foo".into()),
+            iname: (field == "iname").then(|| "**/FOO".into()),
+            ..Default::default()
+        }
+        .compile()
+        .unwrap();
+        assert!(!m.matches(b"foo", b"sub/foo", 2, &attr()), "{field}");
+    }
+}
+
+#[test]
+fn rfc3339_requires_a_valid_numeric_offset() {
+    for offset in ["+24:00", "+25:00", "-24:00", "-25:59", "+01:60"] {
+        assert!(
+            resolve_time(&format!("1970-01-01T00:00:00{offset}"), 0).is_err(),
+            "{offset}"
+        );
+    }
+    for (offset, seconds) in [("+23:59", -86340i64), ("-23:59", 86340)] {
+        assert_eq!(
+            resolve_time(&format!("1970-01-01T00:00:00{offset}"), 0).unwrap(),
+            seconds * 1_000_000_000
+        );
+    }
+}
+
+#[test]
+fn glob_rejects_ambiguous_and_oversized_classes() {
+    for pattern in [r"abc\", "[z-a]", "[!İ]", "[a-🎥]", "\0"] {
+        assert!(
+            FindFilters {
+                iname: Some(pattern.into()),
+                ..Default::default()
+            }
+            .compile()
+            .is_err(),
+            "{pattern:?}"
+        );
+    }
+}
