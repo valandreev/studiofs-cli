@@ -31,7 +31,10 @@ directory access, disk encryption and any independent target-side history.
 
 1. Reuse [discovery](../../crates/studiofs/src/cli/discovery.rs) to install a
    compatible serving checkpoint. Use private, exclusively owned per-volume
-   redb state. Refuse an active owner or unrelated writer state. Bind the
+   redb state. Persist a local backup role marker separate from writable
+   client state. Refuse a conflicting role or owner, even on restart. Never
+   open the same redb twice. Bypass fresh writer registration, client slot
+   allocation and heartbeat. Keep all session progress local. Bind the
    immutable volume UUID on first use. Check it, protocol compatibility and
    current read authorization on start, reconnect and before accepting
    destructive work. A reused volume name cannot rebind a mirror.
@@ -63,6 +66,29 @@ directory access, disk encryption and any independent target-side history.
    with no overlay on a validated published base. Require published payload
    references. Reject incomplete graphs before interpreting gaps as holes.
    Distinguish a published empty file from an unpublished create.
+
+## Access and configuration refresh
+
+Resolve the backup ACL principal as for a mount. An explicit `--principal`
+overrides `STUDIOFS_PRINCIPAL`. Trim the effective value and default to
+`*` when unset or blank. Bind it durably with the volume UUID and target.
+Refuse to resume under a different principal, including a lost override.
+Apply existing inherited ACL and wildcard rules to the published view.
+Root `NoAccess` blocks the mirror. Subtree denial suspends affected work
+and invalidates coverage there. Preserve the last good replica and output.
+Recheck access before commit and rebuild affected coverage after recovery.
+Neither ACL loss nor controller or object-store authentication failure
+authorizes removal. Report these failures separately.
+
+S3-only `umeta` changes emit no replay event. At every periodic reconcile
+and on object-store authentication or endpoint failure, call the read-only
+`resolve_volume` even if the head is unchanged. Before adopting refreshed
+settings, verify the bound UUID, storage identity (including bucket and
+data prefix), current read authority and authorized endpoint configuration.
+Use only validated settings for retries. On failed validation or controller
+access, suspend affected work without falling back to stale credentials,
+another endpoint or a different volume. Keep credentials and connection
+strings out of the manifest, diagnostics and errors.
 
 ## Durable progress and convergence
 

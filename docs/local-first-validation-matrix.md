@@ -844,18 +844,19 @@ check or an existing mount test cannot establish headless behavior.
 Use the same synthetic publications and expected byte tree on PostgreSQL
 and one of Valkey or Redis OSS. Use isolated disposable controllers and
 object storage, a private client home and an ordinary disposable local
-directory beside the test binary under `target/release/`. Use unique
+directory beside the actual debug or release binary under `target/`. Use unique
 fixture roots, project names and loopback ports. Run on Linux and in an
 unprivileged container without a FUSE device. No production data, remote
 target or SMB/NFS qualification. Defer native smoke to the final platform
 gate. Coordinate faults at observable boundaries with bounded waits.
 
-After contract review, take the first three rows in order as a source-only
+After contract review, take SFS-1260 through SFS-1262 in order as a source-only
 batch. Keep destination, scheduler and CLI implementation separate.
 
 | Gate | Focused experiment and required evidence |
 |---|---|
-| SFS-1260 read-only session | Discover, open, catch up, disconnect and reconnect. Compare head and applied batches on both backends. Trace port calls and object requests to rule out writes, leases and writer startup. Reject a second redb owner, revoked access and same-name UUID replacement. An unavailable head preserves state. Verify existing supported clients still publish normally. |
+| SFS-1260 read-only session | Discover, open, catch up, disconnect and reconnect. Compare head and applied batches on both backends. Trace port calls and object requests to rule out writes, leases and writer startup. Verify a persistent local backup role, no registration, slot or heartbeat, and rejection of a conflicting role, second redb owner or same-name UUID replacement. An unavailable head preserves state. Verify existing supported clients still publish normally. |
+| SFS-1260 access and refresh | Check wildcard default, explicit flag over environment and restart with a changed or missing override. Reject principal switches. Distinguish root denial, inherited subtree denial, controller authentication failure and object-store authentication failure. Preserve last good state and forbid inferred deletes. Rotate object credentials and endpoint without an event. Verify read-only refresh on periodic reconcile, auth failure and endpoint failure. Accept authorized rotation only for matching UUID and storage identity. Reject unsafe fallback and inspect logs for leaks. |
 | SFS-1261 published enumeration | Compare exact raw paths, bindings and ordered spans for empty directories, empty and sparse files, dirty overwrites, unpublished creates, aliases, moves, same-size rewrites and recreate. Check exclusions in ADR 0022. Inject a corrupt dentry, stale page, exhausted budget, ACL loss and rebootstrap. Require incomplete coverage and zero destructive decisions. Count controller calls to exclude per-entry remote reads. |
 | SFS-1262 generation stream | Compare exact bytes for multi-object, partial-span, sparse, compressed and encrypted files under bounded buffering. Change a same-size generation between reads and retire the old object. Require a clean retry of the newest generation. Separately fault an unchanged object, integrity check and connection. Require distinct errors, no zero substitution, no automatic promotion and independent progress on another file. |
 | Destination safety | Exercise missing or swapped roots, marker loss, changed filesystem identity via a test double, traversal, symlink swaps, name collisions, unmanaged entries and unsupported types. Assert an adjacent sentinel is untouched. Check independent hard-link copies, empty folders, attribute limitations and plaintext readability with StudioFS and all services stopped. |
