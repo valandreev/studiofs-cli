@@ -16,8 +16,8 @@ later work.
 - [x] 2026-12-27 09:29 UTC. Verified 12 package and lock entries and local links. Recorded ADR 0021, matrix and workspace version 0.3.4.
 - [x] 2026-12-27 09:34 UTC. Exercised and implemented the shared matcher.
 - [x] 2026-12-27 09:39 UTC. Reproduced missing ordered enumeration and VFS traversal, then passed the two cursor and five walker tests.
-- [ ] Check review clarifications for budget, matching, roots and framing.
-- [ ] Check adjacent diagnostics, formatting, compilation and lints.
+- [x] 2026-12-27 09:46 UTC. Verified budget, matching, roots and framing against the contract review.
+- [x] 2026-12-27 09:46 UTC. Checked adjacent diagnostics, formatting, compilation and lints.
 
 ## Surprises & Discoveries
 
@@ -28,7 +28,7 @@ aliases once for byte totals and excludes scratch from descent. Ordinary
 readdir also teaches the prefetcher which files are adjacent.
 
 A second observation came from the parity test. The metadata engine can
-represent both precomposed and decomposed spellings of Café.mov. The first
+represent both precomposed and decomposed spellings of Café.mov. One normalized
 filter must see both even when there is a new read transaction for each
 name. The emitted byte strings and inode numbers must remain distinct.
 
@@ -47,8 +47,16 @@ callbacks run on a caller-owned synchronous worker and output runs after
 the read transaction is released. A blocking worker can be joined before
 teardown. The IPC layer is responsible for spawning, cancelling and joining it.
 
+On 2026-12-27 the author adopted the v6 budget ceiling and Janitor's
+JSONL event field. Bare arguments select a volume and explicit relative
+paths use the working directory. This avoids probing a possibly unmounted
+volume as a path. The new filter assertions verify invalid-byte handling
+against the implementation. The Unix NUL round trip belongs in the future
+registered Find scenario.
+
 ## Outcomes & Retrospective
 
+The local fixture demonstrates ordered, filtered results before settlement.
 The initial proof is local. SFS-1112 measures performance, SFS-1111 owns
 transport and admission, SFS-1113 adds the CLI and SFS-1114 verifies mounts.
 
@@ -161,3 +169,24 @@ on the updated sources.
 Cargo check and all-target Clippy with warnings denied passed for studiofs,
 studiofs-vfs and studiofs-meta together. The broader VFS and last diagnostics
 rerun are still in progress at this milestone.
+
+Revision 2026-12-27 09:46 UTC. Closed the four contract ambiguities, checked
+the ADR links and matrix anchor and verified that every third-party lock
+entry is unchanged. Final combined cargo check and Clippy used the commands
+above with --locked. Formatting and diff checks passed. The diagnostics
+rerun included both the transport and path CLI tests.
+
+    cargo test --locked -p studiofs --bin studiofs -- ipc_v6 cli::path_sync::
+        26 passed
+
+The non-ignored package suite ran with a clean process environment, the
+installed Rust toolchain, the same workspace target and a synthetic loopback
+endpoint on port zero. The first clean environment omitted RUSTUP_HOME and
+could not select Cargo. Restoring the installed toolchain path fixed setup.
+
+    cargo test --locked -p studiofs-vfs -- --test-threads=4
+        1,805 passed, 0 failed, 141 ignored across unit, integration and doc tests
+
+Revision 2026-12-27 09:48 UTC. Local validation is complete. Native mounts,
+live controllers, object storage, v7 transport and the million-inode
+benchmark remain separate gates. No service or mounted acceptance is claimed.

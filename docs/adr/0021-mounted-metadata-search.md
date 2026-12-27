@@ -38,8 +38,11 @@ comes first. Resume strictly after the last raw name. This is a live search.
 Concurrent changes can be missed or appear under a new name. There is no
 point-in-time guarantee. Count visible paths visited, including the root and
 nonmatches. Stop with explicit truncation only when another eligible path
-would exceed the budget (default 1,000,000). Depth-pruned descendants and
-hidden names cost no budget.
+would exceed the budget. The default and maximum are 1,000,000. Cap larger
+requests at that limit, as for v6 recursive status. Zero still resolves and
+checks access to the root. For a valid root it returns zero counts, truncation
+and exit 5. A search exactly filling its budget is complete if no further
+visible path remains. Depth-pruned descendants and hidden names cost no budget.
 
 [ADR 0016](0016-per-path-sync-status-and-barrier.md) uses the same local
 metadata and access primitives. Released status and barrier walks hold a
@@ -65,9 +68,16 @@ connection and existing owner-only Unix socket or Windows pipe controls.
 | v7 against v7 | Enable Find on the verified session. |
 
 Use a distinct `Find { root, filters, node_budget }` request. Resolve root
-relative to the mount, reject escapes and symlink traversal, and leave a
-final symlink unresolved. Validate filter schema v1 and compile the same
-limits on both ends. Unknown fields, versions and invalid values fail closed.
+relative to the mount. Carry root and result paths as original octets
+(unsigned byte arrays in JSON frames), with `/` between components. Use `.`
+alone for the volume root. For any other root validate each raw component
+before lookup. Reject absolute paths, escapes, empty components, embedded
+NUL, `.` or `..` components and names over 255 bytes. Reject trash, private
+storage and internal virtual roots even if requested directly or as an
+ancestor. Never descend through a symlink. Report a final symlink itself.
+
+Validate filter schema v1 and compile the same limits on both ends.
+Unknown fields, versions and invalid values fail closed.
 Stream zero or more `FindBatch { entries }` frames, then exactly one
 `FindDone { visited, matched, truncated }` or a typed error. Each entry
 carries `rel_path`, `inode`, `type`, `size` and `mtime_ns`. Reserve optional
@@ -87,7 +97,19 @@ independent. SFS-1111 implements this transport.
     studiofs find <path-in-mount> [options]
     studiofs find <volume> [subpath] [options]
 
-Resolve the owning running mount through discovery. For example,
+With two positional arguments require a volume and a relative subpath.
+With one, a bare name denotes a volume even if the working directory
+contains that name.
+An absolute path, `.` or a path containing a native separator selects path
+mode. Use `./shots` to force a relative path. On Windows recognize both
+separators and reject drive-relative paths. Reject `..` before normalization.
+As for [wait-synced](../../crates/studiofs/src/cli/path_sync/wait.rs),
+resolve a relative path in path mode against the working directory without
+following links. A volume subpath starts at the volume root.
+Select the deepest containing mount through discovery, verify its session
+and retain the original component spelling below the mountpoint. Strip
+redundant separators and current-directory components before encoding.
+Never retry a missing volume as a path or vice versa. For example,
 `studiofs find shots seq01 --iname '*.exr' --type f --newer-than 7d --print0`
 emits NUL-terminated absolute paths to recent frames.
 
@@ -100,11 +122,25 @@ emits NUL-terminated absolute paths to recent frames.
 | `--min-size N`, `--max-size N` | Inclusive unsigned integer bytes, decimal K/M/G or binary KiB/MiB/GiB. |
 | `--newer-than T`, `--older-than T` | Strict mtime bounds. Accept RFC 3339 with offset or an unsigned duration in s, m, h, d or w. Resolve both durations against a single client time and send absolute Unix nanoseconds. |
 | `--mindepth N`, `--maxdepth N` | Inclusive depth bounds. The minimum suppresses output only. The maximum prunes descent. |
-| `--node-budget N` | Override the visible path budget. |
+| `--node-budget N` | Unsigned visible path limit. Zero truncates immediately after root validation. Values above 1,000,000 are capped. |
 
-Combine filters with AND and evaluate in the mount during traversal. Match
-names and patterns in NFC without changing output bytes or traversal order.
-The search-relative root is `.`. Use its actual basename for name filters.
+Combine filters with AND and evaluate in the mount during traversal. The
+search-relative path at depth zero is `.`. For basename filters use the last
+component of a selected subpath (including a file or link) and `.` for the
+synthetic volume root.
+
+Only matching normalizes text. Normalize patterns and each valid UTF-8 span
+of the candidate to NFC, retaining intervening invalid bytes. For `--iname`
+then apply [dentry folding](../../crates/studiofs-meta/src/redb_engine/layout.rs)
+to both sides. This lowercases ASCII or uses Unicode lowercase after lossy
+UTF-8 decoding (invalid sequences become U+FFFD). Name and path globs match
+whole byte strings, including invalid bytes and newlines. A `?` consumes
+one non-separator byte. Rust byte regexes default to Unicode mode, so a
+Unicode atom cannot consume invalid UTF-8. An explicit byte group such as
+`(?-u:\xFF)` can. Matches never change lookup keys, resume keys, path bytes
+or inode identity. Both `Cafe` plus U+0301 and `Café` can match one pattern
+and still produce distinct paths in raw order.
+
 Default output is one absolute path through the mountpoint per line with
 native separators. `--relative` selects paths relative to the search root.
 Choose at most one of the following formats.
@@ -113,8 +149,13 @@ Choose at most one of the following formats.
   on Unix, including invalid UTF-8.
 - `--json` returns one document with `schema_version: 1`, `entries` and
   `stats`. Stats contain `visited`, `matched` and `truncated`.
-- `--jsonl` streams one entry per line, then a stats record. Each line
-  includes `schema_version: 1`. A missing terminal record means incomplete.
+- `--jsonl` uses the [Janitor](../../crates/studiofs/src/cli/janitor.rs)
+  discriminator `event`. Each line has `schema_version: 1`. Emit zero or more
+  `"event":"entry"` lines with entry fields at top level, then exactly one
+  `"event":"stats"` line with top-level `visited`, `matched` and `truncated`.
+  Reserve `type` for file kind. Only a final stats line with `truncated:false`
+  and exit 0 confirms completeness. On stream failure, leave the stats line
+  absent. A budget stop emits stats with `truncated:true` and exits 5.
 
 An entry contains `path` (selected native form), `rel_path` (slash form),
 `inode`, `type` (f, d or l), `size` in bytes and `mtime` with `rfc3339` and

@@ -828,7 +828,7 @@ Local tests alone cannot establish mounted or throughput results.
 | Invariant | Evidence required |
 |---|---|
 | Serving-view parity | Compare byte-ordered pre-order DFS with readdir and getattr for dirty sizes, deferred creates, overlay, tombstones, scratch, hidden ACLs, trash, symlinks and hardlink aliases. Confirm no payload reads, use touches or prefetch. Preserve status and barrier snapshot behavior. |
-| Filtering and output | Exercise all predicates, NFC, folded lookup, bounded regex, wire rejection and raw byte round trips. Check native absolute and relative paths, NUL, JSON and JSONL including terminal stats. |
+| Filtering and output | Exercise all predicates, NFC, folded lookup, bounded regex, wire rejection and raw byte round trips. Check native absolute and relative paths, NUL, JSON and JSONL including terminal stats. In the registered Find scenario on Unix, round-trip an invalid UTF-8 name through NUL output with a byte-aware assertion separate from the UTF-8 tree validator. |
 | Budget and depth | Count nonmatches and aliases, skip hidden paths and prune at maxdepth. Prove exact completion versus overflow, truncated counters, warning and exit 5. |
 | Cancellation and refresh | Rename between batches without replaying names. Disconnect a blocked reader, cancel and join on shutdown, verify locks are released and old transactions end. |
 | Concurrency and compatibility | Hold two searches, reject a third immediately with 6, then reclaim capacity. Verify owner authentication, escape rejection, v5 collection, 0.3.3 v6 status and wait against v7, unsupported Find on v6 and mount loss with 3. |

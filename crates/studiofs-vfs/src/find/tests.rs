@@ -58,6 +58,18 @@ fn iname_uses_dentry_lowercase_and_raw_globs_accept_non_utf8() {
     .unwrap();
     assert!(m.matches(b"\xff\n.exr", b".", 0, &attr()));
     assert!(!m.matches(b"\xff.exra", b".", 0, &attr()));
+    let raw = b"\xff.exr";
+    let filtered = |filters: FindFilters| filters.compile().unwrap().matches(raw, raw, 1, &attr());
+    assert!(filtered(FindFilters {
+        name: Some("?.exr".into()),
+        iname: Some("\u{fffd}.EXR".into()),
+        regex: Some(r"^(?-u:\xFF)".into()),
+        ..Default::default()
+    }));
+    assert!(!filtered(FindFilters {
+        regex: Some("^.".into()),
+        ..Default::default()
+    }));
 }
 
 #[test]
