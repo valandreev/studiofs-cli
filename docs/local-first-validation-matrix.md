@@ -862,3 +862,21 @@ batch. Keep destination, scheduler and CLI implementation separate.
 | Destination safety | Exercise missing or swapped roots, marker loss, changed filesystem identity via a test double, traversal, symlink swaps, name collisions, unmanaged entries and unsupported types. Assert an adjacent sentinel is untouched. Check independent hard-link copies, empty folders, attribute limitations and plaintext readability with StudioFS and all services stopped. |
 | Commit and recovery | Interrupt before and after cursor commit, during streaming, after file sync and after atomic replacement before manifest commit. Inject full disk and replace failure. Observe only complete old or new bytes at the final path. Restart, verify pending work survives, recover owned temporaries and converge without rewriting unchanged files. |
 | Reconciliation | Race an ancestor move, rename over a managed file, unlink/recreate and a busy writer against initial traversal. Drop notifications and prune the tail. Prove outage, partial or empty replies and lost authority preserve output. Restore coverage and verify only confirmed managed removals propagate, including after restart. Check lag and pending work separately and inspect redacted shutdown diagnostics. |
+
+## Tier policy gate (ADR 0023)
+
+[Manual tier policy](adr/0023-manual-tier-policy.md) is a contract.
+[SFS-1242](sfs-1242-provider-qualification.md) supplies limited disposable
+provider evidence. The following are required checks, not completed Stage A
+acceptance. Use synthetic fixtures and keep automatic placement disabled.
+
+| Gate | Evidence required |
+| --- | --- |
+| Policy and traversal | Exercise file assignment, directory inheritance, reset, recursion preserving explicit descendant selections, stable existing children, rename replacement, aliases, ACL denial, skipped subtrees, budget truncation, cancellation and resume under concurrent changes. |
+| Identity and protection | Resolve only published canonical fragments. Test shared slices, hot conflicts, retained snapshots, old untagged writes, dirty data, stale generations and policy changes in flight. Preserve payload identity, snapshot reads, unlink, janitor and GC behavior. |
+| Backend parity | Run the same two-client cases on PostgreSQL and Valkey with supported old and new writers. Check ordinary mount, remount, read, write and delete, policy survival across restart, replay, checkpoint and dump/load, missed notifications, stale revision rejection and unsupported tier versions. |
+| Mounted diagnostics | Negotiate with v5, v6 and v7 mounts and clients in both directions. Preserve supported legacy operations and reject unsupported tier requests before sending a new wire tag. |
+| Provider isolation | Verify unconfigured behavior, supported fresh classes, tag preservation, conflicting writers, rule drift, size thresholds and unsupported archive or migration requests. Prove no operator rule mutation, direct destination access or source deletion by StudioFS. |
+| Read and restore | Use rebuilt native clients and registered mounted scenarios. Compare exact encrypted full and range reads with warm and cold caches before and after transition, during restore, after renewal and through actual expiry. Exercise timeouts, outage, partial failure and late completion. |
+| Accounting STOP | Compare per-key HEAD against LIST, controlled destination isolation and independent restore-expiry evidence. Reconcile duplicate pages, mixed fragments, compressed lengths, shared references and concurrent old writes. Require unknown totals on gaps and no capacity claims. |
+| Automatic gate | Reject activation while unqualified. Verify no automatic cold writes, whole-file recall on one-off demand, hard write admission or change to logical quota. Any future coordinator, hysteresis and selective recall need separate evidence. |

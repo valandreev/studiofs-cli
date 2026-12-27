@@ -12,7 +12,7 @@ impl RedbMetaEngine {
     /// Receipt records change only through the retained-store transactions;
     /// a user write could forge one or erase a peer's terminal proof.
     pub(super) fn reject_reserved_xattr(ino: Ino, name: &[u8]) -> MetaResult<()> {
-        if name != crate::trash::RETAINED_RECEIPT_XATTR {
+        if name != crate::trash::RETAINED_RECEIPT_XATTR && !crate::tier::reserved(ino, name) {
             return Ok(());
         }
         Err(MetaError::AccessDenied {
@@ -26,11 +26,17 @@ impl RedbMetaEngine {
 
 impl MetaXattr for RedbMetaEngine {
     fn get_xattr(&self, ino: Ino, name: &[u8]) -> MetaResult<Option<Vec<u8>>> {
+        if crate::tier::reserved(ino, name) {
+            return Ok(None);
+        }
         let txn = self.begin_read_txn()?;
         self.merged_xattr_value(&txn, ino, name)
     }
 
     fn get_xattr_size(&self, ino: Ino, name: &[u8]) -> MetaResult<Option<usize>> {
+        if crate::tier::reserved(ino, name) {
+            return Ok(None);
+        }
         let txn = self.begin_read_txn()?;
         self.merged_xattr_value_size(&txn, ino, name)
     }
@@ -110,6 +116,7 @@ impl MetaXattr for RedbMetaEngine {
             names.insert(xattr_name_from_key(&key).to_vec());
         }
 
+        names.retain(|name| !crate::tier::reserved(ino, name));
         Ok(names.into_iter().collect())
     }
 }

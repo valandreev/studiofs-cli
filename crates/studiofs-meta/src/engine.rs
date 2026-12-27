@@ -1792,6 +1792,10 @@ pub struct ScratchAutoPromoteResult {
 /// `AsyncMetaEngine` (for example `SyncMetaEngineAdapter`) to establish an
 /// explicit async boundary.
 pub trait MetaEngineCore: Send + Sync + MetaInodes {
+    /// Optional manual tier control. Unsupported on read-only or older engines.
+    fn tier_policy_store(&self) -> Option<&dyn crate::tier::TierPolicyStore> {
+        None
+    }
     /// Create a local scratch inode and its directory entry atomically.
     fn create_scratch_entry(
         &self,

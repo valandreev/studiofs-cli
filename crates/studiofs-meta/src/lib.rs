@@ -74,6 +74,7 @@ pub mod snapshot_ports;
 /// One-shot sync-to-async bridge for PostgreSQL and Redis entry points.
 #[cfg(any(feature = "postgres", feature = "redis"))]
 pub(crate) mod sync_bridge;
+pub mod tier;
 /// Shared recoverable-trash retention policy.
 pub mod trash;
 /// Public metadata model types shared across engines and callers.
