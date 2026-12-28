@@ -153,6 +153,7 @@ fn removal_fault_engine(backend: &RemoveFaultBackend) -> RedbMetaEngine {
         db: Some(Arc::new(RwLock::new(db))),
         read_only_db: None,
         metadata_path: PathBuf::new(),
+        tier_capture: Default::default(),
         local_storage_compaction: Mutex::default(),
         local_event_log_prune: Mutex::default(),
         local_storage_page_stats: Mutex::default(),

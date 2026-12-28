@@ -401,7 +401,9 @@ impl RedisPool {
     }
 
     /// Opens an admitted connection, retrying transient failures.
-    async fn open_admitted(
+    /// Dedicated callers own the connection outside the idle pool and must
+    /// bound their own concurrency.
+    pub async fn open_admitted(
         &self,
         cancel: &CancellationToken,
     ) -> RedisTransportResult<MultiplexedConnection> {

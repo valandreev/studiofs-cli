@@ -1,5 +1,11 @@
 //! Manual policy operations for an authenticated, mount-owned blocking worker.
 //! A path walk is never proof of exclusive ownership of a remote object.
+pub mod budget;
+pub mod cycle;
+pub mod dispatch;
+#[cfg(all(feature = "shared-demand", target_os = "linux"))]
+pub mod mounted;
+pub mod status;
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -21,9 +27,11 @@ pub enum TierAction {
     Show,
     /// Replace or disable the volume's mapping.
     Configure(Option<String>),
+    /// Attested RustFS 1.1.0 mapping and exclusive selection tag.
+    RustFs(String, String, String),
     /// Hot, cold using the configured mapping, or default.
     Set(String),
-    /// Store or clear an inactive planning target for this volume.
+    /// Store or clear a soft target for this volume.
     HotQuota(Option<std::num::NonZeroU64>),
 }
 
@@ -58,7 +66,10 @@ pub struct TierReport {
     pub volume_revision: u64,
     /// Shared soft target in encoded bytes. This is independent of logical quota.
     pub hot_quota_bytes: Option<u64>,
-    /// No coordinator is enabled by storing a planning target.
+    /// Local cached status. No provider requests are needed to read this.
+    #[serde(default)]
+    pub worker: status::TierStatus,
+    /// Whether the operator opted into automatic placement on this build.
     #[serde(default)]
     pub automatic_placement: bool,
     /// Current root selection, including an unavailable mapping by name.
@@ -209,8 +220,10 @@ impl StudioVfs {
             || q.root.is_empty()
             || (q.observe && write)
             || (q.dry_run && !write)
-            || (matches!(q.action, TierAction::Configure(_) | TierAction::HotQuota(_))
-                && (q.root != b"." || q.recursive))
+            || (matches!(
+                q.action,
+                TierAction::Configure(_) | TierAction::RustFs(..) | TierAction::HotQuota(_)
+            ) && (q.root != b"." || q.recursive))
         {
             return Err(ControlError::Unsupported);
         }
@@ -220,6 +233,7 @@ impl StudioVfs {
         let requested = match &q.action {
             TierAction::Show => "show".into(),
             TierAction::Set(name) => name.clone(),
+            TierAction::RustFs(name, ..) => format!("rustfs:1.1.0:{name}"),
             TierAction::Configure(Some(name)) => format!("configure:{name}"),
             TierAction::Configure(None) => "disable".into(),
             TierAction::HotQuota(Some(bytes)) => format!("hot_quota:{bytes}"),
@@ -322,11 +336,30 @@ impl StudioVfs {
                 }
                 None
             }
+            TierAction::RustFs(name, k, v) => {
+                if !cfg!(all(feature = "shared-demand", target_os = "linux"))
+                    || ![name, k, v]
+                        .into_iter()
+                        .all(|s| studiofs_meta::tier::valid_mapping(s))
+                    || matches!(name.as_str(), "STANDARD" | "REDUCED_REDUNDANCY")
+                {
+                    return Err(ControlError::Unsupported);
+                }
+                None
+            }
             TierAction::HotQuota(_) => None,
             TierAction::Show => None,
         };
         let volume_change = match &q.action {
-            TierAction::Configure(name) if name.as_deref() != volume.mapping() => {
+            TierAction::RustFs(name, k, v)
+                if Some(name.as_str()) != volume.mapping()
+                    || volume.rustfs_tag() != Some(&(k.clone(), v.clone())) =>
+            {
+                Some(TierChange::RustFs(name.clone(), k.clone(), v.clone()))
+            }
+            TierAction::Configure(name)
+                if name.as_deref() != volume.mapping() || volume.rustfs_tag().is_some() =>
+            {
                 Some(TierChange::Configure(name.clone()))
             }
             TierAction::HotQuota(bytes) if *bytes != volume.hot_quota() => {
@@ -397,6 +430,19 @@ impl StudioVfs {
         report.mapping = current.mapping().map(str::to_owned);
         report.volume_revision = current.volume_revision();
         report.hot_quota_bytes = current.hot_quota().map(std::num::NonZeroU64::get);
+        report.worker = self.tier_status();
+        report.automatic_placement = cfg!(all(feature = "shared-demand", target_os = "linux"))
+            && current.rustfs_tag().is_some()
+            && current.hot_quota().is_some();
+        if current.rustfs_tag().is_some() && !report.automatic_placement {
+            report.movement = "manual: background qualification required".into();
+        }
+        if report.automatic_placement {
+            report.movement = "requested: background qualification required".into();
+        }
+        if report.changed > 0 {
+            self.tier_runtime.changed.notify_one();
+        }
         report.choice = selection(&current);
         report.explicit = current.explicit();
         report.revision = current.revision();

@@ -1,3 +1,5 @@
+#[cfg(feature = "local-demand")]
+use super::demand::ReadOrigin;
 use super::file_session::ReadAheadToken;
 use super::overlay::PendingOverlayBlockSource;
 use super::writer_stack::WriterStackReadClaim;
@@ -253,6 +255,8 @@ struct DataReader<'a> {
     length: u64,
     pending_content_epoch: Option<u64>,
     resolved_regular_file_slices: Option<&'a [ResolvedSliceSpan]>,
+    #[cfg(feature = "local-demand")]
+    origin: ReadOrigin,
     allow_partial_remote_read: bool,
     restore_local_only: bool,
 }
@@ -273,6 +277,8 @@ impl<'a> DataReader<'a> {
             length,
             pending_content_epoch,
             resolved_regular_file_slices,
+            #[cfg(feature = "local-demand")]
+            origin: ReadOrigin::Maintenance,
             allow_partial_remote_read: false,
             restore_local_only: false,
         }
@@ -314,6 +320,44 @@ impl<'a> DataReader<'a> {
                 std::io::ErrorKind::UnexpectedEof,
                 "incomplete file read",
             )));
+        }
+        // Attribute only the actual caller prefix, after successful assembly.
+        #[cfg(feature = "local-demand")]
+        if let ReadOrigin::Mounted { caller_bytes } = self.origin
+            && let Some(demand) = self.vfs.local_demand.get()
+            && !self
+                .vfs
+                .tier_runtime
+                .paused
+                .load(std::sync::atomic::Ordering::Acquire)
+            && !self.vfs.read_only_mount
+            && let Some(segment) = segments.first()
+            && segment.range.start() == self.offset
+            && segment.range.end() - self.offset >= caller_bytes as u64
+        {
+            match &segment.source {
+                ReadSegmentSource::Base { payload } => demand.record_read(
+                    self.ino,
+                    payload.object_id,
+                    self.offset,
+                    payload.offset,
+                    caller_bytes as u64,
+                ),
+                // A serving checkpoint can also project published bytes into
+                // the overlay. This hint is never classified as a local base
+                // hit. The coordinator must prove the exact base mapping.
+                #[cfg(feature = "shared-demand")]
+                ReadSegmentSource::Overlay { payload } if self.pending_content_epoch.is_none() => {
+                    demand.record_shared_read(
+                        self.ino,
+                        payload.object_id,
+                        self.offset,
+                        payload.offset,
+                        caller_bytes as u64,
+                    )
+                }
+                _ => (),
+            }
         }
         Ok(written)
     }
@@ -2387,6 +2431,18 @@ impl StudioVfs {
         );
         data_reader.allow_partial_remote_read = allow_partial_remote_read;
         data_reader.restore_local_only = prepared.restore_local_only;
+        // Only read_into_fh_session supplies a mounted handle. Inode-only
+        // reads, retained copies and RAM fills stay maintenance by default.
+        #[cfg(feature = "local-demand")]
+        if let Some(handle) = &open_file
+            && handle.ino == ino
+            && !prepared.restore_local_only
+        {
+            data_reader.origin = ReadOrigin::Mounted {
+                caller_bytes: speculative_read
+                    .map_or(read_len, |(_, requested)| requested.min(read_len)),
+            };
+        }
         let written = data_reader.read_into(buffer).await?;
 
         guard.record_bytes(written as u64);

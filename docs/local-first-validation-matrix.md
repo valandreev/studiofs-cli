@@ -868,7 +868,7 @@ batch. Keep destination, scheduler and CLI implementation separate.
 [Manual tier policy](adr/0023-manual-tier-policy.md) is a contract.
 [SFS-1242](sfs-1242-provider-qualification.md) supplies limited disposable
 provider evidence. The following are required checks, not completed Stage A
-acceptance. Use synthetic fixtures and keep automatic placement disabled.
+acceptance. Use synthetic fixtures. See the [scoped Linux worker checks](exec-plans/sfs-1255-mounted.md) for explicit opt-in.
 
 | Gate | Evidence required |
 | --- | --- |
@@ -879,4 +879,4 @@ acceptance. Use synthetic fixtures and keep automatic placement disabled.
 | Provider isolation | Verify unconfigured behavior, supported fresh classes, tag preservation, conflicting writers, rule drift, size thresholds and unsupported archive or migration requests. Prove no operator rule mutation, direct destination access or source deletion by StudioFS. |
 | Read and restore | Use rebuilt native clients and registered mounted scenarios. Compare exact encrypted full and range reads with warm and cold caches before and after transition, during restore, after renewal and through actual expiry. Exercise timeouts, outage, partial failure and late completion. |
 | Accounting STOP | Compare per-key HEAD against LIST, controlled destination isolation and independent restore-expiry evidence. Reconcile duplicate pages, mixed fragments, compressed lengths, shared references and concurrent old writes. Require unknown totals on gaps and no capacity claims. |
-| Automatic gate | Reject activation while unqualified. Verify no automatic cold writes, whole-file recall on one-off demand, hard write admission or change to logical quota. Any future coordinator, hysteresis and selective recall need separate evidence. |
+| Automatic gate | Reject activation while unqualified. Verify no automatic cold writes, whole-file recall on one-off demand, hard write admission or change to logical quota. Check fenced takeover, soft-band hysteresis, reservations and selective recall on both controllers. |

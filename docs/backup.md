@@ -1,19 +1,29 @@
 # Linux published-file mirror
 
-[Українська (draft)](backup.uk.md)
+[Українська](backup.uk.md)
 
 Use a dedicated service account, a persistent private client root, and a separate empty local directory provisioned in advance. Run discovery once with the existing controller connection option. Discovery requires `--meta`. The shell expands `"$CONTROLLER_URL"` into a process argument, so anyone able to inspect the command line can see credentials in the URL. Run discovery only in a trusted environment with restricted process visibility. Keep secrets out of shell history and disable command tracing. The backup service itself only needs the discovered state.
 
 ```sh
+set -e
 export STUDIOFS_CLIENT_ROOT=/var/lib/studiofs-mirror
 studiofs discover media --meta "$CONTROLLER_URL"
 unset CONTROLLER_URL
 exec studiofs backup media /srv/mirror --download-mbps 100
 ```
 
-Keep this process in the foreground under a supervisor. In a Linux container, persist the client root and output separately at stable paths, pass the client root environment variable and use the backup command directly as the service process. Give the account access to those directories and the configured services. No FUSE device, mount capability or privileged mode is needed. The root marker and filesystem identity are checked on restart. A changed mount identity can require operator intervention. Only ordinary local Linux directories have been tested.
+## Docker and service setup
+
+- Run discovery once. On restart run only the `backup` command with the same `STUDIOFS_CLIENT_ROOT`. Keep it in the foreground under a supervisor. Neither command needs a mounted source.
+- Include the linked FUSE runtime library in the image. No FUSE device or privileged mode is required. Run both commands as the same non-root UID with `--cap-drop ALL --security-opt no-new-privileges`. Allow access to the controller and configured object endpoint.
+- Persist client state and output in separate private writable directories, for example siblings on a persistent data volume. For bind mounts use Docker `--mount` with existing source directories. Check access as the worker inside the container before discovery. With rootless Docker, matching numeric UIDs on the host and in the container can refer to different users.
+- Keep paths and mounts stable. The service checks its marker and filesystem identity on restart. Recreating a container can change mount IDs even at the same paths. Investigate a refused binding before proceeding.
 
 Use one process per volume and client root. Choose the same ACL principal on every run with `--principal` or `STUDIOFS_PRINCIPAL` (default `*`). Keep the mirror exclusively managed. The ordinary output contains **plaintext**. Published deletes propagate. This is per-file eventual replication with no history or whole-volume snapshots.
+
+Only current published files and directories visible to the principal are eligible. Unuploaded local writes, scratch, trash, snapshots and external BYOS data are excluded. The mirror cannot reconstruct shared metadata or ACLs. Temporary files also contain plaintext. Protect the disk and keep independent retention or snapshots outside the managed tree if you need to undo deletions or overwrites.
+
+Reserve space for the whole new file alongside the previous good version, including logical zero-filled gaps. On `target=full`, free space outside the managed tree or expand storage. Never remove the good copy to make room.
 
 ## Reading stdout
 
@@ -32,4 +42,6 @@ See [ADR 0022](adr/0022-headless-published-tree-mirror.md) for the published dat
 
 Stop the backup process before comparing a stable directory with an independent list of expected relative paths and SHA-256 hashes. Include empty directories and verify file types. Exclude only the root ownership marker `.studiofs-backup` from the user data comparison. Keep that marker for future restarts. The files are readable offline using ordinary tools such as `find` and `sha256sum`.
 
-The Linux executable currently links the FUSE runtime library even though backup needs no FUSE device. Include the library in the container image. No SMB or NFS qualification is implied. Direct FTP, FTPS and SFTP transfers are deferred.
+With StudioFS and its services offline, copy verified files and directories into a separate empty recovery directory using ordinary tools. For example, run `cp -a /srv/mirror/media /srv/mirror/side /srv/recovered/` for two known files, then compare their SHA-256 hashes with the trusted list. Leave the marker and staging files behind. Investigate unexpected entries or incomplete work before trusting a recovery point.
+
+Only local Linux directories have been tested. An already-mounted share would use its local path. Native Windows and macOS destinations and mounted SMB/NFS paths still require qualification. Direct FTP, FTPS and SFTP transfers are deferred.

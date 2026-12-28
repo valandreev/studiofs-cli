@@ -20,6 +20,7 @@ mod dashboard;
 mod diagnostics;
 mod investigation;
 mod runtime_bridge;
+mod tier_status;
 mod tray;
 
 const DAEMON_LOG_RETENTION_DAYS: i64 = 30;

@@ -1,9 +1,9 @@
 # Manual tier policy and provider observations
 
 [SFS-1243](https://linear.app/valandreev/issue/SFS-1243) records the manual
-Stage A contract. Implementation and mounted acceptance are pending.
+Stage A contract. The [mounted Linux follow-up](../exec-plans/sfs-1255-mounted.md) adds explicit opt-in and eventual hot recovery.
 [Provider qualification](../sfs-1242-provider-qualification.md) remains open
-for expiry and exact residency. Automatic placement stays disabled.
+for actual expiry and exact residency. Automatic placement defaults to off.
 See the [validation matrix](../local-first-validation-matrix.md#tier-policy-gate-adr-0023).
 
 ## Decision
@@ -122,13 +122,13 @@ ADR 0020's same-connection `WAITAOF 1 0` durability gate for durable writes,
 including any compatible `EVAL` extension. Include new per-volume keys in
 destroy cleanup and account for them in dump/load.
 
-## Observed hot payload bytes remain unknown
+## Logical service and physical residency
 
-An eventual **logical** observation would sum each distinct current canonical
+The mounted **logical** estimate sums each distinct current canonical
 payload key's encoded S3 length once when the provider confirms hot service,
 including an active temporary copy. It measures bytes of payload, independent
 of file length, local cache, physical allocation, redundancy, billing or free
-space. It cannot replace logical quota. Today return unknown (JSON null).
+space. It cannot replace logical quota. Physical residency stays unknown (JSON null).
 
 RustFS 1.1.0 [LIST](https://github.com/rustfs/rustfs/blob/1.1.0/rustfs/src/app/bucket_usecase/list_objects.rs#L414-L438)
 offers discovery, size and class. RestoreStatus was absent even when requested.
@@ -143,10 +143,9 @@ uses [expiry metadata](https://github.com/rustfs/rustfs/blob/1.1.0/crates/fileme
 is separate. Headers cannot prove physical reclamation. Cluster inventory
 and prefix totals missed the restored increment.
 
-Only after qualifying restore, renewal, actual expiry and the meaning of
-absent headers could bounded reconciliation support a time-stamped logical
-estimate. Page the exact volume payload prefix, reconcile with published and
-retained identities including untagged older writes, and HEAD each unique key.
+Use the authoritative published and retained inventory including untagged
+older writes. Bind each unique key to bounded original-key HEAD evidence.
+Reserve unresolved or expired restore observations until requalified.
 Bound each pass and persist progress with its configuration and scan interval.
 Revisit changes, expiry boundaries and overlapping pages. Require matching
 identity, length and fresh complete coverage. Do not add aliases, duplicate
@@ -154,23 +153,16 @@ pages or remote copies twice. Keep pending work and unknown keys separate.
 Invalidate totals on gaps, races, stale samples or restart without a valid
 baseline. LIST plus HEAD spans time and cannot provide an atomic snapshot.
 
-## Deferred automatic target
+## Opt-in automatic target
 
-[SFS-1251](../sfs-1251-protection.md) permits storing an optional shared,
-revisioned per-volume `--hot-quota` planning target, off by default. Saving
-a target grants no authority to activate automatic placement, now or after
-an upgrade. Reject activation until Stage A acceptance, immediate read-through,
-trustworthy residency including expiry, safe coordination and explicit approval
-are all present. A logical estimate alone does not unlock it. Never reject
-writes or promise physical headroom. With those gates met, one fenced coordinator
-would reconcile old and new writes, reserve for bursts and pending recalls,
-demote only eligible less-used unprotected payloads above target and stop below
-a lower watermark. Repeated foreground demand could recall selected fragments
-within budget and cooldown. Respect manual cold intent, yield to foreground
-work and pause on stale evidence or lost authority. No credit for pending
-demotions. No automation is authorized here.
-
-Before implementation confirm with the owner the mapping and tag ownership
-convention, treatment of unprovable old-client inheritance and whether any
-future observed logical estimate suffices for a soft target. Until then retain
-manual-only scope and defer automation for provider evidence.
+The original [inactive setting](../sfs-1251-protection.md) alone never
+authorizes movement. A writable Linux mount needs both the [attested RustFS
+mapping](../manual-tier.md#opt-into-rustfs-placement-on-linux) and a shared
+`--hot-quota` target. One fenced coordinator uses a ±10% logical band.
+Reserve pending and unknown bytes, pause discretionary movement on excessive
+uncertainty and never promise physical headroom or reject writes for this target.
+Only repeated eligible foreground demand can trigger discretionary recall.
+Manual cold wins over demand. Manual hot protects against future selection.
+A newly protected reference after dispatch may see an already accepted
+transition finish. Reobserve, withdraw only the owned tag and reconcile
+temporary native restore under budget. No instant or permanent hot guarantee.

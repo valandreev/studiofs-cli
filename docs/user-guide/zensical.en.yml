@@ -35,6 +35,7 @@ nav:
       - "18. What StudioFS Is Suited For, and Where to Be Careful": 18-studiofs-workloads.md
       - "19. Sync, Bad Wi-Fi, and Other Surprises": 19-sync-bad-wi-fi-and-other-surprises.md
       - "20. Cache: Why Is the Cloud Using My SSD?": 20-cache-why-is-the-cloud-using-my-ssd.md
+      - "Keep active projects hot with RustFS": rustfs-tiering.md
       - "21. Two People, One File: Collaboration and Conflicts": 21-two-people-one-file-collaboration-and-conflicts.md
       - "22. Settings, Status and Activity": 22-settings-status-and-activity.md
       - "31. Local Scratch Layer and .studiofsignore": 31-scratch-layer-and-studiofsignore.md

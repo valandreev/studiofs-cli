@@ -573,3 +573,33 @@ async fn changed_continuation_cannot_finish_as_synced() {
         "error"
     );
 }
+
+#[tokio::test]
+async fn tier_presentation_cold_is_synced() {
+    let m = Mount::new();
+    let mut e = entry("RegularFile", "synced", None, 0);
+    let now = crate::diagnostics::now_unix_millis();
+    e["tier"] = json!({"desired":"cold","observed":"cold","sampled_unix_ms":now,"valid_until_unix_ms":now+60000,"remote_bytes":0});
+    let aggregate = json!({"visible_entries":1,"unique_inodes":1,"skipped":0,"state":"synced","bytes":e["bytes"],"local":0,"synced":1,"error":0,"unknown":0,"truncated":false});
+    let reply = json!({"request":{"type":"path_status","path":"film","recursive":false},"response":page(vec![e],&aggregate,0,None)});
+    for json in [true, false] {
+        let (code, text, _) = m
+            .invoke(
+                status(Path::new("film"), false, false, json),
+                vec![reply.clone()],
+            )
+            .await;
+        assert_eq!(code, 0);
+        if json {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["state"], "synced");
+            assert_eq!(v["tier"]["observed"], "cold");
+            assert_eq!(v["tier"]["remote_bytes"], 0);
+        } else {
+            assert!(
+                text.contains("synced") && text.contains("desired cold, observed cold"),
+                "{text}"
+            );
+        }
+    }
+}

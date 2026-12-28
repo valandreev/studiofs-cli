@@ -1,5 +1,7 @@
 # SFS-1250 Linux manual tier qualification
 
+This is the earlier manual qualification record. See the [later mounted worker checks](exec-plans/sfs-1255-mounted.md) for scoped Linux activation and eventual hot recovery.
+
 **STOP for movement and automatic placement.** A published generation can
 still validate after a new snapshot protects its object. The safe subset
 is [mounted policy and bounded observation](manual-tier.md). The [Stage A

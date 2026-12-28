@@ -395,3 +395,158 @@ fn inactive_target_volume_encoding_is_strict_and_preserves_mapping() {
     new[1..9].fill(0);
     assert!(matches!(load(new), Err(TierError::Unsupported)));
 }
+
+#[test]
+fn pending_tier_record_survives_configuration_changes() {
+    let f = ContractCoreFixture::new("intent").unwrap();
+    let m = f.meta();
+    let t = m.tier_policy_store().unwrap();
+    let mut value = vec![3];
+    // One bounded operation followed by the unchanged v1 policy body.
+    value.extend(
+        postcard::to_stdvec(&(
+            [1u8; 16], 77u64, 8u64, 9u64, 3u64, 2u64, 728u64, [2u8; 32], [3u8; 32], 0u8,
+        ))
+        .unwrap(),
+    );
+    value.extend([1, 1, 0, 0, 0, 0, 0]);
+    let key = b"system.studiofs.tier.0";
+    m.apply_replica_events_to_base(&[studiofs_meta::MetaEvent::SetXattr {
+        ino: CONTROL_INO,
+        name: key.to_vec(),
+        value: value.clone(),
+        flags: 0,
+    }])
+    .unwrap();
+    let v = t.sample(TierTarget::Volume).unwrap();
+    t.compare_and_set(&v, TierChange::Configure(Some("archive".into())))
+        .unwrap();
+    assert!(m.get_xattr(CONTROL_INO, key).unwrap().is_none());
+    let next = t.sample(TierTarget::Volume).unwrap();
+    assert_eq!(next.pending().unwrap().id, [1; 16]);
+    assert_eq!(next.pending(), v.pending());
+}
+
+#[test]
+fn symbolic_policy_never_enables_provider_and_attestation_survives_checkpoint() {
+    let f = ContractCoreFixture::new("provider-enable").unwrap();
+    let m = f.meta();
+    let t = m.tier_policy_store().unwrap();
+    let apply = |change| t.compare_and_set(&t.sample(TierTarget::Volume).unwrap(), change);
+    assert!(!t.configured().unwrap());
+    apply(TierChange::Configure(Some("ARCH".into()))).unwrap();
+    apply(TierChange::HotQuota(std::num::NonZeroU64::new(6000))).unwrap();
+    assert!(!t.configured().unwrap());
+    for (tier, key, value) in [
+        ("STANDARD", "tier", "move"),
+        ("ARCH", "", "v"),
+        ("ARCH", "k", "v?"),
+    ] {
+        assert!(apply(TierChange::RustFs(tier.into(), key.into(), value.into())).is_err());
+    }
+    apply(TierChange::RustFs(
+        "ARCH".into(),
+        "tier".into(),
+        "move".into(),
+    ))
+    .unwrap();
+    assert!(t.configured().unwrap());
+    let checkpoint = m.export_serving_checkpoint_bytes().unwrap();
+    let copy =
+        ContractCoreFixture::new_with_format_info("enabled-copy", f.format_info().clone()).unwrap();
+    let restored = copy.meta();
+    restored
+        .import_serving_checkpoint_bytes(&checkpoint)
+        .unwrap();
+    let policy = restored.tier_policy_store().unwrap();
+    let sample = policy.sample(TierTarget::Volume).unwrap();
+    assert_eq!(sample.rustfs_tag(), Some(&("tier".into(), "move".into())));
+    assert_eq!(sample.hot_quota().unwrap().get(), 6000);
+    apply(TierChange::HotQuota(None)).unwrap();
+    assert!(t.configured().unwrap());
+    apply(TierChange::Configure(None)).unwrap();
+    assert!(!t.configured().unwrap());
+}
+
+#[test]
+fn journal_alone_protects_provider_binding_after_restart() {
+    check_journal_binding(true);
+}
+
+#[test]
+fn tagless_journal_protects_mapping_after_restart() {
+    check_journal_binding(false);
+}
+
+fn check_journal_binding(attested: bool) {
+    use studiofs_meta::tier::{TierIntent, TierOperation};
+    let f = ContractCoreFixture::new("tier-journal").unwrap();
+    let m = f.meta();
+    let t = m.tier_policy_store().unwrap();
+    let attest = || TierChange::RustFs("ARCH".into(), "tier".into(), "move".into());
+    let initial = if attested {
+        attest()
+    } else {
+        TierChange::Configure(Some("ARCH".into()))
+    };
+    t.compare_and_set(&t.sample(TierTarget::Volume).unwrap(), initial)
+        .unwrap();
+    let item = TierIntent {
+        id: [1; 16],
+        ino: 77,
+        epoch: 8,
+        object: 9,
+        policy_revision: 3,
+        head: 2,
+        encoded_len: std::num::NonZeroU64::MIN,
+        digest: [2; 32],
+        binding: [3; 32],
+        operation: TierOperation::Protect,
+    };
+    m.apply_replica_events_to_base(&[studiofs_meta::MetaEvent::SetXattr {
+        ino: CONTROL_INO,
+        name: format!("system.studiofs.tier.receipt.{:020}", item.object).into_bytes(),
+        value: postcard::to_stdvec(&(3_u64, item)).unwrap(),
+        flags: 0,
+    }])
+    .unwrap();
+    let copy =
+        ContractCoreFixture::new_with_format_info("journal-copy", f.format_info().clone()).unwrap();
+    let restored = copy.meta();
+    restored
+        .import_serving_checkpoint_bytes(&m.export_serving_checkpoint_bytes().unwrap())
+        .unwrap();
+    let policy = restored.tier_policy_store().unwrap();
+    let sample = || policy.sample(TierTarget::Volume).unwrap();
+    let before = sample();
+    assert!(before.pending().is_none() && before.receipts().is_empty());
+    assert_eq!(before.rustfs_tag().is_some(), attested);
+    let mut changes = vec![
+        TierChange::Configure(None),
+        TierChange::Configure(Some("OTHER".into())),
+        TierChange::RustFs("OTHER".into(), "tier".into(), "move".into()),
+    ];
+    if attested {
+        changes.push(TierChange::Configure(Some("ARCH".into())));
+        changes.push(TierChange::RustFs(
+            "ARCH".into(),
+            "other".into(),
+            "move".into(),
+        ));
+    }
+    for change in changes {
+        assert!(matches!(
+            policy.compare_and_set(&before, change),
+            Err(TierError::Stale)
+        ));
+        assert!(sample() == before);
+    }
+    policy.compare_and_set(&before, attest()).unwrap();
+    policy
+        .compare_and_set(&sample(), TierChange::HotQuota(None))
+        .unwrap();
+    assert!(matches!(
+        policy.compare_and_set(&sample(), TierChange::Configure(None)),
+        Err(TierError::Stale)
+    ));
+}

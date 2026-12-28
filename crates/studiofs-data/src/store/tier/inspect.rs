@@ -21,24 +21,7 @@ impl DataStore {
     /// The caller must revalidate its serving generation after this call.
     pub async fn inspect_published_object(&self, id: u64) -> Result<InspectedObject> {
         let adapter = self.tier_provider(Capabilities::default())?;
-        let [fragment] = format_fragment_keys(self.data_prefix(), id);
-        let mut found = None;
-        for key in [fragment, format_object_key(self.data_prefix(), id)] {
-            match adapter
-                .send(Method::HEAD, &format!("/{key}"), Buffer::new(), None)
-                .await
-            {
-                Err(TierError::Refused(404)) => continue,
-                Err(e) => return Err(e),
-                Ok((headers, _)) => {
-                    if found.is_some() {
-                        return Err(TierError::Conflict);
-                    }
-                    found = Some((key, headers, SystemTime::now()));
-                }
-            }
-        }
-        let (key, headers, at) = found.ok_or(TierError::Unknown)?;
+        let (key, headers, at) = adapter.canonical_head(id).await?;
         let (encoded_len, class, restore) = head_fields(&headers, at)?;
         let (plain, stats) = self
             .get_payload_by_key_with_stats(&key)
@@ -64,5 +47,40 @@ impl DataStore {
             restore,
             at,
         })
+    }
+}
+
+impl TierProvider<'_> {
+    async fn canonical_head(&self, id: u64) -> Result<(String, http::HeaderMap, SystemTime)> {
+        let [fragment] = format_fragment_keys(self.store.data_prefix(), id);
+        let mut found = None;
+        for key in [fragment, format_object_key(self.store.data_prefix(), id)] {
+            match self
+                .send(Method::HEAD, &format!("/{key}"), Buffer::new(), None)
+                .await
+            {
+                Err(TierError::Refused(404)) => continue,
+                Err(e) => return Err(e),
+                Ok((headers, _)) => {
+                    if found.is_some() {
+                        return Err(TierError::Conflict);
+                    }
+                    found = Some((key, headers, SystemTime::now()));
+                }
+            }
+        }
+        found.ok_or(TierError::Unknown)
+    }
+
+    /// Resolve the exact immutable key and encoded size without reading payload
+    /// data. This is accounting evidence only, never authorization to mutate.
+    pub async fn inventory_head(&self, id: u64) -> Result<(u64, [u8; 32], Observation)> {
+        let (key, headers, at) = self.canonical_head(id).await?;
+        let (len, class, restore) = head_fields(&headers, at)?;
+        Ok((
+            len,
+            self.recovery_binding(&key)?,
+            self.observation(at, class, restore),
+        ))
     }
 }

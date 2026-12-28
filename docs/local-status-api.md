@@ -327,3 +327,54 @@ tokens, IPC endpoints, cache paths, process and session identifiers, service
 addresses, event titles and error text. Loopback TCP is not restricted to one
 account: another user logged in to the same computer can read this report. Mount
 diagnostics IPC keeps its own token and owner-only access.
+
+## Optional local tier evidence (SFS-1256)
+
+The presentation contract accepts an optional `tier` object on the existing
+authenticated Health response, runtime snapshot and each path-status entry.
+Health copies the bounded local `StudioVfs::tier_status()` snapshot. The
+runtime snapshot copies Health. Only a verified observed cycle with a
+controller cut supplies volume totals. Standby, scanning, reconciling,
+blocked and disabled workers supply no totals. A failed pass can report
+`blocked_by_provider` or `blocked_by_authority` and an independently known
+target for at most 30 seconds after the failure. Freshness then describes
+only the diagnostic. Placement and all measured bytes remain unknown.
+Status requests perform
+no manual tier inspection, namespace inventory or provider or controller
+poll.
+
+The worker reports logical service across the volume. Desired hot and cold
+labels summarize explicit requests on single-owner keys. Observed hot and
+cold summarize confirmed service bytes. A mix of both is mixed. Pending
+work is separate and unclassified bytes keep placement unknown. An empty
+inventory can have measured zero bytes without a known placement. The
+worker supplies no per-path generation evidence, so mounted path entries
+omit `tier`. A future path observation must match both identity and
+generation. Never apply a volume estimate to a file.
+
+The same object appears on a dashboard volume and on applicable
+`status --path --json` rows, with the additional computed `freshness`.
+Absent or null objects leave the previous response shape intact. Old
+publishers and disconnected mounts have unknown placement. The UI never
+derives placement from upload counts or cached bytes. The recursive summary
+does not claim aggregate placement from a filtered list of children.
+
+| Field | Meaning |
+| --- | --- |
+| desired | hot, cold, default, mixed or unknown |
+| observed | hot, cold, mixed, pending, restoring or unknown |
+| sampled_unix_ms, valid_until_unix_ms | UTC milliseconds from the local snapshot, with an exclusive validity deadline |
+| restore_expires_unix_ms | Optional earlier deadline for temporary restore evidence |
+| target_bytes | Optional configured hot planning target |
+| hot_bytes, remote_bytes | Confirmed logical encoded bytes for this scope |
+| pending_bytes, unknown_bytes | Pending placement and unclassified logical encoded bytes |
+| reason | Closed code such as budget, cooldown, protected or paused |
+| freshness | fresh, stale or unknown |
+
+Missing measurements remain null. A measured zero is meaningful. Only a
+current sample with both hot and target counts can show excess. Pending
+movement earns no credit. These figures make no claim about physical
+capacity or residency. The worker owns coverage, deduplication and validity
+deadlines. The display suppresses observations after either deadline and
+rejects future samples. Placement is independent of publication. A fully
+synced file may be cold, and `wait-synced` uses the existing sync barrier.

@@ -132,6 +132,7 @@ impl LocalJournal<'_> {
             &batches,
             target_version,
         )?;
+        let committed_tier_page = self.local.tier_capture.prepare(&batches);
         // A page of only this client's own batches mirrors events the local
         // serving view already exposes; see
         // `restore_pending_state_after_self_page_with_state`.
@@ -191,6 +192,9 @@ impl LocalJournal<'_> {
         }
         drop(pending_state);
         drop(position_guard);
+        if let Some(record) = committed_tier_page {
+            record();
+        }
         report(ReplayPageUpdate::Applied(PgSyncPageDiagnostics {
             apply_duration_us: elapsed_micros(apply_started),
             total_duration_us: elapsed_micros(page_started),

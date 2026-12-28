@@ -721,3 +721,28 @@ async fn dashboard_hung_mount_is_bounded_and_does_not_hide_others() {
     assert_eq!(volume(&body, "hung")["state"], "unknown");
     assert_eq!(volume(&body, "idle")["state"], "disconnected");
 }
+
+#[tokio::test]
+#[cfg(unix)]
+async fn tier_presentation_local_ipc() {
+    let root = tempfile::tempdir().unwrap();
+    known_volume(root.path(), "idle");
+    let owner = mount(root.path(), "demo", "live", MountRecordStatus::Live);
+    let mut sample = health();
+    let t = now();
+    sample["tier"] = json!({"desired":"cold","observed":"mixed","sampled_unix_ms":t,"valid_until_unix_ms":t+60000,
+        "target_bytes":100,"hot_bytes":120,"pending_bytes":0,"unknown_bytes":null,"reason":"budget","private":"must-never-leak"});
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (_, body) = tokio::join!(serve(&owner, false, sample, rx), async {
+        let b = status(root.path()).await;
+        tx.send(()).unwrap();
+        b
+    });
+    let v = volume(&body, "demo");
+    assert_eq!(v["tier"]["observed"], "mixed", "{v}");
+    assert_eq!(v["tier"]["pending_bytes"], 0);
+    assert_eq!(v["tier"]["hot_bytes"], 120);
+    assert!(v["tier"]["unknown_bytes"].is_null());
+    assert!(volume(&body, "idle")["tier"].is_null());
+    assert!(!body.to_string().contains("must-never-leak"));
+}

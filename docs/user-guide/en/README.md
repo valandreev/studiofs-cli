@@ -39,6 +39,7 @@
 - [18. What StudioFS Is Suited For, and Where to Be Careful](18-studiofs-workloads.md)
 - [19. Sync, Bad Wi-Fi, and Other Surprises](19-sync-bad-wi-fi-and-other-surprises.md)
 - [20. Cache: Why Is the Cloud Using My SSD?](20-cache-why-is-the-cloud-using-my-ssd.md)
+- [Keep active projects hot with RustFS](rustfs-tiering.md)
 - [21. Two People, One File: Collaboration and Conflicts](21-two-people-one-file-collaboration-and-conflicts.md)
 - [22. Settings, Status and Activity](22-settings-status-and-activity.md)
 - [31. Local Scratch Layer and `.studiofsignore`](31-scratch-layer-and-studiofsignore.md)
@@ -48,6 +49,7 @@
 
 - [23. Deleting Files: There Is No Magic Trash Can](23-deleting-files-there-is-no-magic-trash-can.md)
 - [24. Snapshots: A Time Machine for Your Volume](24-snapshots-a-time-machine-for-your-volume.md)
+- [Linux published-file mirror and offline recovery](https://github.com/valandreev/studiofs-cli/blob/main/docs/backup.md)
 - [25. Migrating StudioFS Metadata to a New PostgreSQL Server](25-migrating-studiofs-metadata-to-new-postgresql-server.md)
 - [26. Credentials, Encryption and Access](26-credentials-encryption-and-access.md)
 - [27. Maintenance and Removing a Volume](27-maintenance-and-removing-a-volume.md)

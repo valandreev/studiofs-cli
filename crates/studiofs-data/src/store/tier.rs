@@ -274,6 +274,28 @@ impl DataStore {
 }
 
 impl TierProvider<'_> {
+    /// Bind recovery to the original unversioned store and operator-owned mapping.
+    pub fn recovery_binding(&self, key: &str) -> Result<[u8; 32]> {
+        let cfg = &self.store.config;
+        let tier = self.caps.rustfs.as_ref().ok_or(TierError::Unsupported)?;
+        let tag = self.caps.tag.as_ref().ok_or(TierError::Unsupported)?;
+        let mut hash = Sha256::new();
+        for part in [
+            self.store.volume_uuid(),
+            &cfg.endpoint,
+            &cfg.bucket,
+            key,
+            &tier.version,
+            &tier.tier,
+            &tag.key,
+            &tag.value,
+        ] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+        Ok(hash.finalize().into())
+    }
+
     // Only GET and HEAD may be replayed. A lost write reply must be reconciled
     // by observing the original key. Never send these requests through redirects.
     async fn send(
@@ -347,7 +369,8 @@ impl TierProvider<'_> {
         result
     }
 
-    async fn check_rule(&self) -> Result<()> {
+    /// Check the exact operator-owned lifecycle rule and versioning without mutation.
+    pub async fn check_rule(&self) -> Result<()> {
         if let Some(rustfs) = &self.caps.rustfs {
             let tag = self.caps.tag.as_ref().ok_or(TierError::Unsupported)?;
             let (_, versioning) = self
@@ -422,6 +445,15 @@ impl TierProvider<'_> {
         if len != object.encoded_len {
             return Err(TierError::Identity);
         }
+        Ok(self.observation(at, class, restore))
+    }
+
+    fn observation(
+        &self,
+        at: SystemTime,
+        class: Option<&str>,
+        restore: RestoreState,
+    ) -> Observation {
         let placement = match class {
             Some("STANDARD") => Placement::Standard,
             None if self.caps.rustfs.is_some() => Placement::Standard,
@@ -431,12 +463,12 @@ impl TierProvider<'_> {
             }
             _ => Placement::Unknown,
         };
-        Ok(Observation {
+        Observation {
             at,
             placement,
             restore,
             selected: Err(TierError::Unsupported),
-        })
+        }
     }
 
     async fn tags(&self, object: &PublishedPayload) -> Result<xml::Tags> {
@@ -486,6 +518,16 @@ impl TierProvider<'_> {
     /// Merge or withdraw only the owned tag, then confirm the entire set.
     /// Selection does not promise transition. Withdrawal cannot undo a transition.
     pub async fn select(&self, object: &PublishedPayload, selected: bool) -> Result<RequestState> {
+        self.select_checked(object, selected, || true).await
+    }
+
+    /// Perform the last metadata check after verification and immediately before PUT.
+    pub async fn select_checked(
+        &self,
+        object: &PublishedPayload,
+        selected: bool,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<RequestState> {
         let tag = self.caps.tag.as_ref().ok_or(TierError::Unsupported)?;
         let head = self.head(object).await?;
         self.verify(object).await?;
@@ -498,6 +540,9 @@ impl TierProvider<'_> {
             return Err(TierError::Unsupported);
         }
         tags.update(tag, selected)?;
+        if !admit() {
+            return Err(TierError::Conflict);
+        }
         self.send(
             Method::PUT,
             &format!("/{}?tagging", object.key),
@@ -517,6 +562,17 @@ impl TierProvider<'_> {
         object: &PublishedPayload,
         days: u32,
         renew: Option<SystemTime>,
+    ) -> Result<RequestState> {
+        self.restore_checked(object, days, renew, || true).await
+    }
+
+    /// Perform the last metadata check immediately before POST.
+    pub async fn restore_checked(
+        &self,
+        object: &PublishedPayload,
+        days: u32,
+        renew: Option<SystemTime>,
+        admit: impl FnOnce() -> bool,
     ) -> Result<RequestState> {
         if !self.caps.rustfs.as_ref().is_some_and(|r| r.restore) || !matches!(days, 1 | 3) {
             return Err(TierError::Unsupported);
@@ -540,6 +596,9 @@ impl TierProvider<'_> {
         }
         self.check_rule().await?;
         self.verify(object).await?;
+        if !admit() {
+            return Err(TierError::Conflict);
+        }
         let body = format!("<RestoreRequest><Days>{days}</Days></RestoreRequest>");
         self.send(
             Method::POST,

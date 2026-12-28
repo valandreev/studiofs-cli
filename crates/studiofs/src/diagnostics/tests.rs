@@ -3908,3 +3908,25 @@ fn ipc_v6_golden_replies_preserve_unknown_counts_and_typed_outcomes() {
 
 #[cfg(unix)]
 mod ipc_v7;
+
+#[test]
+fn tier_presentation_optional_wire() {
+    for tier in [
+        serde_json::Value::Null,
+        serde_json::json!({"observed":"mixed","hot_bytes":0,"remote_bytes":null,"private":"secret-fixture"}),
+    ] {
+        let mut wire = serde_json::to_value(DiagnosticsHealthSnapshot::default()).unwrap();
+        assert!(wire.get("tier").is_none());
+        wire["tier"] = tier.clone();
+        let h: DiagnosticsHealthSnapshot = serde_json::from_value(wire).unwrap();
+        let r = DiagnosticsRuntimeSnapshot::from_health(h);
+        let output = serde_json::to_value(r).unwrap();
+        if tier.is_null() {
+            assert!(output.get("tier").is_none());
+        } else {
+            assert_eq!(output["tier"]["hot_bytes"], 0);
+            assert!(output["tier"]["remote_bytes"].is_null());
+            assert!(output["tier"].get("private").is_none());
+        }
+    }
+}

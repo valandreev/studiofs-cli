@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use studiofs_vfs::vfs::tier::{MAX_PATHS, TierAction, TierQuery};
 
 #[derive(Debug, clap::Args)]
-#[command(about = "Show or change mounted tier policy as JSON. No payload movement")]
+#[command(about = "Inspect or configure mounted tier policy and automatic placement")]
 pub(super) struct TierArgs {
     #[command(subcommand)]
     command: Operation,
@@ -12,14 +12,18 @@ pub(super) struct TierArgs {
 
 #[derive(Debug, clap::Subcommand)]
 enum Operation {
-    /// Set a mapping, disable the mapping, or record an inactive soft target
+    /// Set a mapping, disable placement or change the soft target
     Configure {
         volume: PathBuf,
         #[arg(required_unless_present_any = ["disable", "hot_quota"], conflicts_with_all = ["disable", "hot_quota"])]
         mapping: Option<String>,
+        /// Attest RustFS 1.1.0 and exclusive control of this lifecycle tag (KEY=VALUE).
+        /// A configured target activates background placement on writable Linux mounts.
+        #[arg(long="rustfs-1-1-0-tag",requires="mapping",value_parser=parse_tag)]
+        rustfs_tag: Option<(String, String)>,
         #[arg(long)]
         disable: bool,
-        /// Save a planning target (bytes or binary units), or off. No automatic placement or admission control.
+        /// Set the soft logical hot target (bytes or binary units), or off. Never caps writes.
         #[arg(long, conflicts_with = "disable", value_parser = parse_hot_quota, value_name = "SIZE|off")]
         hot_quota: Option<HotQuota>,
         #[arg(long)]
@@ -70,6 +74,15 @@ struct Walk {
 #[derive(Clone, Debug)]
 struct HotQuota(Option<std::num::NonZeroU64>);
 
+fn parse_tag(raw: &str) -> Result<(String, String), String> {
+    raw.split_once('=')
+        .filter(|(k, v)| {
+            studiofs_meta::tier::valid_mapping(k) && studiofs_meta::tier::valid_mapping(v)
+        })
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .ok_or_else(|| "expected an exclusive KEY=VALUE tag".into())
+}
+
 fn parse_hot_quota(raw: &str) -> Result<HotQuota, String> {
     if raw == "off" {
         return Ok(HotQuota(None));
@@ -86,6 +99,7 @@ impl TierArgs {
             Operation::Configure {
                 volume,
                 mapping,
+                rustfs_tag,
                 hot_quota,
                 dry_run,
                 ..
@@ -94,7 +108,12 @@ impl TierArgs {
                 None,
                 match hot_quota {
                     Some(HotQuota(bytes)) => TierAction::HotQuota(*bytes),
-                    None => TierAction::Configure(mapping.clone()),
+                    None => match (mapping, rustfs_tag) {
+                        (Some(name), Some((key, value))) => {
+                            TierAction::RustFs(name.clone(), key.clone(), value.clone())
+                        }
+                        _ => TierAction::Configure(mapping.clone()),
+                    },
                 },
                 *dry_run,
                 false,
@@ -170,11 +189,12 @@ impl TierArgs {
 
 #[cfg(test)]
 #[test]
-fn tier_cli_parses_only_manual_policy_operations() {
+fn tier_cli_parses_only_qualified_provider_options() {
     use super::Cli;
     use clap::Parser;
     for args in [
         "configure vol archive --dry-run",
+        "configure vol ARCH1242 --rustfs-1-1-0-tag tier=move",
         "configure vol --disable",
         "configure vol --hot-quota 6000000000000 --dry-run",
         "configure vol --hot-quota off",
@@ -192,6 +212,9 @@ fn tier_cli_parses_only_manual_policy_operations() {
     }
     for args in [
         "configure vol",
+        "configure vol --rustfs-1-1-0-tag tier=move",
+        "configure vol ARCH --rustfs-1-1-0-tag tier=",
+        "configure vol ARCH --rustfs-1-1-0-tag tier=x=y",
         "configure vol --hot-quota 0",
         "configure vol --hot-quota 18446744073709551616",
         "configure vol archive --hot-quota 10",

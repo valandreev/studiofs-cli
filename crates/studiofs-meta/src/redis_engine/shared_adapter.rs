@@ -194,6 +194,63 @@ impl std::fmt::Debug for RedisEventLogAdapter {
 }
 
 impl RedisEventLogAdapter {
+    /// Read one owner edge, count and protection interval in one read-only call.
+    pub(crate) async fn sole_tier_reference(
+        &self,
+        volume_id: i64,
+        uuid: &str,
+        head: u64,
+        ino: u64,
+        object: u64,
+        ctx: &RemoteCallContext,
+    ) -> SharedMetadataResult<bool> {
+        let keys = self.volume_keys(volume_id)?;
+        let mut cmd = redis::cmd("EVAL_RO");
+        cmd.arg(include_str!("lua/tier_reference.lua"))
+            .arg(9)
+            .arg(&keys.janitor_protection_keys()[..])
+            .arg(&keys.snap_iref)
+            .arg(&keys.trash_auth)
+            .arg(uuid)
+            .arg(head)
+            .arg(ino)
+            .arg(object);
+        Ok(matches!(
+            query(self.transport.as_ref(), &cmd, "tier_reference", ctx).await?,
+            redis::Value::Int(1)
+        ))
+    }
+
+    pub(crate) async fn tier_inventory(
+        &self,
+        volume_id: i64,
+        uuid: &str,
+        head: u64,
+        cursor: (u8, u64),
+        ctx: &RemoteCallContext,
+    ) -> SharedMetadataResult<Vec<String>> {
+        let keys = self.volume_keys(volume_id)?;
+        let mut cmd = redis::cmd("EVAL_RO");
+        cmd.arg(include_str!("lua/tier_inventory.lua"))
+            .arg(9)
+            .arg(&keys.janitor_protection_keys()[..])
+            .arg(&keys.snap_iref)
+            .arg(&keys.trash_auth)
+            .arg(uuid)
+            .arg(head)
+            .arg(cursor.0)
+            .arg(cursor.1);
+        let invalid = || integrity("tier_inventory", "invalid reference row");
+        let redis::Value::Array(rows) =
+            query(self.transport.as_ref(), &cmd, "tier_inventory", ctx).await?
+        else {
+            return Err(invalid());
+        };
+        rows.iter()
+            .map(|row| String::from_utf8(bytes_of(row).ok_or_else(invalid)?).map_err(|_| invalid()))
+            .collect()
+    }
+
     /// Creates an adapter over any [`RedisCommandTransport`] under `prefix`.
     #[must_use]
     pub fn new(transport: Arc<dyn RedisCommandTransport>, prefix: RedisKeyPrefix) -> Self {

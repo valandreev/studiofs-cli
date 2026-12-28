@@ -1,9 +1,10 @@
 # Protection and logical hot-byte evidence
 
-[ADR 0023](adr/0023-manual-tier-policy.md) and the
-[Linux Stage A stop](sfs-1250-linux-tier-gate.md) still apply. Only the
-[inactive shared target](manual-tier.md#save-a-planning-target) is implemented
-from SFS-1251. Stage A, residency accounting and Stage B automation remain open.
+This report records the original inactive-target checkpoint and its
+limitations. The [current mounted workflow](manual-tier.md#enable-a-soft-logical-target)
+uses explicit RustFS opt-in, bounded logical estimates and
+[shared foreground evidence](sfs-1252-shared-demand.md). Exact physical
+residency remains unknown. See [ADR 0023](adr/0023-manual-tier-policy.md).
 
 ## Optional control record
 
@@ -124,7 +125,7 @@ An independent provider change can occur without a metadata event. Show
 dated observations separately. Keep total occupancy unknown until expiry
 and coverage semantics are proven. No inference from disk or cluster totals.
 
-## Foreground demand remains deferred
+## Foreground demand at the original checkpoint
 
 SFS-1252 requires explicit foreground origin at the successful caller boundary.
 [Read windows](../crates/studiofs-vfs/src/vfs/io_ops.rs) can fetch more bytes
@@ -134,6 +135,6 @@ returned or accepted bytes tied to the actual generation, never speculative
 windows, retries, scrubs, restore copies, snapshots or headless backup.
 Unseen is unknown. A bounded, decaying peer summary needs duplicate and
 restart handling, a clock-skew policy and a separate p95/p99 comparison
-with collection off. The current head lacks a verified common origin contract
+with collection off. That revision lacked a verified common origin contract
 for those callers. No counters, queues, timers, atime updates or peer traffic
 were added. No performance parity claim is made.

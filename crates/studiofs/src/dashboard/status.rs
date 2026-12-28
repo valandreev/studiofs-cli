@@ -68,6 +68,8 @@ struct Volume {
     state: State,
     reason: Option<Reason>,
     mount: Option<Mount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tier: Option<crate::tier_status::View>,
     sync: Option<SyncHealth>,
     metadata: Option<Metadata>,
     cache: Option<Cache>,
@@ -140,6 +142,7 @@ impl Volume {
             state,
             reason,
             mount: None,
+            tier: None,
             sync: None,
             metadata: None,
             cache: None,
@@ -207,6 +210,10 @@ impl Volume {
             metadata: Some(Metadata::read(&value["synchronization"]["state"])),
             cache: Some(Cache::read(&value["write_path"], space)),
             transfer: Some(Transfer::read(&value)),
+            tier: value.get("tier").filter(|v| v.is_object()).map(|v| {
+                crate::tier_status::Tier::read(v)
+                    .view(health.validity == Validity::Fresh, now_unix_millis())
+            }),
             sync: Some(health),
             recent_events: events,
             ..Self::new(name, state, reason)

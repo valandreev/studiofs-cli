@@ -39,6 +39,7 @@
 - [18. Для чого підходить StudioFS і де варто бути обережними](18-studiofs-workloads.md)
 - [19. Синхронізація, поганий Wi-Fi та інші несподіванки](19-sync-bad-wi-fi-and-other-surprises.md)
 - [20. Кеш: чому хмара використовує мій SSD?](20-cache-why-is-the-cloud-using-my-ssd.md)
+- [Як тримати активні проєкти на гарячому рівні RustFS](rustfs-tiering.md)
 - [21. Двоє людей, один файл: співпраця та конфлікти](21-two-people-one-file-collaboration-and-conflicts.md)
 - [22. Налаштування, стан та активність](22-settings-status-and-activity.md)
 - [31. Локальний scratch-шар та `.studiofsignore`](31-scratch-layer-and-studiofsignore.md)
@@ -48,6 +49,7 @@
 
 - [23. Видалення файлів: чарівного кошика немає](23-deleting-files-there-is-no-magic-trash-can.md)
 - [24. Знімки: машина часу для вашого тому](24-snapshots-a-time-machine-for-your-volume.md)
+- [Дзеркало опублікованих файлів у Linux і відновлення без StudioFS](https://github.com/valandreev/studiofs-cli/blob/main/docs/backup.uk.md)
 - [25. Перенесення метаданих StudioFS на новий сервер PostgreSQL](25-migrating-studiofs-metadata-to-new-postgresql-server.md)
 - [26. Облікові дані, шифрування та доступ](26-credentials-encryption-and-access.md)
 - [27. Обслуговування та видалення тому](27-maintenance-and-removing-a-volume.md)

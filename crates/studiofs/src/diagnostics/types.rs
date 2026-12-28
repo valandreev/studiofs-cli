@@ -198,6 +198,8 @@ impl<'de> Deserialize<'de> for DiagnosticsWritePath {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct DiagnosticsHealthSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<crate::tier_status::Tier>,
     pub generated_unix_ms: u64,
     pub ingress: VfsIngressStats,
     pub upload: DiagnosticsUpload,
@@ -233,6 +235,8 @@ pub(crate) struct DiagnosticsProcessSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct DiagnosticsRuntimeSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<crate::tier_status::Tier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_scrub: Option<studiofs_vfs::VfsCacheScrubSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,6 +276,7 @@ impl DiagnosticsRuntimeSnapshot {
             scratch_status: None,
             logical_quota: None,
             schema_version: DIAGNOSTICS_RUNTIME_SNAPSHOT_SCHEMA_VERSION,
+            tier: health.tier,
             generated_unix_ms: health.generated_unix_ms,
             sync_safety: health.sync_safety,
             process: DiagnosticsProcessSnapshot::default(),
