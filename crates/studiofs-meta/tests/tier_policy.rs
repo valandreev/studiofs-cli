@@ -467,3 +467,64 @@ fn symbolic_policy_never_enables_provider_and_attestation_survives_checkpoint() 
     apply(TierChange::Configure(None)).unwrap();
     assert!(!t.configured().unwrap());
 }
+
+#[test]
+fn journal_alone_protects_provider_binding_after_restart() {
+    use studiofs_meta::tier::{TierIntent, TierOperation};
+    let f = ContractCoreFixture::new("tier-journal").unwrap();
+    let m = f.meta();
+    let t = m.tier_policy_store().unwrap();
+    let attest = || TierChange::RustFs("ARCH".into(), "tier".into(), "move".into());
+    t.compare_and_set(&t.sample(TierTarget::Volume).unwrap(), attest())
+        .unwrap();
+    let item = TierIntent {
+        id: [1; 16],
+        ino: 77,
+        epoch: 8,
+        object: 9,
+        policy_revision: 3,
+        head: 2,
+        encoded_len: std::num::NonZeroU64::MIN,
+        digest: [2; 32],
+        binding: [3; 32],
+        operation: TierOperation::Protect,
+    };
+    m.apply_replica_events_to_base(&[studiofs_meta::MetaEvent::SetXattr {
+        ino: CONTROL_INO,
+        name: format!("system.studiofs.tier.receipt.{:020}", item.object).into_bytes(),
+        value: postcard::to_stdvec(&(3_u64, item)).unwrap(),
+        flags: 0,
+    }])
+    .unwrap();
+    let copy =
+        ContractCoreFixture::new_with_format_info("journal-copy", f.format_info().clone()).unwrap();
+    let restored = copy.meta();
+    restored
+        .import_serving_checkpoint_bytes(&m.export_serving_checkpoint_bytes().unwrap())
+        .unwrap();
+    let policy = restored.tier_policy_store().unwrap();
+    let sample = || policy.sample(TierTarget::Volume).unwrap();
+    let before = sample();
+    assert!(before.pending().is_none() && before.receipts().is_empty());
+    assert!(before.rustfs_tag().is_some());
+    for change in [
+        TierChange::Configure(None),
+        TierChange::Configure(Some("ARCH".into())),
+        TierChange::RustFs("ARCH".into(), "other".into(), "move".into()),
+        TierChange::RustFs("OTHER".into(), "tier".into(), "move".into()),
+    ] {
+        assert!(matches!(
+            policy.compare_and_set(&before, change),
+            Err(TierError::Stale)
+        ));
+        assert!(sample() == before);
+    }
+    policy.compare_and_set(&before, attest()).unwrap();
+    policy
+        .compare_and_set(&sample(), TierChange::HotQuota(None))
+        .unwrap();
+    assert!(matches!(
+        policy.compare_and_set(&sample(), TierChange::Configure(None)),
+        Err(TierError::Stale)
+    ));
+}

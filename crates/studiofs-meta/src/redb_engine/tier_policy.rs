@@ -138,6 +138,33 @@ impl RedbMetaEngine {
         Ok(true)
     }
 
+    pub(crate) fn validate_tier_change(
+        tx: &RedbWriteTransaction<'_>,
+        expected: &TierSnapshot,
+        change: &TierChange,
+    ) -> Result<(), TierError> {
+        if &Self::tier_snapshot(tx, expected.target.clone())? != expected {
+            return Err(TierError::Stale);
+        }
+        if expected.changes_provider_binding(change) {
+            // Retire clears pending but leaves the per-object journal. Seek
+            // just its first key in each layer, including after checkpoint import.
+            let prefix = encode_xattr_key(tier::CONTROL_INO, &[tier::PREFIX, b"receipt."].concat());
+            for table in [XATTRS_TABLE, BASE_XATTRS_TABLE] {
+                let rows = tx
+                    .open_table(table)
+                    .map_err(|e| MetaError::Storage(e.to_string()))?;
+                let mut range = rows.range(prefix.as_slice()..).map_err(MetaError::from)?;
+                if let Some((key, _)) = range.next().transpose().map_err(MetaError::from)?
+                    && key.value().starts_with(&prefix)
+                {
+                    return Err(TierError::Stale);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn tier_snapshot(
         tx: &RedbWriteTransaction<'_>,
         target: TierTarget,
@@ -368,9 +395,7 @@ impl TierPolicyStore for RedbMetaEngine {
         {
             return Err(TierError::Unsupported);
         }
-        if &Self::tier_snapshot(&tx, expected.target.clone())? != expected {
-            return Err(TierError::Stale);
-        }
+        Self::validate_tier_change(&tx, expected, &change)?;
         let (event, receipt) = expected.event(change, false)?;
         write(&tx, &event)?;
         tx.commit()?;

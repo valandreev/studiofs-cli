@@ -134,9 +134,11 @@ impl TierPolicyStore for PgMetaEngine {
             .replication_lock
             .lock()
             .map_err(|_| MetaError::Storage("replication lock poisoned".into()))?;
-        if &self.sample(expected.target.clone())? != expected {
-            return Err(TierError::Stale);
-        }
+        crate::RedbMetaEngine::validate_tier_change(
+            &self.local.begin_write_txn()?,
+            expected,
+            &change,
+        )?;
         self.recheck_mount_access()?;
         let journal = |id: u64| -> Result<_, TierError> {
             Ok(self

@@ -148,6 +148,15 @@ mod tests {
 
     #[test]
     fn pending_intent_protects_mapping_and_tag() {
+        check_binding(Some(intent()), Vec::new());
+    }
+
+    #[test]
+    fn settled_receipt_protects_mapping_and_tag() {
+        check_binding(None, vec![intent()]);
+    }
+
+    fn check_binding(pending: Option<TierIntent>, receipts: Vec<TierIntent>) {
         let snapshot = TierSnapshot {
             target: TierTarget::Volume,
             uuid: String::new(),
@@ -157,7 +166,8 @@ mod tests {
             volume: Record {
                 mapping: Some("ARCH".into()),
                 rustfs_tag: Some(("tier".into(), "move".into())),
-                pending: Some(intent()),
+                pending,
+                receipts,
                 ..Default::default()
             },
             inode: Record::default(),

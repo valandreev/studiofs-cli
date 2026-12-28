@@ -71,8 +71,11 @@ a source can remove its remote version. Do not configure automatic expiry or rem
 A late hot request can race a dispatched transition. Removing the tag does
 not cancel it or return bytes. Reads continue through RustFS. The worker
 reconciles and can restore or renew when observed state and budget permit.
-Disabling the mapping stops reconciliation too. It leaves in-flight provider
-operations, existing tags and policy records intact.
+StudioFS refuses to disable or replace an attested mapping or its tag while
+a pending operation or a retained receipt depends on it. Repeating the exact
+mapping and tag is safe. Use `--hot-quota off` to stop automatic selection
+while keeping reconciliation available. A successful `--disable` stops
+reconciliation and preserves the target.
 
 ## Enable a soft logical target
 

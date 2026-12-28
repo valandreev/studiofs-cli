@@ -227,6 +227,20 @@ impl TierSnapshot {
             .map(|a| a.committed_content_epoch)
     }
 
+    pub(crate) fn changes_provider_binding(&self, change: &TierChange) -> bool {
+        // Legacy unbound records must still allow recovery by reattestation.
+        let Some((key, value)) = self.rustfs_tag() else {
+            return false;
+        };
+        match change {
+            TierChange::Configure(_) => true, // also clears the exclusive tag
+            TierChange::RustFs(mapping, k, v) => {
+                self.mapping() != Some(mapping.as_str()) || key != k || value != v
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn event(
         &self,
         change: TierChange,
@@ -235,11 +249,8 @@ impl TierSnapshot {
         if shared && !self.binding_published {
             return Err(TierError::Stale);
         }
-        // Preserve an attested recovery binding. Older pending records without
-        // a tag must still allow reattestation, subject to the worker's digest check.
-        if self.pending().is_some()
-            && self.rustfs_tag().is_some()
-            && matches!(change, TierChange::Configure(_) | TierChange::RustFs(..))
+        if self.changes_provider_binding(&change)
+            && (self.pending().is_some() || !self.receipts().is_empty())
         {
             return Err(TierError::Stale);
         }

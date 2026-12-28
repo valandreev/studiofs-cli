@@ -92,8 +92,10 @@ studiofs tier configure media --hot-quota off
 studiofs tier configure media --disable
 ```
 
-The first command leaves manual placement active. The second disables the
-mapping and reconciliation. By itself it preserves the target. Neither
-command cancels provider work already accepted.
+Use the first command to stop automatic selection and keep manual placement
+active. The second disables the mapping and reconciliation while preserving
+the target. StudioFS refuses to disable or change the mapping or its tag
+while pending work or retained receipts depend on them. Neither command
+cancels provider work already accepted.
 
 [Contents](README.md) · [Українська](/docs/uk/rustfs-tiering/)
