@@ -3,7 +3,10 @@
 pub mod budget;
 pub mod cycle;
 pub mod dispatch;
-#[cfg(all(feature = "shared-demand", target_os = "linux"))]
+#[cfg(all(
+    feature = "shared-demand",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 pub mod mounted;
 pub mod status;
 use super::*;
@@ -337,10 +340,16 @@ impl StudioVfs {
                 None
             }
             TierAction::RustFs(name, k, v) => {
-                if !cfg!(all(feature = "shared-demand", target_os = "linux"))
-                    || ![name, k, v]
-                        .into_iter()
-                        .all(|s| studiofs_meta::tier::valid_mapping(s))
+                if !cfg!(all(
+                    feature = "shared-demand",
+                    any(
+                        target_os = "linux",
+                        target_os = "macos",
+                        target_os = "windows"
+                    )
+                )) || ![name, k, v]
+                    .into_iter()
+                    .all(|s| studiofs_meta::tier::valid_mapping(s))
                     || matches!(name.as_str(), "STANDARD" | "REDUCED_REDUNDANCY")
                 {
                     return Err(ControlError::Unsupported);
@@ -431,8 +440,14 @@ impl StudioVfs {
         report.volume_revision = current.volume_revision();
         report.hot_quota_bytes = current.hot_quota().map(std::num::NonZeroU64::get);
         report.worker = self.tier_status();
-        report.automatic_placement = cfg!(all(feature = "shared-demand", target_os = "linux"))
-            && current.rustfs_tag().is_some()
+        report.automatic_placement = cfg!(all(
+            feature = "shared-demand",
+            any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows"
+            )
+        )) && current.rustfs_tag().is_some()
             && current.hot_quota().is_some();
         if current.rustfs_tag().is_some() && !report.automatic_placement {
             report.movement = "manual: background qualification required".into();

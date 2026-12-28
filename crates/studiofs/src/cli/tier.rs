@@ -18,7 +18,7 @@ enum Operation {
         #[arg(required_unless_present_any = ["disable", "hot_quota"], conflicts_with_all = ["disable", "hot_quota"])]
         mapping: Option<String>,
         /// Attest RustFS 1.1.0 and exclusive control of this lifecycle tag (KEY=VALUE).
-        /// A configured target activates background placement on writable Linux mounts.
+        /// A hot quota requests background placement on writable shared mounts with shared-demand.
         #[arg(long="rustfs-1-1-0-tag",requires="mapping",value_parser=parse_tag)]
         rustfs_tag: Option<(String, String)>,
         #[arg(long)]
