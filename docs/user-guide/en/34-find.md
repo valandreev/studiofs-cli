@@ -1,7 +1,7 @@
 # 34. Find frames and files on a mount
 
-Use `studiofs find` in a development build with Find support on both the
-CLI and the running mount. To list the EXRs modified in the last week
+`studiofs find` has been available since v0.3.4. Both the CLI and the running
+mount must support Find. To list the EXRs modified in the last week
 under `seq01` on volume `projectfs`, run
 
 ```sh
