@@ -1,4 +1,5 @@
 //! XChaCha20-Poly1305 encryption for SFEC remote objects.
+pub mod byos;
 
 use crate::envelope::{
     DEFAULT_SFEC_FRAME_SIZE, SFEC_VERSION, SfecAlgorithm, SfecEnvelope, SfecError, SfecHeader,
