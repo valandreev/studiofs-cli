@@ -328,3 +328,7 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
         task.await.unwrap().unwrap();
     }
 }
+
+#[cfg(all(test, feature = "redis"))]
+#[path = "../redis_engine/byos/portable.rs"]
+mod portable;
