@@ -243,6 +243,93 @@ fn tier_policy_overwrite_keeps_incoming_identity_and_reset_clears_protection() {
 }
 
 #[test]
+fn tier_policy_first_scratch_promotion_inherits_tracked_parent() {
+    use std::collections::HashSet;
+    use studiofs_meta::schema::InodeAttr;
+    for rename in [true, false] {
+        let f = ContractCoreFixture::new("promoted").unwrap();
+        let m = f.meta();
+        let t = m.tier_policy_store().unwrap();
+        let dir = m.create_dir(ROOT_INO, b"tracked", 0, 0, 0o755).unwrap();
+        let parent = TierTarget::entry(ROOT_INO, b"tracked", dir.ino);
+        t.compare_and_set(&t.sample(parent).unwrap(), TierChange::Set(TierChoice::Hot))
+            .unwrap();
+        let from = if rename { ROOT_INO } else { dir.ino };
+        let s = InodeAttr::new_dir(701, from, 0, 0, 0o755);
+        m.create_scratch_entry(from, b"dir", &s).unwrap();
+        m.create_scratch_entry(
+            s.ino,
+            b"file",
+            &InodeAttr::new_file(702, s.ino, 0, 0, 0o644),
+        )
+        .unwrap();
+        let frozen = HashSet::from([701, 702]);
+        if rename {
+            m.promote_scratch_entry((from, b"dir"), (dir.ino, b"dir"), 701, &frozen, false)
+                .unwrap();
+        } else {
+            m.promote_scratch_in_place(from, b"dir", 701, &frozen, &HashSet::new(), Some("writer"))
+                .unwrap();
+        }
+        for target in [
+            TierTarget::entry(dir.ino, b"dir", 701),
+            TierTarget::entry(701, b"file", 702),
+        ] {
+            let row = t.sample(target).unwrap();
+            assert_eq!(row.choice(), Some(&TierChoice::Hot));
+            assert!(!row.explicit());
+        }
+    }
+}
+
+#[test]
+fn published_tier_objects_are_generation_bound_unique_and_bounded() {
+    use studiofs_meta::{MetaEvent, engine::MetaInodes, schema::*};
+    let f = ContractCoreFixture::new("objects").unwrap();
+    let m = f.meta();
+    let t = m.tier_policy_store().unwrap();
+    let mut a = m.create_file(ROOT_INO, b"f", 0, 0, 0o644).unwrap();
+    let target = TierTarget::entry(ROOT_INO, b"f", a.ino);
+    assert!(
+        t.published_objects(&t.sample(target.clone()).unwrap(), 8)
+            .is_err()
+    );
+    let slices = [11, 12, 11]
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let pos = i as u32 * 4;
+            SliceRecord {
+                slice_id: SliceId(i as u64 + 1),
+                order: SliceOrder(i as u64 + 1),
+                range: SliceRange::new(pos, pos + 4).unwrap(),
+                payload: Some(PayloadRef::new_full(id, 4)),
+                payload_state: PayloadRefState::Published,
+            }
+        })
+        .collect();
+    a.size = 12;
+    a.committed_size = 12;
+    a.content_epoch = 1;
+    a.committed_content_epoch = 1;
+    m.apply_replica_events_to_base(&[MetaEvent::PublishRegularFileBaseSlices {
+        ino: a.ino,
+        chunk_slices: vec![(ChunkId(0), slices)],
+    }])
+    .unwrap();
+    m.set_attr(&a).unwrap();
+    let sample = t.sample(target).unwrap();
+    assert_eq!(t.published_objects(&sample, 2).unwrap(), vec![11, 12]);
+    assert!(t.published_objects(&sample, 1).is_err());
+    a.content_epoch += 1;
+    m.set_attr(&a).unwrap();
+    assert!(matches!(
+        t.published_objects(&sample, 2),
+        Err(TierError::Stale)
+    ));
+}
+
+#[test]
 fn tier_policy_replay_preserves_nonzero_logical_usage_and_unlink() {
     use studiofs_meta::{MetaEvent, engine::MetaInodes};
     let writer = ContractCoreFixture::new("tier-writer").unwrap();
@@ -277,4 +364,34 @@ fn tier_policy_replay_preserves_nonzero_logical_usage_and_unlink() {
             ..
         }]
     ));
+}
+
+#[test]
+fn inactive_target_volume_encoding_is_strict_and_preserves_mapping() {
+    use studiofs_meta::MetaEvent;
+    let f = ContractCoreFixture::new("target-wire").unwrap();
+    let m = f.meta();
+    let store = m.tier_policy_store().unwrap();
+    let load = |value| {
+        m.apply_replica_events_to_base(&[MetaEvent::SetXattr {
+            ino: CONTROL_INO,
+            name: b"system.studiofs.tier.0".to_vec(),
+            value,
+            flags: 0,
+        }])
+        .unwrap();
+        store.sample(TierTarget::Volume)
+    };
+    // v1 record, revision 1, no selection, mapping "a", no fence or head.
+    let old = vec![1, 1, 0, 0, 1, 1, b'a', 0, 0];
+    assert_eq!(load(old.clone()).unwrap().mapping(), Some("a"));
+    let mut new = vec![2];
+    new.extend(42u64.to_le_bytes());
+    new.extend(&old[1..]);
+    assert_eq!(load(new.clone()).unwrap().mapping(), Some("a"));
+    for invalid in [new[..8].to_vec(), vec![3], [new.as_slice(), &[0]].concat()] {
+        assert!(matches!(load(invalid), Err(TierError::Unsupported)));
+    }
+    new[1..9].fill(0);
+    assert!(matches!(load(new), Err(TierError::Unsupported)));
 }

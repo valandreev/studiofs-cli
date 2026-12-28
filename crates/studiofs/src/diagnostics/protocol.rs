@@ -3,6 +3,10 @@ use super::*;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum DiagnosticsRequest {
+    Tier {
+        auth_token: String,
+        query: studiofs_vfs::vfs::tier::TierQuery,
+    },
     Find(Box<find::FindRequest>),
     SessionInfo {
         auth_token: String,
@@ -211,6 +215,9 @@ pub(super) enum DiagnosticsRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum DiagnosticsResponse {
+    Tier {
+        report: Box<studiofs_vfs::vfs::tier::TierReport>,
+    },
     FindBatch {
         entries: Vec<find::FindEntry>,
     },

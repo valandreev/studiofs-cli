@@ -119,7 +119,7 @@ pub use pg_dsn::{
     STUDIOFS_METADATA_DB, StudioPgDsns, ensure_studiofs_database, resolve_studiofs_pg_dsns,
 };
 #[cfg(feature = "postgres")]
-pub use pg_engine::{PgMetaEngine, PgOpenOptions, PgSnapshotBackend};
+pub use pg_engine::{PgMetaEngine, PgOpenOptions, PgSnapshotBackend, backup_source};
 #[cfg(feature = "postgres")]
 pub use pg_transport::connect_studiofs_postgres;
 pub use read_only::ReadOnlyMetaEngine;

@@ -171,6 +171,7 @@ pub(crate) mod model;
 pub(crate) mod paths;
 mod profiling;
 mod protocol;
+mod tier;
 mod types;
 mod workflow;
 

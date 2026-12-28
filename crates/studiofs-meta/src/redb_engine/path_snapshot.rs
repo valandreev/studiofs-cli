@@ -338,3 +338,18 @@ impl PathReadSnapshot for LocalPathSnapshot {
         Ok(())
     }
 }
+
+#[cfg(feature = "postgres")]
+impl RedbMetaEngine {
+    pub(crate) fn backup_name_absent(&self, parent: Ino, name: &[u8]) -> MetaResult<bool> {
+        let txn = self.begin_read_txn()?;
+        let key = encode_dentry_key(parent, name);
+        let (entry, _) = Self::lookup_merged_exact_key_from_opened_tables(
+            &txn.open_table(BASE_DENTRIES_TABLE).map_err(storage)?,
+            &txn.open_table(DENTRIES_TABLE).map_err(storage)?,
+            &txn.open_table(DENTRY_TOMBSTONES_TABLE).map_err(storage)?,
+            &key,
+        )?;
+        Ok(entry.is_none())
+    }
+}

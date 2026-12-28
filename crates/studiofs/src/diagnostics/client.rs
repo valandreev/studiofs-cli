@@ -787,6 +787,30 @@ impl LocalDiagnosticsClient {
         Ok(stream)
     }
 
+    pub(crate) async fn tier(
+        &self,
+        query: studiofs_vfs::vfs::tier::TierQuery,
+    ) -> Result<studiofs_vfs::vfs::tier::TierReport> {
+        let request = DiagnosticsRequest::Tier {
+            auth_token: self.discovery.auth_token.clone(),
+            query,
+        };
+        if serde_json::to_vec(&request)?.len() >= MAX_DIAGNOSTICS_REQUEST_FRAME_BYTES {
+            anyhow::bail!("tier request exceeds frame limit")
+        }
+        let stream = self.connect(Some(FIND_PROTOCOL_VERSION)).await?;
+        match send_request(stream, request).await? {
+            DiagnosticsResponse::Tier { report } => Ok(*report),
+            DiagnosticsResponse::Error { code, .. } if code == "busy" => {
+                anyhow::bail!("mount busy")
+            }
+            DiagnosticsResponse::Error { code, .. } if code == "tier_unavailable" => {
+                anyhow::bail!("tier scope unavailable or changed")
+            }
+            _ => anyhow::bail!("tier request unsupported"),
+        }
+    }
+
     pub(crate) async fn find(
         &self,
         root: Vec<u8>,

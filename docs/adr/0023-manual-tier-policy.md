@@ -156,8 +156,10 @@ baseline. LIST plus HEAD spans time and cannot provide an atomic snapshot.
 
 ## Deferred automatic target
 
-`--hot-quota` would be an optional shared, revisioned per-volume soft target,
-off by default. Reject activation until Stage A acceptance, immediate read-through,
+[SFS-1251](../sfs-1251-protection.md) permits storing an optional shared,
+revisioned per-volume `--hot-quota` planning target, off by default. Saving
+a target grants no authority to activate automatic placement, now or after
+an upgrade. Reject activation until Stage A acceptance, immediate read-through,
 trustworthy residency including expiry, safe coordination and explicit approval
 are all present. A logical estimate alone does not unlock it. Never reject
 writes or promise physical headroom. With those gates met, one fenced coordinator

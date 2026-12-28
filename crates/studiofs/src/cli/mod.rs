@@ -4,6 +4,8 @@ use clap::{Parser, Subcommand};
 
 pub(crate) const WRITE_PATH_OBSERVABILITY_FILE: &str = "write_path_observability.json";
 
+#[cfg(target_os = "linux")]
+mod backup;
 pub mod bench;
 pub(crate) mod benchmark_engine;
 pub mod cache_layout;
@@ -26,6 +28,7 @@ pub mod mount_profile;
 pub mod mount_profile_stub;
 pub mod mounted_runtime;
 pub mod mupdate;
+mod tier;
 #[cfg(not(unix))]
 pub use self::mount_profile_stub as mount_profile;
 #[cfg(unix)]
@@ -159,6 +162,12 @@ pub(crate) fn argument_error_exit() -> Option<i32> {
     while let Some(arg) = args.next() {
         if arg == "--log-level" {
             args.next();
+        } else if arg == "backup" {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Invalid backup arguments. See studiofs backup --help"
+            );
+            return Some(2);
         } else if arg == "doctor" {
             let _ = writeln!(
                 std::io::stderr(),
@@ -191,6 +200,7 @@ pub(crate) fn argument_error_exit() -> Option<i32> {
 impl Cli {
     pub(crate) fn read_only_exit(&self) -> anyhow::Result<Option<i32>> {
         match &self.command {
+            Commands::Tier(args) => args.execute().map(Some),
             Commands::Find(args) => args.execute().map(Some),
             Commands::Status(args) => args.execute().map(Some),
             Commands::WaitSynced(args) => path_sync::Query::Wait(args).execute().map(Some),
@@ -199,6 +209,11 @@ impl Cli {
             Commands::Fsck(args) if args.check_only => args.check().map(Some),
             _ => Ok(None),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_backup(&self) -> bool {
+        matches!(self.command, Commands::Backup(_))
     }
 
     pub(crate) fn log_level(&self) -> &str {
@@ -254,6 +269,8 @@ enum Commands {
     /// Update mutable shared S3 volume settings
     Umeta(umeta::UmetaArgs),
     Discover(discovery::DiscoverArgs),
+    #[cfg(target_os = "linux")]
+    Backup(backup::BackupArgs),
     Mount(mount::MountArgs),
     Smount(smount::SmountArgs),
     Umount(umount::UmountArgs),
@@ -262,6 +279,7 @@ enum Commands {
     Dashboard(dashboard::DashboardArgs),
     /// Diagnose a volume without mounting or repairing it
     Doctor(doctor::DoctorArgs),
+    Tier(tier::TierArgs),
     Find(find::FindArgs),
     Status(status::StatusArgs),
     WaitSynced(path_sync::WaitArgs),
@@ -290,6 +308,8 @@ impl Commands {
             Self::Compression(args) => args.dispatch(),
             Self::Umeta(args) => args.dispatch(),
             Self::Discover(args) => args.dispatch(),
+            #[cfg(target_os = "linux")]
+            Self::Backup(args) => args.dispatch(),
             Self::Mount(args) => args.dispatch(),
             Self::Smount(args) => args.dispatch(),
             Self::Umount(args) => args.dispatch(),
@@ -297,6 +317,7 @@ impl Commands {
             Self::Scratch(args) => args.dispatch(),
             Self::Dashboard(args) => args.dispatch(),
             Self::Doctor(_) => anyhow::bail!("doctor requires read-only startup"),
+            Self::Tier(_) => anyhow::bail!("tier requires diagnostics startup"),
             Self::Find(_) => anyhow::bail!("find requires read-only startup"),
             Self::Status(_) | Self::WaitSynced(_) => {
                 anyhow::bail!("status and wait-synced require read-only startup")
@@ -612,4 +633,22 @@ mod tests {
         let cmd = Cli::command();
         assert_no_direct_io_in_command(&cmd);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn backup_cli_args() {
+    use clap::Parser;
+    assert!(Cli::try_parse_from(["studiofs", "backup", "vol", "/mirror"]).is_ok());
+    assert!(
+        Cli::try_parse_from([
+            "studiofs",
+            "backup",
+            "vol",
+            "/mirror",
+            "--download-mbps",
+            "0"
+        ])
+        .is_err()
+    );
 }

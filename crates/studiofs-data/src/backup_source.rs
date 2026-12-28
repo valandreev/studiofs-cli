@@ -28,9 +28,23 @@ pub enum CopyError {
     /// Staging failed independently of the source.
     #[error("staging stream failed")]
     Sink,
+    /// Staging exhausted target capacity.
+    #[error("mirror target full")]
+    Full,
+    /// Staging lost write access.
+    #[error("mirror target read-only")]
+    ReadOnly,
     /// Coalesce the work and return to it later.
     #[error("published generation keeps changing")]
     Busy,
+}
+
+fn sink(e: std::io::Error) -> CopyError {
+    match e.kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => CopyError::Full,
+        std::io::ErrorKind::ReadOnlyFilesystem => CopyError::ReadOnly,
+        _ => CopyError::Sink,
+    }
 }
 
 async fn object(store: &DataStore, id: u64) -> Result<Vec<u8>, CopyError> {
@@ -40,7 +54,7 @@ async fn object(store: &DataStore, id: u64) -> Result<Vec<u8>, CopyError> {
         .iter()
         .enumerate()
     {
-        let (encrypted, _) =
+        let (encrypted, stats) =
             store
                 .get_payload_by_key_with_stats(key)
                 .await
@@ -51,6 +65,10 @@ async fn object(store: &DataStore, id: u64) -> Result<Vec<u8>, CopyError> {
                     DataError::Crypto(_) | DataError::Object(_) => CopyError::Corrupt,
                     _ => CopyError::Unavailable,
                 })?;
+        store
+            .charge_download_bytes(stats.encrypted_bytes, false)
+            .await
+            .map_err(|_| CopyError::Unavailable)?;
         let (fragment, _) = store
             .decode_payload_with_checksum(encrypted)
             .await
@@ -84,13 +102,13 @@ async fn span(
         let range = bytes
             .get(reference.offset as usize..end as usize)
             .ok_or(CopyError::Corrupt)?;
-        out.write_all(range).map_err(|_| CopyError::Sink)?;
+        out.write_all(range).map_err(sink)?;
     } else {
         const ZERO: &[u8] = &[0; 65536];
         let mut remaining = len as usize;
         while remaining > 0 {
             let count = remaining.min(ZERO.len());
-            out.write_all(&ZERO[..count]).map_err(|_| CopyError::Sink)?;
+            out.write_all(&ZERO[..count]).map_err(sink)?;
             remaining -= count;
         }
     }
@@ -123,7 +141,7 @@ async fn retry<G: Eq, W>(
     mut attempt: impl AsyncFnMut(&mut W) -> Result<(G, G, Result<(), CopyError>), CopyError>,
 ) -> Result<(G, W), CopyError> {
     for index in 0..3 {
-        let mut out = stage().map_err(|_| CopyError::Sink)?;
+        let mut out = stage().map_err(sink)?;
         let (expected, current, result) = attempt(&mut out).await?;
         if current != expected || (index == 0 && result == Err(CopyError::Unavailable)) {
             continue;
@@ -142,18 +160,28 @@ pub async fn copy_latest<W: Write>(
     path: &[Vec<u8>],
     stage: impl FnMut() -> std::io::Result<W>,
 ) -> Result<(Generation, W), CopyError> {
+    copy_throttled(source, path, stage, Default::default()).await
+}
+
+pub(crate) async fn copy_throttled<W: Write>(
+    source: &mut BackupSource,
+    path: &[Vec<u8>],
+    stage: impl FnMut() -> std::io::Result<W>,
+    limit: std::sync::Arc<crate::payload_throttle::PayloadThrottle>,
+) -> Result<(Generation, W), CopyError> {
     source.reconcile().await.map_err(|_| CopyError::Source)?;
     retry(stage, async |out: &mut W| {
         let file = source.file(path).map_err(|_| CopyError::Source)?;
         let expected = file.generation().clone();
         let config = DataStoreConfig::from(source.settings().map_err(|_| CopyError::Source)?);
 
-        let result = match DataStore::with_profile(&config, IoProfile::Read) {
-            Ok(store) => stream(&store, &file, out).await,
-            Err(_) => Err(CopyError::Unavailable),
-        };
-        if result == Err(CopyError::Sink) {
-            return Err(CopyError::Sink);
+        let result =
+            match DataStore::with_profile_and_throttle(&config, IoProfile::Read, limit.clone()) {
+                Ok(store) => stream(&store, &file, out).await,
+                Err(_) => Err(CopyError::Unavailable),
+            };
+        if let Err(e @ (CopyError::Sink | CopyError::Full | CopyError::ReadOnly)) = result {
+            return Err(e);
         }
         source.reconcile().await.map_err(|_| CopyError::Source)?;
         let latest = source.file(path).map_err(|_| CopyError::Source)?;
@@ -213,11 +241,32 @@ mod tests {
         part.source = ResolvedSliceSource::Base;
         span(&store, &mut output, part.clone()).await.unwrap();
         assert_eq!(output, b"\0\0\0\0pack");
+        struct Full(bool);
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Ok(1);
+                }
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert_eq!(
+            span(&store, &mut Full(true), part.clone()).await,
+            Err(CopyError::Full)
+        );
         part.payload.as_mut().unwrap().offset = 65535;
         assert_eq!(
             span(&store, &mut output, part).await,
             Err(CopyError::Corrupt)
         );
+        store.cancel_payload_transfers();
+        assert!(matches!(
+            object(&store, 91).await,
+            Err(CopyError::Unavailable)
+        ));
         op.write(key, vec![0; 64]).await.unwrap();
         assert!(object(&store, 91).await.is_err());
         assert_eq!(object(&store, 92).await, Err(CopyError::Missing));
@@ -267,4 +316,15 @@ mod tests {
         .await;
         assert_eq!(busy, Err(CopyError::Busy));
     }
+}
+
+#[tokio::test]
+async fn backup_source_capacity() {
+    let error = retry::<u64, Vec<u8>>(
+        || Err(std::io::ErrorKind::StorageFull.into()),
+        async |_| Ok((1, 1, Ok(()))),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "mirror target full");
 }

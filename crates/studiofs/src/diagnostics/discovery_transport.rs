@@ -301,7 +301,7 @@ pub(super) async fn run_server(
     // An idle or stalled peer must never hold up unmount indefinitely.
     if let Some(paths) = source.path_diagnostics() {
         paths.cancel.cancel();
-        // A Find handler holds its slot until it has joined its worker. Drain
+        // A find or tier handler holds its slot until it has joined its worker. Drain
         // those handlers before the general client deadline can abort them.
         let _idle = paths
             .find_slots
@@ -434,6 +434,23 @@ where
             return find::write_reply(&mut writer, paths::PathError::InvalidRequest.response())
                 .await;
         };
+        if let DiagnosticsRequest::Tier {
+            auth_token: provided,
+            query,
+        } = request
+        {
+            if provided != auth_token {
+                return find::write_reply(&mut writer, session_service::unauthorized_response())
+                    .await;
+            }
+            let Some(paths) = source
+                .path_diagnostics()
+                .filter(|_| negotiated == Some(FIND_PROTOCOL_VERSION))
+            else {
+                return find::write_reply(&mut writer, tier::unsupported()).await;
+            };
+            return tier::serve(paths, query, &mut reader, &mut writer).await;
+        }
         if let DiagnosticsRequest::Find(request) = request {
             if request.auth_token != auth_token {
                 return find::write_reply(&mut writer, session_service::unauthorized_response())

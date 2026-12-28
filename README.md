@@ -20,7 +20,7 @@ to check a clip or folder. Close the writer first, then run
 be catching up. See the [status guide](docs/user-guide/en/22-settings-status-and-activity.md#check-a-file-or-folder)
 and [upgrade guide](docs/user-guide/en/32-upgrades-and-version-compatibility.md).
 
-The current development build adds [`studiofs find`](docs/user-guide/en/34-find.md)
+Since v0.3.4, you can use [`studiofs find`](docs/user-guide/en/34-find.md)
 to search a running mount by name, size, time or publication state.
 
 - **Mounted access to heavy media**
@@ -263,7 +263,7 @@ studiofs mount myvolume Y:
 | `dashboard` | Open the read-only local dashboard |
 | `status` | Show volume status or check a mounted file or directory with `--path` |
 | `wait-synced` | Wait for a mounted path’s captured changes to reach shared storage |
-| [`find`](docs/user-guide/en/34-find.md) | Search the live mount and stream matching paths (development build) |
+| [`find`](docs/user-guide/en/34-find.md) | Search the live mount and stream matching paths (since v0.3.4) |
 | `settings` | Show or update persistent client settings and runtime tuning |
 | `trash-days` | Show or change the shared trash retention period in whole days |
 | `quota` | Show or change the shared logical byte quota (`unlimited` removes it) |

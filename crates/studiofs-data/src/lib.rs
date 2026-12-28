@@ -22,3 +22,7 @@ pub use store::{
 };
 /// Verified headless backup reads.
 pub mod backup_source;
+
+/// Dedicated local directory mirror.
+#[cfg(target_os = "linux")]
+pub mod backup_target;

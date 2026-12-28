@@ -8,6 +8,14 @@ impl TierPolicyStore for PgMetaEngine {
         self.local.sample(target)
     }
 
+    fn published_objects(
+        &self,
+        expected: &TierSnapshot,
+        limit: usize,
+    ) -> Result<Vec<u64>, TierError> {
+        self.local.published_objects(expected, limit)
+    }
+
     fn compare_and_set(
         &self,
         expected: &TierSnapshot,

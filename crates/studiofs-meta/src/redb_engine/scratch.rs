@@ -1512,6 +1512,7 @@ impl RedbMetaEngine {
                 }
             }
 
+            Self::promoted_tier(txn, &attr)?;
             remove_scratch_inode_aux_in_txn(txn, ino)?;
             {
                 let mut dentries = txn.open_table(SCRATCH_DENTRIES).map_err(storage_error)?;
