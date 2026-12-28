@@ -44,8 +44,20 @@ Live checks remain mandatory before --qualified. Confirm disposable PostgreSQL s
 
 From the worktree root, inspect the plan first. Replace the example identity and paths. On Windows use py -3 and equivalent PowerShell arguments. Preflight stops at the first blocker. It creates no containers, directories or reports and reports live readiness as unknown.
 
+For the Unix example, first verify the official v0.3.3 archive for this host against the independently obtained release checksum. Extract it into an owned directory and replace the example IPC_DIR below with the directory containing both studiofs and BUILD-INFO.json. The manifest supplies the expected executable digest. Never derive the expected value by hashing an unverified binary.
+
 ```sh
 python3 -B tools/release/qa.py plan
+IPC_DIR=/absolute/path/to/verified-v0.3.3
+export STUDIOFS_V033_BIN="$IPC_DIR/studiofs"
+IPC_SHA256=$(python3 -B -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    info = json.load(f)
+if info["version"] != "0.3.3":
+    sys.exit("Expected v0.3.3")
+print(info["binary_sha256"])
+' "$IPC_DIR/BUILD-INFO.json") || exit 1
 # Linux example only if /tmp is an explicitly qualified local volume.
 # On macOS select an unused path such as /Volumes/Storage/qa1234567890.
 set -- --logs target/q1 --fixture qa1234567890 --tmp /tmp/qa1234567890 --ipc-sha256 "$IPC_SHA256"

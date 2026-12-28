@@ -185,6 +185,7 @@ fn backup_source_rejects_writer_root() {
 
 #[test]
 fn backup_source_first_open_hides_unlocked_marker() {
+    let _guard = crate::test_process_guard();
     use super::backup_source::{bind, bind_with};
     let root = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
     let info = format_info("role", "uuid", "invalid", 1);
@@ -216,6 +217,7 @@ fn backup_source_first_open_hides_unlocked_marker() {
 
 #[test]
 fn backup_source_preserves_unproven_replica_and_rejects_empty_marker() {
+    let _guard = crate::test_process_guard();
     use super::backup_source::bind;
     let root = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
     let info = format_info("role", "uuid", "invalid", 1);
@@ -259,14 +261,16 @@ fn interrupted_bind(stage: &str) {
         panic!("missing interruption point");
     }
     let root = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
-    let status = std::process::Command::new(exe)
-        .arg(std::thread::current().name().unwrap())
-        .arg("--exact")
-        .env(CHILD, stage)
-        .current_dir(root.path())
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(73));
+    let output = crate::test_child_output(
+        std::process::Command::new(exe)
+            .arg(std::thread::current().name().unwrap())
+            .arg("--exact")
+            .env(CHILD, stage)
+            .current_dir(root.path()),
+        std::time::Duration::from_secs(60),
+    );
+    assert_eq!(output.status.code(), Some(73));
+    let _guard = crate::test_process_guard();
     let marker = root.path().join("backup-role");
     assert_eq!(marker.exists(), stage == "published");
     if stage != "created" {
@@ -303,6 +307,7 @@ fn backup_source_exit_before_write() {
 
 #[test]
 fn backup_source_unavailable_link_preserves_reserved_identity() {
+    let _guard = crate::test_process_guard();
     use super::backup_source::{bind, bind_with};
     let root = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
     let info = format_info("role", "uuid", "invalid", 1);
@@ -341,6 +346,7 @@ fn backup_source_refuses_unproven_staging_and_aliases() {
 
 #[test]
 fn backup_source_resumes_partial_key_and_accepts_original_marker() {
+    let _guard = crate::test_process_guard();
     use super::backup_source::bind;
     let root = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
     let info = format_info("role", "uuid", "invalid", 1);

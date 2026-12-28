@@ -621,7 +621,7 @@ fn redb_recovery_process_exit_recovers_metadata_barrier_and_consistent_volatile_
 
     let dir = studiofs_test_support::workspace_target_tempdir("redb-durability-crash-");
     let path = dir.path().join("metadata.redb");
-    let output = studiofs_test_support::output_within(
+    let output = crate::test_child_output(
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

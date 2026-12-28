@@ -599,7 +599,7 @@ fn redb_44_and_50_handles_conflict_across_processes() {
     let dir = studiofs_test_support::workspace_target_tempdir("redb-mixed-processes-");
     let path = dir.path().join("metadata.redb");
     let probe = |mode: &str| {
-        let out = studiofs_test_support::output_within(
+        let out = crate::test_child_output(
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -660,7 +660,7 @@ fn redb_access_interrupted_writer_requires_repair_from_a_writable_open() {
 
     let dir = studiofs_test_support::workspace_target_tempdir("redb-interrupted-");
     let path = dir.path().join("metadata.redb");
-    let exit = studiofs_test_support::output_within(
+    let exit = crate::test_child_output(
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
