@@ -18,9 +18,22 @@ every restart. The Windows command runs headless and accepts Ctrl+C.
   originally moved the source after preparation. Validate original spelling
   before Windows path normalization. A separate test showed `output.` could
   otherwise claim `output`.
-- [x] Run focused NTFS controls. All 15 backup_target cases passed, including
+- [x] Run focused NTFS controls. All 17 backup_target cases passed, including
   interrupted writes, post-rename recovery, marker contention, junctions,
   hard links, case collisions and successful replacement with attribute loss.
+
+## Review follow-up
+
+The first native run used both disposable loopback controllers. Restarted
+and fresh mirror trees matched the offline oracle. Review then exposed
+three additional failure cases. A directory handle beneath the volume
+passed the drive anchor check, an unverified stage reservation could be
+overwritten on the next job and one invalid source name aborted a scan.
+Each now has a focused regression. Check the volume GUID root before
+walking, recover before reserving again and mark coverage incomplete
+while delivering representable siblings. Close the disposition handle
+before flushing the parent. The read-only flag test now verifies the
+read-only error category without mutating a real volume.
 
 ## Provisioning and limits
 

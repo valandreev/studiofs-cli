@@ -251,7 +251,33 @@ pub fn require_local_drive(letter: u8) -> io::Result<()> {
     }
 }
 
+fn check_volume(fs: &[u16; 16], flags: u32) -> io::Result<()> {
+    if fs[..5] != [78, 84, 70, 83, 0] {
+        return Err(refused());
+    }
+    if flags & 0x80000 != 0 {
+        return Err(io::ErrorKind::ReadOnlyFilesystem.into());
+    }
+    Ok(())
+}
+#[test]
+fn ntfs_read_only_volume() {
+    let mut fs = [0u16; 16];
+    fs[..4].copy_from_slice(&[78, 84, 70, 83]);
+    assert_eq!(
+        check_volume(&fs, 0x80000).unwrap_err().kind(),
+        io::ErrorKind::ReadOnlyFilesystem
+    );
+}
 pub fn available(dir: &File) -> io::Result<u64> {
+    volume_space(dir, false)
+}
+/// A DOS drive can name a subtree. Its apparent root must resolve to
+/// the volume itself so the caller cannot skip any real ancestor.
+pub fn require_volume_root(dir: &File) -> io::Result<()> {
+    volume_space(dir, true).map(|_| ())
+}
+fn volume_space(dir: &File, require_root: bool) -> io::Result<u64> {
     let mut fs = [0u16; 16];
     let mut flags = 0;
     let mut path = vec![0u16; 32768];
@@ -269,9 +295,7 @@ pub fn available(dir: &File) -> io::Result<u64> {
             fs.as_mut_ptr(),
             16,
         ))?;
-        if fs[..5] != [78, 84, 70, 83, 0] || flags & 0x80000 != 0 {
-            return Err(refused());
-        }
+        check_volume(&fs, flags)?;
         let n = GetFinalPathNameByHandleW(
             handle(dir),
             path.as_mut_ptr(),
@@ -280,6 +304,14 @@ pub fn available(dir: &File) -> io::Result<u64> {
         ) as usize;
         if n == 0 || n >= path.len() {
             return Err(refused());
+        }
+        if require_root {
+            let full = String::from_utf16(&path[..n]).map_err(|_| refused())?;
+            if !full.starts_with(r"\\?\Volume{")
+                || full.split_once('}').map(|(_, tail)| tail) != Some("\\")
+            {
+                return Err(refused());
+            }
         }
         ok(GetDiskFreeSpaceExW(
             path.as_ptr(),

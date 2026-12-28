@@ -46,6 +46,13 @@ pub(super) fn absolute(path: &Path) -> io::Result<PathBuf> {
     }
     std::path::absolute(path)
 }
+pub(super) fn validate_drive(volume: &File) -> io::Result<()> {
+    if volume.metadata()?.file_attributes() & 1024 != 0 {
+        return Err(conflict());
+    }
+    nt::require_volume_root(volume)?;
+    Ok(())
+}
 fn walk(path: &Path, private: bool) -> io::Result<Vec<File>> {
     let absolute = absolute(path)?;
     let mut parts = absolute.components();
@@ -64,10 +71,7 @@ fn walk(path: &Path, private: bool) -> io::Result<Vec<File>> {
         .custom_flags(0x02200000)
         .share_mode(7)
         .open(format!("{}:\\", char::from(d)))?;
-    if volume.metadata()?.file_attributes() & 1024 != 0 {
-        return Err(conflict());
-    }
-    nt::available(&volume)?;
+    validate_drive(&volume)?;
     let mut stack = vec![volume];
     let mut parts = parts.peekable();
     while let Some(part) = parts.next() {

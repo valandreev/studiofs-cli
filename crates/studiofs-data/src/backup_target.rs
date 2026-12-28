@@ -564,7 +564,12 @@ impl Target {
         let parent = self.parent(path)?;
         let name = format!(".sfs-tmp-{}", uuid::Uuid::new_v4()).into_bytes();
         #[cfg(windows)]
-        self.persist(b"creating", &(path, &name))?;
+        {
+            // Attribute refresh can follow a deferred job in the same poll.
+            // Never overwrite evidence for an earlier, unbound stage.
+            self.recover()?;
+            self.persist(b"creating", &(path, &name))?;
+        }
         let file = platform::create_stage(&parent, &name, directory)?;
         let temporary = recovery::Temporary {
             path: path.to_vec(),

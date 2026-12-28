@@ -45,6 +45,24 @@ fn discard(tx: &WriteTransaction, k: &[u8]) -> io::Result<()> {
     }
     Ok(())
 }
+fn scan_key(path: &[Vec<u8>]) -> io::Result<Option<Vec<u8>>> {
+    #[cfg(windows)]
+    if path.iter().any(|part| component(part).is_err()) {
+        return Ok(None);
+    }
+    key(b'f', path).map(Some)
+}
+#[cfg(windows)]
+#[test]
+fn backup_target_ntfs_skip_unrepresentable_in_scan() {
+    let mut keys = Vec::new();
+    for name in [b"CON".as_slice(), b"a:stream", b"ok", b"\xff"] {
+        if let Some(k) = scan_key(&[name.to_vec()]).unwrap() {
+            keys.push(k);
+        }
+    }
+    assert_eq!(keys, [b"fok\0".to_vec()]);
+}
 impl Target {
     fn intact(&self, r: &Record) -> io::Result<bool> {
         Ok(self.verified(r)?.is_some())
@@ -148,6 +166,10 @@ impl Target {
                 if path.len() > 256 {
                     return Err(conflict());
                 }
+                let Some(k) = scan_key(&path)? else {
+                    complete = false;
+                    continue;
+                };
                 let action = match binding.kind {
                     FileType::Directory => {
                         stack.push((path.clone(), vec![]));
@@ -169,7 +191,6 @@ impl Target {
                         continue;
                     }
                 };
-                let k = key(b'f', &path)?;
                 let encoded = encode(&action)?;
                 if index
                     .insert(k.as_slice(), encoded.as_slice())

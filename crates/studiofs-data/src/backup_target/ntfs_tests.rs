@@ -75,6 +75,7 @@ fn backup_target_ntfs_unproven_stage() {
     let mut f = platform::create_stage(&a.dir, &name, false).unwrap();
     f.write_all(b"unknown").unwrap();
     drop(f);
+    assert!(a.stage(&[b"other".to_vec()], false).is_err());
     drop(a);
     assert!(Target::open(&s, &t, "vol", "a").is_err());
     assert_eq!(
@@ -138,4 +139,10 @@ fn backup_target_ntfs_rejects_root_alias_before_normalization() {
     let alias = d.path().join("output.");
     assert!(Target::open(&s, &alias, "vol", "a").is_err());
     assert_eq!(std::fs::read_dir(t).unwrap().count(), 0);
+}
+
+#[test]
+fn backup_target_ntfs_rejects_subdirectory_as_drive_anchor() {
+    let (_d, _s, t) = fixture();
+    assert!(platform::validate_drive(&root(&t).unwrap()).is_err());
 }
