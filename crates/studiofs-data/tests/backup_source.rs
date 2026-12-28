@@ -239,6 +239,42 @@ fn run(valkey: bool, binary: Option<&std::path::Path>) {
         assert!(idle.complete);
         assert!(!idle.scanned);
         assert_eq!((idle.delivered, idle.deferred), (0, 0));
+        // The payload is already unavailable. Attribute-only updates must
+        // reuse the verified local bytes, even across a cold restart.
+        let mut edited = writer
+            .get_attr(generation.binding.chain.last().unwrap().1)
+            .unwrap();
+        for (execute, mtime) in [
+            (true, edited.mtime),
+            (true, 1_234_567_890),
+            (false, 2_345_678_901),
+        ] {
+            edited.mode = if execute { 0o755 } else { 0o644 };
+            edited.mtime = mtime;
+            writer.set_attr(&edited).unwrap();
+            writer.flush_metadata().unwrap();
+            if !execute {
+                drop(target);
+                target = studiofs_data::backup_target::Target::open(
+                    _inventory.path(),
+                    output.path(),
+                    &generation.binding.volume,
+                    "*",
+                )
+                .unwrap();
+            }
+            let result = rt.block_on(target.poll(&mut source, &cancel)).unwrap();
+            assert!(result.complete && result.deferred == 0);
+            assert_eq!(result.scanned, !execute);
+            assert!(target.pending(1).unwrap().is_empty());
+            let meta = std::fs::metadata(&saved).unwrap();
+            assert_eq!(meta.mode() & 0o777, if execute { 0o700 } else { 0o600 });
+            assert_eq!(
+                meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+                edited.mtime
+            );
+            assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+        }
         publish(3);
         rt.block_on(store.delete_by_key(&key(ids[31]))).unwrap();
         let empty = writer.create_dir(ROOT_INO, b"empty", 0, 0, 0o755).unwrap();

@@ -84,6 +84,55 @@ struct Id(u64, u64, u64);
 fn same_directory(a: Id, b: Id) -> bool {
     a.0 == b.0 && a.1 == b.1
 }
+// ".." at a bind root leads to its namespace parent, not its backing
+// parent. Map the canonical path through the descriptor's mount ID instead.
+fn backing_path(path: &Path, mount: u64, mounts: &[u8]) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let decode_path = |field: &[u8]| -> io::Result<PathBuf> {
+        let mut bytes = Vec::new();
+        let mut parts = field.split(|&b| b == b'\\');
+        bytes.extend_from_slice(parts.next().ok_or_else(conflict)?);
+        for part in parts {
+            let (escape, rest) = part.split_at_checked(3).ok_or_else(conflict)?;
+            bytes.push(match escape {
+                b"040" => b' ',
+                b"011" => b'\t',
+                b"012" => b'\n',
+                b"134" => b'\\',
+                _ => return Err(conflict()),
+            });
+            bytes.extend_from_slice(rest);
+        }
+        let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+        if !path.is_absolute() {
+            return Err(conflict());
+        }
+        Ok(path)
+    };
+    let wanted = mount.to_string();
+    for line in mounts.split(|&b| b == b'\n') {
+        let mut fields = line.split(|&b| b == b' ');
+        if fields.next() == Some(wanted.as_bytes()) {
+            let base = decode_path(fields.nth(2).ok_or_else(conflict)?)?;
+            let point = decode_path(fields.next().ok_or_else(conflict)?)?;
+            return Ok(base.join(path.strip_prefix(point).map_err(|_| conflict())?));
+        }
+    }
+    Err(conflict())
+}
+fn disjoint((a, left): (&Path, Id), (b, right): (&Path, Id), mounts: &[u8]) -> io::Result<()> {
+    if a.starts_with(b) || b.starts_with(a) || same_directory(left, right) {
+        return Err(conflict());
+    }
+    if left.0 == right.0 && left.2 != right.2 {
+        let a = backing_path(a, left.2, mounts)?;
+        let b = backing_path(b, right.2, mounts)?;
+        if a.starts_with(&b) || b.starts_with(&a) {
+            return Err(conflict());
+        }
+    }
+    Ok(())
+}
 fn id(f: &File) -> io::Result<Id> {
     let m = f.metadata()?;
     let st = fs::statx(f, "", fs::AtFlags::EMPTY_PATH, fs::StatxFlags::MNT_ID)?;
@@ -136,17 +185,30 @@ impl Target {
     /// First use requires an empty target. Subsequent opens require the same
     /// marker, filesystem, directory, volume and effective ACL principal.
     pub fn open(state: &Path, target: &Path, volume: &str, principal: &str) -> io::Result<Self> {
+        Self::open_for_client(state, state, target, volume, principal)
+    }
+    /// Also exclude the entire persistent client root, including bind aliases.
+    pub fn open_for_client(
+        client: &Path,
+        state: &Path,
+        target: &Path,
+        volume: &str,
+        principal: &str,
+    ) -> io::Result<Self> {
         let path = std::path::absolute(target)?;
         let dir = root(&path)?;
         let local = root(state)?;
         let state_path = state.canonicalize()?;
         let target_path = path.canonicalize()?;
-        if state_path.starts_with(&target_path)
-            || target_path.starts_with(&state_path)
-            || same_directory(id(&local)?, id(&dir)?)
-            || volume.is_empty()
-            || principal.trim().is_empty()
-        {
+        let output = (target_path.as_path(), id(&dir)?);
+        let mounts = std::fs::read("/proc/self/mountinfo")?;
+        disjoint((&state_path, id(&local)?), output, &mounts)?;
+        disjoint(
+            (&client.canonicalize()?, id(&root(client)?)?),
+            output,
+            &mounts,
+        )?;
+        if volume.is_empty() || principal.trim().is_empty() {
             return Err(conflict());
         }
         dir.try_lock().map_err(|_| conflict())?;
@@ -236,6 +298,19 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backup_target_bind_subdirectory_alias() {
+        let mounts = br"1 0 7:0 / / rw - ext4 dev rw
+2 1 7:0 /private\040state/empty /mirror rw - ext4 dev rw
+3 1 7:0 /other /safe rw - ext4 dev rw
+";
+        let client = (Path::new("/private state"), Id(7, 1, 1));
+        let alias = (Path::new("/mirror"), Id(7, 2, 2));
+        assert!(disjoint(client, alias, mounts).is_err());
+        assert!(disjoint(alias, client, mounts).is_err());
+        assert!(disjoint(client, (Path::new("/safe"), Id(7, 3, 3)), mounts).is_ok());
+        assert!(disjoint(client, alias, b"").is_err());
+    }
     #[test]
     fn backup_target_bind_alias() {
         let target = Id(7, 42, 1);
@@ -466,6 +541,48 @@ impl Stage<'_> {
         Ok(())
     }
 }
+struct FileAttrs {
+    mtime: std::time::SystemTime,
+    mode: Mode,
+}
+impl FileAttrs {
+    fn read(source: &BackupSource, generation: &Generation) -> io::Result<Self> {
+        let (binding, attr) = source
+            .attributes(&names(&generation.binding))
+            .map_err(|_| conflict())?;
+        if binding != generation.binding {
+            return Err(conflict());
+        }
+        let mtime = if attr.mtime >= 0 {
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(attr.mtime as u64))
+        } else {
+            std::time::UNIX_EPOCH
+                .checked_sub(std::time::Duration::from_nanos(attr.mtime.unsigned_abs()))
+        }
+        .ok_or_else(conflict)?;
+        Ok(Self {
+            mtime,
+            mode: if attr.mode & 0o100 != 0 {
+                Mode::RWXU
+            } else {
+                Mode::RUSR | Mode::WUSR
+            },
+        })
+    }
+    fn matches(&self, file: &File) -> io::Result<bool> {
+        let meta = file.metadata()?;
+        Ok(meta.modified()? == self.mtime && meta.mode() & 0o7777 == self.mode.bits())
+    }
+    fn apply(&self, file: &File) -> io::Result<()> {
+        file.set_modified(self.mtime)?;
+        fs::fchmod(file, self.mode)?;
+        file.sync_all()?;
+        if !self.matches(file)? {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(())
+    }
+}
 impl Target {
     fn read<T: DeserializeOwned>(&self, k: &[u8]) -> io::Result<Option<T>> {
         let tx = self.db.begin_read().map_err(db_error)?;
@@ -614,6 +731,28 @@ impl Target {
             None,
         )
     }
+    // Both downloaded and locally reused bytes must be durable before
+    // rechecking authorization, content and attributes at a fresh head.
+    async fn sync_stage(
+        &self,
+        source: &mut BackupSource,
+        generation: &Generation,
+        file: &File,
+    ) -> Result<(), PublishError> {
+        FileAttrs::read(source, generation)?.apply(file)?;
+        source.reconcile().await.map_err(|_| CopyError::Source)?;
+        self.authorize(source)?;
+        if source
+            .file(&names(&generation.binding))
+            .map_err(|_| CopyError::Source)?
+            .generation()
+            != generation
+            || !FileAttrs::read(source, generation)?.matches(file)?
+        {
+            return Err(CopyError::Busy.into());
+        }
+        Ok(())
+    }
     /// Copy into private staging, sync and revalidate before atomic publication.
     /// Restrict mode to owner read/write, retaining owner execute and file mtime.
     pub async fn copy(
@@ -630,29 +769,7 @@ impl Target {
             self.throttle.clone(),
         )
         .await?;
-        let (_, attr) = source.attributes(path).map_err(|_| CopyError::Source)?;
-        let mtime = if attr.mtime >= 0 {
-            std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(attr.mtime as u64))
-        } else {
-            std::time::UNIX_EPOCH
-                .checked_sub(std::time::Duration::from_nanos(attr.mtime.unsigned_abs()))
-        }
-        .ok_or_else(conflict)?;
-        stage.file.set_modified(mtime)?;
-        if attr.mode & 0o100 != 0 {
-            fs::fchmod(&stage.file, Mode::RWXU).map_err(io::Error::from)?;
-        }
-        stage.file.sync_all()?;
-        source.reconcile().await.map_err(|_| CopyError::Source)?;
-        self.authorize(source)?;
-        if source
-            .file(path)
-            .map_err(|_| CopyError::Source)?
-            .generation()
-            != &generation
-        {
-            return Err(CopyError::Busy.into());
-        }
+        self.sync_stage(source, &generation, &stage.file).await?;
         let record = Record {
             id: id(&stage.file)?,
             binding: generation.binding.clone(),
@@ -670,9 +787,14 @@ impl Target {
         new: &Generation,
     ) -> io::Result<()> {
         source.reconcile().await.map_err(|_| conflict())?;
-        self.move_at(source, old, new)
+        self.move_at(source, old, new).await
     }
-    fn move_at(&self, source: &BackupSource, old: &Generation, new: &Generation) -> io::Result<()> {
+    async fn move_at(
+        &self,
+        source: &mut BackupSource,
+        old: &Generation,
+        new: &Generation,
+    ) -> io::Result<()> {
         self.recover()?;
         if !same_content(old, new) {
             return Err(conflict());
@@ -696,7 +818,12 @@ impl Target {
         {
             return Err(conflict());
         }
-        *prior = new.clone();
+        let file = self.verified(&rec)?.ok_or_else(conflict)?;
+        self.refresh_attrs(source, new, &mut rec, file).await?;
+        if !source.vacated(&old.binding).map_err(|_| conflict())? {
+            return Err(conflict());
+        }
+        rec.file.as_mut().ok_or_else(conflict)?.0 = new.clone();
         rec.binding = new.binding.clone();
         self.replace(
             &parent,

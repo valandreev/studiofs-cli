@@ -142,7 +142,7 @@ impl BackupArgs {
             .settings()
             .map_err(|_| anyhow!("backup source unavailable"))?;
         utils::validate_local_volume(&self.volume, info)?;
-        let mut target=Target::open(&state,&self.target,&info.uuid,who).map_err(|_| {
+        let mut target=Target::open_for_client(&root,&state,&self.target,&info.uuid,who).map_err(|_| {
             anyhow!("backup target refused. Check the original target identity, exclusive ownership, write access and free space. First use requires an empty directory")
         })?;
         target.set_download_mbps(self.download_mbps);

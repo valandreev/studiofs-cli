@@ -242,18 +242,27 @@ impl StudioVfs {
             batch_rows: None,
         };
         let summary = self
-            .walk_serving_view(
+            .walk_scoped(
                 &q.root,
                 options,
                 cancel,
                 |_, _, _, _| true,
-                |rows| {
+                |scope, rows| {
+                    let root = if scope.is_empty() {
+                        b".".to_vec()
+                    } else {
+                        scope
+                            .iter()
+                            .map(|(name, _)| name.as_slice())
+                            .collect::<Vec<_>>()
+                            .join(&b'/')
+                    };
                     for row in rows {
                         if cancel.is_cancelled() {
                             return Err(io::Error::from(io::ErrorKind::Interrupted).into());
                         }
                         let direct = row.rel_path == b".";
-                        let mut path = q.root.clone();
+                        let mut path = root.clone();
                         if !direct {
                             if path == b"." {
                                 path.clear()

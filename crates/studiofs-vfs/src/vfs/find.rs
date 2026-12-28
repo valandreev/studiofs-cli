@@ -298,8 +298,20 @@ impl StudioVfs {
         root: &[u8],
         options: WalkOptions,
         cancel: &CancellationToken,
-        mut predicate: impl FnMut(&[u8], &[u8], u32, &InodeAttr) -> bool,
+        predicate: impl FnMut(&[u8], &[u8], u32, &InodeAttr) -> bool,
         mut sink: impl FnMut(&[WalkEntry]) -> VfsResult<()>,
+    ) -> VfsResult<WalkSummary> {
+        self.walk_scoped(root, options, cancel, predicate, |_, rows| sink(rows))
+    }
+
+    // Pass the exact stored scope from this walk, including folded ancestors.
+    pub(super) fn walk_scoped(
+        &self,
+        root: &[u8],
+        options: WalkOptions,
+        cancel: &CancellationToken,
+        mut predicate: impl FnMut(&[u8], &[u8], u32, &InodeAttr) -> bool,
+        mut sink: impl FnMut(&[(Vec<u8>, Ino)], &[WalkEntry]) -> VfsResult<()>,
     ) -> VfsResult<WalkSummary> {
         self.check_walk_cancel(cancel)?;
         if root != b"." {
@@ -316,7 +328,7 @@ impl StudioVfs {
             self.walk_batch(root, &mut walk, options, cancel, &mut predicate, limit)?;
             self.check_walk_cancel(cancel)?;
             if !walk.matches.is_empty() {
-                sink(&walk.matches)?;
+                sink(&walk.scope, &walk.matches)?;
                 walk.matches.clear();
                 walk.path_bytes = 0;
             }

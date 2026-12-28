@@ -149,3 +149,24 @@ fn mounted_inactive_target_is_volume_only_and_never_enables_actions() {
     assert_eq!(run(query(".", clear)).unwrap().changed, 1);
     assert!(show()["hot_quota_bytes"].is_null());
 }
+
+#[test]
+fn tier_uses_stored_scope_for_folded_requests() {
+    let f = ContractVfsFixture::new("tier-fold").unwrap();
+    let m = f.meta();
+    let v = f.vfs();
+    let cancel = CancellationToken::new();
+    let dir = m.create_dir(ROOT_INO, b"Media", 0, 0, 0o755).unwrap().ino;
+    m.create_file(dir, b"Clip", 0, 0, 0o644).unwrap();
+    v.tier_request(query("MEDIA/clip", TierAction::Show), &cancel)
+        .unwrap();
+    let mut q = query("media", TierAction::Set("hot".into()));
+    q.recursive = true;
+    assert_eq!(v.tier_request(q, &cancel).unwrap().changed, 2);
+    assert_eq!(
+        v.tier_request(query("Media/Clip", TierAction::Show), &cancel)
+            .unwrap()
+            .choice,
+        "hot"
+    );
+}

@@ -2,11 +2,12 @@
 
 [Українська (draft)](backup.uk.md)
 
-Use a dedicated service account, a persistent private client root, and a separate empty local directory provisioned in advance. Run discovery once with the existing controller connection option. Protect the connection argument from shell history and process inspection. The backup service itself only needs the discovered state.
+Use a dedicated service account, a persistent private client root, and a separate empty local directory provisioned in advance. Run discovery once with the existing controller connection option. Discovery requires `--meta`. The shell expands `"$CONTROLLER_URL"` into a process argument, so anyone able to inspect the command line can see credentials in the URL. Run discovery only in a trusted environment with restricted process visibility. Keep secrets out of shell history and disable command tracing. The backup service itself only needs the discovered state.
 
 ```sh
 export STUDIOFS_CLIENT_ROOT=/var/lib/studiofs-mirror
 studiofs discover media --meta "$CONTROLLER_URL"
+unset CONTROLLER_URL
 exec studiofs backup media /srv/mirror --download-mbps 100
 ```
 

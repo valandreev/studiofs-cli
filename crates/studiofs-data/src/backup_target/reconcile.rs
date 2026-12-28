@@ -47,12 +47,62 @@ fn discard(tx: &WriteTransaction, k: &[u8]) -> io::Result<()> {
 }
 impl Target {
     fn intact(&self, r: &Record) -> io::Result<bool> {
-        let path = names(&r.binding);
-        let Some(f) = existing(&self.parent(&path)?, path.last().ok_or_else(conflict)?)? else {
+        Ok(self.verified(r)?.is_some())
+    }
+    fn up_to_date(&self, source: &BackupSource, r: &Record) -> io::Result<bool> {
+        let Some(file) = self.verified(r)? else {
             return Ok(false);
         };
+        match &r.file {
+            Some((g, _)) => FileAttrs::read(source, g)?.matches(&file),
+            None => Ok(true),
+        }
+    }
+    // Keep the old file intact until both attributes are durable. Reuse
+    // the normal intent and digest checks, without any object-store reads.
+    pub(super) async fn refresh_attrs(
+        &self,
+        source: &mut BackupSource,
+        g: &Generation,
+        r: &mut Record,
+        mut file: File,
+    ) -> io::Result<()> {
+        use std::io::Seek;
+        if source
+            .file(&names(&g.binding))
+            .map_err(|_| conflict())?
+            .generation()
+            != g
+        {
+            return Err(conflict());
+        }
+        let attrs = FileAttrs::read(source, g)?;
+        if !attrs.matches(&file)? {
+            file.rewind()?;
+            let mut stage = self.stage(&names(&r.binding), false)?;
+            io::copy(&mut file, &mut stage.file)?;
+            self.sync_stage(source, g, &stage.file)
+                .await
+                .map_err(|e| match e {
+                    PublishError::Target(err) => err,
+                    PublishError::Copy(_) => conflict(),
+                })?;
+            r.id = id(&stage.file)?;
+            self.replace(&stage.parent, &stage.name, r, None)?;
+        } else {
+            let tx = self.db.begin_write().map_err(db_error)?;
+            queue::delivered(&tx, r)?;
+            tx.commit().map_err(db_error)?;
+        }
+        Ok(())
+    }
+    pub(super) fn verified(&self, r: &Record) -> io::Result<Option<File>> {
+        let path = names(&r.binding);
+        let Some(f) = existing(&self.parent(&path)?, path.last().ok_or_else(conflict)?)? else {
+            return Ok(None);
+        };
         verify(&f, r)?;
-        Ok(true)
+        Ok(Some(f))
     }
 
     // The scratch index is never itself authority. Only a successful walk and
@@ -143,7 +193,7 @@ impl Target {
                 }
                 if let Some(r) = lookup::<Record>(&inventory, &k)?
                     && action.matches(&r)
-                    && self.intact(&r).unwrap_or(false)
+                    && self.up_to_date(source, &r).unwrap_or(false)
                 {
                     discard(&tx, &key(b'q', &path)?)?;
                 } else {
@@ -365,7 +415,11 @@ impl Target {
             if file.generation().binding != previous.binding {
                 return Ok(false);
             }
-            if file.generation() != &previous {
+            // SetAttr may leave the payload generation unchanged.
+            if file.generation() != &previous
+                || !get::<Record>(&tx, &key(b'f', &path)?)?
+                    .is_some_and(|r| self.up_to_date(source, &r).unwrap_or(false))
+            {
                 let work = Work::Copy(file.generation().clone());
                 let bytes = encode(&work)?;
                 index
@@ -441,22 +495,28 @@ impl Target {
                 Work::Directory(b) => self.directory_at(source, b).map_err(Into::into),
                 Work::Copy(g) => {
                     let path = names(&g.binding);
-                    if let Some(record) = self.read::<Record>(&key(b'f', &path)?)?
+                    if let Some(mut record) = self.read::<Record>(&key(b'f', &path)?)?
                         && job.work().matches(&record)
-                        && self.intact(&record).unwrap_or(false)
+                        && let Some(file) = self.verified(&record).transpose()
                     {
-                        let tx = self.db.begin_write().map_err(db_error)?;
-                        queue::delivered(&tx, &record)?;
-                        tx.commit().map_err(db_error)?;
-                        continue;
+                        refreshed = false;
+                        match file {
+                            Ok(file) => self
+                                .refresh_attrs(source, g, &mut record, file)
+                                .await
+                                .map_err(Into::into),
+                            Err(error) => Err(error.into()),
+                        }
+                    } else {
+                        self.metrics
+                            .send_modify(|m| m.current_bytes = Some(g.length));
+                        refreshed = false;
+                        self.copy(source, &path).await.map(|_| ())
                     }
-                    self.metrics
-                        .send_modify(|m| m.current_bytes = Some(g.length));
-                    refreshed = false;
-                    self.copy(source, &names(&g.binding)).await.map(|_| ())
                 }
                 Work::Move { from, to } if complete => {
-                    self.move_at(source, from, to).map_err(Into::into)
+                    refreshed = false;
+                    self.move_at(source, from, to).await.map_err(Into::into)
                 }
                 Work::Remove(b) if complete => self.retire(source, b).map_err(Into::into),
                 _ => {
