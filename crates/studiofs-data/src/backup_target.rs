@@ -1,12 +1,16 @@
 //! Linux local mirror. The state and output directories must be private,
 //! pre-existing and disjoint. No path-based fallback on missing kernel support.
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
-use rustix::fs::{self, Mode, OFlags as O, ResolveFlags as R};
+mod linux;
+use linux::{self as platform, Id, id, root, space};
+#[cfg(test)]
+use linux::{disjoint, same_directory};
+#[cfg(test)]
+use rustix::fs::{self, Mode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::File,
     io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -52,95 +56,6 @@ fn component(name: &[u8]) -> io::Result<()> {
     }
     Ok(())
 }
-fn root(path: &Path) -> io::Result<File> {
-    Ok(fs::openat2(
-        fs::CWD,
-        path,
-        O::RDONLY | O::DIRECTORY | O::CLOEXEC,
-        Mode::empty(),
-        R::NO_SYMLINKS,
-    )?
-    .into())
-}
-fn at(dir: &File, name: &[u8], flags: O) -> io::Result<File> {
-    let mode = if flags.contains(O::CREATE) {
-        Mode::RUSR | Mode::WUSR
-    } else {
-        Mode::empty()
-    };
-    Ok(fs::openat2(
-        dir,
-        name,
-        flags | O::CLOEXEC | O::NONBLOCK,
-        mode,
-        R::BENEATH | R::NO_SYMLINKS | R::NO_XDEV,
-    )?
-    .into())
-}
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct Id(u64, u64, u64);
-// A bind mount can expose the same directory under another mount ID.
-// Keep full Id equality for availability checks after binding.
-fn same_directory(a: Id, b: Id) -> bool {
-    a.0 == b.0 && a.1 == b.1
-}
-// ".." at a bind root leads to its namespace parent, not its backing
-// parent. Map the canonical path through the descriptor's mount ID instead.
-fn backing_path(path: &Path, mount: u64, mounts: &[u8]) -> io::Result<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-    let decode_path = |field: &[u8]| -> io::Result<PathBuf> {
-        let mut bytes = Vec::new();
-        let mut parts = field.split(|&b| b == b'\\');
-        bytes.extend_from_slice(parts.next().ok_or_else(conflict)?);
-        for part in parts {
-            let (escape, rest) = part.split_at_checked(3).ok_or_else(conflict)?;
-            bytes.push(match escape {
-                b"040" => b' ',
-                b"011" => b'\t',
-                b"012" => b'\n',
-                b"134" => b'\\',
-                _ => return Err(conflict()),
-            });
-            bytes.extend_from_slice(rest);
-        }
-        let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
-        if !path.is_absolute() {
-            return Err(conflict());
-        }
-        Ok(path)
-    };
-    let wanted = mount.to_string();
-    for line in mounts.split(|&b| b == b'\n') {
-        let mut fields = line.split(|&b| b == b' ');
-        if fields.next() == Some(wanted.as_bytes()) {
-            let base = decode_path(fields.nth(2).ok_or_else(conflict)?)?;
-            let point = decode_path(fields.next().ok_or_else(conflict)?)?;
-            return Ok(base.join(path.strip_prefix(point).map_err(|_| conflict())?));
-        }
-    }
-    Err(conflict())
-}
-fn disjoint((a, left): (&Path, Id), (b, right): (&Path, Id), mounts: &[u8]) -> io::Result<()> {
-    if a.starts_with(b) || b.starts_with(a) || same_directory(left, right) {
-        return Err(conflict());
-    }
-    if left.0 == right.0 && left.2 != right.2 {
-        let a = backing_path(a, left.2, mounts)?;
-        let b = backing_path(b, right.2, mounts)?;
-        if a.starts_with(&b) || b.starts_with(&a) {
-            return Err(conflict());
-        }
-    }
-    Ok(())
-}
-fn id(f: &File) -> io::Result<Id> {
-    let m = f.metadata()?;
-    let st = fs::statx(f, "", fs::AtFlags::EMPTY_PATH, fs::StatxFlags::MNT_ID)?;
-    if st.stx_mnt_id == 0 {
-        return Err(conflict());
-    }
-    Ok(Id(m.dev(), m.ino(), st.stx_mnt_id))
-}
 fn capacity(readonly: bool, blocks: u64, block: u64, needed: u64) -> io::Result<()> {
     if readonly {
         return Err(io::ErrorKind::ReadOnlyFilesystem.into());
@@ -149,16 +64,6 @@ fn capacity(readonly: bool, blocks: u64, block: u64, needed: u64) -> io::Result<
         return Err(io::ErrorKind::StorageFull.into());
     }
     Ok(())
-}
-fn space(dir: &File, needed: u64) -> io::Result<()> {
-    let stat = fs::fstatvfs(dir)?;
-    capacity(
-        stat.f_flag.contains(fs::StatVfsMountFlags::RDONLY)
-            || dir.metadata()?.permissions().readonly(),
-        stat.f_bavail,
-        stat.f_frsize,
-        needed,
-    )
 }
 #[derive(Serialize, Deserialize)]
 struct Owner {
@@ -198,23 +103,14 @@ impl Target {
         let path = std::path::absolute(target)?;
         let dir = root(&path)?;
         let local = root(state)?;
-        let state_path = state.canonicalize()?;
-        let target_path = path.canonicalize()?;
-        let output = (target_path.as_path(), id(&dir)?);
-        let mounts = std::fs::read("/proc/self/mountinfo")?;
-        disjoint((&state_path, id(&local)?), output, &mounts)?;
-        disjoint(
-            (&client.canonicalize()?, id(&root(client)?)?),
-            output,
-            &mounts,
-        )?;
+        platform::check_roots(client, state, &path, &dir, &local)?;
         if volume.is_empty() || principal.trim().is_empty() {
             return Err(conflict());
         }
-        dir.try_lock().map_err(|_| conflict())?;
+        platform::lock(&dir)?;
         space(&dir, 16)?;
-        let dbfile = at(&local, b"mirror.redb", O::RDWR | O::CREATE)?;
-        if !dbfile.metadata()?.is_file() || dbfile.metadata()?.nlink() != 1 {
+        let dbfile = platform::inventory(&local)?;
+        if !dbfile.metadata()?.is_file() || !platform::single_link(&dbfile.metadata()?) {
             return Err(conflict());
         }
         let db = Database::builder()
@@ -224,19 +120,15 @@ impl Target {
         let owner = match get::<Owner>(&tx, b"owner")? {
             Some(o) => o,
             None => {
-                if fs::Dir::read_from(&dir)?.any(|entry| {
-                    entry.map_or(true, |e| !matches!(e.file_name().to_bytes(), b"." | b".."))
-                }) {
-                    return Err(conflict());
-                }
+                platform::require_empty(&dir)?;
                 if id(&root(&path)?)? != id(&dir)? {
                     return Err(conflict());
                 }
-                let mut mark = at(&dir, MARK, O::WRONLY | O::CREATE | O::EXCL)?;
+                let mut mark = platform::create_marker(&dir)?;
                 let nonce = *uuid::Uuid::new_v4().as_bytes();
                 mark.write_all(&nonce)?;
                 mark.sync_all()?;
-                dir.sync_all()?;
+                platform::sync_dir(&dir)?;
                 let owner = Owner {
                     volume: volume.into(),
                     principal: principal.into(),
@@ -251,12 +143,12 @@ impl Target {
         if owner.volume != volume || owner.principal != principal || owner.root != id(&dir)? {
             return Err(conflict());
         }
-        let marker = at(&dir, MARK, O::RDONLY)?;
-        marker.try_lock().map_err(|_| conflict())?;
+        let marker = platform::open(&dir, MARK)?;
+        platform::lock(&marker)?;
         queue::initialize(&tx)?;
         tx.commit().map_err(db_error)?;
-        local.sync_all()?;
-        if marker.metadata()?.mode() & 0o7777 != 0o600 {
+        platform::sync_dir(&local)?;
+        if !platform::private(&marker.metadata()?) {
             return Err(io::ErrorKind::Unsupported.into());
         }
 
@@ -282,11 +174,11 @@ impl Target {
         if id(&root(&self.path)?)? != self.owner.root {
             return Err(conflict());
         }
-        let mut marker = at(&self.dir, MARK, O::RDONLY)?;
+        let mut marker = platform::open(&self.dir, MARK)?;
         let meta = marker.metadata()?;
         if id(&marker)? != self.owner.marker
             || !meta.is_file()
-            || meta.nlink() != 1
+            || !platform::single_link(&meta)
             || meta.len() != 16
         {
             return Err(conflict());
@@ -460,7 +352,7 @@ struct Record {
     file: Option<(Generation, [u8; 32])>,
 }
 fn existing(dir: &File, name: &[u8]) -> io::Result<Option<File>> {
-    match at(dir, name, O::RDONLY) {
+    match platform::open(dir, name) {
         Ok(f) => Ok(Some(f)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -473,7 +365,7 @@ fn verify(f: &File, r: &Record) -> io::Result<()> {
     let m = f.metadata()?;
     match &r.file {
         None if m.is_dir() => Ok(()),
-        Some((g, digest)) if m.is_file() && m.nlink() == 1 && m.len() == g.length => {
+        Some((g, digest)) if m.is_file() && platform::single_link(&m) && m.len() == g.length => {
             let mut hash = Sha256::new();
             let mut buf = [0; 65536];
             let mut reader = f;
@@ -535,12 +427,7 @@ impl Stage<'_> {
         if let Some(found) = existing(&p, &self.name)?
             && id(&found)? == id(&self.file)?
         {
-            let flags = if self.directory {
-                fs::AtFlags::REMOVEDIR
-            } else {
-                fs::AtFlags::empty()
-            };
-            fs::unlinkat(&p, self.name.as_slice(), flags)?;
+            platform::unlink(&p, &self.name, self.directory)?;
         }
         Ok(())
     }
@@ -569,36 +456,6 @@ impl FileAttrs {
             nanos: attr.mtime.into(),
             mode: 0o600 | u32::from(attr.mode & 0o100),
         })
-    }
-    fn actual(file: &File) -> io::Result<Self> {
-        let meta = file.metadata()?;
-        Ok(Self {
-            nanos: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-            mode: meta.mode() & 0o7777,
-        })
-    }
-    fn apply(self, file: &File) -> io::Result<Option<AttrLoss>> {
-        let nanos = i64::try_from(self.nanos).map_err(|_| conflict())?;
-        let delta = std::time::Duration::from_nanos(nanos.unsigned_abs());
-        let epoch = std::time::UNIX_EPOCH;
-        let mtime = if nanos < 0 {
-            epoch.checked_sub(delta)
-        } else {
-            epoch.checked_add(delta)
-        }
-        .ok_or_else(conflict)?;
-        if let Err(e) = file.set_modified(mtime)
-            && e.kind() != io::ErrorKind::Unsupported
-        {
-            return Err(e);
-        }
-        if let Err(e) = fs::fchmod(file, Mode::from_bits_retain(self.mode))
-            && e != rustix::io::Errno::OPNOTSUPP
-        {
-            return Err(e.into());
-        }
-        file.sync_all()?;
-        self.observe(file)
     }
     fn observe(self, file: &File) -> io::Result<Option<AttrLoss>> {
         let observed = Self::actual(file)?;
@@ -642,7 +499,7 @@ impl Target {
             let rec = self
                 .read::<Record>(&key(b'f', &path[..=i])?)?
                 .ok_or_else(conflict)?;
-            dir = at(&dir, &path[i], O::RDONLY | O::DIRECTORY)?;
+            dir = platform::directory(&dir, &path[i])?;
             verify(&dir, &rec)?;
         }
         Ok(dir)
@@ -651,12 +508,7 @@ impl Target {
         self.metrics.send_modify(|m| m.written_bytes = 0);
         let parent = self.parent(path)?;
         let name = format!(".sfs-tmp-{}", uuid::Uuid::new_v4()).into_bytes();
-        let file = if directory {
-            fs::mkdirat(&parent, name.as_slice(), Mode::RWXU)?;
-            at(&parent, &name, O::RDONLY | O::DIRECTORY)?
-        } else {
-            at(&parent, &name, O::RDWR | O::CREATE | O::EXCL)?
-        };
+        let file = platform::create_stage(&parent, &name, directory)?;
         let temporary = recovery::Temporary {
             path: path.to_vec(),
             name: name.clone(),
@@ -672,7 +524,7 @@ impl Target {
             hash: Sha256::new(),
             directory,
         };
-        if !directory && stage.file.metadata()?.mode() & 0o7777 != 0o600 {
+        if !directory && !platform::private(&stage.file.metadata()?) {
             return Err(io::ErrorKind::Unsupported.into());
         }
         self.persist(b"temporary", &temporary)?;
@@ -691,14 +543,14 @@ impl Target {
         let name = path.last().ok_or_else(conflict)?;
         let k = key(b'f', &path)?;
         let flags = match (self.read::<Record>(&k)?, existing(&dest, name)?) {
-            (_, None) => fs::RenameFlags::NOREPLACE,
+            (_, None) => platform::Publish::Vacant,
             (Some(prior), Some(f)) if prior.file.is_some() && record.file.is_some() => {
                 verify(&f, &prior)?;
-                fs::RenameFlags::empty()
+                platform::Publish::ReplaceVerified
             }
             _ => return Err(conflict()),
         };
-        let file = at(from, src, O::RDONLY)?;
+        let file = platform::open(from, src)?;
         verify(&file, record)?;
         if id(&self.parent(old.unwrap_or(&path))?)? != id(from)?
             || id(&self.parent(&path)?)? != id(&dest)?
@@ -722,9 +574,9 @@ impl Target {
             remove(&tx, b"attr-intent")?;
         }
         tx.commit().map_err(db_error)?;
-        fs::renameat_with(from, src, &dest, name.as_slice(), flags)?;
-        dest.sync_all()?;
-        from.sync_all()?;
+        platform::rename(from, src, &dest, name, flags)?;
+        platform::sync_dir(&dest)?;
+        platform::sync_dir(from)?;
         #[cfg(test)]
         if self.fault == Some(Fault::AfterRename) {
             return Err(io::Error::other("interrupted"));
@@ -1121,3 +973,94 @@ fn backup_target_repair_missing() {
 }
 mod reconcile;
 pub use reconcile::*;
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    #[test]
+    fn backup_target_component_boundaries_and_client_overlap() {
+        assert!(component(&[b'a'; 255]).is_ok());
+        assert!(component(&[b'a'; 256]).is_err());
+        let (_d, state, target) = tests::fixture();
+        let child = target.join("child");
+        std::fs::create_dir(&child).unwrap();
+        // Disjoint inventory alone is insufficient in either direction.
+        for (client, output) in [(&target, &child), (&child, &target)] {
+            assert!(Target::open_for_client(client, &state, output, "vol", "*").is_err());
+            assert!(!output.join(".studiofs-backup").exists());
+        }
+        assert_eq!(std::fs::read_dir(state).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn backup_target_interrupted_managed_rename_carries_loss() {
+        let (_d, state, output) = tests::fixture();
+        let open = || Target::open(&state, &output, "vol", "*").unwrap();
+        let mut target = open();
+        let old = generation(b"old", 1);
+        let path = names(&old.binding);
+        let mut stage = target.stage(&path, false).unwrap();
+        stage.write_all(b"good").unwrap();
+        stage.file.sync_all().unwrap();
+        let actual = FileAttrs::actual(&stage.file).unwrap();
+        let wanted = FileAttrs {
+            nanos: actual.nanos + 1,
+            ..actual
+        };
+        let loss = wanted.observe(&stage.file).unwrap().unwrap();
+        let mut record = Record {
+            id: id(&stage.file).unwrap(),
+            binding: old.binding.clone(),
+            file: Some((old, stage.hash.clone().finalize().into())),
+        };
+        target
+            .replace(&stage.parent, &stage.name, &record, None, Some(loss))
+            .unwrap();
+        drop(stage);
+        let new = generation(b"new", 1);
+        record.binding = new.binding.clone();
+        record.file.as_mut().unwrap().0 = new;
+        target.fault = Some(Fault::AfterRename);
+        let parent = target.parent(&path).unwrap();
+        assert!(
+            target
+                .replace(&parent, b"old", &record, Some(&path), None)
+                .is_err()
+        );
+        drop(parent);
+        drop(target);
+
+        let target = open();
+        assert!(!output.join("old").exists());
+        assert_eq!(std::fs::read(output.join("new")).unwrap(), b"good");
+        let file = target.verified(&record).unwrap().unwrap();
+        assert!(target.attrs_match(&record, wanted, &file).unwrap());
+        assert!(target.metrics().borrow().attribute_loss);
+        assert!(
+            target
+                .read::<Record>(&key(b'f', &path).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            target
+                .read::<AttrLoss>(&key(b'z', &path).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            target
+                .read::<Record>(&key(b'f', &names(&record.binding)).unwrap())
+                .unwrap()
+                .is_some_and(|r| r.id == record.id)
+        );
+        assert!(
+            target
+                .read::<recovery::Intent>(b"intent")
+                .unwrap()
+                .is_none()
+        );
+        assert!(target.read::<AttrLoss>(b"attr-intent").unwrap().is_none());
+    }
+}
