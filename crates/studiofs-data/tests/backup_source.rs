@@ -315,6 +315,22 @@ fn run(valkey: bool, binary: Option<&std::path::Path>) {
         );
         let bytes = [40, 40, 40, 40, 0, 0, 0, 0, 41, 41, 41, 41, 0, 0, 0, 0];
         assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+        // The ownership marker is reserved only at the destination root.
+        let marker = ".studiofs-backup";
+        let root_marker = output.path().join(marker);
+        let nonce = std::fs::read(&root_marker).unwrap();
+        let outer = writer.create_dir(ROOT_INO, b"outer", 0, 0, 0o755).unwrap();
+        let inner = writer
+            .create_dir(outer.ino, marker.as_bytes(), 0, 0, 0o755)
+            .unwrap();
+        writer
+            .rename(ROOT_INO, b"packed", inner.ino, marker.as_bytes())
+            .unwrap();
+        writer.flush_metadata().unwrap();
+        let nested = output.path().join("outer").join(marker).join(marker);
+        let scan = rt.block_on(target.sweep(&mut source, &cancel)).unwrap();
+        assert!(scan.complete && scan.scanned);
+        assert_eq!(std::fs::read(&nested).unwrap(), bytes);
         publish(5);
         publish(6);
         rt.block_on(store.delete_by_key(&key(ids[51]))).unwrap();
@@ -322,6 +338,39 @@ fn run(valkey: bool, binary: Option<&std::path::Path>) {
         assert_eq!((delta.delivered, delta.deferred), (1, 0));
         assert!(!delta.scanned);
         let bytes = [60, 60, 60, 60, 0, 0, 0, 0, 61, 61, 61, 61, 0, 0, 0, 0];
+        assert_eq!(std::fs::read(&nested).unwrap(), bytes);
+        drop(target);
+        let mut target = studiofs_data::backup_target::Target::open(
+            _inventory.path(),
+            output.path(),
+            &generation.binding.volume,
+            "*",
+        )
+        .unwrap();
+        let restart = rt.block_on(target.poll(&mut source, &cancel)).unwrap();
+        assert!(restart.scanned && restart.complete);
+        assert_eq!(restart.delivered, 0);
+        assert_eq!(std::fs::read(&nested).unwrap(), bytes);
+        writer
+            .rename(inner.ino, marker.as_bytes(), ROOT_INO, b"packed")
+            .unwrap();
+        writer.flush_metadata().unwrap();
+        rt.block_on(target.sweep(&mut source, &cancel)).unwrap();
+        writer.rmdir(outer.ino, marker.as_bytes()).unwrap();
+        writer.rmdir(ROOT_INO, b"outer").unwrap();
+        writer.flush_metadata().unwrap();
+        rt.block_on(target.sweep(&mut source, &cancel)).unwrap();
+        assert!(!output.path().join("outer").exists());
+        let before_conflict = target.cursor().unwrap();
+        writer
+            .create_dir(ROOT_INO, marker.as_bytes(), 0, 0, 0o755)
+            .unwrap();
+        writer.flush_metadata().unwrap();
+        assert!(rt.block_on(target.sweep(&mut source, &cancel)).is_err());
+        assert_eq!(target.cursor().unwrap(), before_conflict);
+        assert_eq!(std::fs::read(&root_marker).unwrap(), nonce);
+        writer.rmdir(ROOT_INO, marker.as_bytes()).unwrap();
+        writer.flush_metadata().unwrap();
         assert_eq!(std::fs::read(&saved).unwrap(), bytes);
         let ino = std::fs::metadata(&saved).unwrap().ino();
         rt.block_on(store.delete_by_key(&key(ids[61]))).unwrap();

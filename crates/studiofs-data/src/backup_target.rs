@@ -73,14 +73,14 @@ fn put<T: Serialize>(tx: &WriteTransaction, key: &[u8], v: &T) -> io::Result<()>
         .map_err(db_error)?;
     Ok(())
 }
-fn component(name: &[u8]) -> io::Result<()> {
+fn component(depth: usize, name: &[u8]) -> io::Result<()> {
     #[cfg(windows)]
-    platform::component(name)?;
+    platform::component(depth, name)?;
     if matches!(name, b"" | b"." | b"..")
         || name.len() > 255
         || name.contains(&0)
         || name.contains(&b'/')
-        || name == MARK
+        || (depth == 0 && name == MARK)
         || name.starts_with(TMP)
     {
         return Err(conflict());
@@ -188,7 +188,7 @@ impl Target {
         if owner.volume != volume || owner.principal != principal || owner.root != id(&dir)? {
             return Err(conflict());
         }
-        let marker = platform::open(&dir, MARK)?;
+        let marker = platform::open_marker(&dir)?;
         #[cfg(unix)]
         platform::lock(&marker)?;
         queue::initialize(&tx)?;
@@ -228,7 +228,7 @@ impl Target {
             return Err(conflict());
         }
         #[cfg(unix)]
-        let mut marker = platform::open(&self.dir, MARK)?;
+        let mut marker = platform::open_marker(&self.dir)?;
         #[cfg(windows)]
         let marker = self._marker.try_clone()?;
         let meta = marker.metadata()?;
@@ -288,6 +288,32 @@ mod tests {
         assert_eq!(std::fs::read_dir(t).unwrap().count(), 0);
     }
     #[test]
+    fn backup_target_marker_only_at_root() {
+        let parent = b"parent".to_vec();
+        assert!(key(b'f', &[MARK.to_vec()]).is_err());
+        assert!(key(b'q', &[MARK.to_vec(), parent.clone()]).is_err());
+        assert!(key(b'f', &[parent.clone(), b".sfs-tmp-stage".to_vec()]).is_err());
+        assert!(key(b'f', &[parent.clone(), MARK.to_vec()]).is_ok());
+        assert!(key(b'q', &[parent.clone(), MARK.to_vec(), parent]).is_ok());
+    }
+    #[test]
+    fn backup_target_nested_marker_uses_ordinary_handles() {
+        let (_d, state, output) = fixture();
+        let target = Target::open(&state, &output, "vol", "alice").unwrap();
+        assert!(target.stage(&[MARK.to_vec()], false).is_err());
+        let parent = platform::create_stage(&target.dir, b"parent", true).unwrap();
+        drop(platform::create_stage(&parent, MARK, true).unwrap());
+        let nested = platform::open(&parent, MARK).unwrap();
+        assert!(nested.metadata().unwrap().is_dir());
+        drop(nested);
+        let dir = platform::directory(&parent, MARK).unwrap();
+        drop(platform::create_stage(&dir, MARK, false).unwrap());
+        let file = platform::open(&dir, MARK).unwrap();
+        let reader = platform::open(&dir, MARK).unwrap();
+        assert_eq!(id(&file).unwrap(), id(&reader).unwrap());
+        target.check(0).unwrap();
+    }
+    #[test]
     fn backup_target_names() {
         for name in [
             b"".as_slice(),
@@ -299,9 +325,9 @@ mod tests {
             b".studiofs-backup",
             b".sfs-tmp-1",
         ] {
-            assert!(component(name).is_err())
+            assert!(component(0, name).is_err())
         }
-        assert_eq!(component(b"\xff").is_ok(), cfg!(unix));
+        assert_eq!(component(0, b"\xff").is_ok(), cfg!(unix));
     }
     pub(super) fn workspace() -> tempfile::TempDir {
         // Build storage may ignore ownership on macOS. Only redirect synthetic
@@ -415,8 +441,8 @@ fn key(prefix: u8, path: &[Vec<u8>]) -> io::Result<Vec<u8>> {
         return Err(conflict());
     }
     let mut k = vec![prefix];
-    for name in path {
-        component(name)?;
+    for (depth, name) in path.iter().enumerate() {
+        component(depth, name)?;
         k.extend(name);
         k.push(0)
     }
@@ -1095,8 +1121,8 @@ mod contract_tests {
 
     #[test]
     fn backup_target_component_boundaries_and_client_overlap() {
-        assert!(component(&[b'a'; 255]).is_ok());
-        assert!(component(&[b'a'; 256]).is_err());
+        assert!(component(0, &[b'a'; 255]).is_ok());
+        assert!(component(0, &[b'a'; 256]).is_err());
         let (_d, state, target) = tests::fixture();
         let child = target.join("child");
         std::fs::create_dir(&child).unwrap();

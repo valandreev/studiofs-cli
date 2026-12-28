@@ -19,11 +19,11 @@ pub(super) fn id(f: &File) -> io::Result<Id> {
 fn text(name: &[u8]) -> io::Result<&str> {
     std::str::from_utf8(name).map_err(|_| conflict())
 }
-pub(super) fn component(name: &[u8]) -> io::Result<()> {
+pub(super) fn component(depth: usize, name: &[u8]) -> io::Result<()> {
     let s = text(name)?;
     nt::validate(s)?;
     let lower = s.to_ascii_lowercase();
-    if lower.as_bytes() == MARK || lower.as_bytes().starts_with(TMP) {
+    if (depth == 0 && lower.as_bytes() == MARK) || lower.as_bytes().starts_with(TMP) {
         return Err(conflict());
     }
     Ok(())
@@ -193,16 +193,11 @@ pub(super) fn inventory(dir: &File) -> io::Result<File> {
 pub(super) fn create_marker(dir: &File) -> io::Result<File> {
     nt::open(dir, text(MARK)?, Access::NewMarker)
 }
+pub(super) fn open_marker(root: &File) -> io::Result<File> {
+    nt::open(root, text(MARK)?, Access::Marker)
+}
 pub(super) fn open(dir: &File, name: &[u8]) -> io::Result<File> {
-    nt::open(
-        dir,
-        text(name)?,
-        if name == MARK {
-            Access::Marker
-        } else {
-            Access::Read
-        },
-    )
+    nt::open(dir, text(name)?, Access::Read)
 }
 pub(super) fn nonce(f: &File, out: &mut [u8; 16]) -> io::Result<()> {
     if f.seek_read(out, 0)? != 16 || nt::permissions(f)? != nt::PRIVATE {

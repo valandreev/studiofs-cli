@@ -37,6 +37,9 @@ pub(super) fn lock(file: &File) -> io::Result<()> {
 pub(super) fn create_marker(dir: &File) -> io::Result<File> {
     at(dir, super::MARK, O::WRONLY | O::CREATE | O::EXCL)
 }
+pub(super) fn open_marker(root: &File) -> io::Result<File> {
+    open(root, super::MARK)
+}
 pub(super) fn open(dir: &File, name: &[u8]) -> io::Result<File> {
     at(dir, name, O::RDONLY)
 }

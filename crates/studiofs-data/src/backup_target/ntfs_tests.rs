@@ -15,7 +15,7 @@ fn backup_target_ntfs_policy() {
         ".SFS-TMP-X",
         "bad?",
     ] {
-        assert!(component(n.as_bytes()).is_err(), "{n}");
+        assert!(component(0, n.as_bytes()).is_err(), "{n}");
     }
     let (d, s, t) = fixture();
     let lax = d.path().join("inherited");
@@ -23,6 +23,7 @@ fn backup_target_ntfs_policy() {
     assert!(Target::open(&s, &lax, "vol", "a").is_err());
     let a = Target::open(&s, &t, "vol", "a").unwrap();
     assert!(std::fs::rename(&t, d.path().join("moved")).is_err());
+    assert!(platform::open_marker(&a.dir).is_err());
     assert!(platform::open(&a.dir, MARK).is_err());
     assert!(Target::open(&s, &t, "vol", "a").is_err());
     install(&a, generation(b"Good", 1), b"good").unwrap();

@@ -47,7 +47,11 @@ fn discard(tx: &WriteTransaction, k: &[u8]) -> io::Result<()> {
 }
 #[cfg(windows)]
 fn scan_key(path: &[Vec<u8>]) -> io::Result<Option<Vec<u8>>> {
-    if path.iter().any(|part| component(part).is_err()) {
+    if path
+        .iter()
+        .enumerate()
+        .any(|(depth, part)| component(depth, part).is_err())
+    {
         return Ok(None);
     }
     key(b'f', path).map(Some)
@@ -55,6 +59,14 @@ fn scan_key(path: &[Vec<u8>]) -> io::Result<Option<Vec<u8>>> {
 #[cfg(windows)]
 #[test]
 fn backup_target_ntfs_skip_unrepresentable_in_scan() {
+    for name in [MARK, b".STUDIOFS-BACKUP"] {
+        assert!(scan_key(&[name.to_vec()]).unwrap().is_none());
+        assert!(
+            scan_key(&[b"dir".to_vec(), name.to_vec()])
+                .unwrap()
+                .is_some()
+        );
+    }
     let mut keys = Vec::new();
     for name in [b"CON".as_slice(), b"a:stream", b"ok", b"\xff"] {
         if let Some(k) = scan_key(&[name.to_vec()]).unwrap() {
