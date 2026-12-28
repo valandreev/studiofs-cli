@@ -81,6 +81,7 @@ impl Target {
             file.rewind()?;
             let mut stage = self.stage(&names(&r.binding), false)?;
             io::copy(&mut file, &mut stage.file)?;
+            drop(file);
             let loss = self
                 .sync_stage(source, g, &stage.file)
                 .await
@@ -285,7 +286,10 @@ impl Target {
             {
                 return Err(conflict());
             }
+            #[cfg(unix)]
             platform::unlink(&parent, name, r.file.is_none())?;
+            #[cfg(windows)]
+            platform::unlink(&f)?;
         }
         platform::sync_dir(&parent)?;
         let tx = self.db.begin_write().map_err(db_error)?;

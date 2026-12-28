@@ -146,16 +146,16 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(exit);
     }
 
+    // The headless mirror emits only its own redacted service records.
+    #[cfg(any(windows, target_os = "linux"))]
+    if cli.is_backup() {
+        return cli.dispatch();
+    }
     #[cfg(windows)]
     if let Err(error) = studiofs_winfsp::ensure_winfsp_runtime_loaded() {
         eprintln!("warning: {error}");
     }
 
-    // The headless mirror emits only its own redacted service records.
-    #[cfg(target_os = "linux")]
-    if cli.is_backup() {
-        return cli.dispatch();
-    }
     let daemon_log_guard = init_tracing(cli.log_level())?;
     match cli.dispatch() {
         Ok(()) => Ok(()),

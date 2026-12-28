@@ -24,5 +24,5 @@ pub use store::{
 pub mod backup_source;
 
 /// Dedicated local directory mirror.
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod backup_target;

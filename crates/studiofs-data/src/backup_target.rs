@@ -1,11 +1,22 @@
-//! Linux local mirror. The state and output directories must be private,
+//! Local mirror. The state and output directories must be private,
 //! pre-existing and disjoint. No path-based fallback on missing kernel support.
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+#[cfg(target_os = "linux")]
 mod linux;
-use linux::{self as platform, Id, id, root, space};
-#[cfg(test)]
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as platform;
+#[cfg(windows)]
+pub use windows::{Prepared, prepare};
+#[cfg(all(test, windows))]
+mod ntfs_tests;
+#[cfg(all(test, target_os = "linux"))]
 use linux::{disjoint, same_directory};
-#[cfg(test)]
+use platform::{Id, id, root, space};
+#[cfg(all(test, target_os = "linux"))]
 use rustix::fs::{self, Mode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -17,6 +28,16 @@ use std::{
 const MARK: &[u8] = b".studiofs-backup";
 const TMP: &[u8] = b".sfs-tmp-";
 const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("mirror-v1");
+fn single_link(file: &File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        Ok(platform::single_link(&file.metadata()?))
+    }
+    #[cfg(windows)]
+    {
+        studiofs_backup_ntfs::single_link(file)
+    }
+}
 fn conflict() -> io::Error {
     io::Error::other("unsafe or conflicting backup identity")
 }
@@ -45,6 +66,8 @@ fn put<T: Serialize>(tx: &WriteTransaction, key: &[u8], v: &T) -> io::Result<()>
     Ok(())
 }
 fn component(name: &[u8]) -> io::Result<()> {
+    #[cfg(windows)]
+    platform::component(name)?;
     if matches!(name, b"" | b"." | b"..")
         || name.len() > 255
         || name.contains(&0)
@@ -82,6 +105,8 @@ pub struct Target {
     dir: File,
     owner: Owner,
     _marker: File,
+    #[cfg(windows)]
+    _pins: Vec<File>,
     metrics: tokio::sync::watch::Sender<Metrics>,
     coverage: Option<(i64, std::time::Instant)>,
     throttle: std::sync::Arc<crate::payload_throttle::PayloadThrottle>,
@@ -100,17 +125,23 @@ impl Target {
         volume: &str,
         principal: &str,
     ) -> io::Result<Self> {
+        #[cfg(unix)]
         let path = std::path::absolute(target)?;
+        #[cfg(windows)]
+        let path = platform::absolute(target)?;
         let dir = root(&path)?;
         let local = root(state)?;
         platform::check_roots(client, state, &path, &dir, &local)?;
         if volume.is_empty() || principal.trim().is_empty() {
             return Err(conflict());
         }
+        #[cfg(windows)]
+        let pins = platform::pins(&path, state, &dir, &local)?;
+        #[cfg(unix)]
         platform::lock(&dir)?;
         space(&dir, 16)?;
         let dbfile = platform::inventory(&local)?;
-        if !dbfile.metadata()?.is_file() || !platform::single_link(&dbfile.metadata()?) {
+        if !dbfile.metadata()?.is_file() || !single_link(&dbfile)? {
             return Err(conflict());
         }
         let db = Database::builder()
@@ -144,10 +175,12 @@ impl Target {
             return Err(conflict());
         }
         let marker = platform::open(&dir, MARK)?;
+        #[cfg(unix)]
         platform::lock(&marker)?;
         queue::initialize(&tx)?;
         tx.commit().map_err(db_error)?;
         platform::sync_dir(&local)?;
+        #[cfg(unix)]
         if !platform::private(&marker.metadata()?) {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -160,6 +193,8 @@ impl Target {
             dir,
             owner,
             _marker: marker,
+            #[cfg(windows)]
+            _pins: pins,
             metrics: tokio::sync::watch::Sender::new(Metrics::default()),
             coverage: None,
             throttle: std::sync::Arc::new(crate::payload_throttle::PayloadThrottle::new(0, 100)),
@@ -174,17 +209,23 @@ impl Target {
         if id(&root(&self.path)?)? != self.owner.root {
             return Err(conflict());
         }
+        #[cfg(unix)]
         let mut marker = platform::open(&self.dir, MARK)?;
+        #[cfg(windows)]
+        let marker = self._marker.try_clone()?;
         let meta = marker.metadata()?;
         if id(&marker)? != self.owner.marker
             || !meta.is_file()
-            || !platform::single_link(&meta)
+            || !single_link(&marker)?
             || meta.len() != 16
         {
             return Err(conflict());
         }
         let mut nonce = [0; 16];
+        #[cfg(unix)]
         marker.read_exact(&mut nonce)?;
+        #[cfg(windows)]
+        platform::nonce(&marker, &mut nonce)?;
         if nonce != self.owner.nonce {
             return Err(conflict());
         }
@@ -195,6 +236,7 @@ impl Target {
 mod tests {
     use super::*;
     #[test]
+    #[cfg(unix)]
     fn backup_target_bind_subdirectory_alias() {
         let mounts = br"1 0 7:0 / / rw - ext4 dev rw
 2 1 7:0 /private\040state/empty /mirror rw - ext4 dev rw
@@ -208,6 +250,7 @@ mod tests {
         assert!(disjoint(client, alias, b"").is_err());
     }
     #[test]
+    #[cfg(unix)]
     fn backup_target_bind_alias() {
         let target = Id(7, 42, 1);
         let alias = Id(7, 42, 2);
@@ -236,17 +279,25 @@ mod tests {
         ] {
             assert!(component(name).is_err())
         }
-        assert!(component(b"\xff").is_ok());
+        assert_eq!(component(b"\xff").is_ok(), cfg!(unix));
     }
     pub(super) fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let d = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
         let s = d.path().join("state");
         let t = d.path().join("output");
-        std::fs::create_dir(&s).unwrap();
-        std::fs::create_dir(&t).unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(&s).unwrap();
+            std::fs::create_dir(&t).unwrap();
+        }
+        #[cfg(windows)]
+        for name in ["state", "output"] {
+            platform::private_child(d.path(), name).unwrap();
+        }
         (d, s, t)
     }
     #[test]
+    #[cfg(unix)]
     fn backup_target_binding() {
         let (d, s, t) = fixture();
         let open = || Target::open(&s, &t, "vol", "alice");
@@ -365,7 +416,7 @@ fn verify(f: &File, r: &Record) -> io::Result<()> {
     let m = f.metadata()?;
     match &r.file {
         None if m.is_dir() => Ok(()),
-        Some((g, digest)) if m.is_file() && platform::single_link(&m) && m.len() == g.length => {
+        Some((g, digest)) if m.is_file() && single_link(f)? && m.len() == g.length => {
             let mut hash = Sha256::new();
             let mut buf = [0; 65536];
             let mut reader = f;
@@ -393,6 +444,7 @@ struct Stage<'a> {
     name: Vec<u8>,
     file: File,
     hash: Sha256,
+    #[cfg(unix)]
     directory: bool,
 }
 impl Write for Stage<'_> {
@@ -427,7 +479,10 @@ impl Stage<'_> {
         if let Some(found) = existing(&p, &self.name)?
             && id(&found)? == id(&self.file)?
         {
+            #[cfg(unix)]
             platform::unlink(&p, &self.name, self.directory)?;
+            #[cfg(windows)]
+            platform::unlink(&found)?;
         }
         Ok(())
     }
@@ -508,6 +563,8 @@ impl Target {
         self.metrics.send_modify(|m| m.written_bytes = 0);
         let parent = self.parent(path)?;
         let name = format!(".sfs-tmp-{}", uuid::Uuid::new_v4()).into_bytes();
+        #[cfg(windows)]
+        self.persist(b"creating", &(path, &name))?;
         let file = platform::create_stage(&parent, &name, directory)?;
         let temporary = recovery::Temporary {
             path: path.to_vec(),
@@ -522,12 +579,22 @@ impl Target {
             name,
             file,
             hash: Sha256::new(),
+            #[cfg(unix)]
             directory,
         };
+        #[cfg(unix)]
         if !directory && !platform::private(&stage.file.metadata()?) {
             return Err(io::ErrorKind::Unsupported.into());
         }
+        #[cfg(unix)]
         self.persist(b"temporary", &temporary)?;
+        #[cfg(windows)]
+        {
+            let tx = self.db.begin_write().map_err(db_error)?;
+            put(&tx, b"temporary", &temporary)?;
+            remove(&tx, b"creating")?;
+            tx.commit().map_err(db_error)?;
+        }
         Ok(stage)
     }
     fn replace(
@@ -574,7 +641,10 @@ impl Target {
             remove(&tx, b"attr-intent")?;
         }
         tx.commit().map_err(db_error)?;
+        #[cfg(unix)]
         platform::rename(from, src, &dest, name, flags)?;
+        #[cfg(windows)]
+        platform::rename(&file, &dest, name, flags)?;
         platform::sync_dir(&dest)?;
         platform::sync_dir(from)?;
         #[cfg(test)]
@@ -756,7 +826,9 @@ pub enum PublishError {
 #[cfg(test)]
 mod publication_tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs as disk;
+    #[cfg(unix)]
     use tests::fixture;
 
     pub(super) fn install(t: &Target, g: Generation, bytes: &[u8]) -> io::Result<()> {
@@ -771,6 +843,7 @@ mod publication_tests {
         t.replace(&stage.parent, &stage.name, &r, None, None)
     }
     #[test]
+    #[cfg(unix)]
     fn backup_target_rounded_attributes() {
         let (_d, s, t) = fixture();
         let mut a = Target::open(&s, &t, "vol", "a").unwrap();
@@ -844,6 +917,7 @@ mod publication_tests {
         assert!(!a.metrics().borrow().attribute_loss);
     }
     #[test]
+    #[cfg(unix)]
     fn backup_target_unsafe_fixed_mode_preserves_prior_file() {
         let (_d, s, t) = fixture();
         let a = Target::open(&s, &t, "vol", "a").unwrap();
@@ -860,6 +934,7 @@ mod publication_tests {
         Target::open(&s, &t, "vol", "a").unwrap();
     }
     #[test]
+    #[cfg(unix)]
     fn backup_target_atomic() {
         let (_d, s, t) = fixture();
         let a = Target::open(&s, &t, "vol", "a").unwrap();
@@ -879,6 +954,7 @@ mod publication_tests {
         assert_eq!(disk::read_dir(t).unwrap().count(), 2);
     }
     #[test]
+    #[cfg(unix)]
     fn backup_target_escape_and_collisions() {
         let (d, s, t) = fixture();
         let a = Target::open(&s, &t, "vol", "a").unwrap();
@@ -899,6 +975,7 @@ mod publication_tests {
         drop(stage);
         assert_eq!(disk::read(name).unwrap(), b"foreign");
     }
+    #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
 }
 
