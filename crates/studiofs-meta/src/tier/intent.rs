@@ -157,7 +157,7 @@ mod tests {
     }
 
     fn check_binding(pending: Option<TierIntent>, receipts: Vec<TierIntent>) {
-        let snapshot = TierSnapshot {
+        let mut snapshot = TierSnapshot {
             target: TierTarget::Volume,
             uuid: String::new(),
             attr: None,
@@ -188,6 +188,27 @@ mod tests {
         assert!(
             snapshot
                 .event(TierChange::HotQuota(Some(NonZeroU64::MIN)), true)
+                .is_ok()
+        );
+
+        snapshot.volume.rustfs_tag = None;
+        for change in [
+            TierChange::Configure(None),
+            TierChange::Configure(Some("OTHER".into())),
+            TierChange::RustFs("OTHER".into(), "tier".into(), "move".into()),
+        ] {
+            assert!(matches!(
+                snapshot.event(change, true),
+                Err(TierError::Stale)
+            ));
+        }
+        assert!(snapshot.event(TierChange::HotQuota(None), true).is_ok());
+        assert!(
+            snapshot
+                .event(
+                    TierChange::RustFs("ARCH".into(), "tier".into(), "move".into()),
+                    true
+                )
                 .is_ok()
         );
     }

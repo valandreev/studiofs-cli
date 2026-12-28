@@ -228,14 +228,21 @@ impl TierSnapshot {
     }
 
     pub(crate) fn changes_provider_binding(&self, change: &TierChange) -> bool {
-        // Legacy unbound records must still allow recovery by reattestation.
-        let Some((key, value)) = self.rustfs_tag() else {
+        // A symbolic mapping can have receipts before the tag is stored.
+        // Allow initial recovery and same-mapping attestation. The worker
+        // still verifies each original binding digest before acting.
+        let Some(current) = self.mapping() else {
             return false;
         };
         match change {
-            TierChange::Configure(_) => true, // also clears the exclusive tag
+            TierChange::Configure(mapping) => {
+                mapping.as_deref() != Some(current) || self.rustfs_tag().is_some()
+            }
             TierChange::RustFs(mapping, k, v) => {
-                self.mapping() != Some(mapping.as_str()) || key != k || value != v
+                mapping != current
+                    || self
+                        .rustfs_tag()
+                        .is_some_and(|(key, value)| key != k || value != v)
             }
             _ => false,
         }

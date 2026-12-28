@@ -470,12 +470,26 @@ fn symbolic_policy_never_enables_provider_and_attestation_survives_checkpoint() 
 
 #[test]
 fn journal_alone_protects_provider_binding_after_restart() {
+    check_journal_binding(true);
+}
+
+#[test]
+fn tagless_journal_protects_mapping_after_restart() {
+    check_journal_binding(false);
+}
+
+fn check_journal_binding(attested: bool) {
     use studiofs_meta::tier::{TierIntent, TierOperation};
     let f = ContractCoreFixture::new("tier-journal").unwrap();
     let m = f.meta();
     let t = m.tier_policy_store().unwrap();
     let attest = || TierChange::RustFs("ARCH".into(), "tier".into(), "move".into());
-    t.compare_and_set(&t.sample(TierTarget::Volume).unwrap(), attest())
+    let initial = if attested {
+        attest()
+    } else {
+        TierChange::Configure(Some("ARCH".into()))
+    };
+    t.compare_and_set(&t.sample(TierTarget::Volume).unwrap(), initial)
         .unwrap();
     let item = TierIntent {
         id: [1; 16],
@@ -506,13 +520,21 @@ fn journal_alone_protects_provider_binding_after_restart() {
     let sample = || policy.sample(TierTarget::Volume).unwrap();
     let before = sample();
     assert!(before.pending().is_none() && before.receipts().is_empty());
-    assert!(before.rustfs_tag().is_some());
-    for change in [
+    assert_eq!(before.rustfs_tag().is_some(), attested);
+    let mut changes = vec![
         TierChange::Configure(None),
-        TierChange::Configure(Some("ARCH".into())),
-        TierChange::RustFs("ARCH".into(), "other".into(), "move".into()),
+        TierChange::Configure(Some("OTHER".into())),
         TierChange::RustFs("OTHER".into(), "tier".into(), "move".into()),
-    ] {
+    ];
+    if attested {
+        changes.push(TierChange::Configure(Some("ARCH".into())));
+        changes.push(TierChange::RustFs(
+            "ARCH".into(),
+            "other".into(),
+            "move".into(),
+        ));
+    }
+    for change in changes {
         assert!(matches!(
             policy.compare_and_set(&before, change),
             Err(TierError::Stale)
