@@ -324,7 +324,37 @@ const isLow = (cache) =>
   cache.disk_available_bytes < Math.ceil(cache.disk_total_bytes / 10);
 
 /** Everything a card shows except the age of its check. */
-function describe(volume, expired, history) {
+function timestamp(ms) {
+  return Number.isSafeInteger(ms) && ms > 0 && ms <= 8.64e15
+    ? new Date(ms).toISOString() : UNKNOWN;
+}
+
+function tierView(tier, current, now) {
+  if (!tier || !current) return [UNKNOWN, null];
+  const { sampled_unix_ms: sampled, valid_until_unix_ms: until,
+    restore_expires_unix_ms: expiry, hot_bytes: hot, target_bytes: target } = tier;
+  if (tier.freshness !== "fresh" || !isNumber(sampled) || sampled > now ||
+      !isNumber(until) || until <= now || (expiry != null && !(expiry > now))) {
+    return [tier.freshness === "unknown" ? UNKNOWN : `Unknown (stale, sampled ${timestamp(sampled)})`, null];
+  }
+  const excess = isNumber(hot) && isNumber(target) && hot > target
+    ? ` (${bytes(hot - target)} over target)` : "";
+  return [
+    `Desired ${tier.desired ?? UNKNOWN}, observed ${tier.observed ?? UNKNOWN}`,
+    ["Tier placement (logical encoded bytes)", [
+      ["tier-sampled", "Sampled", timestamp(sampled)],
+      ["tier-target", "Configured hot target", bytes(target)],
+      ["tier-hot", "Confirmed hot", bytes(hot) + excess],
+      ["tier-remote", "Confirmed remote", bytes(tier.remote_bytes)],
+      ["tier-pending", "Pending placement", bytes(tier.pending_bytes)],
+      ["tier-unknown", "Unknown placement", bytes(tier.unknown_bytes)],
+      ["tier-reason", "Placement reason", tier.reason?.replaceAll("_", " ") ?? UNKNOWN],
+      ["tier-expiry", "Restore expires", timestamp(expiry)],
+    ]],
+  ];
+}
+
+function describe(volume, expired, history, now) {
   const known = STATES.has(volume.state) ? volume.state : "unknown";
   const state = expired ? "unknown" : known;
   const [label, tone] = STATES.get(state);
@@ -352,6 +382,9 @@ function describe(volume, expired, history) {
       ["metadata", "Metadata service", metadataService(volume, current)],
       ["incoming", "Incoming changes", incoming(volume, current)],
     );
+  const [placement, tierSection] = tierView(volume.tier,
+    current && (known === "mounted" || known === "degraded"), now);
+  status.push(["tier", "Tier", placement]);
   status.push(["next", "Next action", [...new Set(next)].join(" ")]);
 
   const { cache, metadata, transfer } = volume;
@@ -368,6 +401,7 @@ function describe(volume, expired, history) {
     activity: transfer ? activityRows(history, current) : [],
     sections: [
       measured && [title("Recent errors"), errorRows(volume)],
+      tierSection,
       cache && [title("Cache"), cacheRows(cache)],
       metadata && [title("Metadata sync"), metadataRows(metadata, volume.sync, current)],
       transfer && [title("Transfers (totals since mount)"), transferRows(transfer)],
@@ -489,7 +523,7 @@ export function start({ document, fetch, now, setTimeout, clearTimeout }) {
     const tally = new Map();
     const next = new Map();
     for (const volume of volumes) {
-      const { activity, ...view } = describe(volume, expired, histories.get(volume.name));
+      const { activity, ...view } = describe(volume, expired, histories.get(volume.name), now());
       const label = STATES.get(view.state)[0].toLowerCase();
       tally.set(label, (tally.get(label) ?? 0) + 1);
       const key = JSON.stringify(view);

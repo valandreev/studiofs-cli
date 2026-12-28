@@ -533,3 +533,35 @@ test("names and paths are rendered as text", async () => {
   assert.ok(page.card(name));
   assert.match(page.cards()[0].textContent, /<\/dd><script>/);
 });
+
+test("tier evidence stays on its own mount, expires and preserves measured zero", async () => {
+  const now = 1_798_000_000_000;
+  const a = live((v) => {
+    v.tier = {
+      desired: "hot", observed: "restoring", freshness: "fresh",
+      sampled_unix_ms: now, valid_until_unix_ms: now + 60000, restore_expires_unix_ms: now + 1500,
+      reason: "budget", target_bytes: 100, hot_bytes: 120, remote_bytes: 0, pending_bytes: 7, unknown_bytes: null,
+    };
+  });
+  const b = live((v) => {
+    v.name = "second";
+    v.tier = { ...a.tier, observed: "cold", hot_bytes: 0, restore_expires_unix_ms: null };
+  });
+  const idle = bare("idle", "disconnected");
+  idle.tier = a.tier;
+  const page = await open(report([a, b, idle]));
+  const first = page.card(a.name);
+  assert.match(row(first, "tier"), /hot.*restoring/);
+  assert.match(row(first, "tier-hot"), /120 B.*20 B/);
+  assert.match(row(first, "tier-remote"), /0 B/);
+  assert.match(row(first, "tier-pending"), /7 B/);
+  assert.match(row(first, "tier-unknown"), /Unknown/);
+  assert.match(row(first, "tier-reason"), /budget/i);
+  assert.match(row(first, "tier-expiry"), /2026/);
+  assert.match(row(page.card("second"), "tier"), /cold/);
+  assert.match(row(page.card("idle"), "tier"), /Unknown/);
+  await page.advance(2000);
+  assert.match(row(page.card(a.name), "tier"), /Unknown/);
+  assert.doesNotMatch(page.card(a.name).textContent, /120 B/);
+  assert.match(row(page.card("second"), "tier"), /cold/);
+});

@@ -20,6 +20,7 @@ struct State {
 
 #[derive(Deserialize)]
 struct Entry {
+    tier: Option<crate::tier_status::Tier>,
     parent: Option<usize>,
     name: Vec<u8>,
     status: State,
@@ -47,7 +48,9 @@ struct Aggregate {
 }
 
 #[derive(Serialize)]
-struct Row<P = String> {
+struct Row<P = String, T = crate::tier_status::View> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tier: Option<T>,
     path: P,
     #[serde(flatten)]
     status: State,
@@ -55,7 +58,7 @@ struct Row<P = String> {
     bytes: Bytes,
 }
 
-impl<P> Row<P> {
+impl<P, T> Row<P, T> {
     fn new(path: P, status: State, mut bytes: Bytes) -> Result<Self, Failure> {
         match status.state.as_str() {
             "unknown" if bytes.pending_bytes == Some(0) => bytes.pending_bytes = None,
@@ -63,6 +66,7 @@ impl<P> Row<P> {
             _ => return Err(UNAVAILABLE),
         }
         Ok(Self {
+            tier: None,
             path,
             status,
             bytes,
@@ -77,7 +81,7 @@ impl Row {
             .detail
             .as_ref()
             .map_or_else(String::new, |d| format!(" ({d})"));
-        writeln!(
+        write!(
             out,
             "{}  {}{}  logical {}  pending {}  cached {} (object)",
             self.path.escape_debug(),
@@ -86,7 +90,11 @@ impl Row {
             count(self.bytes.logical_bytes),
             count(self.bytes.pending_bytes),
             count(self.bytes.cached_bytes)
-        )
+        )?;
+        if let Some(tier) = self.tier {
+            write!(out, "  {tier}")?;
+        }
+        writeln!(out)
     }
 }
 
@@ -149,12 +157,14 @@ impl Report {
 struct Listing {
     root: String,
     names: Names,
-    rows: Vec<Row<usize>>,
+    now: u64,
+    rows: Vec<Row<usize, crate::tier_status::Tier>>,
 }
 
 impl Listing {
     fn iter(&self) -> impl Iterator<Item = Row> {
         self.rows.iter().map(|row| Row {
+            tier: row.tier.map(|t| t.view(true, self.now)),
             path: self.names.path(&self.root, row.path),
             status: row.status.clone(),
             bytes: row.bytes,
@@ -247,7 +257,9 @@ pub(super) async fn collect(
                     continue;
                 }
             }
-            rows.push(Row::new(names.0.len() - 1, entry.status, entry.bytes)?);
+            let mut row = Row::new(names.0.len() - 1, entry.status, entry.bytes)?;
+            row.tier = entry.tier;
+            rows.push(row);
         }
         let Some(cursor) = page.next_cursor else {
             break;
@@ -262,6 +274,7 @@ pub(super) async fn collect(
     }
     session.confirm().await?;
     let entries = Listing {
+        now: crate::diagnostics::now_unix_millis(),
         root: session.path.clone(),
         names,
         rows,

@@ -259,3 +259,35 @@ fn mounted_status_preserves_replay_and_checkpoint_fields() {
         }
     }
 }
+
+#[test]
+fn tier_presentation_health_round_trip() {
+    let now = crate::diagnostics::now_unix_millis();
+    let mut raw = serde_json::to_value(DiagnosticsHealthSnapshot::default()).unwrap();
+    raw["generated_unix_ms"] = now.into();
+    let sample: SyncHealth = serde_json::from_str(include_str!(
+        "../../../diagnostics/model/fixtures/publishing.json"
+    ))
+    .unwrap();
+    for (stamp, expected) in [
+        (now, "observed restoring"),
+        (now - 90000, "observed unknown"),
+    ] {
+        raw["tier"] = serde_json::json!({"sampled_unix_ms":stamp,"valid_until_unix_ms":stamp+60000,"desired":"hot","observed":"restoring","remote_bytes":0,"hot_bytes":120,"target_bytes":100,"pending_bytes":7,"reason":"budget","restore_expires_unix_ms":now+50000});
+        let h: DiagnosticsHealthSnapshot = serde_json::from_value(raw.clone()).unwrap();
+        let report = render(&sample, Some(&h), None);
+        assert!(report.contains(expected), "{report}");
+        if stamp == now {
+            assert!(
+                report.contains("over target by 20")
+                    && report.contains("remote 0")
+                    && report.contains("pending 7")
+                    && report.contains("budget")
+                    && report.contains(&(now + 50000).to_string()),
+                "{report}"
+            );
+        } else {
+            assert!(!report.contains("hot 120"));
+        }
+    }
+}

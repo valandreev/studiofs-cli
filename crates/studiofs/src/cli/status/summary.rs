@@ -137,6 +137,15 @@ pub(super) fn render(
         phase(p.s3_completion),
         phase(p.metadata_publication)
     );
+    if let Some(tier) = raw.and_then(|h| h.tier) {
+        report.push_str(&format!(
+            "\n{}",
+            tier.view(
+                sample.validity == Validity::Fresh,
+                crate::diagnostics::now_unix_millis()
+            )
+        ));
+    }
     if let Some(h) = raw {
         report.push_str("\n\n");
         report.push_str(&super::format_sync_progress(

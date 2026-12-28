@@ -58,6 +58,8 @@ impl LiveMountDiagnosticsSource {
         let sample = self.vfs.sample_write_path(detailed);
         let pending_upload_bytes_complete = Some(sample.pending_upload_bytes_complete);
         DiagnosticsHealthSnapshot {
+            // No worker snapshot on this pin. Never probe storage for status.
+            tier: None,
             generated_unix_ms,
             ingress: self.vfs.ingress_stats(),
             upload: DiagnosticsUpload {
@@ -169,6 +171,7 @@ impl DiagnosticsDataSource for LiveMountDiagnosticsSource {
             scratch_status,
             logical_quota,
             schema_version: DIAGNOSTICS_RUNTIME_SNAPSHOT_SCHEMA_VERSION,
+            tier: health.tier,
             generated_unix_ms: health.generated_unix_ms,
             process: self.process_sampler.lock().sample(),
             ingress: health.ingress,
