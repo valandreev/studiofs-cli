@@ -1,10 +1,20 @@
-//! Linux local mirror. The state and output directories must be private,
+//! Dedicated local mirror. The state and output directories must be private,
 //! pre-existing and disjoint. No path-based fallback on missing kernel support.
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+#[cfg(target_os = "linux")]
 mod linux;
-use linux::{self as platform, Id, id, root, space};
-#[cfg(test)]
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as platform;
+#[cfg(target_os = "macos")]
+pub use macos::preflight;
+mod unix;
+#[cfg(all(test, target_os = "linux"))]
 use linux::{disjoint, same_directory};
+use platform::{Id, id, root, space};
 #[cfg(test)]
 use rustix::fs::{self, Mode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -82,6 +92,8 @@ pub struct Target {
     dir: File,
     owner: Owner,
     _marker: File,
+    #[cfg(target_os = "macos")]
+    roots: macos::Roots,
     metrics: tokio::sync::watch::Sender<Metrics>,
     coverage: Option<(i64, std::time::Instant)>,
     throttle: std::sync::Arc<crate::payload_throttle::PayloadThrottle>,
@@ -103,12 +115,16 @@ impl Target {
         let path = std::path::absolute(target)?;
         let dir = root(&path)?;
         let local = root(state)?;
+        #[cfg(target_os = "linux")]
         platform::check_roots(client, state, &path, &dir, &local)?;
         if volume.is_empty() || principal.trim().is_empty() {
             return Err(conflict());
         }
         platform::lock(&dir)?;
         space(&dir, 16)?;
+        #[cfg(target_os = "macos")]
+        let (dbfile, roots) = macos::Roots::bind(client, state, &dir, &local)?;
+        #[cfg(target_os = "linux")]
         let dbfile = platform::inventory(&local)?;
         if !dbfile.metadata()?.is_file() || !platform::single_link(&dbfile.metadata()?) {
             return Err(conflict());
@@ -127,7 +143,7 @@ impl Target {
                 let mut mark = platform::create_marker(&dir)?;
                 let nonce = *uuid::Uuid::new_v4().as_bytes();
                 mark.write_all(&nonce)?;
-                mark.sync_all()?;
+                platform::sync_file(&mark)?;
                 platform::sync_dir(&dir)?;
                 let owner = Owner {
                     volume: volume.into(),
@@ -160,6 +176,8 @@ impl Target {
             dir,
             owner,
             _marker: marker,
+            #[cfg(target_os = "macos")]
+            roots,
             metrics: tokio::sync::watch::Sender::new(Metrics::default()),
             coverage: None,
             throttle: std::sync::Arc::new(crate::payload_throttle::PayloadThrottle::new(0, 100)),
@@ -171,11 +189,17 @@ impl Target {
     }
     /// Revalidate the configured path and marker, including free space.
     pub fn check(&self, needed: u64) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        self.roots.check()?;
         if id(&root(&self.path)?)? != self.owner.root {
             return Err(conflict());
         }
         let mut marker = platform::open(&self.dir, MARK)?;
         let meta = marker.metadata()?;
+        #[cfg(target_os = "macos")]
+        if !platform::private(&meta) || id(&self._marker)? != self.owner.marker {
+            return Err(conflict());
+        }
         if id(&marker)? != self.owner.marker
             || !meta.is_file()
             || !platform::single_link(&meta)
@@ -195,6 +219,7 @@ impl Target {
 mod tests {
     use super::*;
     #[test]
+    #[cfg(target_os = "linux")]
     fn backup_target_bind_subdirectory_alias() {
         let mounts = br"1 0 7:0 / / rw - ext4 dev rw
 2 1 7:0 /private\040state/empty /mirror rw - ext4 dev rw
@@ -208,6 +233,7 @@ mod tests {
         assert!(disjoint(client, alias, b"").is_err());
     }
     #[test]
+    #[cfg(target_os = "linux")]
     fn backup_target_bind_alias() {
         let target = Id(7, 42, 1);
         let alias = Id(7, 42, 2);
@@ -242,8 +268,10 @@ mod tests {
         let d = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
         let s = d.path().join("state");
         let t = d.path().join("output");
-        std::fs::create_dir(&s).unwrap();
-        std::fs::create_dir(&t).unwrap();
+        use std::os::unix::fs::DirBuilderExt;
+        for path in [&s, &t] {
+            std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
         (d, s, t)
     }
     #[test]
@@ -624,7 +652,7 @@ impl Target {
             return tx.commit().map_err(db_error);
         }
         let stage = self.stage(&path, true)?;
-        stage.file.sync_all()?;
+        platform::sync_file(&stage.file)?;
         self.replace(
             &stage.parent,
             &stage.name,
@@ -762,7 +790,7 @@ mod publication_tests {
     pub(super) fn install(t: &Target, g: Generation, bytes: &[u8]) -> io::Result<()> {
         let mut stage = t.stage(&names(&g.binding), false)?;
         stage.write_all(bytes)?;
-        stage.file.sync_all()?;
+        platform::sync_file(&stage.file)?;
         let r = Record {
             id: id(&stage.file)?,
             binding: g.binding.clone(),

@@ -1,4 +1,4 @@
-//! Linux service entry point. Keep stdout machine-readable and never render
+//! Unix service entry point. Keep stdout machine-readable and never render
 //! backend errors, discovered configuration, principal or file names.
 use super::utils;
 use anyhow::{Result, anyhow, ensure};
@@ -109,7 +109,14 @@ impl BackupArgs {
             discovered.is_file(),
             "run studiofs discover first in a dedicated persistent client root"
         );
-        let root = utils::get_client_root()?.canonicalize()?;
+        let client = utils::get_client_root()?;
+        #[cfg(target_os = "macos")]
+        studiofs_data::backup_target::preflight(&client, &self.target).map_err(|_| {
+            anyhow!(
+                "backup requires separate owner-only local APFS directories with ownership enabled"
+            )
+        })?;
+        let root = client.canonicalize()?;
         let out = self.target.canonicalize().map_err(|_| {
             anyhow!("backup target unavailable. Restore the existing dedicated directory")
         })?;
@@ -123,6 +130,9 @@ impl BackupArgs {
                 !path.symlink_metadata()?.is_symlink(),
                 "unsafe backup state directory"
             );
+            #[cfg(target_os = "macos")]
+            studiofs_data::backup_target::preflight(&path, &self.target)
+                .map_err(|_| anyhow!("unsafe backup state directory"))?;
             Ok(path)
         };
         let backups = private(root.join("backup"))?;

@@ -152,7 +152,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     // The headless mirror emits only its own redacted service records.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if cli.is_backup() {
         return cli.dispatch();
     }
