@@ -160,7 +160,8 @@ impl LocalDemand {
     fn lookup(&self, key: DemandKey, now: Instant) -> Option<DemandSample> {
         let slot = self.slot(key).try_lock()?;
         let entry = slot.as_ref()?;
-        (entry.key == key && now.checked_duration_since(entry.start)? < WINDOW)
+        // Windows can report a small backwards clock step as a zero duration.
+        (entry.key == key && now >= entry.start && now.duration_since(entry.start) < WINDOW)
             .then_some(entry.sample)
     }
 }
