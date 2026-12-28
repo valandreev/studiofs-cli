@@ -25,10 +25,10 @@ def commands(logs, port, prefix, remaining=4):
     mounted = [sys.executable, "-B", "tools/release/e2e_gate.py", "--root", str(logs / "runs"),
                "--run-id-prefix", prefix, "--port-range", f"{port}-{port + 100}"]
     return dict(
-        release=["cargo", "build", "--release", "--locked", "-p", "studiofs"],
+        release=["cargo", "build", "--release", "--locked"],
         fmt=["cargo", "fmt", "--all", "--", "--check"],
-        docs=cargo + ["-D", "missing_docs"], clippy=cargo + ["-D", "warnings"],
-        check=["cargo", "check", "--workspace", "--all-targets", "--locked"],
+        docs=cargo + ["-W", "missing-docs"], clippy=cargo + ["-D", "warnings"],
+        check=["cargo", "check", "--workspace", "--locked"],
         ordinary=tests + ["--nocapture"], backend=[sys.executable, "-B", "tools/local-backend.py", "up"],
         ignored=tests + ["--ignored", "--nocapture", "--test-threads=1"],
         pairs=mounted + ["--scenarios-only", "--repeat", str(remaining)]

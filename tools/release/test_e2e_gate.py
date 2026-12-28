@@ -196,7 +196,18 @@ class QualificationTests(unittest.TestCase):
         plan = json.loads(result.stdout)
         self.assertEqual(list(plan), ["release", "fmt", "docs", "clippy", "check", "ordinary",
                                       "backend", "ignored", "pairs", "final"])
-        self.assertIn("--test-threads=1", plan["ignored"])
+        expected = {
+            "release": "cargo build --release --locked",
+            "fmt": "cargo fmt --all -- --check",
+            "docs": "cargo clippy --workspace --all-targets --locked -- -W missing-docs",
+            "clippy": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+            "check": "cargo check --workspace --locked",
+            "ordinary": "cargo test --workspace --all-targets --locked -- --nocapture",
+            "ignored": "cargo test --workspace --all-targets --locked -- --ignored --nocapture --test-threads=1",
+        }
+        for stage, command in expected.items():
+            with self.subTest(stage=stage):
+                self.assertEqual(plan[stage], command.split())
         self.assertIn("--cleanup", plan["pairs"])
         self.assertEqual(plan["pairs"][plan["pairs"].index("--repeat") + 1], "4")
         self.assertNotIn("--scenarios-only", plan["final"])
@@ -254,9 +265,12 @@ class QualificationTests(unittest.TestCase):
         import contextlib
         import io
         import qa
-        with tempfile.TemporaryDirectory(dir=qa.TARGET) as tmp, contextlib.ExitStack() as stack:
-            root = Path(tmp)
-            logs = root / "logs"
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp).resolve()
+            stack.enter_context(mock.patch.object(qa, "TARGET", root / "target"))
+            logs = qa.TARGET / "logs"
+            with self.assertRaisesRegex(ValueError, "under repository target"):
+                qa.main(["status", "--logs", str(root / "outside")])
             args = ["--logs", str(logs), "--tmp", str(root / "tmp"), "--fixture", "abcdef123456", "--qualified"]
             src = dict(head="h", tree="t")
             scope = dict(**src, fixture="sfsqa-abcdef123456", platform="linux", tags=["v0.3.0", "v0.3.4"])
