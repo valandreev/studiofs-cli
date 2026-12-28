@@ -332,11 +332,21 @@ diagnostics IPC keeps its own token and owner-only access.
 
 The presentation contract accepts an optional `tier` object on the existing
 authenticated Health response, runtime snapshot and each path-status entry.
-This pin has no mounted worker snapshot producer. These fields are exercised
-by local fixtures only. The runtime owner should attach a bounded local copy
-to Health and to entries for the matching path identity and generation.
-The runtime snapshot copies Health. Never call manual tier inspection, walk
-the namespace or contact storage for a status request.
+Health copies the bounded local `StudioVfs::tier_status()` snapshot. The
+runtime snapshot copies Health. Only a verified observed cycle with a
+controller cut supplies volume totals. Standby, scanning, reconciling,
+blocked and disabled workers supply no totals. Status requests perform
+no manual tier inspection, namespace inventory or provider or controller
+poll.
+
+The worker reports logical service across the volume. Desired hot and cold
+labels summarize explicit requests on single-owner keys. Observed hot and
+cold summarize confirmed service bytes. A mix of both is mixed. Pending
+work is separate and unclassified bytes keep placement unknown. An empty
+inventory can have measured zero bytes without a known placement. The
+worker supplies no per-path generation evidence, so mounted path entries
+omit `tier`. A future path observation must match both identity and
+generation. Never apply a volume estimate to a file.
 
 The same object appears on a dashboard volume and on applicable
 `status --path --json` rows, with the additional computed `freshness`.

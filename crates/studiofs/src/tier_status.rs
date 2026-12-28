@@ -31,6 +31,52 @@ impl<'de> Deserialize<'de> for Tier {
 }
 
 impl Tier {
+    /// Project only the mount's cached volume evidence. No path or sync
+    /// state can be inferred from these totals.
+    pub(crate) fn from_worker(worker: studiofs_vfs::vfs::tier::status::TierStatus) -> Option<Self> {
+        use studiofs_vfs::vfs::tier::status::{Blocked, Phase};
+        if worker.phase != Phase::Observed || !worker.rustfs_1_1_0_verified || worker.cut.is_none()
+        {
+            return None;
+        }
+        let sampled = worker.updated_unix?.checked_mul(1000)?;
+        let deadline = worker.valid_until_unix?.checked_mul(1000)?;
+        let expiry = match worker.earliest_expiry_unix {
+            Some(t) => Some(t.checked_mul(1000)?),
+            None if worker.restored_keys.is_some_and(|n| n > 0) => return None,
+            None => None,
+        };
+        let distribution = |hot, cold| match (hot, cold) {
+            (Some(1..), Some(1..)) => Some("mixed"),
+            (Some(1..), Some(0)) => Some("hot"),
+            (Some(0), Some(1..)) => Some("cold"),
+            _ => None,
+        };
+        let observed = match (worker.unknown_bytes, worker.pending_bytes) {
+            (Some(0), Some(0)) => distribution(worker.hot_bytes, worker.remote_bytes),
+            (Some(0), Some(1..)) => Some("pending"),
+            _ => None,
+        };
+        Some(Self {
+            desired: distribution(worker.requested_hot_keys, worker.requested_cold_keys),
+            observed,
+            sampled_unix_ms: Some(sampled),
+            valid_until_unix_ms: Some(deadline),
+            restore_expires_unix_ms: expiry,
+            reason: worker.blocked.map(|b| match b {
+                Blocked::Protected => "protected",
+                Blocked::Uncertain => "incomplete",
+                Blocked::Demand => "unavailable",
+                Blocked::Authority | Blocked::Provider => "blocked",
+            }),
+            target_bytes: worker.target_bytes,
+            hot_bytes: worker.hot_bytes,
+            remote_bytes: worker.remote_bytes,
+            pending_bytes: worker.pending_bytes,
+            unknown_bytes: worker.unknown_bytes,
+        })
+    }
+
     pub(crate) fn read(v: &Value) -> Self {
         let expiry = &v["restore_expires_unix_ms"];
         Self {
@@ -176,5 +222,58 @@ mod tests {
         }
         raw["restore_expires_unix_ms"] = json!("bad");
         assert_eq!(Tier::read(&raw).view(true, 101).freshness, "unknown");
+    }
+    #[test]
+    fn tier_presentation_worker_requires_current_observed_evidence() {
+        use studiofs_vfs::vfs::tier::status::{Blocked, Phase, TierStatus};
+        let mut worker = TierStatus {
+            phase: Phase::Observed,
+            cut: Some(4),
+            rustfs_1_1_0_verified: true,
+            updated_unix: Some(10),
+            oldest_unix: Some(9),
+            valid_until_unix: Some(40),
+            earliest_expiry_unix: Some(20),
+            target_bytes: Some(12),
+            hot_bytes: Some(0),
+            remote_bytes: Some(8),
+            pending_bytes: Some(0),
+            unknown_bytes: Some(0),
+            requested_hot_keys: Some(0),
+            requested_cold_keys: Some(1),
+            ..Default::default()
+        };
+        let sample = Tier::from_worker(worker.clone()).expect("observed worker");
+        let v = serde_json::to_value(sample.view(true, 19_999)).unwrap();
+        assert_eq!(v["observed"], "cold");
+        assert_eq!(v["desired"], "cold");
+        assert_eq!(v["hot_bytes"], 0);
+        assert_eq!(v["remote_bytes"], 8);
+        assert_eq!(v["sampled_unix_ms"], 10_000);
+        assert_eq!(sample.view(true, 20_000).freshness, "stale");
+        assert!(sample.view(false, 11_000).data.hot_bytes.is_none());
+        worker.hot_bytes = Some(4);
+        worker.requested_hot_keys = Some(1);
+        let mixed = Tier::from_worker(worker.clone()).unwrap();
+        assert_eq!(mixed.observed, Some("mixed"));
+        assert_eq!(mixed.desired, Some("mixed"));
+        worker.unknown_bytes = Some(1);
+        worker.blocked = Some(Blocked::Uncertain);
+        let partial = Tier::from_worker(worker.clone()).unwrap();
+        assert!(partial.observed.is_none());
+        assert_eq!(partial.reason, Some("incomplete"));
+        worker.earliest_expiry_unix = Some(u64::MAX);
+        assert!(Tier::from_worker(worker.clone()).is_none());
+        worker.earliest_expiry_unix = None;
+        for phase in [
+            Phase::Standby,
+            Phase::Scanning,
+            Phase::Reconciling,
+            Phase::Blocked,
+            Phase::Disabled,
+        ] {
+            worker.phase = phase;
+            assert!(Tier::from_worker(worker.clone()).is_none());
+        }
     }
 }

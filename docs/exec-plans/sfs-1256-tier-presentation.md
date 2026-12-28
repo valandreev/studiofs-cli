@@ -78,3 +78,15 @@ volumes and wait-synced controls. The dashboard suite passed 29 tests.
 The independently supplied worker API remains unavailable on this pin.
 See docs/local-status-api.md for the handoff contract. No live placement
 readings are produced by this leaf.
+
+## Integration with the mounted worker
+
+The integrated candidate combines the presentation leaf with runtime
+`203fee627`. A focused test first failed at the missing observed sample.
+Project the local worker snapshot into Health and reuse the existing
+runtime and dashboard adapters. Preserve the worker's deadlines, reject
+overflow and keep path estimates absent without generation evidence.
+Recheck the presentation filters above, UI tests, both controller fixtures,
+two-client FUSE service, fallback and takeover. Confirm a disabled or
+disconnected mount cannot reuse another mount's totals. Keep concurrent
+backup and automatic movement qualification separate.

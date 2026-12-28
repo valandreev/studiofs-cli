@@ -58,8 +58,7 @@ impl LiveMountDiagnosticsSource {
         let sample = self.vfs.sample_write_path(detailed);
         let pending_upload_bytes_complete = Some(sample.pending_upload_bytes_complete);
         DiagnosticsHealthSnapshot {
-            // No worker snapshot on this pin. Never probe storage for status.
-            tier: None,
+            tier: crate::tier_status::Tier::from_worker(self.vfs.tier_status()),
             generated_unix_ms,
             ingress: self.vfs.ingress_stats(),
             upload: DiagnosticsUpload {
