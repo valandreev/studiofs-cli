@@ -323,11 +323,11 @@ fn contract(source: &str) {
         m.get_global_snapshot_pins().unwrap().contains(&OBJECT),
         "{source}: missing pinned payload"
     );
-    // A valid publication token alone cannot authorize a provider mutation.
+    // Characterize the current protocol. Re-evaluate the gate if this changes.
+    port.validate(&current, token).unwrap();
     eprintln!(
-        "{source} cut={} pinned={OBJECT} publication_token_valid={}",
-        cut.cut.cut_version(),
-        port.validate(&current, token).is_ok()
+        "{source} cut={} pinned={OBJECT} publication_token_valid=true",
+        cut.cut.cut_version()
     );
     let pinned = run(".", TierAction::Show, true, true);
     assert_eq!((pinned.objects, pinned.protected_objects), (1, 0));
@@ -335,6 +335,67 @@ fn contract(source: &str) {
     assert_eq!(pinned.hot_bytes, None);
     assert_eq!(pinned.encoded_bytes, Some(object.encoded_len));
     assert!(peer.get_global_snapshot_pins().unwrap().contains(&OBJECT));
+    // A cut may enter and leave protection between two planner samples.
+    // Only this synthetic, unmaterialized cut exists. No remote artifact or
+    // creation worker has been started. Deleting can still retain a pin.
+    snapshots.delete_snapshot_v2(&cut.snapshot_id).unwrap();
+    let deleting_pin = m.get_global_snapshot_pins().unwrap().contains(&OBJECT);
+    assert_eq!(
+        deleting_pin,
+        peer.get_global_snapshot_pins().unwrap().contains(&OBJECT)
+    );
+    port.validate(&current, token).unwrap();
+    eprintln!("{source} deleting pin={deleting_pin}");
+    rt.block_on(async {
+        let cleanup = m.snapshot_cleanup_store().unwrap();
+        let worker = studiofs_meta::snapshot_ports::SnapshotWorkerId::new("tier-fixture").unwrap();
+        let claim = cleanup
+            .claim_next(&worker, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.catalog.snapshot_id, cut.snapshot_id);
+        let deleted = cleanup.finalize_deleted(&claim).await.unwrap();
+        assert_eq!(
+            deleted.lifecycle,
+            studiofs_meta::snapshot::SnapshotLifecycle::Deleted
+        );
+    });
+    assert!(!m.get_global_snapshot_pins().unwrap().contains(&OBJECT));
+    assert!(!peer.get_global_snapshot_pins().unwrap().contains(&OBJECT));
+    port.validate(&current, token).unwrap();
+    let replacement = snapshots
+        .create_snapshot_v2(
+            SnapshotOrigin::Manual,
+            SnapshotRetention::manual(None).unwrap(),
+        )
+        .unwrap();
+    assert_ne!(replacement.snapshot_id, cut.snapshot_id);
+    assert_eq!(replacement.cut.cut_version(), cut.cut.cut_version());
+    assert!(m.get_global_snapshot_pins().unwrap().contains(&OBJECT));
+    assert!(peer.get_global_snapshot_pins().unwrap().contains(&OBJECT));
+    port.validate(&current, token).unwrap();
+    eprintln!("{source} same cut, distinct snapshot IDs, pins true/false/true, token still valid");
+    assert!(
+        run(".", TierAction::Show, true, false)
+            .movement
+            .starts_with("unsupported")
+    );
+    // Even a one-byte planning target must not affect ordinary writes.
+    let target = run(
+        ".",
+        TierAction::HotQuota(std::num::NonZeroU64::new(1)),
+        false,
+        false,
+    );
+    assert_eq!(target.hot_quota_bytes, Some(1));
+    assert!(!target.automatic_placement);
+    assert!(matches!(
+        port.validate(&current, token),
+        Err(TierError::Stale)
+    ));
+    peer.sync_metadata().unwrap();
+    assert_eq!(show_peer("b").hot_quota_bytes, Some(1));
     let child = peer.create_file(ROOT_INO, b"fresh", 0, 0, 0o644).unwrap();
     let draft = show_peer("fresh");
     assert_eq!(draft.choice, "cold:archive");
@@ -378,6 +439,9 @@ fn contract(source: &str) {
         fresh
     );
     assert_eq!(inherited.choice, "cold:archive");
+    assert_eq!(inherited.hot_quota_bytes, Some(1));
+    assert_eq!(inherited.hot_bytes, None);
+    assert!(!inherited.automatic_placement);
     assert!(!inherited.explicit);
     assert!(m.get_global_snapshot_pins().unwrap().contains(&OBJECT));
     rt.block_on(other.shutdown(Duration::from_secs(5))).unwrap();

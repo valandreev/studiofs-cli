@@ -22,6 +22,12 @@ fn tier_ipc_requires_authentication_and_keeps_requests_on_the_mount() {
             write(&mut peer, &d, req).await;
             assert_eq!(reply(&mut peer).await["type"], "error");
         }
+        let mut peer = connect(&d, Some(7)).await;
+        write(&mut peer, &d, request(json!({"hot_quota":1}), b".")).await;
+        let result = reply(&mut peer).await;
+        assert_eq!(result["report"]["hot_quota_bytes"], 1);
+        assert_eq!(result["report"]["automatic_placement"], false);
+        drop(peer);
         for (op, path, choice) in [
             (config, b".".as_slice(), "unclassified"),
             (request(json!({"set":"hot"}), b"d"), b"d".as_slice(), "hot"),
@@ -36,6 +42,8 @@ fn tier_ipc_requires_authentication_and_keeps_requests_on_the_mount() {
             let response = reply(&mut peer).await;
             assert_eq!(response["type"], "tier", "{response}");
             assert_eq!(response["report"]["mapping"], "archive");
+            assert_eq!(response["report"]["hot_quota_bytes"], 1);
+            assert_eq!(response["report"]["automatic_placement"], false);
             assert_eq!(response["report"]["choice"], choice, "{path:?}");
             if path == b"d" {
                 assert_eq!(response["report"]["requested"], "hot");

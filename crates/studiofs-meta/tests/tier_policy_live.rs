@@ -109,15 +109,57 @@ fn contract(source: &str, target: &str) {
     b.sync_metadata().unwrap();
     let v = tb.sample(TierTarget::Volume).unwrap();
     assert_eq!(v.mapping(), Some("archive"));
-    let receipt = tb.compare_and_set(&v, TierChange::Claim).unwrap();
+    assert_eq!(v.hot_quota(), None);
+    let soft_target = std::num::NonZeroU64::new(6_000_000_000_000);
+    tb.compare_and_set(&v, TierChange::HotQuota(soft_target))
+        .unwrap();
+    assert!(matches!(
+        ta.compare_and_set(
+            &ta.sample(TierTarget::Volume).unwrap(),
+            TierChange::HotQuota(None)
+        ),
+        Err(TierError::Stale)
+    ));
+    let configured = tb.sample(TierTarget::Volume).unwrap();
+    assert_eq!(configured.hot_quota(), soft_target);
+    let receipt = tb.compare_and_set(&configured, TierChange::Claim).unwrap();
     let claimed = tb.sample(TierTarget::Volume).unwrap();
     assert_eq!(receipt.revision, claimed.volume_revision());
     let token = receipt.claimed.unwrap();
     tb.validate(&claimed, token).unwrap();
     a.sync_metadata().unwrap();
+    ta.compare_and_set(
+        &ta.sample(TierTarget::Volume).unwrap(),
+        TierChange::HotQuota(None),
+    )
+    .unwrap();
+    assert!(matches!(
+        tb.validate(&claimed, token),
+        Err(TierError::Stale)
+    ));
+    let cleared = ta.sample(TierTarget::Volume).unwrap();
+    assert_eq!(cleared.hot_quota(), None);
+    assert!(matches!(
+        ta.validate(&cleared, token),
+        Err(TierError::Stale)
+    ));
+    ta.compare_and_set(&cleared, TierChange::HotQuota(soft_target))
+        .unwrap();
+    b.sync_metadata().unwrap();
+    let new_token = tb
+        .compare_and_set(&tb.sample(TierTarget::Volume).unwrap(), TierChange::Claim)
+        .unwrap()
+        .claimed
+        .unwrap();
+    let renewed = tb.sample(TierTarget::Volume).unwrap();
+    tb.validate(&renewed, new_token).unwrap();
+    a.sync_metadata().unwrap();
     ta.compare_and_set(&ta.sample(TierTarget::Volume).unwrap(), TierChange::Claim)
         .unwrap();
-    assert!(tb.validate(&claimed, token).is_err());
+    assert!(matches!(
+        tb.validate(&renewed, new_token),
+        Err(TierError::Stale)
+    ));
     ta.compare_and_set(
         &ta.sample(TierTarget::Root).unwrap(),
         TierChange::Set(TierChoice::Hot),
@@ -186,6 +228,7 @@ fn contract(source: &str, target: &str) {
         let row = t.sample(renamed.clone()).unwrap();
         assert_eq!(row.choice(), Some(&TierChoice::Cold("archive".into())));
         assert!(row.explicit());
+        assert_eq!(row.hot_quota(), soft_target);
         assert_eq!(row.revision(), 2);
         assert_eq!(
             engine.get_xattr(d.ino, b"user.ordinary").unwrap().unwrap(),

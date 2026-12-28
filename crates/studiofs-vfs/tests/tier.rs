@@ -114,3 +114,38 @@ fn mounted_tier_excludes_scratch_symlink_read_only_and_hidden_paths() {
             .is_err()
     );
 }
+
+#[test]
+fn mounted_inactive_target_is_volume_only_and_never_enables_actions() {
+    let f = ContractVfsFixture::new("inactive-target").unwrap();
+    let cancel = CancellationToken::new();
+    let v = f.vfs();
+    let run = |q| v.tier_request(q, &cancel);
+    let target: TierAction = serde_json::from_str(r#"{"hot_quota":42}"#).unwrap();
+    f.meta()
+        .create_dir(ROOT_INO, b"child", 0, 0, 0o755)
+        .unwrap();
+    assert!(run(query("child", target.clone())).is_err());
+    let mut q = query(".", target);
+    q.budget = 1;
+    q.recursive = true;
+    assert!(run(q.clone()).is_err());
+    q.recursive = false;
+    q.dry_run = true;
+    let preview = run(q.clone()).unwrap();
+    assert_eq!((preview.planned, preview.changed), (1, 0));
+    q.dry_run = false;
+    let applied = run(q.clone()).unwrap();
+    assert_eq!(applied.changed, 1);
+    let repeated = run(q).unwrap();
+    assert_eq!(repeated.changed, 0);
+    assert_eq!(repeated.volume_revision, applied.volume_revision);
+    let show = || serde_json::to_value(run(query(".", TierAction::Show)).unwrap()).unwrap();
+    assert_eq!(show()["hot_quota_bytes"], 42);
+    assert_eq!(show()["automatic_placement"], false);
+    assert!(show()["hot_bytes"].is_null());
+    assert!(serde_json::from_str::<TierAction>(r#"{"hot_quota":0}"#).is_err());
+    let clear = serde_json::from_str(r#"{"hot_quota":null}"#).unwrap();
+    assert_eq!(run(query(".", clear)).unwrap().changed, 1);
+    assert!(show()["hot_quota_bytes"].is_null());
+}

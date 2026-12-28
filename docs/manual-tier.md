@@ -50,3 +50,26 @@ of protective references elsewhere, including retained snapshots. No tag,
 class, lifecycle rule, restore request, or payload is changed. Exact local
 residency, expiry reclamation and hot bytes remain unknown. Automatic placement
 is disabled. See [ADR 0023](adr/0023-manual-tier-policy.md).
+
+## Save a planning target
+
+```sh
+studiofs tier configure media --hot-quota 6000000000000 --dry-run
+studiofs tier configure media --hot-quota 6000000000000
+studiofs tier show media
+studiofs tier configure media --hot-quota off
+```
+
+This optional shared setting records intent only. The example is exactly 6 TB
+decimal. As with logical quota, suffixes such as `6T` and `6TB` use powers of
+1024. Use a positive byte count or `off` to clear it. Apply one volume change
+at a time. `--disable` affects the mapping alone. Mapping changes preserve
+the target and target changes preserve the mapping. Either invalidates an
+earlier coordination claim. Dry runs return the current value and planned
+change count. Other clients see updates after metadata sync.
+
+`hot_quota_bytes` is the saved target or null. `hot_bytes` remains null because
+complete, fresh residency is unavailable. `automatic_placement` is false.
+The target does not limit writes, change logical quota, collect heat, reserve
+disk space or start movement. A future automation feature would need separate
+explicit activation. See the [controller and provider evidence](sfs-1251-protection.md).

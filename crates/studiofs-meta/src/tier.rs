@@ -2,6 +2,7 @@
 use crate::types::{Ino, InodeAttr};
 use crate::{MetaError, MetaEvent};
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
 
 // Shared allocators never grant namespace zero. Its last counter fits the
 // baseline dump allocator checks without naming a real shared inode. Never
@@ -67,6 +68,8 @@ impl TierTarget {
 pub enum TierChange {
     /// Replace or disable the volume's manual mapping.
     Configure(Option<String>),
+    /// Store an inactive soft target in encoded bytes, or clear it.
+    HotQuota(Option<NonZeroU64>),
     /// Rotate the coordination token. This is not a lease or an election.
     Claim,
     /// Directly assign or reset an inode.
@@ -138,6 +141,10 @@ impl TierSnapshot {
     pub fn mapping(&self) -> Option<&str> {
         self.volume.mapping.as_deref()
     }
+    /// Planning intent only. No write admission, worker or occupancy guarantee.
+    pub fn hot_quota(&self) -> Option<NonZeroU64> {
+        self.volume.hot_quota
+    }
     /// Monotonic per-target revision.
     pub fn revision(&self) -> u64 {
         if self.target == TierTarget::Volume {
@@ -181,9 +188,15 @@ impl TierSnapshot {
                 }
                 Record {
                     mapping,
+                    hot_quota: self.hot_quota(),
                     ..Record::default()
                 }
             }
+            (TierTarget::Volume, TierChange::HotQuota(hot_quota)) => Record {
+                hot_quota,
+                fence: None,
+                ..self.volume.clone()
+            },
             (TierTarget::Volume, TierChange::Claim) if self.mapping().is_some() => Record {
                 fence: Some(uuid::Uuid::new_v4().into_bytes()),
                 ..self.volume.clone()
@@ -241,6 +254,10 @@ pub(crate) struct Record {
     mapping: Option<String>,
     fence: Option<[u8; 16]>,
     expected_head: Option<u64>,
+    // Keep the v1 postcard body byte-compatible. Only configured volumes
+    // use a v2 envelope with a nonzero little-endian byte count.
+    #[serde(skip)]
+    hot_quota: Option<NonZeroU64>,
 }
 impl Record {
     pub(crate) fn inherited(&self) -> Self {
@@ -251,10 +268,19 @@ impl Record {
         }
     }
     pub(crate) fn decode(bytes: &[u8], volume: bool) -> Result<Self, TierError> {
-        let (&1, body) = bytes.split_first().ok_or(TierError::Unsupported)? else {
-            return Err(TierError::Unsupported);
+        let (hot_quota, body) = match bytes {
+            [1, body @ ..] => (None, body),
+            [2, rest @ ..] if volume => {
+                let (raw, body) = rest
+                    .split_first_chunk::<8>()
+                    .ok_or(TierError::Unsupported)?;
+                let target =
+                    NonZeroU64::new(u64::from_le_bytes(*raw)).ok_or(TierError::Unsupported)?;
+                (Some(target), body)
+            }
+            _ => return Err(TierError::Unsupported),
         };
-        let (row, rest) =
+        let (mut row, rest) =
             postcard::take_from_bytes::<Self>(body).map_err(|_| TierError::Unsupported)?;
         if !rest.is_empty()
             || row.revision == 0
@@ -269,10 +295,19 @@ impl Record {
         {
             return Err(TierError::Unsupported);
         }
+        row.hot_quota = hot_quota;
         Ok(row)
     }
     pub(crate) fn event(&self, ino: Ino) -> Result<MetaEvent, TierError> {
-        let mut value = vec![1];
+        let mut value = match self.hot_quota {
+            None => vec![1],
+            Some(bytes) if ino == 0 => {
+                let mut header = vec![2];
+                header.extend(bytes.get().to_le_bytes());
+                header
+            }
+            Some(_) => return Err(TierError::Unsupported),
+        };
         value.extend(postcard::to_stdvec(self).map_err(|_| TierError::Unsupported)?);
         Ok(MetaEvent::SetXattr {
             ino: CONTROL_INO,

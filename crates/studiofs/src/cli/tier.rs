@@ -12,13 +12,16 @@ pub(super) struct TierArgs {
 
 #[derive(Debug, clap::Subcommand)]
 enum Operation {
-    /// Set an operator mapping label, or disable the mapping
+    /// Set a mapping, disable the mapping, or record an inactive soft target
     Configure {
         volume: PathBuf,
-        #[arg(required_unless_present = "disable", conflicts_with = "disable")]
+        #[arg(required_unless_present_any = ["disable", "hot_quota"], conflicts_with_all = ["disable", "hot_quota"])]
         mapping: Option<String>,
         #[arg(long)]
         disable: bool,
+        /// Save a planning target (bytes or binary units), or off. No automatic placement or admission control.
+        #[arg(long, conflicts_with = "disable", value_parser = parse_hot_quota, value_name = "SIZE|off")]
+        hot_quota: Option<HotQuota>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -64,18 +67,35 @@ struct Walk {
     node_budget: u64,
 }
 
+#[derive(Clone, Debug)]
+struct HotQuota(Option<std::num::NonZeroU64>);
+
+fn parse_hot_quota(raw: &str) -> Result<HotQuota, String> {
+    if raw == "off" {
+        return Ok(HotQuota(None));
+    }
+    studiofs_vfs::parse_size_bytes(raw)
+        .and_then(std::num::NonZeroU64::new)
+        .map(|bytes| HotQuota(Some(bytes)))
+        .ok_or_else(|| "expected a positive size in bytes or binary units, or off".into())
+}
+
 impl TierArgs {
     pub(super) fn execute(&self) -> anyhow::Result<i32> {
         let (target, subpath, action, dry_run, observe, walk) = match &self.command {
             Operation::Configure {
                 volume,
                 mapping,
+                hot_quota,
                 dry_run,
                 ..
             } => (
                 volume,
                 None,
-                TierAction::Configure(mapping.clone()),
+                match hot_quota {
+                    Some(HotQuota(bytes)) => TierAction::HotQuota(*bytes),
+                    None => TierAction::Configure(mapping.clone()),
+                },
                 *dry_run,
                 false,
                 None,
@@ -156,6 +176,9 @@ fn tier_cli_parses_only_manual_policy_operations() {
     for args in [
         "configure vol archive --dry-run",
         "configure vol --disable",
+        "configure vol --hot-quota 6000000000000 --dry-run",
+        "configure vol --hot-quota off",
+        "configure vol --hot-quota 6TB",
         "show vol d --observe",
         "set vol cold d --recursive --node-budget 4",
         "reset ./dir",
@@ -169,6 +192,10 @@ fn tier_cli_parses_only_manual_policy_operations() {
     }
     for args in [
         "configure vol",
+        "configure vol --hot-quota 0",
+        "configure vol --hot-quota 18446744073709551616",
+        "configure vol archive --hot-quota 10",
+        "configure vol --disable --hot-quota 10",
         "set vol COLDTIER",
         "set vol hot --observe",
         "show vol --node-budget 513",

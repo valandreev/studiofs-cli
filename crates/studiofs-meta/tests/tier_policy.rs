@@ -365,3 +365,33 @@ fn tier_policy_replay_preserves_nonzero_logical_usage_and_unlink() {
         }]
     ));
 }
+
+#[test]
+fn inactive_target_volume_encoding_is_strict_and_preserves_mapping() {
+    use studiofs_meta::MetaEvent;
+    let f = ContractCoreFixture::new("target-wire").unwrap();
+    let m = f.meta();
+    let store = m.tier_policy_store().unwrap();
+    let load = |value| {
+        m.apply_replica_events_to_base(&[MetaEvent::SetXattr {
+            ino: CONTROL_INO,
+            name: b"system.studiofs.tier.0".to_vec(),
+            value,
+            flags: 0,
+        }])
+        .unwrap();
+        store.sample(TierTarget::Volume)
+    };
+    // v1 record, revision 1, no selection, mapping "a", no fence or head.
+    let old = vec![1, 1, 0, 0, 1, 1, b'a', 0, 0];
+    assert_eq!(load(old.clone()).unwrap().mapping(), Some("a"));
+    let mut new = vec![2];
+    new.extend(42u64.to_le_bytes());
+    new.extend(&old[1..]);
+    assert_eq!(load(new.clone()).unwrap().mapping(), Some("a"));
+    for invalid in [new[..8].to_vec(), vec![3], [new.as_slice(), &[0]].concat()] {
+        assert!(matches!(load(invalid), Err(TierError::Unsupported)));
+    }
+    new[1..9].fill(0);
+    assert!(matches!(load(new), Err(TierError::Unsupported)));
+}

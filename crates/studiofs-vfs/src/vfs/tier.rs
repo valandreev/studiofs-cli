@@ -23,6 +23,8 @@ pub enum TierAction {
     Configure(Option<String>),
     /// Hot, cold using the configured mapping, or default.
     Set(String),
+    /// Store or clear an inactive planning target for this volume.
+    HotQuota(Option<std::num::NonZeroU64>),
 }
 
 /// One bounded live operation. Restart by submitting the same intent.
@@ -54,6 +56,11 @@ pub struct TierReport {
     pub mapping: Option<String>,
     /// Current volume policy revision.
     pub volume_revision: u64,
+    /// Shared soft target in encoded bytes. This is independent of logical quota.
+    pub hot_quota_bytes: Option<u64>,
+    /// No coordinator is enabled by storing a planning target.
+    #[serde(default)]
+    pub automatic_placement: bool,
     /// Current root selection, including an unavailable mapping by name.
     pub choice: String,
     /// Whether root policy is explicit.
@@ -202,7 +209,8 @@ impl StudioVfs {
             || q.root.is_empty()
             || (q.observe && write)
             || (q.dry_run && !write)
-            || (matches!(q.action, TierAction::Configure(_)) && (q.root != b"." || q.recursive))
+            || (matches!(q.action, TierAction::Configure(_) | TierAction::HotQuota(_))
+                && (q.root != b"." || q.recursive))
         {
             return Err(ControlError::Unsupported);
         }
@@ -214,6 +222,8 @@ impl StudioVfs {
             TierAction::Set(name) => name.clone(),
             TierAction::Configure(Some(name)) => format!("configure:{name}"),
             TierAction::Configure(None) => "disable".into(),
+            TierAction::HotQuota(Some(bytes)) => format!("hot_quota:{bytes}"),
+            TierAction::HotQuota(None) => "hot_quota:off".into(),
         };
         let mut report = TierReport {
             requested,
@@ -295,26 +305,35 @@ impl StudioVfs {
             )),
             TierAction::Set(_) => return Err(ControlError::Unsupported),
             TierAction::Configure(name) => {
-                let action = TierChange::Configure(name.clone());
                 if name
                     .as_deref()
                     .is_some_and(|v| !studiofs_meta::tier::valid_mapping(v))
                 {
                     return Err(ControlError::Unsupported);
                 }
-                if name.as_deref() != volume.mapping() {
-                    report.planned = 1;
-                    if !q.dry_run {
-                        check()?;
-                        self.tier_binding(b".", ROOT_INO, true)?;
-                        store.compare_and_set(&volume, action)?;
-                        report.changed = 1;
-                    }
-                }
                 None
             }
+            TierAction::HotQuota(_) => None,
             TierAction::Show => None,
         };
+        let volume_change = match &q.action {
+            TierAction::Configure(name) if name.as_deref() != volume.mapping() => {
+                Some(TierChange::Configure(name.clone()))
+            }
+            TierAction::HotQuota(bytes) if *bytes != volume.hot_quota() => {
+                Some(TierChange::HotQuota(*bytes))
+            }
+            _ => None,
+        };
+        if let Some(change) = volume_change {
+            report.planned = 1;
+            if !q.dry_run && !report.truncated {
+                check()?;
+                self.tier_binding(b".", ROOT_INO, true)?;
+                store.compare_and_set(&volume, change)?;
+                report.changed = 1;
+            }
+        }
         if let Some(choice) = desired {
             for (i, entry) in entries.iter().enumerate() {
                 check()?;
@@ -368,6 +387,7 @@ impl StudioVfs {
         let current = store.sample(root.target.clone())?;
         report.mapping = current.mapping().map(str::to_owned);
         report.volume_revision = current.volume_revision();
+        report.hot_quota_bytes = current.hot_quota().map(std::num::NonZeroU64::get);
         report.choice = selection(&current);
         report.explicit = current.explicit();
         report.revision = current.revision();
