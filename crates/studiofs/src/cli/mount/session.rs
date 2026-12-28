@@ -2098,6 +2098,18 @@ impl MountRuntimeGuard {
                     (mounted, move || hook(unmounted))
                 })
                 .unzip();
+        #[cfg(all(target_os = "linux", feature = "shared-demand"))]
+        let (tier_ready, _mounted_tier) = {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let worker = self
+                .prepared
+                .format_info
+                .as_ref()
+                .filter(|_| !read_only_mount && foreground.snapshot_mount.is_none())
+                .and_then(|info| info.metadata.shared_metadata_url())
+                .map(|url| vfs.mounted_tier(&runtime_handle, url.to_owned(), rx));
+            (tx, worker)
+        };
         let serve_result = foreground.backend.serve(BackendLaunch {
             access: foreground.access.clone(),
             vfs,
@@ -2109,6 +2121,8 @@ impl MountRuntimeGuard {
             allow_other: allow_other_mount,
             mount_ready_callback: Box::new(move || {
                 ready();
+                #[cfg(all(target_os = "linux", feature = "shared-demand"))]
+                let _ = tier_ready.send(());
                 for attached in on_attached {
                     attached();
                 }

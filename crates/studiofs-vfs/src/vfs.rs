@@ -28,6 +28,10 @@ mod buffer_pool;
 mod commit;
 mod config;
 mod deletion_cleanup;
+#[cfg(feature = "local-demand")]
+pub mod demand;
+#[cfg(test)]
+mod demand_latency;
 mod file_session;
 mod find;
 mod handle_table;
@@ -4305,6 +4309,9 @@ pub struct StudioVfs {
     upload_fg_read_latency_sticky_window: Duration,
     /// Handle-aware access tracking tuning derived from VFS read settings.
     access_tracker: AccessTrackerConfig,
+    #[cfg(feature = "local-demand")]
+    local_demand: std::sync::OnceLock<demand::LocalDemand>,
+    tier_runtime: tier::status::RuntimeStatus,
     /// Grace window after the last foreground read to keep user priority.
     upload_user_idle_grace: Duration,
     /// Upload worker pool size.

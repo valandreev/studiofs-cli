@@ -224,9 +224,76 @@ impl RedbMetaEngine {
 }
 
 impl TierPolicyStore for RedbMetaEngine {
+    fn preference(&self, ino: u64) -> Result<Option<tier::TierChoice>, TierError> {
+        let tx = self.begin_read_txn()?;
+        let Some(raw) = self.merged_xattr_value(&tx, tier::CONTROL_INO, &tier::key(ino))? else {
+            return Ok(None);
+        };
+        Ok(Record::decode(&raw, false)?.choice)
+    }
+    fn configured(&self) -> Result<bool, TierError> {
+        let tx = self.begin_read_txn()?;
+        let Some(raw) = self.merged_xattr_value(&tx, tier::CONTROL_INO, &tier::key(0))? else {
+            return Ok(false);
+        };
+        let record = Record::decode(&raw, true)?;
+        Ok(record.rustfs_tag.is_some())
+    }
     fn sample(&self, target: TierTarget) -> Result<TierSnapshot, TierError> {
         Self::tier_snapshot(&self.begin_write_txn()?, target)
     }
+    fn published_range(
+        &self,
+        expected: &TierSnapshot,
+        object: u64,
+        file: u64,
+        payload: u32,
+        len: u64,
+    ) -> Result<bool, TierError> {
+        let tx = self.begin_write_txn()?;
+        if !expected.published() || &Self::tier_snapshot(&tx, expected.target.clone())? != expected
+        {
+            return Err(TierError::Stale);
+        }
+        let attr = expected.attr.as_ref().ok_or(TierError::Stale)?;
+        let size = u64::from(DEFAULT_CHUNK_SIZE);
+        let Some(end) = file.checked_add(len) else {
+            return Ok(false);
+        };
+        if len == 0 || end > attr.size || file / size != (end - 1) / size {
+            return Ok(false);
+        }
+        let chunk = ChunkId(file / size);
+        let table = tx
+            .open_table(REGULAR_FILE_BASE_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let key = encode_regular_file_chunk_key(attr.ino, chunk);
+        let Some(value) = table.get(key.as_slice()).map_err(MetaError::from)? else {
+            return Ok(false);
+        };
+        if value.value().len() > 512 * 1024 {
+            return Ok(false);
+        }
+        let state: RegularFileChunkState = decode(value.value())?;
+        if state.slices.len() > 1024
+            || state
+                .slices
+                .values()
+                .any(|s| s.payload.is_some() && s.payload_state != PayloadRefState::Published)
+        {
+            return Ok(false);
+        }
+        let spans = Self::resolve_stored_regular_file_slices(
+            &BTreeMap::new(),
+            &BTreeMap::from([(chunk, state)]),
+            file,
+            end,
+        )?;
+        Ok(
+            matches!(spans.as_slice(), [span] if span.payload.as_ref().is_some_and(|p| p.object_id==object && p.offset==payload && u64::from(p.length)==len && p.flags.bits() & !BlockFlags::PARTIAL_BLOCK.bits()==0)),
+        )
+    }
+
     fn published_objects(
         &self,
         expected: &TierSnapshot,
@@ -335,5 +402,139 @@ impl RedbMetaEngine {
             return Err(TierError::Stale);
         }
         Ok(())
+    }
+}
+
+impl RedbMetaEngine {
+    /// Verify exact published directory bindings in a single local view.
+    /// Never fall back to walking the namespace when the reverse index is absent.
+    pub(crate) fn tier_ancestry(&self, owner: &TierSnapshot) -> Result<(), TierError> {
+        let tx = self.begin_write_txn()?;
+        if &Self::tier_snapshot(&tx, owner.target.clone())? != owner {
+            return Err(TierError::Stale);
+        }
+        let TierTarget::Entry { parent, name, ino } = &owner.target else {
+            return Err(TierError::Unsupported);
+        };
+        // The merged link count can already exclude an alias whose unlink
+        // has not reached the shared head. The controller counts inodes.
+        if Self::get_base_attr_in_write_txn(&tx, *ino)?.is_none_or(|base| base.nlink != 1)
+            || name.starts_with(b".")
+        {
+            return Err(TierError::Protected);
+        }
+        let mut ino = *parent;
+        for _ in 0..64 {
+            let choice = read(&tx, ino)?.choice;
+            if matches!(choice, Some(crate::tier::TierChoice::Hot))
+                || (matches!(choice, Some(crate::tier::TierChoice::Cold(_)))
+                    && !(owner.cold_requested() && choice.as_ref() == owner.choice()))
+            {
+                return Err(TierError::Protected);
+            }
+            if ino == ROOT_INO {
+                return Ok(());
+            }
+            let (parent, name) = {
+                let index = tx
+                    .open_table(BASE_DENTRIES_BY_INODE_TABLE)
+                    .map_err(|e| MetaError::Storage(e.to_string()))?;
+                let prefix = dentry_by_inode_prefix(ino);
+                let mut rows = index.range(prefix.as_slice()..).map_err(MetaError::from)?;
+                let (key, _) = rows
+                    .next()
+                    .transpose()
+                    .map_err(MetaError::from)?
+                    .ok_or(TierError::Unsupported)?;
+                let (found, parent, name) = decode_dentry_by_inode_key(key.value())?;
+                if found != ino
+                    || rows
+                        .next()
+                        .transpose()
+                        .map_err(MetaError::from)?
+                        .is_some_and(|(k, _)| k.value().starts_with(&prefix))
+                {
+                    return Err(TierError::Unsupported);
+                }
+                if name.starts_with(b".") {
+                    return Err(TierError::Protected);
+                }
+                (parent, name.to_vec())
+            };
+            let dir = Self::tier_snapshot(&tx, TierTarget::entry(parent, &name, ino))?;
+            if !dir.binding_published
+                || dir
+                    .attr
+                    .is_none_or(|d| d.kind != FileType::Directory || d.parent != parent)
+            {
+                return Err(TierError::Protected);
+            }
+            ino = parent;
+        }
+        Err(TierError::Unsupported)
+    }
+}
+
+impl RedbMetaEngine {
+    pub(crate) fn tier_binding(&self, ino: Ino) -> Result<Option<TierTarget>, TierError> {
+        let tx = self.begin_read_txn()?;
+        let index = tx
+            .open_table(BASE_DENTRIES_BY_INODE_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let prefix = dentry_by_inode_prefix(ino);
+        let mut rows = index.range(prefix.as_slice()..).map_err(MetaError::from)?;
+        let Some((key, _)) = rows.next().transpose().map_err(MetaError::from)? else {
+            return Ok(None);
+        };
+        let (found, parent, name) = decode_dentry_by_inode_key(key.value())?;
+        if found != ino
+            || rows
+                .next()
+                .transpose()
+                .map_err(MetaError::from)?
+                .is_some_and(|(k, _)| k.value().starts_with(&prefix))
+        {
+            return Ok(None);
+        }
+        Ok(Some(TierTarget::entry(parent, name, ino)))
+    }
+}
+
+impl RedbMetaEngine {
+    pub(crate) fn tier_index(
+        &self,
+        volume: TierSnapshot,
+        token: uuid::Uuid,
+    ) -> Result<tier::TierIndex, TierError> {
+        tier::TierIndex::new(
+            self.metadata_path.parent().ok_or(TierError::Unsupported)?,
+            volume,
+            token,
+        )
+    }
+
+    pub(crate) fn tier_receipts(&self, after: u64) -> Result<Vec<tier::TierIntent>, TierError> {
+        let tx = self.begin_read_txn()?;
+        let table = tx
+            .open_table(BASE_XATTRS_TABLE)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let key = encode_xattr_key(tier::CONTROL_INO, &tier::journal_key(after));
+        let prefix = &key[..key.len() - 20];
+        let mut result = Vec::new();
+        for row in table
+            .range(key.as_slice()..)
+            .map_err(MetaError::from)?
+            .take(33)
+        {
+            let (k, v) = row.map_err(MetaError::from)?;
+            if !k.value().starts_with(prefix) {
+                break;
+            }
+            let (_, item) = tier::decode_journal(xattr_name_from_key(k.value()), v.value())?;
+            if item.object > after {
+                result.push(item)
+            }
+        }
+        Ok(result)
     }
 }

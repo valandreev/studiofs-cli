@@ -2509,6 +2509,25 @@ impl StudioVfs {
             self.invalidate_attr_read_cache([ino]);
             // Keep the refresh pending even if materialization drains all dirty state before close.
             self.retain_kernel_inode_attr_refresh(ino);
+            // Both mounted write variants meet here exactly once. This records
+            // writer admission, before a later durability barrier can fail.
+            #[cfg(feature = "local-demand")]
+            if let Some(demand) = self.local_demand.get()
+                && !self
+                    .tier_runtime
+                    .paused
+                    .load(std::sync::atomic::Ordering::Acquire)
+                && open_file.is_some_and(|handle| handle.ino == ino && handle.fh == fh)
+            {
+                demand.record(
+                    super::demand::DemandKey::AcceptedWrite {
+                        ino,
+                        epoch: base_attr.content_epoch,
+                    },
+                    offset,
+                    u64::from(accepted.accepted_bytes),
+                );
+            }
             return Ok(accepted.accepted_bytes);
         }
     }

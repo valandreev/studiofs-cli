@@ -10,7 +10,7 @@ use studiofs_meta::shared_metadata::admin::{
     SharedVolumeRestoreRows,
 };
 use studiofs_meta::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
-use studiofs_meta::tier::{TierChange, TierChoice, TierError, TierTarget};
+use studiofs_meta::tier::{TierChange, TierChoice, TierError, TierOperation, TierTarget};
 use studiofs_meta::{
     MetaEngine, MetaOpenOptions, connect_shared_metadata_admin, open_meta_engine_with_options,
 };
@@ -181,6 +181,82 @@ fn contract(source: &str, target: &str) {
     assert_eq!(published.published_epoch(), Some(1));
     assert!(ta.published_objects(&published, 8).unwrap().is_empty());
     assert_eq!(published.choice(), Some(&TierChoice::Hot));
+    // Closed metadata fixture. This synthetic payload has no provider authority.
+    let make = |s: &studiofs_meta::tier::TierSnapshot| {
+        s.intent(
+            91,
+            728.try_into().unwrap(),
+            [1; 32],
+            [2; 32],
+            TierOperation::Select,
+        )
+    };
+    assert!(matches!(make(&published), Err(TierError::Protected)));
+    ta.compare_and_set(&published, TierChange::Set(TierChoice::Default))
+        .unwrap();
+    let claim = |port: &dyn studiofs_meta::tier::TierPolicyStore| {
+        port.compare_and_set(&port.sample(TierTarget::Volume).unwrap(), TierChange::Claim)
+            .unwrap()
+            .claimed
+            .unwrap()
+    };
+    let first = claim(ta);
+    let intent = make(&ta.sample(file_key.clone()).unwrap()).unwrap();
+    let operation_id = intent.id;
+    assert!(
+        matches!(
+            ta.compare_and_set(
+                &ta.sample(TierTarget::Volume).unwrap(),
+                TierChange::Begin(first, Box::new(intent.clone()))
+            ),
+            Err(TierError::Stale)
+        ),
+        "a token alone is not an exclusive lease"
+    );
+    assert!(ta.acquire_coordinator().unwrap());
+    assert!(!tb.acquire_coordinator().unwrap());
+    ta.check_coordinator().unwrap();
+    assert!(tb.check_coordinator().is_err());
+    let start = ta
+        .compare_and_set(
+            &ta.sample(TierTarget::Volume).unwrap(),
+            TierChange::Begin(first, Box::new(intent.clone())),
+        )
+        .unwrap();
+    assert!(start.claimed.is_none());
+    b.sync_metadata().unwrap();
+    let observed = tb.sample(TierTarget::Volume).unwrap();
+    assert_eq!(observed.pending(), Some(&intent));
+    assert!(
+        tb.compare_and_set(&observed, TierChange::Begin(first, Box::new(intent)))
+            .is_err()
+    );
+    tb.compare_and_set(
+        &tb.sample(file_key.clone()).unwrap(),
+        TierChange::Set(TierChoice::Hot),
+    )
+    .unwrap();
+    ta.release_coordinator().unwrap();
+    assert!(tb.acquire_coordinator().unwrap());
+    let successor = claim(tb);
+    let advance = |token, op| TierChange::Reconcile(token, operation_id, op);
+    assert!(
+        ta.compare_and_set(
+            &ta.sample(TierTarget::Volume).unwrap(),
+            advance(first, None)
+        )
+        .is_err()
+    );
+    let current = tb.sample(TierTarget::Volume).unwrap();
+    assert!(tb.compare_and_set(&current, advance(first, None)).is_err());
+    assert!(
+        tb.compare_and_set(&current, advance(successor, Some(TierOperation::Restore)))
+            .is_err()
+    );
+    tb.compare_and_set(&current, advance(successor, Some(TierOperation::Protect)))
+        .unwrap();
+    tb.release_coordinator().unwrap();
+    a.sync_metadata().unwrap();
     file.content_epoch = 2;
     file.committed_content_epoch = 2;
     b.set_attr(&file).unwrap();
@@ -229,6 +305,9 @@ fn contract(source: &str, target: &str) {
         assert_eq!(row.choice(), Some(&TierChoice::Cold("archive".into())));
         assert!(row.explicit());
         assert_eq!(row.hot_quota(), soft_target);
+        let pending = row.pending().unwrap();
+        assert_eq!(pending.id, operation_id);
+        assert_eq!(pending.operation, TierOperation::Protect);
         assert_eq!(row.revision(), 2);
         assert_eq!(
             engine.get_xattr(d.ino, b"user.ordinary").unwrap().unwrap(),
@@ -265,6 +344,18 @@ fn contract(source: &str, target: &str) {
     let loaded = client(&tmp.path().join("loaded"), &fmt, &rows.0.state.checkpoint);
     loaded.sync_metadata().unwrap();
     check(loaded.as_ref());
+    let port = loaded.tier_policy_store().unwrap();
+    assert!(port.acquire_coordinator().unwrap());
+    let recovery = claim(port);
+    for op in [Some(TierOperation::Restore), None] {
+        port.compare_and_set(
+            &port.sample(TierTarget::Volume).unwrap(),
+            advance(recovery, op),
+        )
+        .unwrap();
+    }
+    assert!(port.sample(TierTarget::Volume).unwrap().pending().is_none());
+    port.release_coordinator().unwrap();
     loaded.prepare_for_close().unwrap();
     drop(loaded);
     rt.block_on(dst.backend.close()).unwrap();

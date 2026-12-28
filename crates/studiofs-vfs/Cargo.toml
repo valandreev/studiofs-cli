@@ -8,7 +8,14 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Experimental in-process observer. No collection until explicitly enabled.
+local-demand = []
+shared-demand = ["local-demand", "dep:redis", "dep:tokio-postgres"]
+
 [dependencies]
+redis = { workspace = true, optional = true }
+tokio-postgres = { workspace = true, optional = true }
 studiofs-meta.workspace = true
 studiofs-data.workspace = true
 studiofs-cache.workspace = true

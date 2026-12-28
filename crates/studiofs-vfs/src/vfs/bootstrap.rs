@@ -569,6 +569,9 @@ impl VfsBootstrap {
             upload_fg_read_latency_window: plan.upload_fg_read_latency_window,
             upload_fg_read_latency_sticky_window: plan.upload_fg_read_latency_sticky_window,
             access_tracker: plan.access_tracker,
+            #[cfg(feature = "local-demand")]
+            local_demand: std::sync::OnceLock::new(),
+            tier_runtime: Default::default(),
             upload_user_idle_grace: plan.upload_user_idle_grace,
             upload_worker_count: plan.upload_worker_count,
             disable_background_slab_flush: plan.disable_background_slab_flush,
