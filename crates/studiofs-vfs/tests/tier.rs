@@ -170,3 +170,34 @@ fn tier_uses_stored_scope_for_folded_requests() {
         "hot"
     );
 }
+
+#[test]
+fn mounted_rustfs_requires_supported_build_valid_mapping_and_quota() {
+    let f = ContractVfsFixture::new("tier-provider").unwrap();
+    let cancel = CancellationToken::new();
+    let v = f.vfs();
+    let run = |action| v.tier_request(query(".", action), &cancel);
+    let provider = |name: &str| TierAction::RustFs(name.into(), "tier".into(), "move".into());
+    assert!(run(provider("STANDARD")).is_err());
+    let configured = run(provider("ARCH1242"));
+    if !cfg!(all(
+        feature = "shared-demand",
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )
+    )) {
+        assert!(configured.is_err());
+        assert!(run(TierAction::Show).unwrap().mapping.is_none());
+        return;
+    }
+    assert!(!configured.unwrap().automatic_placement);
+    assert!(
+        run(TierAction::HotQuota(std::num::NonZeroU64::new(42)))
+            .unwrap()
+            .automatic_placement
+    );
+    assert!(run(TierAction::Show).unwrap().automatic_placement);
+    assert!(!run(TierAction::HotQuota(None)).unwrap().automatic_placement);
+}

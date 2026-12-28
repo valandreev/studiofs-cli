@@ -3,9 +3,8 @@
 StudioFS 0.2.0 was the first public release. The project now focuses on reliable
 day-to-day studio workflows, incremental upgrades, and storage operations.
 
-As of 2026-12-23, [0.3.1](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.1)
-is the latest published stable release. The 0.3.2 dashboard and tray work is
-merged into main but 0.3.2 has not been published.
+Check the [published releases](https://github.com/valandreev/studiofs-cli/releases)
+for the latest stable version.
 
 This is a high-level roadmap, not a fixed implementation schedule. Version
 groups are planning labels, not release commitments. Workstreams may proceed
@@ -161,8 +160,7 @@ is accepted. Implementation is still planned.
 
 ### 0.3.5 — Storage Tiering & Disaster Recovery
 
-Two related workstreams can be implemented in parallel once their foundations
-are available.
+See the [draft release notes](release-notes/v0.3.5.md) for verification limits.
 
 **Storage tiering**
 
@@ -172,19 +170,19 @@ are available.
   storage transitioning to a remote S3-compatible cold tier (such as B2)
   while clients continue reading through the same S3 endpoint.
 - Add optional `--hot-quota` as a soft occupancy target, independent of the
-  existing logical volume quota. Estimate actual hot payload residency,
+  existing logical volume quota. Estimate logical hot bytes from provider evidence,
   prioritize foreground I/O, and demote colder published objects with
   bounded work and hysteresis. A quota target is not a promise of immediate
   physical-space reclamation or a hard write limit.
 - Read cold data on demand; selectively restore frequently used payloads
   rather than promoting a whole file for a single read. Show pending
-  transitions, measured residency and errors in diagnostics.
+  transitions, observed placement and errors in diagnostics.
 - Keep immutable payload identities, encrypted data, snapshots, GC and
   mixed-version access safe. Never delete live data to enforce a hot target.
 
 **Headless disaster-recovery backup**
 
-- After `studiofs discover <volume>`, run
+- After `studiofs discover <volume> --meta "$CONTROLLER_URL"`, run
   `studiofs backup <volume> <path-to-backup>` on a separate machine or in
   a container. Export the current published namespace into ordinary readable
   files and directories without FUSE/WinFSP or a mounted StudioFS volume.
@@ -197,8 +195,10 @@ are available.
   file is ready, and keep progress across interruption. Do not pause Janitor
   or require snapshot/GC pins. This is an eventually current mirror, not
   a point-in-time snapshot or version-history backup.
-- Initial destinations are ordinary filesystem paths: local storage, a
-  container-mounted volume, or an already mounted network filesystem.
+- Use [ordinary filesystem paths](backup.md) on local storage or a persistent
+  Docker volume. Linux also passed a same-host mounted SMB check with
+  attribute loss. Mounted NFS should work on Linux, but is untested.
+  Network destinations on macOS and Windows remain unqualified.
   Direct FTP/FTPS/SFTP destinations are deferred.
 - Backup observes the published view, not unflushed local state, scratch,
   trash or snapshot history. Backup reads must not inflate tier heat or

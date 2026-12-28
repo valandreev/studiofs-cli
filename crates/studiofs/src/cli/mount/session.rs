@@ -2098,7 +2098,10 @@ impl MountRuntimeGuard {
                     (mounted, move || hook(unmounted))
                 })
                 .unzip();
-        #[cfg(all(target_os = "linux", feature = "shared-demand"))]
+        #[cfg(all(
+            feature = "shared-demand",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ))]
         let (tier_ready, _mounted_tier) = {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let worker = self
@@ -2121,7 +2124,10 @@ impl MountRuntimeGuard {
             allow_other: allow_other_mount,
             mount_ready_callback: Box::new(move || {
                 ready();
-                #[cfg(all(target_os = "linux", feature = "shared-demand"))]
+                #[cfg(all(
+                    feature = "shared-demand",
+                    any(target_os = "linux", target_os = "macos", target_os = "windows")
+                ))]
                 let _ = tier_ready.send(());
                 for attached in on_attached {
                     attached();

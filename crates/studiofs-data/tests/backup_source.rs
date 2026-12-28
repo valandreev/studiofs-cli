@@ -20,7 +20,7 @@ fn backup_source_live_retirement() {
 fn backup_source_live_valkey() {
     run(true, None)
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 #[ignore = "requires disposable controllers, RustFS and BACKUP_FIXTURE_BINARY"]
 fn backup_cli_live() {
@@ -162,14 +162,28 @@ fn run(valkey: bool, binary: Option<&std::path::Path>) {
         writer.flush_metadata().unwrap();
     };
     publish(1);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(binary) = binary {
-        process::exercise(binary, dir.path(), &info.name, &url, |epoch| {
+        let parent = env::var_os("STUDIOFS_BACKUP_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| dir.path().to_owned());
+        let mirror = tempfile::tempdir_in(parent).unwrap();
+        eprintln!(
+            "native backup controller={}",
+            if valkey { "valkey" } else { "postgres" }
+        );
+        process::exercise(binary, mirror.path(), &info.name, &url, |epoch| {
             publish(epoch);
             if epoch == 2 {
                 rt.block_on(store.delete_by_key(&key(ids[21]))).unwrap();
             }
         });
+        if env::var_os("BACKUP_FIXTURE_KEEP_MIRROR").is_some() {
+            // Retain only published files. Always discard the discovered client.
+            let output = tempfile::tempdir_in(mirror.path().parent().unwrap()).unwrap();
+            std::fs::rename(mirror.path().join("mirror"), output.path().join("mirror")).unwrap();
+            eprintln!("offline output {}", output.keep().display());
+        }
         return;
     }
     let mut source = rt
@@ -301,6 +315,22 @@ fn run(valkey: bool, binary: Option<&std::path::Path>) {
         );
         let bytes = [40, 40, 40, 40, 0, 0, 0, 0, 41, 41, 41, 41, 0, 0, 0, 0];
         assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+        // The ownership marker is reserved only at the destination root.
+        let marker = ".studiofs-backup";
+        let root_marker = output.path().join(marker);
+        let nonce = std::fs::read(&root_marker).unwrap();
+        let outer = writer.create_dir(ROOT_INO, b"outer", 0, 0, 0o755).unwrap();
+        let inner = writer
+            .create_dir(outer.ino, marker.as_bytes(), 0, 0, 0o755)
+            .unwrap();
+        writer
+            .rename(ROOT_INO, b"packed", inner.ino, marker.as_bytes())
+            .unwrap();
+        writer.flush_metadata().unwrap();
+        let nested = output.path().join("outer").join(marker).join(marker);
+        let scan = rt.block_on(target.sweep(&mut source, &cancel)).unwrap();
+        assert!(scan.complete && scan.scanned);
+        assert_eq!(std::fs::read(&nested).unwrap(), bytes);
         publish(5);
         publish(6);
         rt.block_on(store.delete_by_key(&key(ids[51]))).unwrap();
@@ -308,6 +338,39 @@ fn run(valkey: bool, binary: Option<&std::path::Path>) {
         assert_eq!((delta.delivered, delta.deferred), (1, 0));
         assert!(!delta.scanned);
         let bytes = [60, 60, 60, 60, 0, 0, 0, 0, 61, 61, 61, 61, 0, 0, 0, 0];
+        assert_eq!(std::fs::read(&nested).unwrap(), bytes);
+        drop(target);
+        let mut target = studiofs_data::backup_target::Target::open(
+            _inventory.path(),
+            output.path(),
+            &generation.binding.volume,
+            "*",
+        )
+        .unwrap();
+        let restart = rt.block_on(target.poll(&mut source, &cancel)).unwrap();
+        assert!(restart.scanned && restart.complete);
+        assert_eq!(restart.delivered, 0);
+        assert_eq!(std::fs::read(&nested).unwrap(), bytes);
+        writer
+            .rename(inner.ino, marker.as_bytes(), ROOT_INO, b"packed")
+            .unwrap();
+        writer.flush_metadata().unwrap();
+        rt.block_on(target.sweep(&mut source, &cancel)).unwrap();
+        writer.rmdir(outer.ino, marker.as_bytes()).unwrap();
+        writer.rmdir(ROOT_INO, b"outer").unwrap();
+        writer.flush_metadata().unwrap();
+        rt.block_on(target.sweep(&mut source, &cancel)).unwrap();
+        assert!(!output.path().join("outer").exists());
+        let before_conflict = target.cursor().unwrap();
+        writer
+            .create_dir(ROOT_INO, marker.as_bytes(), 0, 0, 0o755)
+            .unwrap();
+        writer.flush_metadata().unwrap();
+        assert!(rt.block_on(target.sweep(&mut source, &cancel)).is_err());
+        assert_eq!(target.cursor().unwrap(), before_conflict);
+        assert_eq!(std::fs::read(&root_marker).unwrap(), nonce);
+        writer.rmdir(ROOT_INO, marker.as_bytes()).unwrap();
+        writer.flush_metadata().unwrap();
         assert_eq!(std::fs::read(&saved).unwrap(), bytes);
         let ino = std::fs::metadata(&saved).unwrap().ino();
         rt.block_on(store.delete_by_key(&key(ids[61]))).unwrap();
@@ -475,7 +538,7 @@ fn run(valkey: bool, binary: Option<&std::path::Path>) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod process {
     use serde_json::Value;
     use std::{
@@ -553,12 +616,19 @@ mod process {
         url: &str,
         mut publish: impl FnMut(u64),
     ) {
+        use std::os::unix::fs::DirBuilderExt;
         let root = base.join("client");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         let target = base.join("mirror");
+        let home = tempfile::tempdir_in(binary.parent().unwrap()).unwrap();
         let cli = || {
             let mut cmd = Command::new(binary);
             cmd.env_clear()
-                .env("HOME", base)
+                .env("HOME", home.path())
+                .env("TMPDIR", std::env::temp_dir())
                 .env("STUDIOFS_CLIENT_ROOT", &root)
                 .stdin(Stdio::null())
                 .stderr(Stdio::null());
@@ -582,7 +652,10 @@ mod process {
         let backup = || command("30");
         assert!(!backup().output().unwrap().status.success());
         assert!(!target.exists());
-        std::fs::create_dir(&target).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&target)
+            .unwrap();
         let file = target.join("packed");
         let first = Service::start(&mut backup());
         let good = first.until(|v| v["status"] == "current");
@@ -593,7 +666,10 @@ mod process {
         assert_eq!(std::fs::read(&file).unwrap(), expected);
         let saved = base.join("saved");
         std::fs::rename(&target, &saved).unwrap();
-        std::fs::create_dir(&target).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&target)
+            .unwrap();
         let outage = first.until(|v| v["status"] == "degraded" && v["target"] == "unavailable");
         assert!(!outage["error"].as_str().unwrap().is_empty());
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);

@@ -838,7 +838,7 @@ Local tests alone cannot establish mounted or throughput results.
 ## Headless backup gate (ADR 0022)
 
 [Current published-tree mirror](adr/0022-headless-published-tree-mirror.md)
-is a design contract. These are required future checks. A documentation
+defines the required checks. A documentation
 check or an existing mount test cannot establish headless behavior.
 
 Use the same synthetic publications and expected byte tree on PostgreSQL
@@ -846,12 +846,19 @@ and one of Valkey or Redis OSS. Use isolated disposable controllers and
 object storage, a private client home and an ordinary disposable local
 directory beside the actual debug or release binary under `target/`. Use unique
 fixture roots, project names and loopback ports. Run on Linux and in an
-unprivileged container without a FUSE device. No production data, remote
-target or SMB/NFS qualification. Defer native smoke to the final platform
-gate. Coordinate faults at observable boundaries with bounded waits.
+unprivileged container without a FUSE device. Use no production data.
+Coordinate faults at observable boundaries with bounded waits.
 
-After contract review, take SFS-1260 through SFS-1262 in order as a source-only
-batch. Keep destination, scheduler and CLI implementation separate.
+| Destination | Scope of mirror checks |
+|---|---|
+| Local Linux, ownership-enabled macOS APFS, private Windows NTFS | PostgreSQL and Valkey on each OS. Separate [Linux Docker checks](exec-plans/backup-guide-docker.md) covered headless recovery. |
+| Linux kernel CIFS mount (SMB) | Same host, both controllers. Initial copy, same-size rewrite, interruption, restart and offline hashes passed with `attribute_loss=true`. No fallback after binding. Changed mount ID refused, original identity resumed. Independent network outage and power loss unqualified. |
+| Linux mounted NFS | Should work, but untested. |
+| Network destinations on macOS or Windows | Unqualified. |
+
+See [destination preflight](backup.md) before first binding. Direct FTP,
+FTPS and SFTP are deferred. The detailed experiments below specify the gate
+and do not imply that every fault was exercised on every destination.
 
 | Gate | Focused experiment and required evidence |
 |---|---|

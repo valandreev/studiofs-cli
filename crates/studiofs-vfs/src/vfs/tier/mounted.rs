@@ -1,4 +1,4 @@
-//! One explicitly configured background owner per live, writable Linux mount.
+//! One explicitly configured background owner per live, writable shared mount.
 //! No controller connection or observer exists while waiting for configuration.
 use super::{
     StudioVfs, TierPolicyStore, TierTarget,
@@ -7,6 +7,10 @@ use super::{
     status::{Blocked, Phase, TierStatus},
 };
 use crate::vfs::demand::shared::controller::Controller;
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
 use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -19,22 +23,17 @@ use uuid::Uuid;
 /// Owned by the mount guard, outside the backend callback and VFS.
 pub struct MountedTier {
     stop: CancellationToken,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Shared<BoxFuture<'static, ()>>,
     runtime: Handle,
 }
 
 impl Drop for MountedTier {
     fn drop(&mut self) {
         self.stop.cancel();
-        if let Some(task) = self.task.take() {
-            let handle = self.runtime.clone();
-            // The mount guard can itself be inside a runtime.
-            std::thread::scope(|scope| {
-                scope.spawn(move || {
-                    let _ = handle.block_on(task);
-                });
-            });
-        }
+        // The mount guard can itself be inside a runtime.
+        std::thread::scope(|scope| {
+            scope.spawn(|| self.runtime.block_on(self.task.clone()));
+        });
     }
 }
 
@@ -46,7 +45,7 @@ impl StudioVfs {
         url: String,
         ready: tokio::sync::oneshot::Receiver<()>,
     ) -> MountedTier {
-        let stop = CancellationToken::new();
+        let stop = self.state.shutdown.background_shutdown_token.child_token();
         let cancel = stop.clone();
         let vfs = self.clone();
         let task = handle.spawn(async move {
@@ -74,9 +73,17 @@ impl StudioVfs {
                 }
             }
         });
+        // WinFSP shuts the VFS down inside serve(), before the mount guard drops.
+        // Both teardown orders must wait for the same worker, including its blocking pass.
+        let task = async move {
+            let _ = task.await;
+        }
+        .boxed()
+        .shared();
+        self.track_background_task(handle.spawn(task.clone()));
         MountedTier {
             stop,
-            task: Some(task),
+            task,
             runtime: handle.clone(),
         }
     }
@@ -385,6 +392,19 @@ mod tests {
     #[tokio::test]
     async fn mounted_tier_requires_valkey_tls() {
         expect_tls(false).await;
+    }
+
+    #[test]
+    fn mounted_tier_drains_when_backend_shuts_down_vfs_before_guard_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, vfs, _meta) = crate::vfs::tests::make_unstarted_test_vfs(&tmp, "tier-shutdown");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let guard = vfs.mounted_tier(rt.handle(), String::new(), rx);
+        tx.send(()).unwrap();
+        rt.block_on(vfs.shutdown(Duration::ZERO)).unwrap();
+        assert!(guard.stop.is_cancelled());
+        assert!(guard.task.peek().is_some());
+        drop(guard);
     }
 
     #[test]

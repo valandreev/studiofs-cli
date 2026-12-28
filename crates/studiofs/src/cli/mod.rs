@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 
 pub(crate) const WRITE_PATH_OBSERVABILITY_FILE: &str = "write_path_observability.json";
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod backup;
 pub mod bench;
 pub(crate) mod benchmark_engine;
@@ -211,7 +211,7 @@ impl Cli {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) fn is_backup(&self) -> bool {
         matches!(self.command, Commands::Backup(_))
     }
@@ -225,7 +225,7 @@ impl Cli {
 
     pub(crate) fn dispatch(self) -> anyhow::Result<()> {
         #[cfg(windows)]
-        if !matches!(&self.command, Commands::Upgrade(_)) {
+        if !matches!(&self.command, Commands::Upgrade(_) | Commands::Backup(_)) {
             upgrade::cleanup();
         }
         let _mount_guard = matches!(&self.command, Commands::Mount(_) | Commands::Smount(_))
@@ -269,7 +269,7 @@ enum Commands {
     /// Update mutable shared S3 volume settings
     Umeta(umeta::UmetaArgs),
     Discover(discovery::DiscoverArgs),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Backup(backup::BackupArgs),
     Mount(mount::MountArgs),
     Smount(smount::SmountArgs),
@@ -308,7 +308,7 @@ impl Commands {
             Self::Compression(args) => args.dispatch(),
             Self::Umeta(args) => args.dispatch(),
             Self::Discover(args) => args.dispatch(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Backup(args) => args.dispatch(),
             Self::Mount(args) => args.dispatch(),
             Self::Smount(args) => args.dispatch(),
@@ -635,7 +635,7 @@ mod tests {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
 fn backup_cli_args() {
     use clap::Parser;

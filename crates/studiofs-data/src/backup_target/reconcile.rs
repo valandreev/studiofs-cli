@@ -45,6 +45,36 @@ fn discard(tx: &WriteTransaction, k: &[u8]) -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(windows)]
+fn scan_key(path: &[Vec<u8>]) -> io::Result<Option<Vec<u8>>> {
+    if path
+        .iter()
+        .enumerate()
+        .any(|(depth, part)| component(depth, part).is_err())
+    {
+        return Ok(None);
+    }
+    key(b'f', path).map(Some)
+}
+#[cfg(windows)]
+#[test]
+fn backup_target_ntfs_skip_unrepresentable_in_scan() {
+    for name in [MARK, b".STUDIOFS-BACKUP"] {
+        assert!(scan_key(&[name.to_vec()]).unwrap().is_none());
+        assert!(
+            scan_key(&[b"dir".to_vec(), name.to_vec()])
+                .unwrap()
+                .is_some()
+        );
+    }
+    let mut keys = Vec::new();
+    for name in [b"CON".as_slice(), b"a:stream", b"ok", b"\xff"] {
+        if let Some(k) = scan_key(&[name.to_vec()]).unwrap() {
+            keys.push(k);
+        }
+    }
+    assert_eq!(keys, [b"fok\0".to_vec()]);
+}
 impl Target {
     fn intact(&self, r: &Record) -> io::Result<bool> {
         Ok(self.verified(r)?.is_some())
@@ -81,6 +111,8 @@ impl Target {
             file.rewind()?;
             let mut stage = self.stage(&names(&r.binding), false)?;
             io::copy(&mut file, &mut stage.file)?;
+            #[cfg(windows)]
+            drop(file);
             let loss = self
                 .sync_stage(source, g, &stage.file)
                 .await
@@ -147,6 +179,11 @@ impl Target {
                 if path.len() > 256 {
                     return Err(conflict());
                 }
+                #[cfg(windows)]
+                let Some(k) = scan_key(&path)? else {
+                    complete = false;
+                    continue;
+                };
                 let action = match binding.kind {
                     FileType::Directory => {
                         stack.push((path.clone(), vec![]));
@@ -168,6 +205,7 @@ impl Target {
                         continue;
                     }
                 };
+                #[cfg(unix)]
                 let k = key(b'f', &path)?;
                 let encoded = encode(&action)?;
                 if index
@@ -285,7 +323,10 @@ impl Target {
             {
                 return Err(conflict());
             }
+            #[cfg(unix)]
             platform::unlink(&parent, name, r.file.is_none())?;
+            #[cfg(windows)]
+            platform::retire(f, &parent, name)?;
         }
         platform::sync_dir(&parent)?;
         let tx = self.db.begin_write().map_err(db_error)?;

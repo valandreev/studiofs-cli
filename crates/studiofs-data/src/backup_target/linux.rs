@@ -1,9 +1,10 @@
 //! Linux handle-relative operations. Never fall back to path-based mutation.
-use super::{AttrLoss, FileAttrs, capacity, conflict};
+pub(super) use super::unix::*;
+use super::{capacity, conflict};
 use rustix::fs::{self, Mode, OFlags as O, ResolveFlags as R};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{File, Metadata},
+    fs::File,
     io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -18,7 +19,7 @@ pub(super) fn root(path: &Path) -> io::Result<File> {
     )?
     .into())
 }
-fn at(dir: &File, name: &[u8], flags: O) -> io::Result<File> {
+pub(super) fn at(dir: &File, name: &[u8], flags: O) -> io::Result<File> {
     let mode = if flags.contains(O::CREATE) {
         Mode::RUSR | Mode::WUSR
     } else {
@@ -132,46 +133,11 @@ pub(super) fn check_roots(
 
     Ok(())
 }
-pub(super) fn require_empty(dir: &File) -> io::Result<()> {
-    if fs::Dir::read_from(dir)?
-        .any(|entry| entry.map_or(true, |e| !matches!(e.file_name().to_bytes(), b"." | b"..")))
-    {
-        return Err(conflict());
-    }
-
-    Ok(())
-}
-pub(super) fn private(meta: &Metadata) -> bool {
-    meta.mode() & 0o7777 == 0o600
-}
-pub(super) fn single_link(meta: &Metadata) -> bool {
-    meta.nlink() == 1
-}
-pub(super) fn lock(file: &File) -> io::Result<()> {
-    file.try_lock().map_err(|_| conflict())
-}
 pub(super) fn sync_dir(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 pub(super) fn inventory(dir: &File) -> io::Result<File> {
     at(dir, b"mirror.redb", O::RDWR | O::CREATE)
-}
-pub(super) fn create_marker(dir: &File) -> io::Result<File> {
-    at(dir, super::MARK, O::WRONLY | O::CREATE | O::EXCL)
-}
-pub(super) fn open(dir: &File, name: &[u8]) -> io::Result<File> {
-    at(dir, name, O::RDONLY)
-}
-pub(super) fn directory(dir: &File, name: &[u8]) -> io::Result<File> {
-    at(dir, name, O::RDONLY | O::DIRECTORY)
-}
-pub(super) fn create_stage(parent: &File, name: &[u8], directory: bool) -> io::Result<File> {
-    if directory {
-        fs::mkdirat(parent, name, Mode::RWXU)?;
-        at(parent, name, O::RDONLY | O::DIRECTORY)
-    } else {
-        at(parent, name, O::RDWR | O::CREATE | O::EXCL)
-    }
 }
 pub(super) fn unlink(parent: &File, name: &[u8], directory: bool) -> io::Result<()> {
     let flags = if directory {
@@ -180,10 +146,6 @@ pub(super) fn unlink(parent: &File, name: &[u8], directory: bool) -> io::Result<
         fs::AtFlags::empty()
     };
     Ok(fs::unlinkat(parent, name, flags)?)
-}
-pub(super) enum Publish {
-    Vacant,
-    ReplaceVerified,
 }
 pub(super) fn rename(
     from: &File,
@@ -197,36 +159,4 @@ pub(super) fn rename(
         Publish::ReplaceVerified => fs::RenameFlags::empty(),
     };
     Ok(fs::renameat_with(from, src, dest, name, flags)?)
-}
-impl FileAttrs {
-    pub(super) fn actual(file: &File) -> io::Result<Self> {
-        let meta = file.metadata()?;
-        Ok(Self {
-            nanos: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-            mode: meta.mode() & 0o7777,
-        })
-    }
-    pub(super) fn apply(self, file: &File) -> io::Result<Option<AttrLoss>> {
-        let nanos = i64::try_from(self.nanos).map_err(|_| conflict())?;
-        let delta = std::time::Duration::from_nanos(nanos.unsigned_abs());
-        let epoch = std::time::UNIX_EPOCH;
-        let mtime = if nanos < 0 {
-            epoch.checked_sub(delta)
-        } else {
-            epoch.checked_add(delta)
-        }
-        .ok_or_else(conflict)?;
-        if let Err(e) = file.set_modified(mtime)
-            && e.kind() != io::ErrorKind::Unsupported
-        {
-            return Err(e);
-        }
-        if let Err(e) = fs::fchmod(file, Mode::from_bits_retain(self.mode))
-            && e != rustix::io::Errno::OPNOTSUPP
-        {
-            return Err(e.into());
-        }
-        file.sync_all()?;
-        self.observe(file)
-    }
 }

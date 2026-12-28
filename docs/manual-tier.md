@@ -47,7 +47,11 @@ visible selection, including protected references. They do not measure disk
 use. Missing class evidence stays unknown. Restore headers and class counts
 are separate. Incomplete observation leaves encoded bytes null and exits 1.
 
-## Opt into RustFS placement on Linux
+## Opt into RustFS placement on writable shared mounts
+
+The default CLI build includes `shared-demand` on Linux, macOS and Windows.
+Automatic placement was tested on writable mounts on all three platforms
+with PostgreSQL and Valkey.
 
 On a writable shared mount, first provision an unversioned RustFS 1.1.0
 source with a native tier named ARCH1242. Reserve one tag exclusively for

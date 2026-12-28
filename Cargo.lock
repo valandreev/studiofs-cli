@@ -4956,6 +4956,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "studiofs-backup-ntfs"
+version = "0.3.5"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "studiofs-bridge"
 version = "0.3.5"
 dependencies = [
@@ -5001,6 +5008,7 @@ dependencies = [
  "hkdf",
  "http",
  "httpdate",
+ "libc",
  "md-5",
  "opendal",
  "opendal-http-transport-reqwest",
@@ -5015,6 +5023,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "studiofs-backup-ntfs",
  "studiofs-meta",
  "tempfile",
  "thiserror 2.0.21",
