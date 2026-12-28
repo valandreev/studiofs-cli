@@ -1,5 +1,8 @@
 # Tests Guide
 
+For an isolated pre-release run, use the [native qualification checklist and recovery guide](lean-qa.md).
+The wrapper delegates mounted selection and compatibility to the existing gate.
+
 ## Verification Matrix
 
 StudioFS runs Linux PR verification automatically in GitHub Actions
