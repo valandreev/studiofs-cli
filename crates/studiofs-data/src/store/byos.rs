@@ -346,13 +346,15 @@ enum Item {
     Other,
 }
 
-// Decode exactly once. Form decoding would turn literal pluses into spaces,
-// and lossy UTF-8 could resolve a different object.
+// S3 listing fields use + or %20 for space and %2B for a literal plus.
+// Decode once, rejecting malformed escapes and lossy UTF-8 aliases.
 fn decode(encoded: &str) -> Result<String> {
     let mut bytes = encoded.bytes();
     let mut out = Vec::with_capacity(encoded.len());
     while let Some(b) = bytes.next() {
-        if b == b'%' {
+        if b == b'+' {
+            out.push(b' ');
+        } else if b == b'%' {
             let mut digit = || {
                 bytes
                     .next()

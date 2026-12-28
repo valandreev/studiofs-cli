@@ -346,3 +346,128 @@ async fn manual_retry_resumes_the_same_page() {
     .await;
     assert_eq!(req[1].lines().next(), req[2].lines().next());
 }
+
+#[tokio::test]
+async fn list_spaces_and_pluses_round_trip_to_exact_head() {
+    let reply = list(
+        &format!(
+            "{}<CommonPrefixes><Prefix>my+%2B/dir+%2B/</Prefix></CommonPrefixes>",
+            item("my+%2B/a+b%2Bc%20%252B", 5)
+        ),
+        "",
+    );
+    let requests = exchange("my +", &[&reply, HEAD], async |s| {
+        let page = s.list_page("", None).await.unwrap();
+        assert_eq!(
+            page.entries,
+            [
+                Entry::File("a b+c %2B".into(), 5),
+                Entry::Directory("dir +".into())
+            ]
+        );
+        let Entry::File(name, _) = &page.entries[0] else {
+            unreachable!()
+        };
+        s.stat(name).await.unwrap();
+    })
+    .await;
+    assert!(requests[0].contains("prefix=my%20%2B%2F"));
+    assert!(requests[1].starts_with("HEAD /bucket/my%20%2B/a%20b%2Bc%20%252B HTTP/"));
+}
+
+#[tokio::test]
+async fn reject_collisions_and_foreign_cursors() {
+    let file = item("x", 1);
+    let dir = item("x/", 0);
+    let both = list(&format!("{file}{dir}"), "");
+    let first = list(&file, "<NextContinuationToken>next</NextContinuationToken>");
+    let second = list(&dir, "");
+    exchange("", &[&both, &first, &second], async |s| {
+        assert!(matches!(s.list_page("", None).await, Err(Error::Protocol)));
+        let page = s.list_page("", None).await.unwrap();
+        let other = adapter("http://127.0.0.1", "").unwrap();
+        assert!(matches!(
+            other.list_page("", page.next.clone()).await,
+            Err(Error::InvalidInput)
+        ));
+        assert!(matches!(
+            s.list_page("", page.next).await,
+            Err(Error::Protocol)
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reject_invalid_listing_metadata() {
+    for fields in [
+        "<IsTruncated>false</IsTruncated>",
+        "<EncodingType>raw</EncodingType><IsTruncated>false</IsTruncated>",
+        "<EncodingType>url</EncodingType><IsTruncated>true</IsTruncated>",
+        "<EncodingType>url</EncodingType><IsTruncated>true</IsTruncated><NextContinuationToken/>",
+        "<EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><NextContinuationToken>x</NextContinuationToken>",
+    ] {
+        let reply = format!(
+            "200 OK\r\nConnection: close\r\n\r\n<ListBucketResult>{fields}</ListBucketResult>"
+        );
+        exchange("", &[&reply], async |s| {
+            assert!(matches!(s.list_page("", None).await, Err(Error::Protocol)));
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn reject_changed_version_presence_missing_tag_and_excess_bytes() {
+    for (head, part, expected) in [
+        (
+            HEAD.replace("x-amz-version-id: v1\r\n", ""),
+            PART.into(),
+            Error::VersionChanged,
+        ),
+        (
+            HEAD.into(),
+            PART.replace("ETag: \"abc-2\"\r\n", ""),
+            Error::VersionChanged,
+        ),
+        (
+            HEAD.into(),
+            PART.replace("Length: 3", "Length: 4")
+                .replace("xyz", "xyzz"),
+            Error::Protocol,
+        ),
+    ] {
+        exchange("", &[&head, &part], async |s| {
+            let o = s.stat("file").await.unwrap();
+            assert_eq!(
+                s.read_range_if_match(&o.identity, 2..5).await,
+                Err(expected)
+            );
+        })
+        .await;
+    }
+}
+
+#[test]
+fn reject_non_origin_endpoints_and_invalid_buckets() {
+    for endpoint in [
+        "http://fixture@127.0.0.1",
+        "http://127.0.0.1/path",
+        "http://127.0.0.1/?query",
+        "http://127.0.0.1/#fragment",
+    ] {
+        assert!(matches!(adapter(endpoint, ""), Err(Error::InvalidInput)));
+    }
+    for bucket in ["", ".", "..", "a/b", "a?b", "a#b"] {
+        assert!(matches!(
+            S3::new(
+                "http://127.0.0.1",
+                "test",
+                bucket,
+                "",
+                S3CredentialHolder::new("fixture".into(), "fixture".into())
+            ),
+            Err(Error::InvalidInput)
+        ));
+    }
+}
