@@ -20,6 +20,7 @@ parking_lot.workspace = true
 lru.workspace = true
 uuid.workspace = true
 redb.workspace = true
+sha2.workspace = true
 xxhash-rust = { version = "0.8.15", features = ["std", "xxh64"] }
 
 [target.'cfg(unix)'.dependencies]

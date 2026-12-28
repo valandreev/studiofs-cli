@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod byos;
 /// Production cache runtime backing VFS mount paths with staged writeback and local payload caching.
 pub mod cached_store;
 /// Local payload backends and object-store layout helpers.
