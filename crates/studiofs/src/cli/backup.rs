@@ -1,4 +1,4 @@
-//! Linux service entry point. Keep stdout machine-readable and never render
+//! Headless service entry point. Keep stdout machine-readable and never render
 //! backend errors, discovered configuration, principal or file names.
 use super::utils;
 use anyhow::{Result, anyhow, ensure};
@@ -16,6 +16,7 @@ use studiofs_data::{
     backup_target::{Metrics, PublishError, Target},
 };
 use studiofs_meta::backup_source::{BackupSource, principal};
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 
 /// Continuously mirror published files to a dedicated existing local directory.
@@ -101,34 +102,66 @@ impl BackupArgs {
         result
     }
     async fn run(self) -> Result<()> {
-        let mut term = signal(SignalKind::terminate())?;
-        let mut interrupt = signal(SignalKind::interrupt())?;
+        #[cfg(unix)]
+        let (mut term, mut interrupt) = (
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        );
+        #[cfg(windows)]
+        let (mut term, mut interrupt) = (
+            tokio::signal::windows::ctrl_break()?,
+            tokio::signal::windows::ctrl_c()?,
+        );
         let meta = utils::get_default_meta_dir(&self.volume)?;
         let discovered = meta.join(format!("{}.db", self.volume));
         ensure!(
             discovered.is_file(),
             "run studiofs discover first in a dedicated persistent client root"
         );
-        let root = utils::get_client_root()?.canonicalize()?;
+        let client = utils::get_client_root()?;
+        #[cfg(target_os = "macos")]
+        studiofs_data::backup_target::preflight(&client, &self.target).map_err(|_| {
+            anyhow!(
+                "backup requires separate owner-only local APFS directories with ownership enabled"
+            )
+        })?;
+        #[cfg(windows)]
+        let root = client;
+        #[cfg(unix)]
+        let root = client.canonicalize()?;
+        #[cfg(unix)]
         let out = self.target.canonicalize().map_err(|_| {
             anyhow!("backup target unavailable. Restore the existing dedicated directory")
         })?;
+        #[cfg(unix)]
         ensure!(
             out.is_dir() && !out.starts_with(&root) && !root.starts_with(&out),
             "backup target must be an existing directory separate from the client root"
         );
-        let private = |path: PathBuf| -> Result<PathBuf> {
-            utils::create_private_dir_all(&path)?;
-            ensure!(
-                !path.symlink_metadata()?.is_symlink(),
-                "unsafe backup state directory"
-            );
-            Ok(path)
+        #[cfg(windows)]
+        let prepared = studiofs_data::backup_target::prepare(&root, &self.target, &self.volume)
+            .map_err(|_| anyhow!("backup requires disjoint private local NTFS directories"))?;
+        #[cfg(windows)]
+        let (role, state) = (prepared.source, prepared.inventory);
+        #[cfg(unix)]
+        let (role, state) = {
+            let private = |path: PathBuf| -> Result<PathBuf> {
+                utils::create_private_dir_all(&path)?;
+                ensure!(
+                    !path.symlink_metadata()?.is_symlink(),
+                    "unsafe backup state directory"
+                );
+                #[cfg(target_os = "macos")]
+                studiofs_data::backup_target::preflight(&path, &self.target)
+                    .map_err(|_| anyhow!("unsafe backup state directory"))?;
+                Ok(path)
+            };
+            let backups = private(root.join("backup"))?;
+            let session = private(backups.join(&self.volume))?;
+            let role = private(session.join("source"))?;
+            let state = private(session.join("inventory"))?;
+            (role, state)
         };
-        let backups = private(root.join("backup"))?;
-        let session = private(backups.join(&self.volume))?;
-        let role = private(session.join("source"))?;
-        let state = private(session.join("inventory"))?;
         let env = std::env::var_os("STUDIOFS_PRINCIPAL")
             .map(|v| {
                 v.into_string()

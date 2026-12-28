@@ -1,4 +1,4 @@
-# Linux published-file mirror
+# Published-file mirror
 
 [Українська](backup.uk.md)
 
@@ -18,6 +18,12 @@ exec studiofs backup media /srv/mirror --download-mbps 100
 - Include the linked FUSE runtime library in the image. No FUSE device or privileged mode is required. Run both commands as the same non-root UID with `--cap-drop ALL --security-opt no-new-privileges`. Allow access to the controller and configured object endpoint.
 - Persist client state and output in separate private writable directories, for example siblings on a persistent data volume. For bind mounts use Docker `--mount` with existing source directories. Check access as the worker inside the container before discovery. With rootless Docker, matching numeric UIDs on the host and in the container can refer to different users.
 - Keep paths and mounts stable. The service checks its marker and filesystem identity on restart. Recreating a container can change mount IDs even at the same paths. Investigate a refused binding before proceeding.
+
+## Native local directories
+
+The macOS adapter is experimental. It requires local APFS with ownership enabled for the client, state and target directories. Provision them with mode `0700`, owned by the service user, without ACLs granting other users access. Use the exact stored spelling of each path and avoid symbolic links. A volume mounted with “Ignore ownership on this volume” is refused. Case or Unicode aliases that collide on the destination cannot be mirrored safely. Do not share the directories with other writers. A [local macOS recovery check](exec-plans/sfs-1270-apfs.md) covers both controllers. Remount and power-loss behavior remain unqualified.
+
+The experimental Windows adapter requires a private local NTFS target. Follow the [NTFS ownership and DACL requirements](exec-plans/backup-ntfs.md) before starting. Use Ctrl+C to stop the Windows worker.
 
 Use one process per volume and client root. Choose the same ACL principal on every run with `--principal` or `STUDIOFS_PRINCIPAL` (default `*`). Keep the mirror exclusively managed. The ordinary output contains **plaintext**. Published deletes propagate. This is per-file eventual replication with no history or whole-volume snapshots.
 
@@ -44,4 +50,4 @@ Stop the backup process before comparing a stable directory with an independent 
 
 With StudioFS and its services offline, copy verified files and directories into a separate empty recovery directory using ordinary tools. For example, run `cp -a /srv/mirror/media /srv/mirror/side /srv/recovered/` for two known files, then compare their SHA-256 hashes with the trusted list. Leave the marker and staging files behind. Investigate unexpected entries or incomplete work before trusting a recovery point.
 
-Only local Linux directories have been tested. An already-mounted share would use its local path. Native Windows and macOS destinations and mounted SMB/NFS paths still require qualification. Direct FTP, FTPS and SFTP transfers are deferred.
+The native checks above were performed on separate platform builds. The combined build still needs verification on both platforms. Mounted SMB/NFS paths remain unqualified. Direct FTP, FTPS and SFTP transfers are deferred.

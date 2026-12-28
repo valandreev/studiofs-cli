@@ -55,6 +55,12 @@ impl Target {
         tx.commit().map_err(db_error)
     }
     pub(super) fn recover(&self) -> io::Result<()> {
+        #[cfg(windows)]
+        if let Some((path, name)) = self.read::<(Names, Vec<u8>)>(b"creating")?
+            && existing(&self.parent(&path)?, &name)?.is_some()
+        {
+            return Err(io::Error::other("unverified backup stage retained"));
+        }
         if let Some(intent) = self.read::<Intent>(b"intent")? {
             let path = names(&intent.record.binding);
             let dir = self.parent(&path)?;
@@ -82,11 +88,16 @@ impl Target {
                 if id(&f)? != tmp.id {
                     return Err(conflict());
                 }
+                #[cfg(unix)]
                 platform::unlink(&dir, &tmp.name, tmp.directory)?;
+                #[cfg(windows)]
+                platform::retire(f, &dir, &tmp.name)?;
                 platform::sync_dir(&dir)?;
             }
         }
         let tx = self.db.begin_write().map_err(db_error)?;
+        #[cfg(windows)]
+        remove(&tx, b"creating")?;
         remove(&tx, b"attr-intent")?;
         remove(&tx, b"intent")?;
         remove(&tx, b"temporary")?;

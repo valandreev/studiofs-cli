@@ -3,6 +3,7 @@ members = [
     "crates/studiofs",
     "crates/studiofs-meta",
     "crates/studiofs-data",
+    "crates/studiofs-backup-ntfs",
     "crates/studiofs-cache",
     "crates/studiofs-vfs",
     "crates/studiofs-bridge",
