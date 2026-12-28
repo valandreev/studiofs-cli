@@ -15,7 +15,7 @@ use studiofs_data::{
     backup_source::CopyError,
     backup_target::{Metrics, PublishError, Target},
 };
-use studiofs_meta::pg_engine::backup_source::{BackupSource, principal};
+use studiofs_meta::backup_source::{BackupSource, principal};
 use tokio::signal::unix::{SignalKind, signal};
 
 /// Continuously mirror published files to a dedicated existing local directory.
