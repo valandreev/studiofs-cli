@@ -55,6 +55,10 @@ def check_mount_root(path, levels):
         check_mount_root(child, levels - 1)
 
 
+def diagnostics_dir(tmp):
+    return tmp / f"studiofs-diagnostics-{os.getuid()}"
+
+
 def native(host, env, tmp, expected, *, resume=False):
     if host == "win32":
         drive = env.get("STUDIOFS_WINFSP_TEST_MOUNT_POINT", "")
@@ -65,8 +69,11 @@ def native(host, env, tmp, expected, *, resume=False):
         require("RUNNING" in probe("sc.exe", "query", "WinFsp.Launcher"), "check WinFsp.Launcher")
         return
     if host == "linux":
-        require(max(len(os.fsencode(p)) for p in (tmp, TARGET.resolve())) <= 48,
-                "use short Linux checkout/target and TMPDIR paths (<=48 bytes) for Unix sockets")
+        # discovery_transport::unix_socket_path uses this fallback before shared /tmp.
+        # Reserve the full decimal u32 PID and the 16 hex characters of the name digest.
+        socket_path = diagnostics_dir(tmp) / "sfsdiag-4294967295-0000000000000000.sock"
+        require(len(os.fsencode(socket_path)) <= 100,
+                "shorten --tmp so the Linux diagnostics socket fits in 100 bytes")
         require(os.access("/dev/fuse", os.R_OK | os.W_OK) and shutil.which("fusermount3"), "check /dev/fuse and fusermount3")
         probe("pkg-config", "--exists", "fuse3")
     elif host == "darwin":

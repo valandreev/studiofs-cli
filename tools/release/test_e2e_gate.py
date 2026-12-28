@@ -237,7 +237,8 @@ class QualificationTests(unittest.TestCase):
                     qa.fresh(root)
                 (root / name).rmdir()
             for host in ("linux", "darwin", "win32"):
-                with self.subTest(host=host), self.assertRaises(ValueError):
+                with self.subTest(host=host), mock.patch.object(qa.os, "getuid", return_value=1000, create=True), \
+                        self.assertRaises(ValueError):
                     qa.native(host, {}, root / ("long" * 32), None)
 
     def test_counts_reject_empty_and_failed(self):
@@ -306,6 +307,8 @@ class QualificationTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(qa, "launch", side_effect=fake))
             self.assertEqual(qa.main(["run", *args]), 1)
             self.assertEqual(calls, ["release", "fmt"])
+            if sys.platform == "linux":
+                self.assertTrue((root / "tmp" / f"studiofs-diagnostics-{qa.os.getuid()}").is_dir())
             self.assertNotIn("secret-do-not-print", output.getvalue())
             self.assertEqual(len(qa.load(logs)["attempts"][-1]["excerpt"]), 24)
             for key in ("head", "tree", "platform", "config"):
@@ -356,7 +359,23 @@ class QualificationTests(unittest.TestCase):
             self.assertEqual(env["STUDIOFS_RUN_PLATFORM_BRIDGE_MOUNT_TESTS"], "1")
             self.assertTrue(env["STUDIOFS_S3_ENDPOINT"].startswith("http://127.0.0.1:"))
             self.assertEqual(env["CARGO_TARGET_DIR"], str(qa.TARGET))
+            self.assertEqual(env["TMPDIR"], str(options.tmp))
             self.assertNotIn("COMPOSE_PROJECT_NAME", env)
+
+    def test_linux_socket_budget_uses_owned_temp_not_cargo_target(self):
+        import qa_fixture as f
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(f, "probe"), \
+                mock.patch.object(f.os, "getuid", return_value=1000, create=True), \
+                mock.patch.object(f.os, "access", return_value=True), mock.patch.object(f.shutil, "which", return_value="x"):
+            binary = Path(directory) / "cli"
+            binary.write_bytes(b"fixture")
+            env = dict(STUDIOFS_V033_BIN=str(binary))
+            suffix = "/studiofs-diagnostics-1000/sfsdiag-4294967295-0000000000000000.sock"
+            tmp = Path("/" + "q" * (99 - len(suffix)))
+            with mock.patch.object(f, "TARGET", Path("/" + "t" * 82)):
+                f.native("linux", env, tmp, f.digest(binary))
+            with mock.patch.object(f, "TARGET", Path("/t")), self.assertRaisesRegex(ValueError, "--tmp"):
+                f.native("linux", env, Path(str(tmp)[:-1] + "é"), f.digest(binary))
 
     def test_native_simulation(self):
         import qa_fixture as f
@@ -369,7 +388,8 @@ class QualificationTests(unittest.TestCase):
             mount.mkdir()
             env = dict(STUDIOFS_V033_BIN=str(binary), STUDIOFS_E2E_MOUNT_ROOT=str(mount),
                        STUDIOFS_WINFSP_TEST_MOUNT_POINT="Z:")
-            with mock.patch.object(f, "TARGET", Path("/t")), mock.patch.object(Path, "is_dir", return_value=True):
+            with mock.patch.object(f.os, "getuid", return_value=1000, create=True), \
+                    mock.patch.object(Path, "is_dir", return_value=True):
                 for host in ("linux", "darwin", "win32"):
                     f.native(host, env, Path("/t"), f.digest(binary))
                 with self.assertRaises(ValueError):

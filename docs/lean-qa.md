@@ -27,7 +27,7 @@ Next action and prerequisites
 
 ## Prepare an isolated host
 
-Use Python 3.11+, a clean committed linked worktree and one exclusive repository target. Use a short local path on Linux. Prefer /Volumes/Storage on Mac and E: on Windows for checkout, target and temp. Verify the intended volume is mounted before creating paths. Do not fall back to system storage. Confirm the temporary allocation is capped at 400 GB and leave at least 200 GB free on flashnas if applicable. The tool checks a 200 GB free-space floor at checkpoints. It cannot enforce a quota or verify remote reserves.
+Use Python 3.11+, a clean committed linked worktree and one exclusive repository target. On Linux keep the usual worktree and Cargo target, and select a short, unused local --tmp path. Prefer /Volumes/Storage on Mac and E: on Windows for checkout, target and temp. Verify the intended volume is mounted before creating paths. Do not fall back to system storage. Confirm the temporary allocation is capped at 400 GB and leave at least 200 GB free on flashnas if applicable. The tool checks a 200 GB free-space floor at checkpoints. It cannot enforce a quota or verify remote reserves.
 
 Select the Linux CI and release Rust pin 1.95.0 with Clippy and rustfmt. Use native Cargo defaults with no target override outside the repository target. Check local tags for [the required forward releases](persisted-format-compatibility.md#forward-verification-for-03-patches), matching public archives and checksums. No extra historical migration. The existing gate builds the synthetic successor and runs crash controls.
 
@@ -35,7 +35,7 @@ Use a local Docker context with Compose v2 and no inherited Compose overrides. R
 
 Live checks remain mandatory before --qualified. Confirm disposable PostgreSQL storage can grow through the ignored suite without a 256 MiB quota. Qualify case-sensitive RustFS volumes on the Docker VM on macOS, including the tier fixture. Follow the [tier reproduction](exec-plans/sfs-1246-1247-provider.md#reproduction-and-results) with source1242 and the day-zero AND rule for vol/objects/, tier=move and positive size, with 128K bucket minimum. Supply only disposable STUDIOFS_TEST_TIER_ADDRESS (127.0.0.1 and port), STUDIOFS_TEST_TIER_ACCESS and STUDIOFS_TEST_TIER_SECRET in the process environment. The wrapper does not provision or inspect tier policy.
 
-- Linux needs accessible /dev/fuse, system libfuse3, pkg-config and fusermount3. Keep target and temp paths within 48 bytes and qualify the actual Unix socket paths.
+- Linux needs accessible /dev/fuse, system libfuse3, pkg-config and fusermount3. The diagnostics [socket selector](../crates/studiofs/src/diagnostics/discovery_transport.rs) shortens long mount endpoints under TMPDIR/studiofs-diagnostics-UID. Preflight budgets 100 encoded bytes for the entire fallback including a ten-digit PID. The run creates that private subdirectory for tests that bind directly. The paired and final gates inherit TMPDIR and keep artifacts under the requested logs directory.
 - macOS needs approved macFUSE, an empty absolute STUDIOFS_E2E_MOUNT_ROOT in the process environment and a running local engine.
 - Both Unix hosts need an executable absolute STUDIOFS_V033_BIN for the ignored IPC test alone. Independently verify the official v0.3.3 host archive checksum and pass the SHA-256 of its extracted executable to --ipc-sha256. A digest match alone cannot prove origin.
 - Windows needs a running WinFsp.Launcher, fio.exe and a free STUDIOFS_WINFSP_TEST_MOUNT_POINT such as Z:. Omit --ipc-sha256. The ignored stage enables STUDIOFS_RUN_PLATFORM_BRIDGE_MOUNT_TESTS. Keep workload and throughput defaults.
@@ -46,7 +46,9 @@ From the worktree root, inspect the plan first. Replace the example identity and
 
 ```sh
 python3 -B tools/release/qa.py plan
-set -- --logs target/q1 --fixture qa1234567890 --tmp "$PWD/target/qtmp" --ipc-sha256 "$IPC_SHA256"
+# Linux example only if /tmp is an explicitly qualified local volume.
+# On macOS select an unused path such as /Volumes/Storage/qa1234567890.
+set -- --logs target/q1 --fixture qa1234567890 --tmp /tmp/qa1234567890 --ipc-sha256 "$IPC_SHA256"
 python3 -B tools/release/qa.py preflight "$@"
 # Only on the scheduled, operator-qualified host
 python3 -B tools/release/qa.py run "$@" --qualified

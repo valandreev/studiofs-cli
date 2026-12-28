@@ -12,7 +12,7 @@ import sys
 import time
 
 import e2e_gate as gate
-from qa_fixture import (BACKEND, MANUAL, ROOT, TARGET, backend_identity, digest, fresh,
+from qa_fixture import (BACKEND, MANUAL, ROOT, TARGET, backend_identity, diagnostics_dir, digest, fresh,
                         preflight, require, source)
 
 sys.path.insert(0, str(ROOT / "tools/test_successor"))
@@ -264,6 +264,12 @@ def main(argv=None):
         state["temp_identity"] = [stat.st_dev, stat.st_ino]
     stat = args.tmp.stat()
     require(state["temp_identity"] == [stat.st_dev, stat.st_ino], "temp directory replaced")
+    if sys.platform == "linux":
+        # Some ordinary tests bind the derived endpoint directly, without starting the host.
+        directory = diagnostics_dir(args.tmp)
+        if not resume:
+            directory.mkdir(mode=0o700)
+        require(not directory.is_symlink() and directory.is_dir(), "missing or redirected diagnostics directory")
     lock = args.logs / "active"
     lock.touch(exist_ok=False)
     try:
