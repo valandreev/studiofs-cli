@@ -164,10 +164,10 @@ impl TierPolicyStore for PgMetaEngine {
             {
                 return Err(TierError::Stale);
             }
-            TierChange::Settle(..) => {
-                if journal(expected.pending().ok_or(TierError::Stale)?.object)?.is_some() {
-                    return Err(TierError::Stale);
-                }
+            TierChange::Settle(..)
+                if journal(expected.pending().ok_or(TierError::Stale)?.object)?.is_some() =>
+            {
+                return Err(TierError::Stale);
             }
             TierChange::Retire(..) => {
                 let item = expected.pending().ok_or(TierError::Stale)?;

@@ -565,3 +565,25 @@ test("tier evidence stays on its own mount, expires and preserves measured zero"
   assert.doesNotMatch(page.card(a.name).textContent, /120 B/);
   assert.match(row(page.card("second"), "tier"), /cold/);
 });
+
+test("a live tier block explains unknown placement only until its deadline", async () => {
+  const now = 1_798_000_000_000;
+  const active = live((v) => {
+    v.tier = {
+      desired: "unknown", observed: "unknown", freshness: "fresh",
+      sampled_unix_ms: now, valid_until_unix_ms: now + 1500,
+      reason: "blocked_by_provider", target_bytes: 100, hot_bytes: null, remote_bytes: null,
+    };
+  });
+  const idle = bare("idle", "disconnected");
+  idle.tier = active.tier;
+  const page = await open(report([active, idle]));
+  const card = page.card(active.name);
+  assert.match(row(card, "tier-reason"), /blocked by provider/);
+  assert.match(row(card, "tier-target"), /100 B/);
+  assert.match(row(card, "tier-hot"), /Unknown/);
+  assert.match(row(card, "tier-remote"), /Unknown/);
+  assert.doesNotMatch(page.card("idle").textContent, /blocked by provider/);
+  await page.advance(2000);
+  assert.doesNotMatch(page.card(active.name).textContent, /blocked by provider/);
+});

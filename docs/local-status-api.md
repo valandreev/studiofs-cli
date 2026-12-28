@@ -335,7 +335,11 @@ authenticated Health response, runtime snapshot and each path-status entry.
 Health copies the bounded local `StudioVfs::tier_status()` snapshot. The
 runtime snapshot copies Health. Only a verified observed cycle with a
 controller cut supplies volume totals. Standby, scanning, reconciling,
-blocked and disabled workers supply no totals. Status requests perform
+blocked and disabled workers supply no totals. A failed pass can report
+`blocked_by_provider` or `blocked_by_authority` and an independently known
+target for at most 30 seconds after the failure. Freshness then describes
+only the diagnostic. Placement and all measured bytes remain unknown.
+Status requests perform
 no manual tier inspection, namespace inventory or provider or controller
 poll.
 

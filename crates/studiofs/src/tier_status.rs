@@ -35,6 +35,25 @@ impl Tier {
     /// state can be inferred from these totals.
     pub(crate) fn from_worker(worker: studiofs_vfs::vfs::tier::status::TierStatus) -> Option<Self> {
         use studiofs_vfs::vfs::tier::status::{Blocked, Phase};
+        if worker.phase == Phase::Blocked {
+            // Failed passes have no inventory deadline. Bound the diagnostic
+            // to one maximum retry interval and never copy residency evidence.
+            let reason = match worker.blocked? {
+                Blocked::Provider => "blocked_by_provider",
+                Blocked::Authority => "blocked_by_authority",
+                _ => return None,
+            };
+            let updated = worker.updated_unix?;
+            let limit = updated.checked_add(30)?;
+            let until = worker.valid_until_unix.unwrap_or(limit).min(limit);
+            return Some(Self {
+                sampled_unix_ms: Some(updated.checked_mul(1000)?),
+                valid_until_unix_ms: Some(until.checked_mul(1000)?),
+                reason: Some(reason),
+                target_bytes: worker.target_bytes,
+                ..Self::default()
+            });
+        }
         if worker.phase != Phase::Observed || !worker.rustfs_1_1_0_verified || worker.cut.is_none()
         {
             return None;
@@ -107,6 +126,8 @@ impl Tier {
                     "disabled",
                     "no_coordinator",
                     "blocked",
+                    "blocked_by_provider",
+                    "blocked_by_authority",
                     "retry",
                     "manual",
                     "unknown",
@@ -223,6 +244,61 @@ mod tests {
         raw["restore_expires_unix_ms"] = json!("bad");
         assert_eq!(Tier::read(&raw).view(true, 101).freshness, "unknown");
     }
+    #[test]
+    fn tier_presentation_blocked_worker_reports_only_current_diagnostic() {
+        use studiofs_vfs::vfs::tier::status::{Blocked, Phase, TierStatus};
+        for (blocked, reason, target) in [
+            (Blocked::Provider, "blocked_by_provider", Some(12)),
+            (Blocked::Authority, "blocked_by_authority", None),
+        ] {
+            let worker = TierStatus {
+                phase: Phase::Blocked,
+                blocked: Some(blocked),
+                updated_unix: Some(10),
+                target_bytes: target,
+                hot_bytes: Some(0),
+                remote_bytes: Some(9),
+                pending_bytes: Some(1),
+                unknown_bytes: Some(2),
+                requested_cold_keys: Some(1),
+                requested_hot_keys: Some(0),
+                ..Default::default()
+            };
+            let sample = Tier::from_worker(worker).expect("current diagnostic");
+            let tier: Tier = serde_json::from_value(serde_json::to_value(sample).unwrap()).unwrap();
+            let fresh = tier.view(true, 11_000);
+            assert_eq!(fresh.freshness, "fresh");
+            assert_eq!(fresh.data.reason, Some(reason));
+            assert_eq!(fresh.data.target_bytes, target);
+            assert!(fresh.to_string().contains(&reason.replace('_', " ")));
+            for view in [
+                fresh,
+                tier.view(false, 11_000),
+                tier.view(true, 40_000),
+                tier.view(true, 9_999),
+            ] {
+                let data = view.data;
+                assert_eq!(data.observed, Some("unknown"));
+                assert_eq!(data.desired, Some("unknown"));
+                assert_eq!(
+                    [
+                        data.hot_bytes,
+                        data.remote_bytes,
+                        data.pending_bytes,
+                        data.unknown_bytes
+                    ],
+                    [None; 4]
+                );
+                if view.freshness != "fresh" {
+                    assert!(data.reason.is_none());
+                    assert!(data.target_bytes.is_none());
+                }
+            }
+            assert_eq!(tier.view(true, 40_000).freshness, "stale");
+            assert_eq!(tier.view(false, 11_000).freshness, "unknown");
+        }
+    }
+
     #[test]
     fn tier_presentation_worker_requires_current_observed_evidence() {
         use studiofs_vfs::vfs::tier::status::{Blocked, Phase, TierStatus};
