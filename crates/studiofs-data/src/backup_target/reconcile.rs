@@ -281,18 +281,13 @@ impl Target {
         if let Some(f) = existing(&parent, name)? {
             verify(&f, &r)?;
             if id(&self.parent(&path)?)? != id(&parent)?
-                || id(&at(&parent, name, O::RDONLY)?)? != r.id
+                || id(&platform::open(&parent, name)?)? != r.id
             {
                 return Err(conflict());
             }
-            let flags = if r.file.is_some() {
-                fs::AtFlags::empty()
-            } else {
-                fs::AtFlags::REMOVEDIR
-            };
-            fs::unlinkat(&parent, name.as_slice(), flags)?;
+            platform::unlink(&parent, name, r.file.is_none())?;
         }
-        parent.sync_all()?;
+        platform::sync_dir(&parent)?;
         let tx = self.db.begin_write().map_err(db_error)?;
         remove(&tx, &k)?;
         remove(&tx, &key(b'z', &path)?)?;

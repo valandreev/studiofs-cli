@@ -62,13 +62,13 @@ impl Target {
                 && id(&f)? == intent.record.id
             {
                 verify(&f, &intent.record)?;
-                dir.sync_all()?;
+                platform::sync_dir(&dir)?;
                 if let Some(old) = &intent.old {
                     let prior = self.parent(old)?;
                     if existing(&prior, old.last().ok_or_else(conflict)?)?.is_some() {
                         return Err(conflict());
                     }
-                    prior.sync_all()?;
+                    platform::sync_dir(&prior)?;
                 }
                 return self.finish(&intent);
             }
@@ -82,13 +82,8 @@ impl Target {
                 if id(&f)? != tmp.id {
                     return Err(conflict());
                 }
-                let flags = if tmp.directory {
-                    fs::AtFlags::REMOVEDIR
-                } else {
-                    fs::AtFlags::empty()
-                };
-                fs::unlinkat(&dir, tmp.name.as_slice(), flags)?;
-                dir.sync_all()?;
+                platform::unlink(&dir, &tmp.name, tmp.directory)?;
+                platform::sync_dir(&dir)?;
             }
         }
         let tx = self.db.begin_write().map_err(db_error)?;
