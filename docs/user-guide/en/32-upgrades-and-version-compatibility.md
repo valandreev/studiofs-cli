@@ -47,13 +47,13 @@ The support window starts at StudioFS 0.2.5. When a minor line changes the schem
 
 1. **Inventory.** Record each computer’s version, client root and cache path, including offline computers. Identify the backend, volumes and Janitors.
 2. **Preflight.** Check sessions, pending migrations and local changes as described below.
-3. **Back up.** Verify the backend backup, encryption keys and referenced S3 objects. Record snapshot IDs with `studiofs snapshot myvolume list`. Keep a copy of the 0.2.8 program.
+3. **Back up.** Verify the backend backup, encryption keys and referenced S3 objects. Record snapshot IDs with `studiofs snapshot myvolume list`. Keep a copy of the 0.2.8 program if planning the historical rollback below.
 4. **Roll out in stages.** For format 7, follow the [rolling procedure](#staged-rollout-of-new-clients). For PostgreSQL formats 5 and 6, use [0.2.5 first](#upgrading-a-volume-from-02x-to-025).
 5. **Plan activation separately.** Check [feature blockers](#planning-a-feature-activation) and [rollback limits](#rollback-limits) before changing any requirements.
 
 ## Check before you upgrade
 
-With 0.3.0, run these commands on each computer in turn. If you customized `--cache-dir`, pass the same path to both commands and to the mount. Neither one changes anything. Both need the volume unmounted on the computer where you run them: a mount holds the local metadata lock, and the commands then tell you to unmount instead of reading. Other computers can keep the volume mounted; they show up under *Sessions*.
+With the target 0.3.x version installed, run these commands on each computer in turn. If you customized `--cache-dir`, pass the same path to both commands and to the mount. Neither one changes anything. Both need the volume unmounted on the computer where you run them: a mount holds the local metadata lock, and the commands then tell you to unmount instead of reading. Other computers can keep the volume mounted; they show up under *Sessions*.
 
 ```bash
 studiofs compatibility myvolume
@@ -133,12 +133,12 @@ When something needs attention, the *Actions* list names it; for a healthy volum
 
 ### If Rolling upgrade or Rollback to 0.2.8 is blocked or unknown
 
-Stop on either result. Correct the reason and repeat the check.
+If *Rolling upgrade* is blocked or unknown, stop, resolve the cause and repeat the checks. A blocked or unknown *Rollback to 0.2.8* alone does not block a forward upgrade. If you intend to roll back, stop unless that decision is `ready` and all [rollback requirements](#rollback-limits) are met.
 
 | Reason | Action |
 |---|---|
 | `dirty_cache`, `unpublished_events`, `cache_counters_unchecked`, `metadata_counters_unchecked`, `staged_payloads_unchecked` | Reopen the original cache with the last compatible client. Wait for both uploads and metadata acknowledgements. Zero unpublished events alone is insufficient. Check the cache path and permissions. |
-| `cache_not_last_used`, `last_cache_unverified`, `local_revision_unchecked` | Pass the `--cache-dir` the last writable mount used and verify the stopped client root and local layout. If no 0.3.x mount record exists yet, mount once with 0.3.0 and unmount cleanly, or stay on 0.3.0. |
+| `cache_not_last_used`, `last_cache_unverified`, `local_revision_unchecked` | Pass the `--cache-dir` the last writable mount used and verify the stopped client root and local layout. For the historical rollback check, if no 0.3.x mount record exists yet, mount once with 0.3.0 and unmount cleanly, or stay on 0.3.0. |
 | `sessions_unchecked`, `active_session_incompatible`, `volume_policy_unchecked`, `schema_history_unverified` | Restore access to the metadata server and verify the volume, permissions and migration history. Resolve incompatible active sessions as above. |
 | `schema_migrations_pending` | Review the dry run. A normal 0.3.0 rollout needs no migration. Never force an unexpected step. |
 | `compatible_checkpoint_missing` | Have a compatible client publish a serving checkpoint. Preserve unknown events and use a release that understands them. |
@@ -170,6 +170,18 @@ Stop any process holding the metadata file. Repeat the same 0.2.5 command. Commi
 ## Staged rollout of new clients
 
 On either backend, leave other computers mounted with their own client roots and caches. Keep the same backend and Valkey prefix. Repeat these steps on one computer at a time. Replace `Z:` with your mount point.
+
+### Direct patch upgrade within 0.3.x
+
+After 0.3.5 is published, you can go directly from 0.3.0 or 0.3.4 to 0.3.5.
+
+1. Close writers and [confirm synchronization](17-unplug-safely-studiofs-umount.md#wait-for-synchronization-to-be-confirmed). Verify the latest file contents on a peer before unmounting. An upload alone does not confirm metadata publication.
+2. Unmount locally. Back up the stopped client root and any separate cache together. Keep both at their original paths.
+3. Verify the package checksum and install the stable release for your OS, architecture and applicable FUSE ABI. Follow the manual ABI 4 installation exception at the start of this chapter for source-built 0.3.0 on Ubuntu 26.04. Verify the installed version with `studiofs --version`.
+4. While unmounted, use 0.3.5 to run the read-only checks `studiofs compatibility myvolume` and `studiofs mupdate myvolume --dry-run`. If you mounted with `--cache-dir`, pass that exact path to both commands. Require `Overall: compatible_rw`, `Rolling upgrade: ready` and no pending migrations. Otherwise stop. Never force a migration, activate irreversible changes or clear the cache to proceed.
+5. Remount with the same cache path. Read an existing file and verify changes to a test file in both directions with a peer before moving on.
+
+### Historical rollout from 0.2.x to 0.3.0
 
 1. Close writers and [confirm synchronization](17-unplug-safely-studiofs-umount.md#wait-for-synchronization-to-be-confirmed). Run `studiofs umount Z:`. Copy the stopped client root and any separate payload cache together.
 2. With the installed **0.2.x** binary, run `studiofs compatibility myvolume` and `studiofs upgrade myvolume --dry-run`. Check the backend, format 7, local layout, sessions and unpublished events. Resolve blockers first. These older reports read only the metadata. They do not check the payload cache or pending uploads, so they cannot replace the synchronization check on the original mount in step 1.
