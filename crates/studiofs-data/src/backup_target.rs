@@ -264,8 +264,17 @@ mod tests {
         }
         assert!(component(b"\xff").is_ok());
     }
+    pub(super) fn workspace() -> tempfile::TempDir {
+        // Build storage may ignore ownership on macOS. Only redirect synthetic
+        // mirror fixtures, never weaken production admission for tests.
+        #[cfg(target_os = "macos")]
+        if let Some(dir) = std::env::var_os("STUDIOFS_BACKUP_TEST_DIR") {
+            return tempfile::tempdir_in(dir).unwrap();
+        }
+        tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap()
+    }
     pub(super) fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let d = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let d = workspace();
         let s = d.path().join("state");
         let t = d.path().join("output");
         use std::os::unix::fs::DirBuilderExt;

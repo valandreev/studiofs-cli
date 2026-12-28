@@ -20,7 +20,7 @@ fn backup_source_live_retirement() {
 fn backup_source_live_valkey() {
     run(true, None)
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 #[ignore = "requires disposable controllers, RustFS and BACKUP_FIXTURE_BINARY"]
 fn backup_cli_live() {
@@ -162,14 +162,28 @@ fn run(valkey: bool, binary: Option<&std::path::Path>) {
         writer.flush_metadata().unwrap();
     };
     publish(1);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(binary) = binary {
-        process::exercise(binary, dir.path(), &info.name, &url, |epoch| {
+        let parent = env::var_os("STUDIOFS_BACKUP_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| dir.path().to_owned());
+        let mirror = tempfile::tempdir_in(parent).unwrap();
+        eprintln!(
+            "native backup controller={}",
+            if valkey { "valkey" } else { "postgres" }
+        );
+        process::exercise(binary, mirror.path(), &info.name, &url, |epoch| {
             publish(epoch);
             if epoch == 2 {
                 rt.block_on(store.delete_by_key(&key(ids[21]))).unwrap();
             }
         });
+        if env::var_os("BACKUP_FIXTURE_KEEP_MIRROR").is_some() {
+            // Retain only published files. Always discard the discovered client.
+            let output = tempfile::tempdir_in(mirror.path().parent().unwrap()).unwrap();
+            std::fs::rename(mirror.path().join("mirror"), output.path().join("mirror")).unwrap();
+            eprintln!("offline output {}", output.keep().display());
+        }
         return;
     }
     let mut source = rt
@@ -475,7 +489,7 @@ fn run(valkey: bool, binary: Option<&std::path::Path>) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod process {
     use serde_json::Value;
     use std::{
@@ -553,12 +567,19 @@ mod process {
         url: &str,
         mut publish: impl FnMut(u64),
     ) {
+        use std::os::unix::fs::DirBuilderExt;
         let root = base.join("client");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         let target = base.join("mirror");
+        let home = tempfile::tempdir_in(binary.parent().unwrap()).unwrap();
         let cli = || {
             let mut cmd = Command::new(binary);
             cmd.env_clear()
-                .env("HOME", base)
+                .env("HOME", home.path())
+                .env("TMPDIR", std::env::temp_dir())
                 .env("STUDIOFS_CLIENT_ROOT", &root)
                 .stdin(Stdio::null())
                 .stderr(Stdio::null());
@@ -582,7 +603,10 @@ mod process {
         let backup = || command("30");
         assert!(!backup().output().unwrap().status.success());
         assert!(!target.exists());
-        std::fs::create_dir(&target).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&target)
+            .unwrap();
         let file = target.join("packed");
         let first = Service::start(&mut backup());
         let good = first.until(|v| v["status"] == "current");
@@ -593,7 +617,10 @@ mod process {
         assert_eq!(std::fs::read(&file).unwrap(), expected);
         let saved = base.join("saved");
         std::fs::rename(&target, &saved).unwrap();
-        std::fs::create_dir(&target).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&target)
+            .unwrap();
         let outage = first.until(|v| v["status"] == "degraded" && v["target"] == "unavailable");
         assert!(!outage["error"].as_str().unwrap().is_empty());
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);

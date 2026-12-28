@@ -8,7 +8,7 @@ Expose backup on macOS for private local APFS directories. Preserve the existing
 
 - [x] Confirm the handoff commit a228e30f and inspect ADR 0022 and the Linux adapter.
 - [x] Demonstrate missing macOS CLI support, implement the adapter and check refusal paths.
-- [ ] Qualify on an ownership-enforcing volume with disposable services.
+- [x] Exercise both controllers on an ownership-enforcing volume with disposable services.
 
 ## Surprises & Discoveries
 
@@ -48,4 +48,8 @@ Use the locked rustix filesystem operations and Darwin mount flags. No service p
 
 ## Outcomes & Retrospective
 
-On the original handoff, backup --help exited 2 and backup_cli_missing_discovery failed. A root spelling test also failed before comparing the descriptor path. The focused macOS tests then passed on external APFS, including noowners refusal, alias handling, locking, permissions, timestamp precision and pinned directory replacement. CLI parsing and both startup refusal cases passed. No positive target startup or backend recovery claim on this volume.
+On the original handoff, backup --help exited 2 and backup_cli_missing_discovery failed. A root spelling test also failed before comparing the descriptor path. The focused macOS tests then passed on external APFS, including noowners refusal, alias handling, locking, permissions, timestamp precision and pinned directory replacement. CLI parsing and both startup refusal cases passed. On ownership-enforcing APFS, run the data library filter `backup_target::` with `STUDIOFS_BACKUP_TEST_DIR` set to a private fixture parent and one test thread. All 21 tests passed. Changing the inventory mode from 0600 to 0700 initially escaped revalidation. The adapter now requires 0600 on every check.
+
+The ignored `backup_cli_live` test in `crates/studiofs-data/tests/backup_source.rs` ran the actual binary with disposable loopback PostgreSQL 18 and Valkey 9.2.1 (AOF always) plus RustFS. Use `--features studiofs-meta/redis` and point `BACKUP_FIXTURE_BINARY` to the rebuilt executable. The first attempt correctly rejected Valkey without AOF. Both controllers passed after correcting that fixture. Checks included discovery, replacement target refusal, missing payload preservation, a throttled interruption after eight bytes, restart and convergence. Setting `BACKUP_FIXTURE_KEEP_MIRROR` retains each stopped output for offline inspection and explicit cleanup. After removing the services, each output contained the ownership marker and a single 16-byte packed file with SHA-256 `0585b9e7bc3fa88bb6b33a9791b2ae6382f50e16a42b064e258d3a156bd585c7`.
+
+This proves a small local process-recovery scenario. Remount, power loss, network filesystems and performance with large directories remain unqualified. Exact name verification scans directory entries and relies on the exclusive writer contract.

@@ -120,9 +120,11 @@ impl Roots {
     }
     pub(super) fn check(&self) -> io::Result<()> {
         let state = root(&self.state.0)?;
+        let inventory = open(&state, b"mirror.redb")?;
         if id(&root(&self.client.0)?)? != self.client.1
             || id(&state)? != self.state.1
-            || id(&open(&state, b"mirror.redb")?)? != self.inventory
+            || !private(&inventory.metadata()?)
+            || id(&inventory)? != self.inventory
         {
             return Err(conflict());
         }
@@ -204,15 +206,13 @@ pub(super) fn rename(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::workspace as fixture;
     use super::*;
     use std::{
         fs as disk,
         io::Write,
         os::unix::fs::{PermissionsExt, symlink},
     };
-    fn fixture() -> tempfile::TempDir {
-        tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap()
-    }
     #[test]
     fn apfs_walk_rejects_alias_and_symlink() {
         let d = fixture();
@@ -297,6 +297,42 @@ mod tests {
         rename(&original, b"stage", &original, b"good", Publish::Vacant).unwrap();
         assert!(open(&replacement, b"good").is_err());
         assert_eq!(disk::read(d.path().join("moved/good")).unwrap(), b"good");
+    }
+    #[test]
+    fn backup_target_revalidate_inventory_and_offline_bytes() {
+        use super::super::{Target, generation, publication_tests::install};
+        use sha2::{Digest, Sha256};
+        let d = fixture();
+        let client = d.path().join("client");
+        let state = client.join("state");
+        let output = d.path().join("output");
+        for path in [&client, &state, &output] {
+            disk::create_dir(path).unwrap();
+            disk::set_permissions(path, disk::Permissions::from_mode(0o700)).unwrap();
+        }
+        let target = Target::open_for_client(&client, &state, &output, "vol", "a").unwrap();
+        install(&target, generation(b"f", 1), b"good").unwrap();
+        let db = state.join("mirror.redb");
+        disk::set_permissions(&db, disk::Permissions::from_mode(0o700)).unwrap();
+        assert!(target.check(0).is_err());
+        disk::set_permissions(&db, disk::Permissions::from_mode(0o600)).unwrap();
+        target.check(0).unwrap();
+        let saved = state.join("saved");
+        disk::rename(&db, &saved).unwrap();
+        let replacement =
+            create_stage(&File::open(&state).unwrap(), b"mirror.redb", false).unwrap();
+        assert!(target.check(0).is_err());
+        assert!(install(&target, generation(b"f", 2), b"nope").is_err());
+        drop(replacement);
+        disk::rename(&saved, &db).unwrap();
+        target.check(0).unwrap();
+        let moved = d.path().join("moved");
+        disk::rename(&client, &moved).unwrap();
+        assert!(target.check(0).is_err());
+        drop(target);
+        let digest = Sha256::digest(disk::read(output.join("f")).unwrap());
+        assert_eq!(digest, Sha256::digest(b"good"));
+        eprintln!("offline f sha256={digest:02x?}");
     }
     #[test]
     fn apfs_lock_and_attributes() {
