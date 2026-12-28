@@ -108,4 +108,4 @@ studiofs tier configure media --disable
 подальше узгодження стану. Якщо виконати лише другу, ціль збережеться.
 Жодна з них не скасовує роботу, яку RustFS уже прийняв.
 
-[Зміст](README.md) · [English](../en/rustfs-tiering.md)
+[Зміст](README.md) · [English](/docs/en/rustfs-tiering/)

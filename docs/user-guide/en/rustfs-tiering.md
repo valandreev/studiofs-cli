@@ -96,4 +96,4 @@ The first command leaves manual placement active. The second disables the
 mapping and reconciliation. By itself it preserves the target. Neither
 command cancels provider work already accepted.
 
-[Contents](README.md) · [Українська](../uk/rustfs-tiering.md)
+[Contents](README.md) · [Українська](/docs/uk/rustfs-tiering/)

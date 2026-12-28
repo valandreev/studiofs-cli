@@ -110,14 +110,13 @@ enum Connection {
 impl Connection {
     async fn open(url: &str) -> Option<Self> {
         if studiofs_meta::schema::is_redis_meta_url(url) {
-            let client = redis::Client::open(url).ok()?;
-            return Some(Self::Vk(
-                client.get_multiplexed_async_connection().await.ok()?,
-            ));
+            use studiofs_meta::redis_transport::{RedisEndpoint, RedisPool};
+            let endpoint = RedisEndpoint::parse(url).ok()?;
+            let pool = RedisPool::lazy(endpoint, Default::default()).ok()?;
+            let conn = pool.open_admitted(&CancellationToken::new()).await.ok()?;
+            return Some(Self::Vk(conn));
         }
-        let (client, driver) = tokio_postgres::connect(url, tokio_postgres::NoTls)
-            .await
-            .ok()?;
+        let (client, driver) = studiofs_meta::connect_studiofs_postgres(url).await.ok()?;
         let session = Self::Pg(
             client,
             tokio::spawn(async move {
@@ -352,6 +351,41 @@ async fn pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn expect_tls(postgres: bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = if postgres {
+            format!("postgres://fixture@{addr}/fixture?sslmode=require")
+        } else {
+            format!("rediss://{addr}/0")
+        };
+        let probe = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            if postgres {
+                assert_eq!(socket.read_u64().await.unwrap(), (8_u64 << 32) | 80877103);
+                socket.write_all(b"S").await.unwrap();
+            }
+            assert_eq!(socket.read_u8().await.unwrap(), 22, "TLS handshake");
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = Connection::open(&url) => panic!("ended before handshake, connected={}", result.is_some()),
+                () = probe => (),
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mounted_tier_requires_postgres_tls() {
+        expect_tls(true).await;
+    }
+
+    #[tokio::test]
+    async fn mounted_tier_requires_valkey_tls() {
+        expect_tls(false).await;
+    }
 
     #[test]
     fn mounted_tier_stops_before_readiness_and_bounds_local_evidence() {

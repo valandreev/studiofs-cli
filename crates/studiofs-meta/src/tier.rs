@@ -235,6 +235,12 @@ impl TierSnapshot {
         if shared && !self.binding_published {
             return Err(TierError::Stale);
         }
+        // Recovery must use the same provider mapping and exclusive tag as Begin.
+        if self.pending().is_some()
+            && matches!(change, TierChange::Configure(_) | TierChange::RustFs(..))
+        {
+            return Err(TierError::Stale);
+        }
         let claiming = matches!(change, TierChange::Claim);
         let mut next = match (&self.target, change) {
             (TierTarget::Volume, TierChange::RustFs(mapping, key, value)) => {
@@ -260,7 +266,6 @@ impl TierSnapshot {
                 Record {
                     mapping,
                     receipts: self.volume.receipts.clone(),
-                    pending: self.volume.pending.clone(),
                     hot_quota: self.hot_quota(),
                     ..Record::default()
                 }

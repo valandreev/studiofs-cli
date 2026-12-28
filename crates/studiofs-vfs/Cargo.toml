@@ -11,7 +11,7 @@ workspace = true
 [features]
 # Experimental in-process observer. No collection until explicitly enabled.
 local-demand = []
-shared-demand = ["local-demand", "dep:redis", "dep:tokio-postgres"]
+shared-demand = ["local-demand", "studiofs-meta/redis", "dep:redis", "dep:tokio-postgres"]
 
 [dependencies]
 redis = { workspace = true, optional = true }

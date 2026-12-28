@@ -147,6 +147,42 @@ mod tests {
     }
 
     #[test]
+    fn pending_intent_protects_mapping_and_tag() {
+        let snapshot = TierSnapshot {
+            target: TierTarget::Volume,
+            uuid: String::new(),
+            attr: None,
+            head: 3,
+            sequence: 0,
+            volume: Record {
+                mapping: Some("ARCH".into()),
+                rustfs_tag: Some(("tier".into(), "move".into())),
+                pending: Some(intent()),
+                ..Default::default()
+            },
+            inode: Record::default(),
+            published: false,
+            binding_published: true,
+        };
+        for change in [
+            TierChange::Configure(None),
+            TierChange::Configure(Some("ARCH".into())),
+            TierChange::RustFs("OTHER".into(), "tier".into(), "move".into()),
+            TierChange::RustFs("ARCH".into(), "tier".into(), "other".into()),
+        ] {
+            assert!(matches!(
+                snapshot.event(change, true),
+                Err(TierError::Stale)
+            ));
+        }
+        assert!(
+            snapshot
+                .event(TierChange::HotQuota(Some(NonZeroU64::MIN)), true)
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn recovery_claim_without_mapping_cannot_begin() {
         let token = uuid::Uuid::new_v4();
         let snapshot = TierSnapshot {
