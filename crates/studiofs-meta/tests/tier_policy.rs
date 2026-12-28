@@ -3,6 +3,24 @@ use studiofs_meta::engine::{MetaEngineCore, MetaFsOps, MetaXattr};
 use studiofs_meta::tier::{TierChange, TierChoice, TierError, TierTarget};
 use studiofs_meta::types::ROOT_INO;
 
+// Last counter of namespace zero, outside every shared allocator grant.
+const CONTROL_INO: u64 = (1 << 39) - 1;
+
+#[test]
+fn tier_policy_rejects_control_address_occupied_by_a_legacy_inode() {
+    let f = ContractCoreFixture::new("tier-collision").unwrap();
+    let m = f.meta();
+    m.create_file_with_ino(CONTROL_INO, ROOT_INO, b"legacy", 0, 0, 0o644)
+        .unwrap();
+    let t = m.tier_policy_store().unwrap();
+    assert!(matches!(
+        t.sample(TierTarget::Volume),
+        Err(TierError::Unsupported)
+    ));
+    m.set_xattr(CONTROL_INO, b"user.note", b"ok", 0).unwrap();
+    m.create_file(ROOT_INO, b"ordinary", 0, 0, 0o644).unwrap();
+}
+
 #[test]
 fn tier_policy_control_record_cannot_be_mutated_through_xattrs() {
     let f = ContractCoreFixture::new("tier-policy").unwrap();
@@ -10,15 +28,22 @@ fn tier_policy_control_record_cannot_be_mutated_through_xattrs() {
     let dir = meta.create_dir(ROOT_INO, b"dir", 1, 1, 0o755).unwrap();
     let name = format!("system.studiofs.tier.{}", dir.ino);
     meta.apply_replica_events_to_base(&[studiofs_meta::MetaEvent::SetXattr {
-        ino: 0,
+        ino: CONTROL_INO,
         name: name.as_bytes().to_vec(),
         value: vec![99],
         flags: 0,
     }])
     .unwrap();
-    assert!(meta.list_xattrs(0).unwrap().is_empty());
-    assert!(meta.set_xattr(0, name.as_bytes(), b"forged", 0).is_err());
-    assert!(meta.get_xattr(0, name.as_bytes()).unwrap().is_none());
+    assert!(meta.list_xattrs(CONTROL_INO).unwrap().is_empty());
+    assert!(
+        meta.set_xattr(CONTROL_INO, name.as_bytes(), b"forged", 0)
+            .is_err()
+    );
+    assert!(
+        meta.get_xattr(CONTROL_INO, name.as_bytes())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -106,7 +131,7 @@ fn tier_policy_unknown_encoding_blocks_only_tiering() {
     let f = ContractCoreFixture::new("unknown").unwrap();
     let m = f.meta();
     m.apply_replica_events_to_base(&[studiofs_meta::MetaEvent::SetXattr {
-        ino: 0,
+        ino: CONTROL_INO,
         name: b"system.studiofs.tier.0".to_vec(),
         value: vec![2],
         flags: 0,
@@ -215,4 +240,41 @@ fn tier_policy_overwrite_keeps_incoming_identity_and_reset_clears_protection() {
     assert_eq!(reset.choice(), Some(&TierChoice::Default));
     t.compare_and_set(&reset, TierChange::Recursive(TierChoice::Hot))
         .unwrap();
+}
+
+#[test]
+fn tier_policy_replay_preserves_nonzero_logical_usage_and_unlink() {
+    use studiofs_meta::{MetaEvent, engine::MetaInodes};
+    let writer = ContractCoreFixture::new("tier-writer").unwrap();
+    let m = writer.meta();
+    let t = m.tier_policy_store().unwrap();
+    t.compare_and_set(
+        &t.sample(TierTarget::Volume).unwrap(),
+        TierChange::Configure(Some("archive".into())),
+    )
+    .unwrap();
+    let events = m
+        .read_events_range(0, u64::MAX)
+        .unwrap()
+        .into_iter()
+        .filter(|e| matches!(e, MetaEvent::SetXattr { .. }))
+        .collect::<Vec<_>>();
+    let reader = ContractCoreFixture::new("tier-reader").unwrap();
+    let peer = reader.meta();
+    let mut attr = peer.create_file(ROOT_INO, b"payload", 0, 0, 0o644).unwrap();
+    attr.size = 123;
+    peer.set_attr(&attr).unwrap();
+    let usage = || peer.logical_usage(&Default::default()).unwrap();
+    assert_eq!(usage(), 123);
+    peer.apply_replica_events_to_base(&events).unwrap();
+    assert_eq!(usage(), 123);
+    peer.unlink(ROOT_INO, b"payload").unwrap();
+    assert_eq!(usage(), 0);
+    assert!(matches!(
+        events.as_slice(),
+        [MetaEvent::SetXattr {
+            ino: CONTROL_INO,
+            ..
+        }]
+    ));
 }

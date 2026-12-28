@@ -4,13 +4,30 @@ use crate::tier::{
     self, Record, TierChange, TierCommit, TierError, TierPolicyStore, TierSnapshot, TierTarget,
 };
 
+fn check_control_address(tx: &redb::WriteTransaction) -> Result<(), TierError> {
+    for table in [INODES_TABLE, BASE_INODES_TABLE] {
+        let rows = tx
+            .open_table(table)
+            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        if rows
+            .get(tier::CONTROL_INO)
+            .map_err(MetaError::from)?
+            .is_some()
+        {
+            return Err(TierError::Unsupported);
+        }
+    }
+    Ok(())
+}
+
 fn read(tx: &redb::WriteTransaction, ino: Ino) -> Result<Record, TierError> {
-    let key = encode_xattr_key(0, &tier::key(ino));
+    let key = encode_xattr_key(tier::CONTROL_INO, &tier::key(ino));
     for table in [XATTRS_TABLE, BASE_XATTRS_TABLE] {
         let table = tx
             .open_table(table)
             .map_err(|e| MetaError::Storage(e.to_string()))?;
         if let Some(value) = table.get(key.as_slice()).map_err(MetaError::from)? {
+            check_control_address(tx)?;
             return Record::decode(value.value(), ino == 0);
         }
     }
@@ -69,6 +86,7 @@ impl RedbMetaEngine {
         tx: &RedbWriteTransaction<'_>,
         target: TierTarget,
     ) -> Result<TierSnapshot, TierError> {
+        check_control_address(tx)?;
         let info = Self::format_info_from_write_txn(tx)?;
         let volume = read(tx, 0)?;
         let ino = target.ino();

@@ -3,12 +3,14 @@ use crate::types::{Ino, InodeAttr};
 use crate::{MetaError, MetaEvent};
 use serde::{Deserialize, Serialize};
 
-// Inode zero is outside the filesystem namespace (root is one). Baseline
-// readers preserve these opaque rows in SetXattr, checkpoints and dumps.
-// Putting them on a real inode would let older xattr writers remove policy.
+// Shared allocators never grant namespace zero. Its last counter fits the
+// baseline dump allocator checks without naming a real shared inode. Never
+// emit inode zero: old clients invalidate it as a file and clear quota totals.
+// Local or imported legacy collisions disable the optional tier capability.
+pub(crate) const CONTROL_INO: Ino = crate::allocator_state::COUNTER_LIMIT - 1;
 pub(crate) const PREFIX: &[u8] = b"system.studiofs.tier.";
 pub(crate) fn reserved(ino: Ino, name: &[u8]) -> bool {
-    ino == 0 && name.starts_with(PREFIX)
+    ino == CONTROL_INO && name.starts_with(PREFIX)
 }
 pub(crate) fn key(ino: Ino) -> Vec<u8> {
     [PREFIX, ino.to_string().as_bytes()].concat()
@@ -261,7 +263,7 @@ impl Record {
         let mut value = vec![1];
         value.extend(postcard::to_stdvec(self).map_err(|_| TierError::Unsupported)?);
         Ok(MetaEvent::SetXattr {
-            ino: 0,
+            ino: CONTROL_INO,
             name: key(ino),
             value,
             flags: 0,
