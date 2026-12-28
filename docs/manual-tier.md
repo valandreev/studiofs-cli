@@ -1,5 +1,7 @@
 # Mounted tier policy
 
+Operator walkthroughs in [English](user-guide/en/rustfs-tiering.md) and [Українська](user-guide/uk/rustfs-tiering.md).
+
 Use an authenticated running mount with the tier request extension to diagnostics v7.
 A bare target selects a volume and accepts a relative subpath. Use an absolute
 path or a path starting with `./` to select a path inside a mount, as with
@@ -65,7 +67,7 @@ This enables manual placement, including matching prior selections. Only
 RustFS moves object bytes. StudioFS changes the reserved tag and requests
 native temporary restores on the original key. It never edits lifecycle.
 The provider-managed destination is not an independent archive. Deleting
-a source can remove its remote version. Do not configure automatic expiry.
+a source can remove its remote version. Do not configure automatic expiry or remove remote versions manually. See the [versioned destination probe](sfs-1242-provider-qualification.md#versioned-destination-probe).
 A late hot request can race a dispatched transition. Removing the tag does
 not cancel it or return bytes. Reads continue through RustFS. The worker
 reconciles and can restore or renew when observed state and budget permit.

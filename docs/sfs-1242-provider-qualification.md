@@ -1,5 +1,7 @@
 # SFS-1242 — RustFS provider qualification, 2026-12-27
 
+For current activation and the limits of approximate logical accounting, see the [mounted workflow](manual-tier.md). The following STOP records the original qualification.
+
 **STOP for exact per-volume local residency and automatic hot-quota decisions.**
 The [issue](https://linear.app/valandreev/issue/SFS-1242) remains unqualified
 as a whole. Native manual transition and read-through passed a narrower
@@ -120,3 +122,18 @@ existing provider rule and explicit size eligibility. Limit movement to native
 tag-triggered transition and temporary restore. No permanent promotion,
 same-key migration, inferred savings, automatic eviction or Stage B enforcement.
 Neither choice needs a second StudioFS data plane.
+
+
+## Versioned destination probe
+
+A separate isolated RustFS 1.1.0 test (revision
+`6fcef9a75995e4e97ac5c65b07c06ab853b0b8af`) paired an unversioned
+source with a versioned destination. Native `ARCH1242` transition and
+temporary restore preserved the original-key 4,096-byte GET (SHA-256
+`c8f5d0341d54d951a71b136e6e2afcb14d11ed8489a7ae126a8fee0df6ecf193`)
+and 169-byte range (206). The completed restore retained the same
+destination version. Source DELETE returned 204. HEAD of that exact
+destination version then returned 404 and listing showed zero versions
+and zero delete markers. RustFS owns this remote data. Keep an independent
+backup and never apply arbitrary expiry or manual version deletion there.
+This test establishes neither real B2 behavior nor natural restore expiry.
