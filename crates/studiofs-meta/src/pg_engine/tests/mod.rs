@@ -953,7 +953,7 @@ async fn drop_volume_protocol(client: &tokio_postgres::Client, volume: i64) -> M
         .map_err(|e| MetaError::Storage(pg_err(e)))
 }
 
-fn format_info(name: &str, uuid: &str, dsn: &str, volume_id: i64) -> FormatInfo {
+pub(super) fn format_info(name: &str, uuid: &str, dsn: &str, volume_id: i64) -> FormatInfo {
     FormatInfo {
         format_version: CURRENT_FORMAT_VERSION,
         name: name.to_string(),

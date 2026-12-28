@@ -46,9 +46,9 @@ pub(crate) struct Slot {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Identity {
-    attachment: Id,
+    pub(crate) attachment: Id,
     root: Id,
-    generation: u64,
+    pub(crate) generation: u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Operation {
@@ -100,7 +100,7 @@ impl Slot {
     }
 }
 impl Image {
-    fn empty(cut: Cut) -> Self {
+    pub(crate) fn empty(cut: Cut) -> Self {
         Self {
             cut,
             generation: 0,
@@ -308,6 +308,17 @@ trait CredentialAvailability {
     fn available(&self, volume: Id, descriptor: &Descriptor) -> bool;
 }
 impl Image {
+    #[cfg(test)]
+    pub(crate) fn identity(&self, slot: &Slot) -> Option<Identity> {
+        self.active.get(slot).map(|d| d.identity)
+    }
+    pub(crate) fn credential(&self, slot: &Slot, id: Identity) -> Result<Id> {
+        self.active
+            .get(slot)
+            .filter(|d| d.identity == id)
+            .map(|d| d.credential)
+            .ok_or(Error::Stale)
+    }
     fn for_read(
         &self,
         slot: &Slot,

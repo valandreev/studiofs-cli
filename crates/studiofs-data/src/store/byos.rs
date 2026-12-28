@@ -1,0 +1,424 @@
+//! Read-only external storage. No attachment activation or mounted I/O.
+use super::{
+    RotatingS3Transport, S3CredentialHolder, effective_s3_region, normalize_s3_endpoint_transport,
+};
+use crate::http::{read_bounded_body, tier_transport};
+use bytes::Bytes;
+use http::{HeaderMap, Request, Response, StatusCode, header};
+use opendal::{Buffer, HttpBody, HttpTransport};
+use reqsign_aws_v4::RequestSigner;
+use reqsign_core::Context;
+use serde::Deserialize;
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+    time::Duration,
+};
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("invalid external storage configuration or path")]
+    InvalidInput,
+    #[error("invalid byte range")]
+    InvalidRange,
+    #[error("object changed")]
+    VersionChanged,
+    #[error("object missing")]
+    NotFound,
+    #[error("access denied")]
+    AccessDenied,
+    #[error("provider throttled request")]
+    RateLimited,
+    #[error("provider temporarily unavailable")]
+    Transport,
+    #[error("unexpected provider response")]
+    Protocol,
+}
+impl Error {
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::RateLimited | Self::Transport)
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Entry {
+    Directory(String),
+    File(String, u64),
+}
+pub struct Page<C> {
+    pub entries: Vec<Entry>,
+    pub next: Option<C>,
+}
+pub struct Object<I> {
+    pub size: u64,
+    pub identity: I,
+}
+
+/// Paths are relative, without leading or trailing slashes. Root is "".
+/// Read ranges are nonempty and end-exclusive.
+pub trait Provider: Send + Sync {
+    type Identity: Send + Sync;
+    type Cursor: Clone + Send;
+    /// Follow next even for a marker-only page. Names are relative to directory.
+    fn list_page(
+        &self,
+        directory: &str,
+        cursor: Option<Self::Cursor>,
+    ) -> impl Future<Output = Result<Page<Self::Cursor>>> + Send;
+    fn stat(&self, path: &str) -> impl Future<Output = Result<Object<Self::Identity>>> + Send;
+    fn read_range_if_match(
+        &self,
+        identity: &Self::Identity,
+        range: Range<u64>,
+    ) -> impl Future<Output = Result<Bytes>> + Send;
+}
+
+pub struct S3 {
+    base: String,
+    prefix: String,
+    transport: RotatingS3Transport,
+    scope: Arc<()>,
+}
+
+/// Only stat can mint a read identity, scoped to the issuing adapter.
+pub struct Identity {
+    scope: Arc<()>,
+    uri: String,
+    size: u64,
+    etag: String,
+    version: Option<String>,
+}
+
+/// Retains one name per observed child and one token per page for cycle and
+/// duplicate detection. Clone before a request if it may need a manual retry.
+#[derive(Clone)]
+pub struct Cursor {
+    scope: Arc<()>,
+    prefix: String,
+    token: String,
+    tokens: HashSet<String>,
+    // Markers and common prefixes can straddle pages.
+    seen: HashMap<String, bool>,
+}
+
+fn canonical(path: &str) -> bool {
+    !path.contains(['\\', '\0']) && path.split('/').all(|s| !matches!(s, "" | "." | ".."))
+}
+
+fn encode(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
+        .replace('*', "%2A")
+        .replace("%7E", "~")
+}
+
+impl S3 {
+    /// Path-style bucket at an endpoint origin. Empty prefix selects the whole bucket.
+    pub fn new(
+        endpoint: &str,
+        region: &str,
+        bucket: &str,
+        prefix: &str,
+        credentials: Arc<S3CredentialHolder>,
+    ) -> Result<Self> {
+        let normalized =
+            normalize_s3_endpoint_transport(endpoint).map_err(|_| Error::InvalidInput)?;
+        let url = url::Url::parse(&normalized).map_err(|_| Error::InvalidInput)?;
+        if url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || matches!(bucket, "" | "." | "..")
+            || !bucket
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        {
+            return Err(Error::InvalidInput);
+        }
+        let prefix = if prefix.is_empty() {
+            String::new()
+        } else {
+            let path = prefix.strip_suffix('/').unwrap_or(prefix);
+            if !canonical(path) {
+                return Err(Error::InvalidInput);
+            }
+            format!("{path}/")
+        };
+        Ok(Self {
+            base: format!("{url}{bucket}"),
+            prefix,
+            scope: Arc::new(()),
+            transport: RotatingS3Transport {
+                holder: credentials,
+                signer: RequestSigner::new("s3", effective_s3_region(region)),
+                signing_context: Context::new(),
+                inner: tier_transport().map_err(|_| Error::InvalidInput)?,
+            },
+        })
+    }
+
+    async fn send(
+        &self,
+        builder: http::request::Builder,
+        expected: StatusCode,
+    ) -> Result<Response<HttpBody>> {
+        let req = builder
+            .body(Buffer::new())
+            .map_err(|_| Error::InvalidInput)?;
+        let response = tokio::time::timeout(Duration::from_secs(30), self.transport.fetch(req))
+            .await
+            .map_err(|_| Error::Transport)?
+            .map_err(|_| Error::Transport)?;
+        if response.status() == expected {
+            return Ok(response);
+        }
+        Err(match response.status().as_u16() {
+            401 | 403 => Error::AccessDenied,
+            404 => Error::NotFound,
+            412 => Error::VersionChanged,
+            416 => Error::InvalidRange,
+            429 | 503 => Error::RateLimited,
+            408 | 500..=599 => Error::Transport,
+            _ => Error::Protocol,
+        })
+    }
+}
+
+async fn body(response: Response<HttpBody>, limit: usize) -> Result<Bytes> {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        read_bounded_body(response.into_body(), limit),
+    )
+    .await
+    .map_err(|_| Error::Transport)?
+    .map_err(|_| Error::Transport)?
+    .ok_or(Error::Protocol)
+}
+
+fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>> {
+    let mut values = headers.get_all(name).iter();
+    let value = values
+        .next()
+        .map(|v| v.to_str().map_err(|_| Error::Protocol))
+        .transpose()?;
+    if values.next().is_some() || value == Some("") {
+        return Err(Error::Protocol);
+    }
+    Ok(value)
+}
+
+impl Provider for S3 {
+    type Identity = Identity;
+    type Cursor = Cursor;
+
+    async fn stat(&self, path: &str) -> Result<Object<Identity>> {
+        if !canonical(path) {
+            return Err(Error::InvalidInput);
+        }
+        let uri = format!(
+            "{}/{}",
+            self.base,
+            encode(&format!("{}{path}", self.prefix)).replace("%2F", "/")
+        );
+        let response = self.send(Request::head(&uri), StatusCode::OK).await?;
+        let headers = response.headers();
+        let size = single(headers, "content-length")?
+            .ok_or(Error::Protocol)?
+            .parse()
+            .map_err(|_| Error::Protocol)?;
+        let etag = single(headers, "etag")?.ok_or(Error::Protocol)?;
+        // Require one strong entity tag. A wildcard or list would weaken If-Match.
+        let opaque = etag
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .ok_or(Error::Protocol)?;
+        if opaque.is_empty() || opaque.bytes().any(|b| b == b'"' || !b.is_ascii_graphic()) {
+            return Err(Error::Protocol);
+        }
+        let version = single(headers, "x-amz-version-id")?.map(str::to_owned);
+        Ok(Object {
+            size,
+            identity: Identity {
+                scope: self.scope.clone(),
+                uri,
+                size,
+                etag: etag.into(),
+                version,
+            },
+        })
+    }
+
+    async fn read_range_if_match(&self, id: &Identity, range: Range<u64>) -> Result<Bytes> {
+        if !Arc::ptr_eq(&self.scope, &id.scope) {
+            return Err(Error::InvalidInput);
+        }
+        if range.is_empty() || range.end > id.size {
+            return Err(Error::InvalidRange);
+        }
+        let len = usize::try_from(range.end - range.start).map_err(|_| Error::InvalidRange)?;
+        let span = format!("{}-{}", range.start, range.end - 1);
+        // Always address the current key. Selecting a version can hide an overwrite.
+        let req = Request::get(&id.uri)
+            .header(header::IF_MATCH, &id.etag)
+            .header(header::RANGE, format!("bytes={span}"));
+        let response = self.send(req, StatusCode::PARTIAL_CONTENT).await?;
+        let h = response.headers();
+        if single(h, "etag")? != Some(&id.etag)
+            || single(h, "x-amz-version-id")? != id.version.as_deref()
+        {
+            return Err(Error::VersionChanged);
+        }
+        if single(h, "content-range")? != Some(format!("bytes {span}/{}", id.size).as_str()) {
+            return Err(Error::Protocol);
+        }
+        let bytes = body(response, len).await?;
+        if bytes.len() != len {
+            return Err(Error::Protocol);
+        }
+        Ok(bytes)
+    }
+
+    async fn list_page(&self, directory: &str, cursor: Option<Cursor>) -> Result<Page<Cursor>> {
+        let mut prefix = self.prefix.clone();
+        if !directory.is_empty() {
+            if !canonical(directory) {
+                return Err(Error::InvalidInput);
+            }
+            prefix.push_str(directory);
+            prefix.push('/');
+        }
+        let cursor = cursor.unwrap_or_else(|| Cursor {
+            scope: self.scope.clone(),
+            prefix: prefix.clone(),
+            token: String::new(),
+            tokens: HashSet::new(),
+            seen: HashMap::new(),
+        });
+        if !Arc::ptr_eq(&self.scope, &cursor.scope) || cursor.prefix != prefix {
+            return Err(Error::InvalidInput);
+        }
+        let mut uri = format!(
+            "{}?list-type=2&delimiter=%2F&encoding-type=url&prefix={}",
+            self.base,
+            encode(&prefix)
+        );
+        if !cursor.token.is_empty() {
+            uri.push_str("&continuation-token=");
+            uri.push_str(&encode(&cursor.token));
+        }
+        let response = self.send(Request::get(uri), StatusCode::OK).await?;
+        let xml = body(response, 8 * 1024 * 1024).await?;
+        cursor.parse(&xml)
+    }
+}
+
+#[derive(Deserialize)]
+enum Listing {
+    ListBucketResult {
+        #[serde(rename = "EncodingType")]
+        encoding: String,
+        #[serde(rename = "IsTruncated")]
+        truncated: bool,
+        #[serde(rename = "NextContinuationToken")]
+        next: Option<String>,
+        #[serde(rename = "$value", default)]
+        items: Vec<Item>,
+    },
+}
+#[derive(Deserialize)]
+enum Item {
+    Contents {
+        #[serde(rename = "Key")]
+        key: String,
+        #[serde(rename = "Size")]
+        size: u64,
+    },
+    CommonPrefixes {
+        #[serde(rename = "Prefix")]
+        prefix: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+// S3 listing fields use + or %20 for space and %2B for a literal plus.
+// Decode once, rejecting malformed escapes and lossy UTF-8 aliases.
+fn decode(encoded: &str) -> Result<String> {
+    let mut bytes = encoded.bytes();
+    let mut out = Vec::with_capacity(encoded.len());
+    while let Some(b) = bytes.next() {
+        if b == b'+' {
+            out.push(b' ');
+        } else if b == b'%' {
+            let mut digit = || {
+                bytes
+                    .next()
+                    .and_then(|b| char::from(b).to_digit(16))
+                    .ok_or(Error::Protocol)
+            };
+            out.push((digit()? * 16 + digit()?) as u8);
+        } else {
+            out.push(b)
+        }
+    }
+    String::from_utf8(out).map_err(|_| Error::Protocol)
+}
+
+impl Cursor {
+    fn parse(mut self, xml: &[u8]) -> Result<Page<Self>> {
+        let Listing::ListBucketResult {
+            encoding,
+            truncated,
+            next,
+            items,
+        } = quick_xml::de::from_reader(xml).map_err(|_| Error::Protocol)?;
+        if encoding != "url" || truncated != next.is_some() {
+            return Err(Error::Protocol);
+        }
+        let mut entries = Vec::new();
+        for item in items {
+            let (key, size) = match item {
+                Item::Contents { key, size } => (decode(&key)?, Some(size)),
+                Item::CommonPrefixes { prefix } => (decode(&prefix)?, None),
+                Item::Other => continue,
+            };
+            let relative = key.strip_prefix(&self.prefix).ok_or(Error::Protocol)?;
+            if relative.is_empty() && size == Some(0) && !self.prefix.is_empty() {
+                continue;
+            }
+            let directory = relative.ends_with('/');
+            let name = relative.strip_suffix('/').unwrap_or(relative);
+            if !canonical(name) || name.contains('/') {
+                return Err(Error::Protocol);
+            }
+            let entry = match (directory, size) {
+                (true, None | Some(0)) => Entry::Directory(name.into()),
+                (false, Some(len)) => Entry::File(name.into(), len),
+                _ => return Err(Error::Protocol),
+            };
+            match self.seen.insert(name.into(), directory) {
+                None => entries.push(entry),
+                Some(old) if old != directory => return Err(Error::Protocol),
+                _ => {}
+            }
+        }
+        if let Some(token) = next {
+            if token.is_empty() || !self.tokens.insert(token.clone()) {
+                return Err(Error::Protocol);
+            }
+            self.token = token;
+        }
+        Ok(Page {
+            entries,
+            next: truncated.then_some(self),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

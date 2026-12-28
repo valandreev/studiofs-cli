@@ -5130,6 +5130,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "studiofs-data",
  "studiofs-test-support",
  "syn 2.0.116",
  "sysinfo",

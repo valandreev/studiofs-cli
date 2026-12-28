@@ -9,6 +9,7 @@
 use crate::pg_engine::migrations::SCHEMA_ADVISORY_LOCK;
 use crate::shared_metadata::byos::*;
 use tokio_postgres::{Client, Transaction};
+mod credentials;
 
 impl From<tokio_postgres::Error> for Error {
     fn from(_: tokio_postgres::Error) -> Self {
@@ -16,7 +17,7 @@ impl From<tokio_postgres::Error> for Error {
     }
 }
 
-async fn expand(client: &mut Client, _permit: &Protection) -> Result<()> {
+pub(super) async fn expand(client: &mut Client, _permit: &Protection) -> Result<()> {
     let tx = client.transaction().await?;
     tx.execute("SELECT pg_advisory_xact_lock($1)", &[&SCHEMA_ADVISORY_LOCK])
         .await?;
@@ -29,6 +30,17 @@ CREATE TABLE IF NOT EXISTS byos_v1_state (
  floor bigint NOT NULL CHECK(floor BETWEEN 0 AND revision),
  checkpoint_head bigint NOT NULL CHECK(checkpoint_head>=0),
  image bytea NOT NULL
+);
+CREATE TABLE IF NOT EXISTS byos_v1_credentials (
+ vol bigint NOT NULL REFERENCES byos_v1_state(vol) ON DELETE CASCADE,
+ attachment bytea NOT NULL CHECK(octet_length(attachment)=16),
+ generation bigint NOT NULL CHECK(generation>0),
+ cred_ref bytea NOT NULL CHECK(octet_length(cred_ref)=16),
+ nonce bytea NOT NULL CHECK(octet_length(nonce)=24),
+ body bytea NOT NULL CHECK(octet_length(body) BETWEEN 4 AND 131072),
+ tag bytea NOT NULL CHECK(octet_length(tag)=16),
+ PRIMARY KEY(vol,attachment),
+ UNIQUE(vol,generation)
 );
 CREATE TABLE IF NOT EXISTS byos_v1_stream (
  vol bigint REFERENCES byos_v1_state(vol) ON DELETE CASCADE,
@@ -46,6 +58,7 @@ struct Pg<'a> {
     client: &'a mut Client,
     volume: Id,
     _permit: &'a Protection,
+    seal: &'a mut credentials::Seal<'a>,
 }
 impl Backend for Pg<'_> {
     fn execute<'a>(&'a mut self, ctx: &'a RemoteCallContext, command: Command<'a>) -> Call<'a> {
@@ -68,13 +81,20 @@ fn counter(n: i64) -> Result<u64> {
     n.try_into().map_err(|_| Error::Corrupt)
 }
 
-async fn load(tx: &Transaction<'_>, vol: i64, volume: Id, head: u64) -> Result<Stream> {
+pub(super) async fn load(
+    tx: &Transaction<'_>,
+    vol: i64,
+    volume: Id,
+    head: u64,
+    lock: bool,
+) -> Result<Stream> {
+    let query = if lock {
+        "SELECT schema_version,revision,floor,checkpoint_head,image FROM byos_v1_state WHERE vol=$1 FOR UPDATE"
+    } else {
+        "SELECT schema_version,revision,floor,checkpoint_head,image FROM byos_v1_state WHERE vol=$1"
+    };
     let row = tx
-        .query_opt(
-            "SELECT schema_version, revision, floor, checkpoint_head, image
- FROM byos_v1_state WHERE vol=$1 FOR UPDATE",
-            &[&vol],
-        )
+        .query_opt(query, &[&vol])
         .await?
         .ok_or(Error::Unavailable)?;
     if row.try_get::<_, i16>(0)? != 1 {
@@ -158,7 +178,7 @@ impl Pg<'_> {
             tx.commit().await?;
             return Ok(Reply::Stored);
         }
-        let stream = load(&tx, vol, self.volume, head).await?;
+        let stream = load(&tx, vol, self.volume, head, true).await?;
         let mut image = stream.current()?;
         let reply = match command {
             Command::Read => Reply::Stream(stream),
@@ -180,9 +200,7 @@ impl Pg<'_> {
                 }
                 a.validate(r)?;
                 let event = image.prepare(r)?;
-                image.advance(&event)?;
-                // Reject growth that would make a checkpoint or portable recovery impossible.
-                image.portable(&[])?;
+
                 let f = &a.fence;
                 if i32::from(row.try_get::<_, i16>(1)?) != i32::from(f.expected_format_version)
                     || i32::from(row.try_get::<_, i16>(2)?) > i32::from(f.write_requirement)
@@ -190,6 +208,10 @@ impl Pg<'_> {
                 {
                     return Err(Error::Denied);
                 }
+                credentials::change(&tx, vol, &image, r, event.identity, self.seal).await?;
+                image.advance(&event)?;
+                // Reject growth that would make recovery impossible.
+                image.portable(&[])?;
                 let revision = sql(event.revision)?;
                 tx.execute(
                     "INSERT INTO byos_v1_stream(vol,revision,record) VALUES ($1,$2,$3)",
@@ -227,9 +249,66 @@ AND COALESCE((SELECT policy_epoch FROM volume_protocol WHERE vol=$1),0)=$7",
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::shared_metadata::byos::tests::*;
+    use studiofs_data::crypto::{
+        VolumeMasterKey,
+        byos::{Binding, Credentials, Sealed},
+    };
+    fn binding(k: credentials::Key) -> Binding {
+        Binding {
+            volume_uuid: uuid::Uuid::from_bytes(k.volume),
+            attachment_id: uuid::Uuid::from_bytes(k.attachment),
+            generation: k.generation.try_into().unwrap(),
+            cred_ref: uuid::Uuid::from_bytes(k.reference),
+        }
+    }
+    fn seal(k: credentials::Key) -> Result<credentials::Envelope> {
+        let sealed = binding(k)
+            .seal_for_install(
+                &VolumeMasterKey::from_bytes([42; 32]),
+                Credentials::new(&[31; 19], &[93; 37]).unwrap(),
+            )
+            .unwrap();
+        Ok(credentials::Envelope {
+            nonce: sealed.nonce,
+            body: sealed.body,
+            tag: sealed.tag,
+        })
+    }
+    pub(in crate::pg_engine) async fn fixture_apply(
+        client: &mut Client,
+        vol: i64,
+        r: &Request,
+    ) -> Image {
+        let ctx = context();
+        let a = authority(r);
+        client.execute("INSERT INTO client_sessions(vol,session_id,owner,build,capabilities,policy_epoch,fencing_token,heartbeat_at,lease_expires_at)
+           VALUES ($1,$2,$3,'fixture','{}',1,1,now(),now()+interval '1 hour')", &[&vol,&a.fence.session_id.to_string(),&a.fence.session_owner]).await.unwrap();
+        let mut pg = Pg {
+            client,
+            volume: start().volume,
+            _permit: &Protection::Disposable,
+            seal: &mut seal,
+        };
+        if let Operation::Retire(id) = r.op {
+            assert!(matches!(
+                credentials::fetch(
+                    &mut pg,
+                    &ctx,
+                    r.expected,
+                    &r.slot,
+                    id,
+                    crate::schema::AccessLevel::ReadOnly
+                )
+                .await,
+                Err(Error::MissingCredential)
+            ));
+        }
+        submit(&mut pg, &ctx, r, &a).await.unwrap();
+        read(&mut pg, &ctx).await
+    }
     #[tokio::test]
     #[ignore = "requires isolated loopback PG port in SFS1179_PORT"]
     async fn postgres_contract() {
@@ -274,11 +353,13 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
             client: &mut client,
             volume: start().volume,
             _permit: &permit,
+            seal: &mut seal,
         };
         let mut peer = Pg {
             client: &mut second,
             volume: start().volume,
             _permit: &permit,
+            seal: &mut seal,
         };
         contract(&mut first, &mut peer).await;
         let ctx = context();
@@ -313,7 +394,106 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
             .batch_execute("UPDATE client_sessions SET fencing_token=1")
             .await
             .unwrap();
-        submit(&mut first, &ctx, &r, &authority(&r)).await.unwrap();
+        let rows: i64 = peer
+            .client
+            .query_one("SELECT count(*) FROM byos_v1_credentials", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(rows, 0);
+        let id = submit(&mut first, &ctx, &r, &authority(&r)).await.unwrap();
+        let active = read(&mut peer, &ctx).await;
+        use crate::schema::AccessLevel;
+        assert!(matches!(
+            credentials::fetch(
+                &mut peer,
+                &ctx,
+                active.cut,
+                &r.slot,
+                id,
+                AccessLevel::NoAccess
+            )
+            .await,
+            Err(Error::Denied)
+        ));
+        let encrypted = credentials::fetch(
+            &mut peer,
+            &ctx,
+            active.cut,
+            &r.slot,
+            id,
+            AccessLevel::ReadOnly,
+        )
+        .await
+        .unwrap();
+        let dump = active.portable(b"base").unwrap();
+        let checkpoint = active.export().unwrap();
+        let Reply::Stream(stream) = peer.execute(&ctx, Command::Read).await.unwrap() else {
+            panic!()
+        };
+        for bytes in stream.tail.iter().chain([&dump, &checkpoint]) {
+            for secret in [
+                &[93; 37][..],
+                &[31; 19][..],
+                &encrypted.body,
+                &encrypted.tag,
+                &encrypted.nonce,
+            ] {
+                assert!(!bytes.windows(secret.len()).any(|b| b == secret));
+            }
+        }
+        let key = binding(credentials::Key {
+            volume: start().volume,
+            attachment: id.attachment,
+            generation: id.generation,
+            reference: active.credential(&r.slot, id).unwrap(),
+        });
+        let opened = key
+            .open_fetched(
+                &VolumeMasterKey::from_bytes([42; 32]),
+                Sealed {
+                    nonce: encrypted.nonce,
+                    body: encrypted.body,
+                    tag: encrypted.tag,
+                },
+            )
+            .unwrap();
+        assert!(opened.parts() == (&[31; 19][..], &[93; 37][..]));
+        let retry = submit(&mut first, &ctx, &r, &authority(&r)).await.unwrap();
+        assert_eq!(retry, id);
+        let retire = Request {
+            id: [19; 16],
+            expected: active.cut,
+            op: Operation::Retire(id),
+            ..r.clone()
+        };
+        let mut denied = authority(&retire);
+        denied.fence.session_fencing_token = 99;
+        assert_eq!(
+            submit(&mut first, &ctx, &retire, &denied).await,
+            Err(Error::Denied)
+        );
+        credentials::fetch(
+            &mut peer,
+            &ctx,
+            active.cut,
+            &r.slot,
+            id,
+            AccessLevel::ReadOnly,
+        )
+        .await
+        .unwrap();
+        submit(&mut first, &ctx, &retire, &authority(&retire))
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.client
+                .query_one("SELECT count(*) FROM byos_v1_credentials", &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            0
+        );
         peer.client
             .batch_execute("DELETE FROM byos_v1_stream")
             .await
