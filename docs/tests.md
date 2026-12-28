@@ -381,8 +381,8 @@ Then it runs four steps, each with its own run id `<prefix>-<step>`:
 | `forward` | `tools/test_successor/run_compat_matrix.py --release-forward` | For 0.3 patches, upgrade from [the two required sources](persisted-format-compatibility.md#forward-verification-for-03-patches) on PostgreSQL and Valkey. Count 0.3.0 once for 0.3.1. |
 | `crash` | `tools/test_successor/run_compat_matrix.py --crash-rollback` | Synthetic successor and crash/rollback fault injection. Historical binaries are opt-in for standalone runs. |
 
-The forward step reads the workspace version from `Cargo.toml`. For 0.3.5
-it requires published `v0.3.0` and `v0.3.4` and their host archive checksums.
+The forward step reads the workspace version from `Cargo.toml`. For 0.3.6
+it requires published `v0.3.0` and `v0.3.5` and their host archive checksums.
 It verifies each archive, binary, tagged lockfile and build provenance before
 starting the backend runs. A missing release fails the step. Each source has
 a backend summary and separate PostgreSQL and Valkey sandboxes under

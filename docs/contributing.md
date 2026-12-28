@@ -37,7 +37,7 @@ Windows checks are manual-only while Windows work is primarily validated locally
 
 ### What is verified automatically vs manually
 
-| Check | Linux (Ubuntu + Rocky) | macOS (`macos-latest`) | Windows (`windows-latest`) |
+| Check | Linux (Ubuntu + Rocky) | macOS (`macos-26`) | Windows (`windows-latest`) |
 |-------|----------------------------|----------------------|----------------------------|
 | `cargo fmt` | Auto (Ubuntu quality) | — | — |
 | `cargo clippy` (workspace) | Auto (Ubuntu quality) | Manual GitHub Action | Manual GitHub Action |
@@ -126,7 +126,7 @@ Manual GitHub Actions  →  Linux mounted E2E (linux-e2e.yml)
 |-----|--------|-------------|
 | **Linux** | `ubuntu-24.04` + `rockylinux:9` container | Automatic |
 | **Real mounted E2E** | `ubuntu-24.04` with Docker + `/dev/fuse` | Manual only, except `redis-multi-client-smoke` on Valkey |
-| **macOS** | `macos-latest` | Manual only |
+| **macOS** | `macos-26` | Manual only |
 | **Windows** | `windows-latest` | Manual only |
 
 ### Reading CI failures
