@@ -256,6 +256,10 @@ impl Target {
         queue::initialize(&tx)?;
         tx.commit().map_err(db_error)?;
         local.sync_all()?;
+        if marker.metadata()?.mode() & 0o7777 != 0o600 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+
         let this = Self {
             #[cfg(test)]
             fault: None,
@@ -541,9 +545,17 @@ impl Stage<'_> {
         Ok(())
     }
 }
+// Only lossy publications need an extra inventory row. Keep the exact
+// source request separate from the observed values on this managed inode.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct FileAttrs {
-    mtime: std::time::SystemTime,
-    mode: Mode,
+    nanos: i128,
+    mode: u32,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct AttrLoss {
+    requested: FileAttrs,
+    observed: FileAttrs,
 }
 impl FileAttrs {
     fn read(source: &BackupSource, generation: &Generation) -> io::Result<Self> {
@@ -553,34 +565,63 @@ impl FileAttrs {
         if binding != generation.binding {
             return Err(conflict());
         }
-        let mtime = if attr.mtime >= 0 {
-            std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(attr.mtime as u64))
-        } else {
-            std::time::UNIX_EPOCH
-                .checked_sub(std::time::Duration::from_nanos(attr.mtime.unsigned_abs()))
-        }
-        .ok_or_else(conflict)?;
         Ok(Self {
-            mtime,
-            mode: if attr.mode & 0o100 != 0 {
-                Mode::RWXU
-            } else {
-                Mode::RUSR | Mode::WUSR
-            },
+            nanos: attr.mtime.into(),
+            mode: 0o600 | u32::from(attr.mode & 0o100),
         })
     }
-    fn matches(&self, file: &File) -> io::Result<bool> {
+    fn actual(file: &File) -> io::Result<Self> {
         let meta = file.metadata()?;
-        Ok(meta.modified()? == self.mtime && meta.mode() & 0o7777 == self.mode.bits())
+        Ok(Self {
+            nanos: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+            mode: meta.mode() & 0o7777,
+        })
     }
-    fn apply(&self, file: &File) -> io::Result<()> {
-        file.set_modified(self.mtime)?;
-        fs::fchmod(file, self.mode)?;
+    fn apply(self, file: &File) -> io::Result<Option<AttrLoss>> {
+        let nanos = i64::try_from(self.nanos).map_err(|_| conflict())?;
+        let delta = std::time::Duration::from_nanos(nanos.unsigned_abs());
+        let epoch = std::time::UNIX_EPOCH;
+        let mtime = if nanos < 0 {
+            epoch.checked_sub(delta)
+        } else {
+            epoch.checked_add(delta)
+        }
+        .ok_or_else(conflict)?;
+        if let Err(e) = file.set_modified(mtime)
+            && e.kind() != io::ErrorKind::Unsupported
+        {
+            return Err(e);
+        }
+        if let Err(e) = fs::fchmod(file, Mode::from_bits_retain(self.mode))
+            && e != rustix::io::Errno::OPNOTSUPP
+        {
+            return Err(e.into());
+        }
         file.sync_all()?;
-        if !self.matches(file)? {
+        self.observe(file)
+    }
+    fn observe(self, file: &File) -> io::Result<Option<AttrLoss>> {
+        let observed = Self::actual(file)?;
+        // A dropped execute bit is representational loss. Never accept
+        // added permissions, privilege bits or a file the owner cannot read/write.
+        if observed.mode != self.mode && observed.mode != 0o600 {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        Ok(())
+        Ok((self != observed).then_some(AttrLoss {
+            requested: self,
+            observed,
+        }))
+    }
+}
+impl Target {
+    fn attrs_match(&self, record: &Record, wanted: FileAttrs, file: &File) -> io::Result<bool> {
+        let actual = FileAttrs::actual(file)?;
+        Ok(
+            match self.read::<AttrLoss>(&key(b'z', &names(&record.binding))?)? {
+                Some(loss) => loss.requested == wanted && loss.observed == actual,
+                None => wanted == actual,
+            },
+        )
     }
 }
 impl Target {
@@ -631,6 +672,9 @@ impl Target {
             hash: Sha256::new(),
             directory,
         };
+        if !directory && stage.file.metadata()?.mode() & 0o7777 != 0o600 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         self.persist(b"temporary", &temporary)?;
         Ok(stage)
     }
@@ -640,6 +684,7 @@ impl Target {
         src: &[u8],
         record: &Record,
         old: Option<&[Vec<u8>]>,
+        loss: Option<AttrLoss>,
     ) -> io::Result<()> {
         let path = names(&record.binding);
         let dest = self.parent(&path)?;
@@ -668,7 +713,15 @@ impl Target {
             record: record.clone(),
             old: old.map(|p| p.to_vec()),
         };
-        self.persist(b"intent", &intent)?;
+        let tx = self.db.begin_write().map_err(db_error)?;
+        put(&tx, b"intent", &intent)?;
+        // A separate optional row keeps pre-existing serialized intents readable.
+        if let Some(loss) = loss {
+            put(&tx, b"attr-intent", &loss)?;
+        } else {
+            remove(&tx, b"attr-intent")?;
+        }
+        tx.commit().map_err(db_error)?;
         fs::renameat_with(from, src, &dest, name.as_slice(), flags)?;
         dest.sync_all()?;
         from.sync_all()?;
@@ -729,6 +782,7 @@ impl Target {
                 file: None,
             },
             None,
+            None,
         )
     }
     // Both downloaded and locally reused bytes must be durable before
@@ -738,8 +792,9 @@ impl Target {
         source: &mut BackupSource,
         generation: &Generation,
         file: &File,
-    ) -> Result<(), PublishError> {
-        FileAttrs::read(source, generation)?.apply(file)?;
+    ) -> Result<Option<AttrLoss>, PublishError> {
+        let requested = FileAttrs::read(source, generation)?;
+        let loss = requested.apply(file)?;
         source.reconcile().await.map_err(|_| CopyError::Source)?;
         self.authorize(source)?;
         if source
@@ -747,11 +802,12 @@ impl Target {
             .map_err(|_| CopyError::Source)?
             .generation()
             != generation
-            || !FileAttrs::read(source, generation)?.matches(file)?
+            || FileAttrs::read(source, generation)? != requested
+            || requested.observe(file)? != loss
         {
             return Err(CopyError::Busy.into());
         }
-        Ok(())
+        Ok(loss)
     }
     /// Copy into private staging, sync and revalidate before atomic publication.
     /// Restrict mode to owner read/write, retaining owner execute and file mtime.
@@ -769,13 +825,13 @@ impl Target {
             self.throttle.clone(),
         )
         .await?;
-        self.sync_stage(source, &generation, &stage.file).await?;
+        let loss = self.sync_stage(source, &generation, &stage.file).await?;
         let record = Record {
             id: id(&stage.file)?,
             binding: generation.binding.clone(),
             file: Some((generation.clone(), stage.hash.clone().finalize().into())),
         };
-        self.replace(&stage.parent, &stage.name, &record, None)?;
+        self.replace(&stage.parent, &stage.name, &record, None, loss)?;
         Ok(generation)
     }
     /// Reuse a managed file only for a verified source move with no successor
@@ -830,6 +886,7 @@ impl Target {
             path.last().ok_or_else(conflict)?,
             &rec,
             Some(&path),
+            None,
         )
     }
 }
@@ -859,7 +916,96 @@ mod publication_tests {
             binding: g.binding.clone(),
             file: Some((g, stage.hash.clone().finalize().into())),
         };
-        t.replace(&stage.parent, &stage.name, &r, None)
+        t.replace(&stage.parent, &stage.name, &r, None, None)
+    }
+    #[test]
+    fn backup_target_rounded_attributes() {
+        let (_d, s, t) = fixture();
+        let mut a = Target::open(&s, &t, "vol", "a").unwrap();
+        a.fault = Some(Fault::AfterRename);
+        let mut stage = a.stage(&[b"f".to_vec()], false).unwrap();
+        stage.write_all(b"good").unwrap();
+        let wanted = FileAttrs {
+            nanos: 2_123_456_789,
+            mode: 0o700,
+        };
+        assert!(wanted.apply(&stage.file).unwrap().is_none());
+        // Simulate whole-second timestamps and a fixed owner-only mode.
+        stage
+            .file
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(2))
+            .unwrap();
+        fs::fchmod(&stage.file, Mode::RUSR | Mode::WUSR).unwrap();
+        stage.file.sync_all().unwrap();
+        let loss = wanted.observe(&stage.file).unwrap().unwrap();
+        let g = generation(b"f", 1);
+        let r = Record {
+            id: id(&stage.file).unwrap(),
+            binding: g.binding.clone(),
+            file: Some((g, stage.hash.clone().finalize().into())),
+        };
+        assert!(!a.attrs_match(&r, wanted, &stage.file).unwrap());
+        assert!(
+            a.replace(&stage.parent, &stage.name, &r, None, Some(loss))
+                .is_err()
+        );
+        drop(stage);
+        drop(a);
+        let a = Target::open(&s, &t, "vol", "a").unwrap();
+        let file = a.verified(&r).unwrap().unwrap();
+        assert!(a.metrics().borrow().attribute_loss);
+        assert!(a.attrs_match(&r, wanted, &file).unwrap());
+        assert!(
+            !a.attrs_match(
+                &r,
+                FileAttrs {
+                    nanos: wanted.nanos + 1,
+                    ..wanted
+                },
+                &file
+            )
+            .unwrap()
+        );
+        assert!(
+            !a.attrs_match(
+                &r,
+                FileAttrs {
+                    mode: 0o600,
+                    ..wanted
+                },
+                &file
+            )
+            .unwrap()
+        );
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        assert!(!a.attrs_match(&r, wanted, &file).unwrap());
+        let other = a.stage(&[b"f".to_vec()], false).unwrap();
+        fs::fchmod(&other.file, Mode::RWXU | Mode::ROTH).unwrap();
+        assert_eq!(
+            wanted.observe(&other.file).err().unwrap().kind(),
+            io::ErrorKind::Unsupported
+        );
+        drop(other);
+        assert_eq!(disk::read(t.join("f")).unwrap(), b"good");
+        install(&a, generation(b"f", 2), b"next").unwrap();
+        a.refresh_counts().unwrap();
+        assert!(!a.metrics().borrow().attribute_loss);
+    }
+    #[test]
+    fn backup_target_unsafe_fixed_mode_preserves_prior_file() {
+        let (_d, s, t) = fixture();
+        let a = Target::open(&s, &t, "vol", "a").unwrap();
+        install(&a, generation(b"f", 1), b"good").unwrap();
+        drop(a);
+        let marker = File::open(t.join(".studiofs-backup")).unwrap();
+        fs::fchmod(&marker, Mode::RUSR | Mode::WUSR | Mode::ROTH).unwrap();
+        assert_eq!(
+            Target::open(&s, &t, "vol", "a").err().unwrap().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(disk::read(t.join("f")).unwrap(), b"good");
+        fs::fchmod(&marker, Mode::RUSR | Mode::WUSR).unwrap();
+        Target::open(&s, &t, "vol", "a").unwrap();
     }
     #[test]
     fn backup_target_atomic() {

@@ -32,8 +32,24 @@ impl Target {
             remove(&tx, &k)?;
         }
         let record = &intent.record;
-        put(&tx, &key(b'f', &names(&record.binding))?, record)?;
+        let path = names(&record.binding);
+        let loss = if let Some(old) = &intent.old {
+            let k = key(b'z', old)?;
+            let prior = get::<AttrLoss>(&tx, &k)?;
+            remove(&tx, &k)?;
+            prior
+        } else {
+            get::<AttrLoss>(&tx, b"attr-intent")?
+        };
+        let k = key(b'z', &path)?;
+        if let Some(loss) = loss {
+            put(&tx, &k, &loss)?;
+        } else {
+            remove(&tx, &k)?;
+        }
+        put(&tx, &key(b'f', &path)?, record)?;
         queue::delivered(&tx, record)?;
+        remove(&tx, b"attr-intent")?;
         remove(&tx, b"intent")?;
         remove(&tx, b"temporary")?;
         tx.commit().map_err(db_error)
@@ -76,6 +92,7 @@ impl Target {
             }
         }
         let tx = self.db.begin_write().map_err(db_error)?;
+        remove(&tx, b"attr-intent")?;
         remove(&tx, b"intent")?;
         remove(&tx, b"temporary")?;
         tx.commit().map_err(db_error)

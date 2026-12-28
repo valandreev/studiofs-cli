@@ -586,6 +586,7 @@ mod process {
         let file = target.join("packed");
         let first = Service::start(&mut backup());
         let good = first.until(|v| v["status"] == "current");
+        assert_eq!(good["attribute_loss"], false);
         assert_eq!(good["pending_jobs"], 0);
         assert_eq!(good["delivered_cut"], good["source_cut"]);
         let expected = [10, 10, 10, 10, 0, 0, 0, 0, 11, 11, 11, 11, 0, 0, 0, 0];

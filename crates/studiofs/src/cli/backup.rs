@@ -79,6 +79,7 @@ fn emit(m: &Metrics, status: &str, retries: u64, error: Option<&PublishError>) {
             "current_files":u8::from(m.current_bytes.is_some()),"current_bytes":m.current_bytes,
             "written_bytes":m.written_bytes,"pending_jobs":m.pending.0,
             "pending_files":m.pending.1,"pending_bytes":m.pending.2,
+            "attribute_loss":m.attribute_loss,
             "retries":retries,"target":target,"error":message
         })
     );

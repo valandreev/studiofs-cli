@@ -20,6 +20,7 @@ Use one process per volume and client root. Choose the same ACL principal on eve
 Each JSON line reports startup, work, degradation, catch-up or shutdown. A phase of `initial` covers the first baseline. `reconcile` means a local walk and `incremental` means ordered following. The default shared payload limit is 100 Mbit/s.
 
 - `source_cut` is the observed authorized head. `received_cut` tracks durable intake. `delivered_cut` is the last completely verified cut. `lag_versions` is their source-to-delivery distance in versions. Unknown cuts or lag can be null. Even zero lag can have outstanding repairs.
+- `attribute_loss=true` means at least one mirrored file has a different modification timestamp or lost the owner execute bit. A mirror can be `current` with this warning. Check the destination before relying on timestamp precision or executable permissions. Targets must support private owner-only files.
 - `pending_jobs` includes directory and removal work. `pending_files` and `pending_bytes` include active files and local moves. `current_bytes` and `written_bytes` describe the active staging attempt. These are logical lengths, not network usage. Retry counts are per process.
 - Require `status=current` for a complete observed cut. On degradation inspect the error and target health. Restore missing dependencies or the original target and permissions. Never create a replacement directory at an unavailable mount path or discard the inventory to bypass identity checks.
 

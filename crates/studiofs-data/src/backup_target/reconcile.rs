@@ -54,7 +54,7 @@ impl Target {
             return Ok(false);
         };
         match &r.file {
-            Some((g, _)) => FileAttrs::read(source, g)?.matches(&file),
+            Some((g, _)) => self.attrs_match(r, FileAttrs::read(source, g)?, &file),
             None => Ok(true),
         }
     }
@@ -77,18 +77,19 @@ impl Target {
             return Err(conflict());
         }
         let attrs = FileAttrs::read(source, g)?;
-        if !attrs.matches(&file)? {
+        if !self.attrs_match(r, attrs, &file)? {
             file.rewind()?;
             let mut stage = self.stage(&names(&r.binding), false)?;
             io::copy(&mut file, &mut stage.file)?;
-            self.sync_stage(source, g, &stage.file)
+            let loss = self
+                .sync_stage(source, g, &stage.file)
                 .await
                 .map_err(|e| match e {
                     PublishError::Target(err) => err,
                     PublishError::Copy(_) => conflict(),
                 })?;
             r.id = id(&stage.file)?;
-            self.replace(&stage.parent, &stage.name, r, None)?;
+            self.replace(&stage.parent, &stage.name, r, None, loss)?;
         } else {
             let tx = self.db.begin_write().map_err(db_error)?;
             queue::delivered(&tx, r)?;
@@ -294,6 +295,7 @@ impl Target {
         parent.sync_all()?;
         let tx = self.db.begin_write().map_err(db_error)?;
         remove(&tx, &k)?;
+        remove(&tx, &key(b'z', &path)?)?;
         queue::moved(&tx, &r)?;
         tx.commit().map_err(db_error)
     }
@@ -581,6 +583,8 @@ pub struct Metrics {
     pub initial: bool,
     /// Walking the local replica this cycle.
     pub scanned: bool,
+    /// At least one managed file has reduced timestamp or execute fidelity.
+    pub attribute_loss: bool,
     /// A poll is in progress.
     pub active: bool,
 }
@@ -590,10 +594,20 @@ impl Target {
         self.metrics.subscribe()
     }
     pub(super) fn refresh_counts(&self) -> io::Result<()> {
+        let read = self.db.begin_read().map_err(db_error)?;
+        let table = read.open_table(TABLE).map_err(db_error)?;
+        let loss = table
+            .range(b"z".as_slice()..b"{".as_slice())
+            .map_err(db_error)?
+            .next()
+            .transpose()
+            .map_err(db_error)?
+            .is_some();
         let pending = self.backlog()?;
         let received = self.cursor()?;
         let delivered = self.read::<u64>(b"delivered")?;
         self.metrics.send_modify(|m| {
+            m.attribute_loss = loss;
             m.pending = pending;
             m.received_cut = received;
             m.delivered_cut = delivered;
