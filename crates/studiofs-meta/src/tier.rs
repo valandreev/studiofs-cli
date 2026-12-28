@@ -235,8 +235,10 @@ impl TierSnapshot {
         if shared && !self.binding_published {
             return Err(TierError::Stale);
         }
-        // Recovery must use the same provider mapping and exclusive tag as Begin.
+        // Preserve an attested recovery binding. Older pending records without
+        // a tag must still allow reattestation, subject to the worker's digest check.
         if self.pending().is_some()
+            && self.rustfs_tag().is_some()
             && matches!(change, TierChange::Configure(_) | TierChange::RustFs(..))
         {
             return Err(TierError::Stale);
@@ -266,6 +268,7 @@ impl TierSnapshot {
                 Record {
                     mapping,
                     receipts: self.volume.receipts.clone(),
+                    pending: self.volume.pending.clone(),
                     hot_quota: self.hot_quota(),
                     ..Record::default()
                 }
