@@ -81,10 +81,11 @@ elapsed restore deadline proves savings. A standby may show null counts.
 Lost controller authority pauses dispatch. If only demand reporting fails,
 manual hot recovery can continue. Recheck after service returns.
 
-Dashboard wiring is pending. Once connected, the optional local view will
-separate desired and observed placement, freshness, restore deadline and
-block reason. Missing or stale evidence means unknown. Sync status alone
-says nothing about placement.
+Dashboard shows desired and observed placement for the volume when the
+local worker has fresh evidence. It also shows the sample time and, when
+available, the restore deadline and reason for a pause. A standby or
+disconnected mount has no current estimate. Volume totals cannot tell you
+where an individual file is served. A synced file can be cold.
 
 ```sh
 studiofs tier configure media --hot-quota off
