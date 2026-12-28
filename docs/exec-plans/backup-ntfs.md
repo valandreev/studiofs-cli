@@ -18,7 +18,7 @@ every restart. The Windows command runs headless and accepts Ctrl+C.
   originally moved the source after preparation. Validate original spelling
   before Windows path normalization. A separate test showed `output.` could
   otherwise claim `output`.
-- [x] Run focused NTFS controls. All 17 backup_target cases passed, including
+- [x] Run focused NTFS controls. All 18 backup_target cases passed, including
   interrupted writes, post-rename recovery, marker contention, junctions,
   hard links, case collisions and successful replacement with attribute loss.
 
@@ -32,7 +32,8 @@ overwritten on the next job and one invalid source name aborted a scan.
 Each now has a focused regression. Check the volume GUID root before
 walking, recover before reserving again and mark coverage incomplete
 while delivering representable siblings. Close the disposition handle
-before flushing the parent. The read-only flag test now verifies the
+before flushing the parent. A reader sharing delete access kept the name
+listed after disposition. Require absence before retiring the inventory row. The read-only flag test now verifies the
 read-only error category without mutating a real volume.
 
 ## Provisioning and limits

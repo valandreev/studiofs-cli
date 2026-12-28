@@ -91,13 +91,7 @@ impl Target {
                 #[cfg(unix)]
                 platform::unlink(&dir, &tmp.name, tmp.directory)?;
                 #[cfg(windows)]
-                {
-                    platform::unlink(&f)?;
-                    drop(f);
-                    if existing(&dir, &tmp.name)?.is_some() {
-                        return Err(conflict());
-                    }
-                }
+                platform::retire(f, &dir, &tmp.name)?;
                 platform::sync_dir(&dir)?;
             }
         }

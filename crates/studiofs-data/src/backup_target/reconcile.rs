@@ -310,7 +310,7 @@ impl Target {
             #[cfg(unix)]
             platform::unlink(&parent, name, r.file.is_none())?;
             #[cfg(windows)]
-            platform::unlink(&f)?;
+            platform::retire(f, &parent, name)?;
         }
         platform::sync_dir(&parent)?;
         let tx = self.db.begin_write().map_err(db_error)?;

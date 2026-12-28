@@ -146,3 +146,26 @@ fn backup_target_ntfs_rejects_subdirectory_as_drive_anchor() {
     let (_d, _s, t) = fixture();
     assert!(platform::validate_drive(&root(&t).unwrap()).is_err());
 }
+
+#[test]
+fn backup_target_ntfs_retire_pending_reader() {
+    let (_d, s, t) = fixture();
+    let a = Target::open(&s, &t, "vol", "a").unwrap();
+    install(&a, generation(b"held", 1), b"good").unwrap();
+    let reader = File::open(t.join("held")).unwrap();
+    let verified = platform::open(&a.dir, b"held").unwrap();
+    let result = platform::retire(verified, &a.dir, b"held");
+    let listed = || {
+        std::fs::read_dir(&t)
+            .unwrap()
+            .any(|item| item.unwrap().file_name() == "held")
+    };
+    assert!(listed());
+    assert!(
+        result.is_err(),
+        "retirement acknowledged before the last reader closed"
+    );
+    drop(reader);
+    assert!(!listed());
+    assert!(existing(&a.dir, b"held").unwrap().is_none());
+}

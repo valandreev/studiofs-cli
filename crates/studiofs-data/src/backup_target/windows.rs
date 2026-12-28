@@ -221,6 +221,16 @@ pub(super) fn create_stage(dir: &File, name: &[u8], directory: bool) -> io::Resu
         },
     )
 }
+// A reader sharing DELETE can keep the name visible after disposition.
+// Keep the inventory and defer until the name is actually absent.
+pub(super) fn retire(file: File, parent: &File, name: &[u8]) -> io::Result<()> {
+    unlink(&file)?;
+    drop(file);
+    if super::existing(parent, name)?.is_some() {
+        return Err(conflict());
+    }
+    Ok(())
+}
 pub(super) fn unlink(file: &File) -> io::Result<()> {
     nt::dispose(file)
 }
