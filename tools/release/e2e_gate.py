@@ -255,8 +255,12 @@ def main() -> int:
                 path = REPO / args.root / f"{args.run_id_prefix}-progress.json"
                 progress = dict(run_id_prefix=args.run_id_prefix, source_commit=commit, source_dirty=bool(dirty),
                                 platform=sys.platform, repeat=args.repeat, iterations_run=iteration, steps=results)
+                path.parent.mkdir(parents=True, exist_ok=True)
                 temp = path.with_suffix(".tmp")
-                temp.write_text(json.dumps(progress), encoding="utf-8")
+                with temp.open("x", encoding="utf-8") as stream:
+                    json.dump(progress, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 temp.replace(path)
 
     summary = {

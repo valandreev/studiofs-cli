@@ -217,10 +217,12 @@ class QualificationTests(unittest.TestCase):
                     "--cleanup", "--checkpoint", "--run-id-prefix", "qa"]
             with mock.patch.object(sys, "argv", argv), mock.patch.object(e2e_gate.shutil, "which", return_value="x"), \
                     mock.patch.object(e2e_gate.subprocess, "run", return_value=mock.Mock(returncode=0)), \
-                    mock.patch.object(e2e_gate, "git", return_value=""), mock.patch.object(e2e_gate, "run", simulate):
+                    mock.patch.object(e2e_gate, "git", return_value=""), mock.patch.object(e2e_gate, "run", simulate), \
+                    mock.patch.object(e2e_gate.os, "fsync") as sync:
                 with self.assertRaises(KeyboardInterrupt):
                     e2e_gate.main()
             data = json.loads((Path(tmp) / "qa-progress.json").read_bytes())
+            sync.assert_called_once()
             self.assertEqual(len(data["steps"]), 2)
             self.assertEqual(data["steps"][0]["skipped"][0]["kind"], "unsupported_platform")
 
@@ -311,6 +313,25 @@ class QualificationTests(unittest.TestCase):
                     qa.main(["resume", *args])
             self.assertEqual(qa.main(["resume", *args]), 1)
             self.assertEqual(calls[-1], "pairs")
+            options = argparse.Namespace(logs=logs, fixture="abcdef123456", port=29000)
+            interrupted = qa.load(logs)
+            progress = next((logs / "runs").glob("*progress.json"))
+            pending = progress.with_suffix(".tmp")
+            pending.touch()
+            with self.assertRaises(ValueError):
+                qa.position(options, interrupted)
+            pending.unlink()
+            for invalid in (False, True):
+                with self.subTest(invalid=invalid):
+                    state = qa.load(logs)
+                    row = state["attempts"][-1]
+                    row.update(status="failed", exit=1)
+                    if invalid:
+                        del row["proof"]
+                        with self.assertRaises(ValueError):
+                            qa.position(options, state)
+                    else:
+                        self.assertEqual(qa.position(options, state)[1], 0)
             self.assertEqual(qa.main(["resume", *args]), 1)
             self.assertEqual(calls[-1], "final")
             self.assertEqual(qa.main(["resume", *args]), 0)
@@ -353,6 +374,28 @@ class QualificationTests(unittest.TestCase):
                     f.native(host, env, Path("/t"), f.digest(binary))
                 with self.assertRaises(ValueError):
                     f.native("linux", env, Path("/t"), "wrong")
+
+    def test_mac_mount_root_after_pair(self):
+        import qa_fixture as f
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(f.os, "access", return_value=True):
+            root = Path(tmp)
+            mount = root / "mount"
+            volume = mount / "client" / "volume"
+            volume.mkdir(parents=True)
+            binary = root / "cli"
+            binary.write_bytes(b"fixture")
+            env = dict(STUDIOFS_V033_BIN=str(binary), STUDIOFS_E2E_MOUNT_ROOT=str(mount))
+            args = ("darwin", env, root, f.digest(binary))
+            with self.assertRaises(ValueError):
+                f.native(*args)
+            with mock.patch.object(Path, "is_dir", return_value=True):
+                f.native(*args, resume=True)
+                with mock.patch.object(f.os.path, "ismount", side_effect=lambda p: Path(p) == volume), \
+                        self.assertRaises(ValueError):
+                    f.native(*args, resume=True)
+            (volume / "unexpected").touch()
+            with self.assertRaises(ValueError):
+                f.native(*args, resume=True)
 
     def test_no_implicit_fixture_reuse(self):
         import qa_fixture as f

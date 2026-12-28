@@ -116,6 +116,8 @@ def evidence(args, state, row):
     if stage in ("pairs", "final"):
         partial = row["status"] != "passed"
         path = args.logs / "runs" / (prefix + ("-progress.json" if partial else "-summary.json"))
+        require(not path.is_symlink() and not os.path.lexists(path.with_suffix(".tmp")),
+                "inspect unfinished or redirected gate evidence")
         if not partial or path.exists():
             files.append(path)
             result = gate_counts(json.loads(path.read_bytes()), state["scope"], prefix,
@@ -136,9 +138,13 @@ def position(args, state):
         else:
             require(row["status"] in ("failed", "interrupted"), "uncertain child state, inspect retained run")
             require(row["log_sha256"] == digest(args.logs / (row["prefix"] + ".log")), "changed failed log")
-            if "proof" in row:
-                require(name == "pairs" and row["proof"] == evidence(args, state, row), "changed checkpoint")
-                pairs += len(row["proof"]["counts"]) // 2
+            if name == "pairs":
+                require("proof" in row and row["proof"] == evidence(args, state, row),
+                        "unverified pair checkpoint, inspect retained mounts and evidence")
+                if row["status"] == "interrupted":
+                    pairs += len(row["proof"]["counts"]) // 2
+                else:
+                    pairs = 0  # A test failure breaks the sequence of four passing repeats.
     require(bool(state.get("backend")) == (done > stages.index("backend")), "missing backend identity")
     return stages[done:], pairs
 

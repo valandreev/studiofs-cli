@@ -47,7 +47,15 @@ def fresh(root):
         require(not os.path.lexists(root / name), f"existing {name}: use a fresh isolated checkout")
 
 
-def native(host, env, tmp, expected):
+def check_mount_root(path, levels):
+    require(not path.is_symlink() and not os.path.ismount(path) and path.is_dir(),
+            "inspect macOS mount root for live mounts, links or unexpected files")
+    for child in path.iterdir():
+        require(levels > 0, "expected empty macOS mount directory")
+        check_mount_root(child, levels - 1)
+
+
+def native(host, env, tmp, expected, *, resume=False):
     if host == "win32":
         drive = env.get("STUDIOFS_WINFSP_TEST_MOUNT_POINT", "")
         require(re.fullmatch("[A-Za-z]:", drive) and not Path(drive + "/").exists(),
@@ -63,8 +71,9 @@ def native(host, env, tmp, expected):
         probe("pkg-config", "--exists", "fuse3")
     elif host == "darwin":
         mount = Path(env.get("STUDIOFS_E2E_MOUNT_ROOT", ""))
-        require(mount.is_absolute() and mount.is_dir() and not any(mount.iterdir()),
-                "set STUDIOFS_E2E_MOUNT_ROOT to an empty absolute mount directory")
+        require(mount.is_absolute(), "set STUDIOFS_E2E_MOUNT_ROOT to an absolute mount directory")
+        # client.rs leaves <client>/<volume> directories outside the cleaned run sandbox.
+        check_mount_root(mount, 2 if resume else 0)
         require(Path("/Library/Filesystems/macfuse.fs").is_dir(), "install and qualify macFUSE")
     else:
         raise ValueError("unsupported platform")
@@ -134,7 +143,11 @@ def preflight(args, existing=None):
     tools = [rust, cargo, probe("cargo", "fmt", "--version"), probe("cargo", "clippy", "--version")]
     for path in (TARGET.resolve() if TARGET.exists() else ROOT, ROOT, tmp.parent):
         require(shutil.disk_usage(path).free >= args.min_gb * 10**9, f"insufficient free space on {path}")
-    native(sys.platform, env, tmp, args.ipc_sha256)
+    native(sys.platform, env, tmp, args.ipc_sha256, resume=bool(existing))
+    mount_id = None
+    if sys.platform == "darwin":
+        stat = Path(env["STUDIOFS_E2E_MOUNT_ROOT"]).stat()
+        mount_id = [stat.st_dev, stat.st_ino]
     tier = env.get("STUDIOFS_TEST_TIER_ADDRESS", "")
     require(re.fullmatch(r"127\.0\.0\.1:\d{1,5}", tier) and 0 < int(tier.split(":")[1]) < 65536
             and all(env.get("STUDIOFS_TEST_TIER_" + k) for k in ("ACCESS", "SECRET")),
@@ -150,7 +163,7 @@ def preflight(args, existing=None):
         free_ports(PORTS)
     free_ports(range(args.port, args.port + 101))
     refs = {tag: probe("git", "rev-parse", "--verify", "refs/tags/" + tag + "^{commit}") for tag in args.tags}
-    return dict(**info, checkout=str(ROOT), target=str(TARGET.resolve()), platform=sys.platform,
+    return dict(**info, mount_id=mount_id, checkout=str(ROOT), target=str(TARGET.resolve()), platform=sys.platform,
                 machine=platform.machine(), fixture=project, tmp=str(tmp), port=args.port,
                 min_gb=args.min_gb, ipc=args.ipc_sha256, docker=context, tools=tools,
                 logs=str(args.logs), tags=list(args.tags), refs=refs, python=sys.executable,
