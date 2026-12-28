@@ -551,6 +551,10 @@ impl SharedMetadataError {
         match self {
             Self::ControllerAccessDenied => MetaError::ControllerAccessDenied,
             Self::CasConflict {
+                resource: "tier_head",
+                ..
+            } => MetaError::TargetChanged,
+            Self::CasConflict {
                 resource,
                 expected,
                 found,

@@ -61,6 +61,8 @@ pub mod redis_engine;
 /// Redis-compatible shared metadata transport.
 #[cfg(feature = "redis")]
 pub mod redis_transport;
+#[cfg(feature = "postgres")]
+pub mod s3_endpoint;
 /// Internal on-disk metadata schema and replication model types.
 pub mod schema;
 /// Backend-neutral shared metadata protocol ports.
@@ -72,6 +74,7 @@ pub mod snapshot_ports;
 /// One-shot sync-to-async bridge for PostgreSQL and Redis entry points.
 #[cfg(any(feature = "postgres", feature = "redis"))]
 pub(crate) mod sync_bridge;
+pub mod tier;
 /// Shared recoverable-trash retention policy.
 pub mod trash;
 /// Public metadata model types shared across engines and callers.

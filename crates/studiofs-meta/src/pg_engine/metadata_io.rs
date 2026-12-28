@@ -912,7 +912,13 @@ impl PgMetaEngine {
         self.ensure_remote_format_validated()?;
         self.ensure_client_slot_bound_for_publication()?;
 
-        let client_id = self.current_client_id()?;
+        let mut client_id = self.current_client_id()?;
+        if let [event] = events.as_slice()
+            && crate::tier::conditional_head(event).is_some()
+        {
+            // No corresponding local journal entry exists for a control CAS.
+            client_id = format!("tier:{client_id}");
+        }
         let adapter = self.shared_adapter();
         let result =
             crate::shared_metadata::replication::coordinator::publish_projected_event_batches_via_port(

@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use studiofs_test_support::IsolatedPgSchema;
 use uuid::Uuid;
 
+mod backup_replay;
 mod baseline_benchmark;
 mod baseline_chaos;
 mod checkpoint_scalability;

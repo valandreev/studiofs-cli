@@ -1,0 +1,280 @@
+use studiofs_meta::contract_harness::ContractCoreFixture;
+use studiofs_meta::engine::{MetaEngineCore, MetaFsOps, MetaXattr};
+use studiofs_meta::tier::{TierChange, TierChoice, TierError, TierTarget};
+use studiofs_meta::types::ROOT_INO;
+
+// Last counter of namespace zero, outside every shared allocator grant.
+const CONTROL_INO: u64 = (1 << 39) - 1;
+
+#[test]
+fn tier_policy_rejects_control_address_occupied_by_a_legacy_inode() {
+    let f = ContractCoreFixture::new("tier-collision").unwrap();
+    let m = f.meta();
+    m.create_file_with_ino(CONTROL_INO, ROOT_INO, b"legacy", 0, 0, 0o644)
+        .unwrap();
+    let t = m.tier_policy_store().unwrap();
+    assert!(matches!(
+        t.sample(TierTarget::Volume),
+        Err(TierError::Unsupported)
+    ));
+    m.set_xattr(CONTROL_INO, b"user.note", b"ok", 0).unwrap();
+    m.create_file(ROOT_INO, b"ordinary", 0, 0, 0o644).unwrap();
+}
+
+#[test]
+fn tier_policy_control_record_cannot_be_mutated_through_xattrs() {
+    let f = ContractCoreFixture::new("tier-policy").unwrap();
+    let meta = f.meta();
+    let dir = meta.create_dir(ROOT_INO, b"dir", 1, 1, 0o755).unwrap();
+    let name = format!("system.studiofs.tier.{}", dir.ino);
+    meta.apply_replica_events_to_base(&[studiofs_meta::MetaEvent::SetXattr {
+        ino: CONTROL_INO,
+        name: name.as_bytes().to_vec(),
+        value: vec![99],
+        flags: 0,
+    }])
+    .unwrap();
+    assert!(meta.list_xattrs(CONTROL_INO).unwrap().is_empty());
+    assert!(
+        meta.set_xattr(CONTROL_INO, name.as_bytes(), b"forged", 0)
+            .is_err()
+    );
+    assert!(
+        meta.get_xattr(CONTROL_INO, name.as_bytes())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn tier_policy_inherits_once_and_fences_aliases_and_replay() {
+    let mut f = ContractCoreFixture::new("inherit").unwrap();
+    let m = f.meta();
+    let t = m.tier_policy_store().unwrap();
+    let dir = m.create_dir(ROOT_INO, b"d", 0, 0, 0o755).unwrap().ino;
+    let d = TierTarget::entry(ROOT_INO, b"d", dir);
+    let v = t.sample(TierTarget::Volume).unwrap();
+    t.compare_and_set(&v, TierChange::Configure(Some("archive".into())))
+        .unwrap();
+    assert!(matches!(
+        t.compare_and_set(&v, TierChange::Claim),
+        Err(TierError::Stale)
+    ));
+    let initial = t.sample(d.clone()).unwrap();
+    t.compare_and_set(
+        &initial,
+        TierChange::Set(TierChoice::Cold("archive".into())),
+    )
+    .unwrap();
+    let child = m.create_dir(dir, b"nested", 0, 0, 0o755).unwrap();
+    let file = m.create_file(child.ino, b"f", 0, 0, 0o644).unwrap();
+    let fkey = TierTarget::entry(child.ino, b"f", file.ino);
+    let sample = t.sample(fkey.clone()).unwrap();
+    assert_eq!(sample.choice(), Some(&TierChoice::Cold("archive".into())));
+    assert!(!sample.explicit());
+    assert!(!sample.published());
+    t.compare_and_set(
+        &t.sample(d.clone()).unwrap(),
+        TierChange::Set(TierChoice::Hot),
+    )
+    .unwrap();
+    assert_eq!(t.sample(fkey.clone()).unwrap().choice(), sample.choice());
+    m.link(file.ino, dir, b"alias").unwrap();
+    m.rename(child.ino, b"f", dir, b"moved").unwrap();
+    assert!(
+        t.compare_and_set(&sample, TierChange::Set(TierChoice::Hot))
+            .is_err()
+    );
+    let alias = TierTarget::entry(dir, b"alias", file.ino);
+    let moved = TierTarget::entry(dir, b"moved", file.ino);
+    t.compare_and_set(&t.sample(alias).unwrap(), TierChange::Set(TierChoice::Hot))
+        .unwrap();
+    let hot = t.sample(moved).unwrap();
+    assert!(hot.explicit());
+    assert_eq!(hot.choice(), Some(&TierChoice::Hot));
+    assert!(matches!(
+        t.compare_and_set(
+            &hot,
+            TierChange::Recursive(TierChoice::Cold("archive".into()))
+        ),
+        Err(TierError::Protected)
+    ));
+    let checkpoint = m.export_serving_checkpoint_bytes().unwrap();
+    let copy = ContractCoreFixture::new_with_format_info("copy", f.format_info().clone()).unwrap();
+    copy.meta()
+        .import_serving_checkpoint_bytes(&checkpoint)
+        .unwrap();
+    assert_eq!(
+        copy.meta()
+            .tier_policy_store()
+            .unwrap()
+            .sample(d.clone())
+            .unwrap()
+            .choice(),
+        Some(&TierChoice::Hot)
+    );
+    drop(m);
+    assert_eq!(
+        f.reopen_meta()
+            .unwrap()
+            .tier_policy_store()
+            .unwrap()
+            .sample(d)
+            .unwrap()
+            .choice(),
+        Some(&TierChoice::Hot)
+    );
+}
+
+#[test]
+fn tier_policy_unknown_encoding_blocks_only_tiering() {
+    let f = ContractCoreFixture::new("unknown").unwrap();
+    let m = f.meta();
+    m.apply_replica_events_to_base(&[studiofs_meta::MetaEvent::SetXattr {
+        ino: CONTROL_INO,
+        name: b"system.studiofs.tier.0".to_vec(),
+        value: vec![2],
+        flags: 0,
+    }])
+    .unwrap();
+    let t = m.tier_policy_store().unwrap();
+    assert!(matches!(
+        t.sample(TierTarget::Volume),
+        Err(TierError::Unsupported)
+    ));
+    let d = m.create_dir(ROOT_INO, b"ordinary", 0, 0, 0o755).unwrap();
+    m.set_xattr(d.ino, b"user.unrelated", b"ok", 0).unwrap();
+    m.rename(ROOT_INO, b"ordinary", ROOT_INO, b"still-works")
+        .unwrap();
+    assert!(matches!(
+        t.sample(TierTarget::Root),
+        Err(TierError::Unsupported)
+    ));
+}
+
+#[test]
+fn tier_policy_only_settled_epochs_pass_fence() {
+    use studiofs_meta::engine::MetaInodes;
+    let f = ContractCoreFixture::new("generation").unwrap();
+    let m = f.meta();
+    let t = m.tier_policy_store().unwrap();
+    t.compare_and_set(
+        &t.sample(TierTarget::Volume).unwrap(),
+        TierChange::Configure(Some("archive".into())),
+    )
+    .unwrap();
+    let token = t
+        .compare_and_set(&t.sample(TierTarget::Volume).unwrap(), TierChange::Claim)
+        .unwrap()
+        .claimed
+        .unwrap();
+    let mut file = m.create_file(ROOT_INO, b"f", 0, 0, 0o644).unwrap();
+    let key = TierTarget::entry(ROOT_INO, b"f", file.ino);
+    let draft = t.sample(key.clone()).unwrap();
+    assert!(
+        t.validate(&draft, token).is_err(),
+        "draft must not pass a generation fence"
+    );
+    file.content_epoch = 1;
+    file.committed_content_epoch = 1;
+    m.set_attr(&file).unwrap();
+    let published = t.sample(key.clone()).unwrap();
+    assert_eq!(published.published_epoch(), Some(1));
+    t.validate(&published, token).unwrap();
+    file.content_epoch = 2;
+    m.set_attr(&file).unwrap();
+    assert!(t.validate(&published, token).is_err());
+    assert!(t.validate(&t.sample(key).unwrap(), token).is_err());
+}
+
+#[test]
+fn tier_policy_never_transfers_on_inode_recreation() {
+    let f = ContractCoreFixture::new("replacement").unwrap();
+    let m = f.meta();
+    let t = m.tier_policy_store().unwrap();
+    let file = m.create_file(ROOT_INO, b"name", 0, 0, 0o644).unwrap();
+    let key = TierTarget::entry(ROOT_INO, b"name", file.ino);
+    t.compare_and_set(
+        &t.sample(key.clone()).unwrap(),
+        TierChange::Set(TierChoice::Hot),
+    )
+    .unwrap();
+    m.unlink(ROOT_INO, b"name").unwrap();
+    m.create_file_with_ino(file.ino, ROOT_INO, b"name", 0, 0, 0o644)
+        .unwrap();
+    assert_ne!(t.sample(key).unwrap().choice(), Some(&TierChoice::Hot));
+}
+
+#[test]
+fn tier_policy_overwrite_keeps_incoming_identity_and_reset_clears_protection() {
+    let f = ContractCoreFixture::new("overwrite").unwrap();
+    let m = f.meta();
+    let t = m.tier_policy_store().unwrap();
+    let v = t.sample(TierTarget::Volume).unwrap();
+    assert!(matches!(
+        t.compare_and_set(&v, TierChange::Configure(Some("invalid/mapping".into()))),
+        Err(TierError::Unsupported)
+    ));
+    let incoming = m.create_file(ROOT_INO, b"src", 0, 0, 0o644).unwrap();
+    let old = m.create_file(ROOT_INO, b"dst", 0, 0, 0o644).unwrap();
+    let stale = t
+        .sample(TierTarget::entry(ROOT_INO, b"dst", old.ino))
+        .unwrap();
+    let src = t
+        .sample(TierTarget::entry(ROOT_INO, b"src", incoming.ino))
+        .unwrap();
+    t.compare_and_set(&src, TierChange::Set(TierChoice::Hot))
+        .unwrap();
+    m.rename(ROOT_INO, b"src", ROOT_INO, b"dst").unwrap();
+    assert!(matches!(
+        t.compare_and_set(&stale, TierChange::Set(TierChoice::Default)),
+        Err(TierError::Stale)
+    ));
+    let key = TierTarget::entry(ROOT_INO, b"dst", incoming.ino);
+    let selected = t.sample(key.clone()).unwrap();
+    assert_eq!(selected.choice(), Some(&TierChoice::Hot));
+    t.compare_and_set(&selected, TierChange::Set(TierChoice::Default))
+        .unwrap();
+    let reset = t.sample(key).unwrap();
+    assert!(!reset.explicit());
+    assert_eq!(reset.choice(), Some(&TierChoice::Default));
+    t.compare_and_set(&reset, TierChange::Recursive(TierChoice::Hot))
+        .unwrap();
+}
+
+#[test]
+fn tier_policy_replay_preserves_nonzero_logical_usage_and_unlink() {
+    use studiofs_meta::{MetaEvent, engine::MetaInodes};
+    let writer = ContractCoreFixture::new("tier-writer").unwrap();
+    let m = writer.meta();
+    let t = m.tier_policy_store().unwrap();
+    t.compare_and_set(
+        &t.sample(TierTarget::Volume).unwrap(),
+        TierChange::Configure(Some("archive".into())),
+    )
+    .unwrap();
+    let events = m
+        .read_events_range(0, u64::MAX)
+        .unwrap()
+        .into_iter()
+        .filter(|e| matches!(e, MetaEvent::SetXattr { .. }))
+        .collect::<Vec<_>>();
+    let reader = ContractCoreFixture::new("tier-reader").unwrap();
+    let peer = reader.meta();
+    let mut attr = peer.create_file(ROOT_INO, b"payload", 0, 0, 0o644).unwrap();
+    attr.size = 123;
+    peer.set_attr(&attr).unwrap();
+    let usage = || peer.logical_usage(&Default::default()).unwrap();
+    assert_eq!(usage(), 123);
+    peer.apply_replica_events_to_base(&events).unwrap();
+    assert_eq!(usage(), 123);
+    peer.unlink(ROOT_INO, b"payload").unwrap();
+    assert_eq!(usage(), 0);
+    assert!(matches!(
+        events.as_slice(),
+        [MetaEvent::SetXattr {
+            ino: CONTROL_INO,
+            ..
+        }]
+    ));
+}

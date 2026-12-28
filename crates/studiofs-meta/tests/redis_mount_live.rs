@@ -867,3 +867,39 @@ fn rolling_expansion_valkey_lost_lease_and_lost_reply_preserve_registry() {
         )
         .unwrap();
 }
+
+#[test]
+#[ignore = "isolated Valkey"]
+fn backup_source_valkey_replays_without_writer() {
+    use studiofs_meta::pg_engine::backup_source::BackupSource;
+    let live = LiveVolume::new("backup");
+    let dir = TempDir::new_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+    let db = dir.path().join("writer");
+    seed_local(&db, &live.format);
+    let writer = open_meta_engine_with_options(&db, eager_open_options(false)).unwrap();
+    writer
+        .create_dir(ROOT_INO, b"published", 0, 0, 0o755)
+        .unwrap();
+    writer.flush_metadata().unwrap();
+    let before = live.head_version();
+    let private = TempDir::new_in(dir.path()).unwrap();
+    let mut reader = live
+        .rt
+        .block_on(BackupSource::from_binding(
+            live.format.clone(),
+            private.path(),
+            "*",
+        ))
+        .unwrap();
+    assert_eq!(live.rt.block_on(reader.reconcile()).unwrap(), before);
+    assert_eq!(live.head_version(), before);
+    writer.create_dir(ROOT_INO, b"next", 0, 0, 0o755).unwrap();
+    writer.flush_metadata().unwrap();
+    let cut = live.rt.block_on(reader.reconcile()).unwrap();
+    assert!(cut > before);
+    let page = reader.children(cut, &[], b"", 10).unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.entries[0].chain[0].0, b"next");
+    assert_eq!(page.entries[1].chain[0].0, b"published");
+    assert!(page.resume.is_none());
+}

@@ -630,6 +630,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
         let request = request.clone();
         Box::pin(async move {
             let timeout = self.effective_timeout(ctx, "publish_event_batch")?;
+            let tier_head = crate::tier::publication_head(&request);
             let volume_id = request.volume_id;
             let expected_metadata_format_version =
                 i16::try_from(request.fence.expected_format_version).map_err(|_| {
@@ -672,6 +673,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                         })?;
 
                         let mut retry_fence: Option<PublicationFenceReason> = None;
+                        let mut tier_conflict = None;
                         let outcome: MetaResult<PublishEventBatchResponse> = async {
                             let first_batch = current_batches.first().ok_or_else(|| {
                                 MetaError::Storage("encoded event batches unexpectedly empty".into())
@@ -818,6 +820,19 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                                     0,
                                     "postgres metadata batch version",
                                 )?;
+                                // The version increment and event insert share this transaction.
+                                if let Some(expected) = tier_head {
+                                    let found = u64::try_from(batch_version.saturating_sub(1))
+                                        .map_err(|_| MetaError::TargetChanged)?;
+                                    if expected != found {
+                                        tier_conflict = Some(SharedMetadataError::CasConflict {
+                                            resource: "tier_head",
+                                            expected,
+                                            found,
+                                        });
+                                        return Err(MetaError::TargetChanged);
+                                    }
+                                }
                                 let batch_observation =
                                     checkpoint_freshness_observation_from_row(&batch_version_row)?;
                                 last_observation = Some(batch_observation);
@@ -960,6 +975,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                             outcome,
                             |error| {
                                 retry_fence.is_some()
+                                    || tier_conflict.is_some()
                                     || super::volume_protocol::is_volume_read_policy_rejection(
                                         error,
                                     )
@@ -979,18 +995,19 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                             },
                         )
                         .await?;
-                        Ok((finished, retry_fence))
+                        Ok((finished, retry_fence, tier_conflict))
                     })
                 },
             )
             .await;
 
             match result {
-                Ok((Ok(response), _)) => Ok(response),
-                Ok((Err(_), Some(fence_reason))) => {
+                Ok((Ok(response), _, _)) => Ok(response),
+                Ok((Err(_), Some(fence_reason), _)) => {
                     Err(SharedMetadataError::PublicationFenced(fence_reason))
                 }
-                Ok((Err(error), None)) => Err(meta_error_to_shared("publish_event_batch", error)),
+                Ok((Err(_), None, Some(conflict))) => Err(conflict),
+                Ok((Err(error), None, None)) => Err(meta_error_to_shared("publish_event_batch", error)),
                 Err(error) => Err(meta_error_to_shared("publish_event_batch", error)),
             }
             })

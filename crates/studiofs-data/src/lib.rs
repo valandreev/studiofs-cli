@@ -20,3 +20,5 @@ pub use store::{
     VOLUME_MARKER_FILENAME, VolumeMarker, VolumeMarkerBackend, VolumeMarkerClaim,
     canonical_data_prefix, normalize_s3_endpoint_transport, validate_s3_endpoint_transport,
 };
+/// Verified headless backup reads.
+pub mod backup_source;

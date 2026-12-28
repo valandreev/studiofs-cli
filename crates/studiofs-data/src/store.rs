@@ -21,7 +21,6 @@ use reqsign_core::{Context, SignRequest};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
-use std::net::Ipv6Addr;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -533,16 +532,6 @@ fn normalize_data_prefix(volume_name: &str, data_prefix: &str) -> String {
     }
 }
 
-struct ParsedEndpoint {
-    url: url::Url,
-    normalized: String,
-    explicit_scheme: bool,
-}
-
-fn invalid_endpoint(message: impl Into<String>) -> DataError {
-    DataError::InvalidEndpoint(message.into())
-}
-
 /// Process-wide admission for object crypto and compression: one permit per
 /// CPU thread that may run SFEC frame or zstd chunk work at once, shared by
 /// every `DataStore`.
@@ -623,60 +612,6 @@ pub(crate) fn with_idle_workers<T>(
     operation(workers)
 }
 
-fn parse_s3_endpoint(endpoint: &str) -> DataResult<ParsedEndpoint> {
-    let trimmed = endpoint.trim();
-    if trimmed.is_empty() {
-        return Err(invalid_endpoint("endpoint URL must not be empty"));
-    }
-
-    if let Ok(url) = url::Url::parse(trimmed) {
-        if url.scheme() == "memory" {
-            return Err(invalid_endpoint(
-                "`memory://` is reserved for in-memory test stores and cannot be used as a runtime S3 endpoint",
-            ));
-        }
-        if url.host().is_some() {
-            return Ok(ParsedEndpoint {
-                url,
-                normalized: trimmed.to_string(),
-                explicit_scheme: true,
-            });
-        }
-    }
-
-    let normalized = format!("http://{trimmed}");
-    let url = url::Url::parse(&normalized).map_err(|_| {
-        invalid_endpoint(
-            "must be an HTTP(S) URL with a host, for example https://s3.amazonaws.com or http://127.0.0.1:9000",
-        )
-    })?;
-    if url.host().is_none() {
-        return Err(invalid_endpoint(
-            "must be an HTTP(S) URL with a host, for example https://s3.amazonaws.com or http://127.0.0.1:9000",
-        ));
-    }
-
-    Ok(ParsedEndpoint {
-        url,
-        normalized,
-        explicit_scheme: false,
-    })
-}
-
-fn is_loopback_host(host: url::Host<&str>) -> bool {
-    match host {
-        url::Host::Domain(domain) => {
-            domain.eq_ignore_ascii_case("localhost") || domain.ends_with(".localhost")
-        }
-        url::Host::Ipv4(addr) => addr.is_loopback(),
-        url::Host::Ipv6(addr) => is_loopback_ipv6(addr),
-    }
-}
-
-fn is_loopback_ipv6(addr: Ipv6Addr) -> bool {
-    addr.is_loopback() || addr.to_ipv4().is_some_and(|ipv4| ipv4.is_loopback())
-}
-
 /// Signing region used by mounted requests and read-only diagnostics.
 pub fn effective_s3_region(region: &str) -> &str {
     if region.is_empty() {
@@ -693,26 +628,8 @@ pub fn effective_s3_region(region: &str) -> &str {
 /// transport. Bare host-port endpoints are accepted only for loopback
 /// development/test hosts and are normalized to `http://`.
 pub fn normalize_s3_endpoint_transport(endpoint: &str) -> DataResult<String> {
-    let parsed = parse_s3_endpoint(endpoint)?;
-    if !parsed.url.username().is_empty() || parsed.url.password().is_some() {
-        return Err(invalid_endpoint(
-            "endpoint URLs must not include credentials; pass S3 credentials separately",
-        ));
-    }
-
-    match parsed.url.scheme() {
-        "https" => Ok(parsed.normalized),
-        "http" => {
-            if parsed.explicit_scheme || parsed.url.host().is_some_and(is_loopback_host) {
-                Ok(parsed.normalized)
-            } else {
-                Err(invalid_endpoint(
-                    "bare host-port S3 endpoints without a scheme are accepted only for localhost, *.localhost, 127.0.0.0/8, [::1], or IPv4-mapped/compatible IPv6 loopback; use http:// explicitly to select plain HTTP for other hosts",
-                ))
-            }
-        }
-        _ => Err(invalid_endpoint("must use http:// or https://")),
-    }
+    studiofs_meta::s3_endpoint::normalize_s3_endpoint_transport(endpoint)
+        .map_err(DataError::InvalidEndpoint)
 }
 
 /// Validate an S3-compatible endpoint according to StudioFS' transport policy.
