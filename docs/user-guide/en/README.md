@@ -49,7 +49,7 @@
 
 - [23. Deleting Files: There Is No Magic Trash Can](23-deleting-files-there-is-no-magic-trash-can.md)
 - [24. Snapshots: A Time Machine for Your Volume](24-snapshots-a-time-machine-for-your-volume.md)
-- [Published-file mirror and offline recovery](https://github.com/valandreev/studiofs-cli/blob/main/docs/backup.md)
+- [Published-file mirror, local targets, Linux SMB and offline recovery](https://github.com/valandreev/studiofs-cli/blob/main/docs/backup.md)
 - [25. Migrating StudioFS Metadata to a New PostgreSQL Server](25-migrating-studiofs-metadata-to-new-postgresql-server.md)
 - [26. Credentials, Encryption and Access](26-credentials-encryption-and-access.md)
 - [27. Maintenance and Removing a Volume](27-maintenance-and-removing-a-volume.md)

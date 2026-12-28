@@ -1,9 +1,8 @@
 # Keep active projects hot with RustFS
 
-This workflow was tested on two writable Linux mounts with PostgreSQL and
-Valkey, separately, using two local RustFS 1.1.0 endpoints. Windows and
-macOS validation is pending. Unconfigured volumes keep ordinary reads and
-writes. No extra tier requests run on each read.
+Automatic tiering was tested on writable Linux, macOS and Windows mounts
+with PostgreSQL and Valkey using RustFS 1.1.0. Unconfigured volumes keep
+ordinary reads and writes. No extra tier requests run on each read.
 
 ## Prepare RustFS first
 

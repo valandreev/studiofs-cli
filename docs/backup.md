@@ -2,9 +2,9 @@
 
 [Українська](backup.uk.md)
 
-Use a dedicated service account, a persistent private client root, and a separate empty local directory provisioned in advance. Run discovery once with the existing controller connection option. Discovery requires `--meta`. The shell expands `"$CONTROLLER_URL"` into a process argument, so anyone able to inspect the command line can see credentials in the URL. Run discovery only in a trusted environment with restricted process visibility. Keep secrets out of shell history and disable command tracing. The backup service itself only needs the discovered state.
+Use a dedicated service account, a persistent private client root, and a separate empty destination directory provisioned in advance. Run discovery once with the existing controller connection option. Discovery requires `--meta`. The shell expands `"$CONTROLLER_URL"` into a process argument, so anyone able to inspect the command line can see credentials in the URL. Run discovery only in a trusted environment with restricted process visibility. Keep secrets out of shell history and disable command tracing. The backup service itself only needs the discovered state.
 
-**Before first use and every restart**, verify that the client state and destination are on the expected storage. For a dedicated disk, check the mount point and compare the filesystem UUID or volume ID with the value recorded during provisioning. Stop if either check fails. An empty directory can remain when a disk is absent. On first use, StudioFS binds to the directory it sees. The marker and saved identity protect subsequent runs. For Docker bind mounts, check the host paths before starting the container. `--mount` alone cannot detect a missing disk behind an existing directory.
+**Before first use and every restart**, verify that the client state and destination are on the expected storage. For a mounted share, verify the mount point, server and share name before starting. For a dedicated disk, check the mount point and compare the filesystem UUID or volume ID with the value recorded during provisioning. Stop if either check fails. An empty directory can remain when a disk is absent. On first use, StudioFS binds to the directory it sees. The marker and saved identity protect subsequent runs. For Docker bind mounts, check the host paths before starting the container. `--mount` alone cannot detect a missing disk behind an existing directory.
 
 Linux shell example with a provisioned local directory
 
@@ -31,7 +31,15 @@ Local mirror checks passed with PostgreSQL and Valkey on Linux, macOS and Window
 - **macOS** — Install the macFUSE runtime libraries linked by the CLI. Use [local APFS](exec-plans/sfs-1270-apfs.md) with ownership enabled for the client, state and target directories. Use mode `0700`, service-user ownership and no ACLs granting others access. Disable “Ignore ownership on this volume”. Use exact stored names without symlinks. Case or Unicode collisions can block mirroring.
 - **Windows** — Use a private local NTFS directory owned by the service user. Follow the [NTFS ownership and DACL requirements](exec-plans/backup-ntfs.md). Use exact path spelling without reparse points.
 
-Mounted SMB/NFS destinations remain unqualified. Direct FTP, FTPS and SFTP transfers are deferred. These checks do not establish remount or power-loss recovery.
+## Mounted network destinations on Linux
+
+Mount the share outside StudioFS and pass the existing directory path to `backup`. Keep client state on private local storage. Leave the underlying mount point unwritable by the service user when the share is absent.
+
+**SMB** passed a same-host test using the Linux kernel CIFS client with PostgreSQL and Valkey. Both runs verified the initial copy, a same-size rewrite, interruption, restart and offline SHA-256 hashes. Both reported `attribute_loss=true`. Check timestamps and execute permissions separately.
+
+With an existing binding, the worker refused an absent mount without writing to the underlying directory. It rejected a changed mount ID and resumed with the original identity. Restore the original mount and investigate identity changes. Do not discard the inventory to force a new binding. Independent network outages and power loss were outside this test.
+
+**NFS should work on Linux, but is untested.** Network destinations are unqualified on macOS and Windows. Direct FTP, FTPS and SFTP transfers are deferred.
 
 ## What reaches the mirror
 
