@@ -107,7 +107,8 @@ def summarize(step: str, run_dir: Path, exit_code: int) -> dict:
         result["scenarios"] = len(scenarios)
         for status in ("failed", "skipped"):
             result[status] = [
-                {"name": s["name"], "error": s.get("error")} for s in scenarios if s.get("status") == status
+                {"name": s["name"], "error": s.get("error"),
+                 **({"kind": s["skip_kind"]} if "skip_kind" in s else {})} for s in scenarios if s.get("status") == status
             ]
     matrix_path = run_dir / MATRIX_ARTIFACT
     if matrix_path.is_file():
@@ -200,7 +201,10 @@ def main() -> int:
         action="store_true",
         help="with --repeat, delete a passed iteration's run directories before the next one (the last is kept)",
     )
+    parser.add_argument("--checkpoint", action="store_true", help="record completed pairs before the next iteration")
     args = parser.parse_args()
+    if args.checkpoint and (not args.scenarios_only or not args.cleanup):
+        parser.error("--checkpoint requires --scenarios-only --cleanup")
     if args.scenarios_only and args.step:
         parser.error("--scenarios-only selects its own steps; drop --step or --scenarios-only")
     if args.cleanup and args.repeat == 1:
@@ -247,6 +251,17 @@ def main() -> int:
             for r in results:
                 if r["iteration"] == iteration:
                     clean_passed_run(r, REPO / args.root)
+            if args.checkpoint:
+                path = REPO / args.root / f"{args.run_id_prefix}-progress.json"
+                progress = dict(run_id_prefix=args.run_id_prefix, source_commit=commit, source_dirty=bool(dirty),
+                                platform=sys.platform, repeat=args.repeat, iterations_run=iteration, steps=results)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temp = path.with_suffix(".tmp")
+                with temp.open("x", encoding="utf-8") as stream:
+                    json.dump(progress, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                temp.replace(path)
 
     summary = {
         "run_id_prefix": args.run_id_prefix,

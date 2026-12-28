@@ -20,14 +20,18 @@ def completed(returncode: int, stdout: str = "", stderr: str = "") -> subprocess
 
 class MacosLsofClassificationTests(unittest.TestCase):
     def test_exit_zero_parses_open_paths_under_target_dir(self) -> None:
-        out = "p1234\nn/tmp/cache/meta.db\nn/other/file\np5678\nn/tmp/cache/sub/index.redb\n"
-        with mock.patch.object(driver, "MACOS", True), mock.patch.object(
-            driver, "run_bounded", return_value=completed(0, stdout=out)
-        ):
-            self.assertEqual(
-                driver.open_paths_under(Path("/tmp/cache")),
-                ["/tmp/cache/meta.db (pid 1234)", "/tmp/cache/sub/index.redb (pid 5678)"],
-            )
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp).resolve() / "cache"
+            cache.mkdir()
+            # The mocked macOS lsof record uses "/" after the host-native root.
+            out = f"p1234\nn{cache}/meta.db\nn{cache}_other/file\np5678\nn{cache}/sub/index.redb\n"
+            with mock.patch.object(driver, "MACOS", True), mock.patch.object(
+                driver, "run_bounded", return_value=completed(0, stdout=out)
+            ):
+                self.assertEqual(
+                    driver.open_paths_under(cache),
+                    [f"{cache}/meta.db (pid 1234)", f"{cache}/sub/index.redb (pid 5678)"],
+                )
 
     def test_exit_zero_matches_resolved_symlink_and_dir_itself(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

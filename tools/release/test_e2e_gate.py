@@ -186,5 +186,264 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(result, {"step": "crash", "run_id": "no-such-gate-run", "exit_code": 2, "passed": False})
 
 
+class QualificationTests(unittest.TestCase):
+    def test_plan_is_explicit_and_read_only(self):
+        import subprocess
+        cli = [sys.executable, "-B", str(Path(__file__).with_name("qa.py"))]
+        self.assertNotEqual(subprocess.run(cli, capture_output=True).returncode, 0)
+        result = subprocess.run(cli + ["plan"], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        self.assertEqual(list(plan), ["release", "fmt", "docs", "clippy", "check", "ordinary",
+                                      "backend", "ignored", "pairs", "final"])
+        expected = {
+            "release": "cargo build --release --locked",
+            "fmt": "cargo fmt --all -- --check",
+            "docs": "cargo clippy --workspace --all-targets --locked -- -W missing-docs",
+            "clippy": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+            "check": "cargo check --workspace --locked",
+            "ordinary": "cargo test --workspace --all-targets --locked -- --nocapture",
+            "ignored": "cargo test --workspace --all-targets --locked -- --ignored --nocapture --test-threads=1",
+        }
+        for stage, command in expected.items():
+            with self.subTest(stage=stage):
+                self.assertEqual(plan[stage], command.split())
+        self.assertIn("--cleanup", plan["pairs"])
+        self.assertEqual(plan["pairs"][plan["pairs"].index("--repeat") + 1], "4")
+        self.assertNotIn("--scenarios-only", plan["final"])
+
+    def test_checkpoint_survives_interruption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def simulate(cmd):
+                run = Path(tmp) / cmd[cmd.index("--run-id") + 1]
+                if "-r2-" in run.name:
+                    raise KeyboardInterrupt
+                run.mkdir()
+                rows = [dict(name="ok", status="passed"),
+                        dict(name="mac", status="skipped", skip_kind="unsupported_platform")]
+                (run / "report.json").write_text(json.dumps(dict(status="passed", scenarios=rows)))
+                return 0
+
+            argv = ["gate", "--root", tmp, "--scenarios-only", "--skip-build", "--repeat", "4",
+                    "--cleanup", "--checkpoint", "--run-id-prefix", "qa"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(e2e_gate.shutil, "which", return_value="x"), \
+                    mock.patch.object(e2e_gate.subprocess, "run", return_value=mock.Mock(returncode=0)), \
+                    mock.patch.object(e2e_gate, "git", return_value=""), mock.patch.object(e2e_gate, "run", simulate), \
+                    mock.patch.object(e2e_gate.os, "fsync") as sync:
+                with self.assertRaises(KeyboardInterrupt):
+                    e2e_gate.main()
+            data = json.loads((Path(tmp) / "qa-progress.json").read_bytes())
+            sync.assert_called_once()
+            self.assertEqual(len(data["steps"]), 2)
+            self.assertEqual(data["steps"][0]["skipped"][0]["kind"], "unsupported_platform")
+
+    def test_fixture_guards(self):
+        import qa_fixture as qa
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            qa.fresh(root)
+            for name in (".backend", ".env", ".env.bak"):
+                (root / name).mkdir()
+                with self.assertRaises(ValueError):
+                    qa.fresh(root)
+                (root / name).rmdir()
+            for host in ("linux", "darwin", "win32"):
+                with self.subTest(host=host), mock.patch.object(qa.os, "getuid", return_value=1000, create=True), \
+                        self.assertRaises(ValueError):
+                    qa.native(host, {}, root / ("long" * 32), None)
+
+    def test_counts_reject_empty_and_failed(self):
+        import qa
+        for line in ("", "test result: ok. 0 passed; 0 failed; 1 ignored",
+                     "test result: FAILED. 2 passed; 1 failed; 0 ignored"):
+            with self.assertRaises(ValueError):
+                qa.counts([line])
+        self.assertEqual(qa.counts(["test result: ok. 2 passed; 0 failed; 1 ignored"])["passed"], 2)
+
+
+    def test_entrypoint_recovery_and_refusals(self):
+        import contextlib
+        import io
+        import qa
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp).resolve()
+            stack.enter_context(mock.patch.object(qa, "TARGET", root / "target"))
+            logs = qa.TARGET / "logs"
+            with self.assertRaisesRegex(ValueError, "under repository target"):
+                qa.main(["status", "--logs", str(root / "outside")])
+            args = ["--logs", str(logs), "--tmp", str(root / "tmp"), "--fixture", "abcdef123456", "--qualified"]
+            src = dict(head="h", tree="t")
+            scope = dict(**src, fixture="sfsqa-abcdef123456", platform="linux", tags=["v0.3.0", "v0.3.4"])
+            stack.enter_context(mock.patch.object(qa, "preflight", return_value=scope))
+            stack.enter_context(mock.patch.object(qa, "source", return_value=src))
+            stack.enter_context(mock.patch.object(qa, "backend_identity", return_value={"id": 1}))
+            output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            calls = []
+
+            def fake(cmd, stage, options, log):
+                calls.append(stage)
+                log.write(b"test result: ok. 5 passed; 0 failed; 2 ignored\n")
+                if stage == "fmt" and calls.count(stage) == 1:
+                    log.write(b"error: secret-do-not-print\n" * 40)
+                    return 5
+                if stage not in ("pairs", "final"):
+                    return 0
+                prefix = cmd[cmd.index("--run-id-prefix") + 1]
+                steps = []
+                partial = stage == "pairs" and calls.count(stage) == 1
+                final = stage == "final"
+                repeat = 1 if final else int(cmd[cmd.index("--repeat") + 1])
+                self.assertEqual(repeat, 1 if final else (4 if partial else 2))
+                for i in range(1, (2 if partial else repeat) + 1):
+                    for step in (e2e_gate.STEPS if final else e2e_gate.SCENARIO_STEPS):
+                        run = e2e_gate.run_id_for(prefix, step, i, repeat)
+                        row = dict(run_id=run, step=step, iteration=i, passed=True, exit_code=0,
+                                   status="passed", scenarios=2, failed=[], skipped=[], cleaned=i < repeat)
+                        if step in ("forward", "crash"):
+                            count = 14 if step == "forward" else 9
+                            row.update(complete=True, matrix=dict(passed=count, total_cells=count, failed=0, skipped=0))
+                            if step == "forward":
+                                row["runs"] = {f"{run}-{tag}-{b}": dict(passed=n, total_cells=n, failed=0, skipped=0)
+                                               for tag in ("030", "034") for b, n in (("postgres", 4), ("valkey", 3))}
+                        steps.append(row)
+                data = dict(source_commit="h", source_dirty=False, platform="linux", run_id_prefix=prefix,
+                            steps=steps, iterations_run=i, repeat=repeat, passed=True, complete=True)
+                directory = logs / "runs"
+                directory.mkdir(exist_ok=True)
+                path = directory / (prefix + ("-progress.json" if partial else "-summary.json"))
+                if final and calls.count(stage) == 1:
+                    data["complete"] = False
+                path.write_text(json.dumps(data))
+                if partial:
+                    raise KeyboardInterrupt
+                return 0
+
+            stack.enter_context(mock.patch.object(qa, "launch", side_effect=fake))
+            self.assertEqual(qa.main(["run", *args]), 1)
+            self.assertEqual(calls, ["release", "fmt"])
+            if sys.platform == "linux":
+                self.assertTrue((root / "tmp" / f"studiofs-diagnostics-{qa.os.getuid()}").is_dir())
+            self.assertNotIn("secret-do-not-print", output.getvalue())
+            self.assertEqual(len(qa.load(logs)["attempts"][-1]["excerpt"]), 24)
+            for key in ("head", "tree", "platform", "config"):
+                with mock.patch.dict(scope, {key: "changed"}), self.assertRaises(ValueError):
+                    qa.main(["resume", *args])
+            self.assertEqual(qa.main(["resume", *args]), 1)
+            self.assertEqual(calls[-1], "pairs")
+            options = argparse.Namespace(logs=logs, fixture="abcdef123456", port=29000)
+            interrupted = qa.load(logs)
+            progress = next((logs / "runs").glob("*progress.json"))
+            pending = progress.with_suffix(".tmp")
+            pending.touch()
+            with self.assertRaises(ValueError):
+                qa.position(options, interrupted)
+            pending.unlink()
+            for invalid in (False, True):
+                with self.subTest(invalid=invalid):
+                    state = qa.load(logs)
+                    row = state["attempts"][-1]
+                    row.update(status="failed", exit=1)
+                    if invalid:
+                        del row["proof"]
+                        with self.assertRaises(ValueError):
+                            qa.position(options, state)
+                    else:
+                        self.assertEqual(qa.position(options, state)[1], 0)
+            self.assertEqual(qa.main(["resume", *args]), 1)
+            self.assertEqual(calls[-1], "final")
+            self.assertEqual(qa.main(["resume", *args]), 0)
+            self.assertEqual(calls.count("backend"), 1)
+            self.assertEqual(calls.count("pairs"), 2)
+            self.assertEqual(qa.main(["status", "--logs", str(logs)]), 0)
+            for path in (next(logs.glob("*-1.log")), next(logs.glob("*-0.log")), next((logs / "runs").glob("*progress.json")),
+                         logs / "summary.json"):
+                old = path.read_bytes()
+                path.write_bytes(b"{}")
+                with self.assertRaises((ValueError, KeyError)):
+                    qa.main(["resume", *args])
+                path.write_bytes(old)
+
+    def test_ignored_uses_native_bridge_and_owned_endpoints(self):
+        import qa
+        options = argparse.Namespace(tmp=Path("/tmp/fixture"))
+        with mock.patch.dict(qa.os.environ, {"STUDIOFS_S3_ENDPOINT": "foreign"}), \
+                mock.patch.object(qa.subprocess, "run") as child:
+            qa.launch(["cargo"], "ignored", options, None)
+            env = child.call_args.kwargs["env"]
+            self.assertEqual(env["STUDIOFS_RUN_PLATFORM_BRIDGE_MOUNT_TESTS"], "1")
+            self.assertTrue(env["STUDIOFS_S3_ENDPOINT"].startswith("http://127.0.0.1:"))
+            self.assertEqual(env["CARGO_TARGET_DIR"], str(qa.TARGET))
+            self.assertEqual(env["TMPDIR"], str(options.tmp))
+            self.assertNotIn("COMPOSE_PROJECT_NAME", env)
+
+    def test_linux_socket_budget_uses_owned_temp_not_cargo_target(self):
+        import qa_fixture as f
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(f, "probe"), \
+                mock.patch.object(f.os, "getuid", return_value=1000, create=True), \
+                mock.patch.object(f.os, "access", return_value=True), mock.patch.object(f.shutil, "which", return_value="x"):
+            binary = Path(directory) / "cli"
+            binary.write_bytes(b"fixture")
+            env = dict(STUDIOFS_V033_BIN=str(binary))
+            suffix = "/studiofs-diagnostics-1000/sfsdiag-4294967295-0000000000000000.sock"
+            tmp = Path("/" + "q" * (99 - len(suffix)))
+            with mock.patch.object(f, "TARGET", Path("/" + "t" * 82)):
+                f.native("linux", env, tmp, f.digest(binary))
+            with mock.patch.object(f, "TARGET", Path("/t")), self.assertRaisesRegex(ValueError, "--tmp"):
+                f.native("linux", env, Path(str(tmp)[:-1] + "é"), f.digest(binary))
+
+    def test_native_simulation(self):
+        import qa_fixture as f
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(f, "probe", return_value="RUNNING"), \
+                mock.patch.object(f.os, "access", return_value=True), mock.patch.object(f.shutil, "which", return_value="x"):
+            root = Path(tmp)
+            binary = root / "cli"
+            binary.write_bytes(b"test fixture")
+            mount = root / "mount"
+            mount.mkdir()
+            env = dict(STUDIOFS_V033_BIN=str(binary), STUDIOFS_E2E_MOUNT_ROOT=str(mount),
+                       STUDIOFS_WINFSP_TEST_MOUNT_POINT="Z:")
+            with mock.patch.object(f.os, "getuid", return_value=1000, create=True), \
+                    mock.patch.object(Path, "is_dir", return_value=True):
+                for host in ("linux", "darwin", "win32"):
+                    f.native(host, env, Path("/t"), f.digest(binary))
+                with self.assertRaises(ValueError):
+                    f.native("linux", env, Path("/t"), "wrong")
+
+    def test_mac_mount_root_after_pair(self):
+        import qa_fixture as f
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(f.os, "access", return_value=True):
+            root = Path(tmp)
+            mount = root / "mount"
+            volume = mount / "client" / "volume"
+            volume.mkdir(parents=True)
+            binary = root / "cli"
+            binary.write_bytes(b"fixture")
+            env = dict(STUDIOFS_V033_BIN=str(binary), STUDIOFS_E2E_MOUNT_ROOT=str(mount))
+            args = ("darwin", env, root, f.digest(binary))
+            with self.assertRaises(ValueError):
+                f.native(*args)
+            with mock.patch.object(Path, "is_dir", return_value=True):
+                f.native(*args, resume=True)
+                with mock.patch.object(f.os.path, "ismount", side_effect=lambda p: Path(p) == volume), \
+                        self.assertRaises(ValueError):
+                    f.native(*args, resume=True)
+            (volume / "unexpected").touch()
+            with self.assertRaises(ValueError):
+                f.native(*args, resume=True)
+
+    def test_no_implicit_fixture_reuse(self):
+        import qa_fixture as f
+        with mock.patch.object(f, "probe", side_effect=lambda *args: "foreign" if "name=" in str(args) else ""):
+            with self.assertRaises(ValueError):
+                f.namespace("sfsqa-example", False)
+
+    def test_reject_displaced_fixture_and_shared_target(self):
+        import qa_fixture as f
+        with mock.patch.object(f, "probe", return_value="already used"), self.assertRaises(ValueError):
+            f.namespace("sfsqa-example", False)
+        with mock.patch.object(f, "probe", return_value="ssh://remote"), self.assertRaises(ValueError):
+            f.docker()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -31,7 +31,7 @@ ARM64 packages are experimental and were not tested on ARM64 computers.
 | `aarch64-pc-windows.zip` | `aarch64-pc-windows-msvc.zip` | `aarch64-pc-windows-msvc` | Windows ARM64 | `windows-11-arm` |
 | `x86_64-linux-gnu.tar.gz` | `x86_64-unknown-linux-gnu.tar.gz` | `x86_64-unknown-linux-gnu` | Linux x86-64 | `ubuntu-24.04` |
 | `aarch64-linux-gnu.tar.gz` | `aarch64-unknown-linux-gnu.tar.gz` | `aarch64-unknown-linux-gnu` | Linux ARM64 | `ubuntu-24.04-arm` |
-| `aarch64-apple-darwin.tar.gz` | `aarch64-apple-darwin.tar.gz` | `aarch64-apple-darwin` | macOS Apple Silicon | `macos-15` |
+| `aarch64-apple-darwin.tar.gz` | `aarch64-apple-darwin.tar.gz` | `aarch64-apple-darwin` | macOS Apple Silicon | `macos-26` |
 
 Releases up to v0.2.2 name archives `studiofs-<version>-<full target triple>`.
 Starting with v0.2.3, `tools/release/package.py`
@@ -51,6 +51,10 @@ Windows code signing are not provided by this workflow. Linux 0.3.0 builds use
 Ubuntu 24.04's system libraries and are not portable to every older distribution
 or to musl/Alpine Linux. They require `libfuse3.so.3` and do not support systems
 that ship only `libfuse3.so.4`, such as Ubuntu 26.04. No 32-bit x86 or Intel macOS package is produced.
+
+The macOS 26 runner builds and tests with `MACOSX_DEPLOYMENT_TARGET=15.0`.
+Before packaging, the release job checks the arm64 slice, macOS 15.0 minimum
+and macFUSE linkage and rejects a dependency on MFMount.
 
 ## Standalone installer
 

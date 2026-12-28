@@ -978,6 +978,25 @@ fn mark_unclean_pg_local_graph(redb: &RedbMetaEngine, admission_pending: bool) -
     Ok(())
 }
 
+// A concurrent fork can retain another test's locked file description until exec,
+// even with close-on-exec. Exclude child launches from immediate close/reopen checks.
+#[cfg(test)]
+fn test_process_guard() -> std::sync::MutexGuard<'static, ()> {
+    static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+fn test_child_output(
+    command: &mut std::process::Command,
+    deadline: std::time::Duration,
+) -> std::process::Output {
+    let _guard = test_process_guard();
+    studiofs_test_support::output_within(command, deadline)
+}
+
 #[cfg(test)]
 mod baseline_fixtures;
 

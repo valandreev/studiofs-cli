@@ -114,9 +114,9 @@ manifest/lockfile, or that workflow, and also supports manual dispatch.
 | **License compliance** | `ubuntu-24.04` | Dependency license policy, notice generator self-check, downloadable review bundle, and post-publication release evidence check |
 | **Ubuntu Linux** | `ubuntu-24.04` | Workspace tests, local-first VFS checks, S3/PostgreSQL service-backed tests, one mounted Valkey scenario, and manual mounted libfuse3 E2E (`linux-e2e.yml`) |
 | **Rocky Linux** | `rockylinux:9` container | Workspace tests; mounted libfuse3 release validation is required on Rocky 9.4+ |
-| **macOS** | `macos-latest` | Clippy + tests for macOS-owned crates |
+| **macOS** | `macos-26` | Clippy + tests for macOS-owned crates |
 | **Windows** | `windows-latest` | Clippy + tests — explicit `studiofs-winfsp` unit step (exercises `cfg(windows)` code paths) |
-| **Payload read regression** | `windows-latest`, `macos-latest` | Automatic Windows read-advice regression and cache Clippy; macOS concurrency regression and public unbuffered-read API test; commands in [tests.md](tests.md#payload-read-regression-gate) |
+| **Payload read regression** | `windows-latest`, `macos-26` | Automatic Windows read-advice regression and cache Clippy; macOS concurrency regression and public unbuffered-read API test; commands in [tests.md](tests.md#payload-read-regression-gate) |
 | **Windows installer** | `windows-2025` | The [installer workflow](../.github/workflows/windows-installer.yml) runs on installer changes or manual dispatch. It exercises PowerShell with a local x64 ZIP fixture and WinFsp, without a mount. |
 
 macOS and Windows jobs include named steps for backend-specific crates so

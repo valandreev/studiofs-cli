@@ -52,11 +52,11 @@ reads for recently written data without an upstream data store.
 | **Feasibility** | Enabled when the runner exposes `/dev/fuse` |
 | **Gating** | Manual/operator dispatch; Ubuntu first, Rocky 9.4 required |
 
-### macOS — `macos-latest` (GitHub-hosted)
+### macOS — `macos-26` (GitHub-hosted)
 
 | Aspect | Detail |
 |--------|--------|
-| **Runner** | `macos-latest` |
+| **Runner** | `macos-26` |
 | **Driver** | macFUSE (`brew install --cask macfuse`) |
 | **Mount mode** | StudioFS native macFUSE bridge |
 | **Feasibility** | **Low on hosted runners** — macFUSE installs a system extension that typically requires a reboot or Security & Privacy approval before the kernel extension loads. `brew install` alone does not guarantee the kext is active. |

@@ -133,6 +133,14 @@ Read these entry points as needed:
 - Load `.env` only when the requested test needs it; import values without
   printing the file or secrets. Put temporary artifacts under `target/`.
 
+## Qualification workflow
+
+Use the [pre-sprint checklist and handoff](docs/lean-qa.md) at phase boundaries.
+Keep one implementation owner and one integrated independent review. Report
+material events only and measure raw provider tokens or explicit proxies.
+No workflow budget reduces required tests or safety review. Native qualification
+still requires explicit authorization.
+
 ## Validation and delivery
 
 - Run the smallest relevant `cargo test -p ...`, `cargo check -p ...`, and

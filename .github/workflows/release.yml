@@ -102,7 +102,7 @@ jobs:
             image: ubuntu:26.04
             variant: -fuse4
             abi: 4
-          - runner: macos-15
+          - runner: macos-26
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
     steps:
@@ -125,6 +125,7 @@ jobs:
       - name: Install macFUSE headers and exclude MFMount
         if: runner.os == 'macOS'
         run: |
+          echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
           brew install --cask macfuse
           mkdir -p "$RUNNER_TEMP/no-mfmount"
           echo "STUDIOFS_MFMOUNT_FRAMEWORK_DIR=$RUNNER_TEMP/no-mfmount" >> "$GITHUB_ENV"
@@ -151,7 +152,19 @@ jobs:
         run: |
           mkdir -p target/release-assets
           binary="target/$TARGET/release/studiofs"
+          set -eo pipefail
           lipo "$binary" -verify_arch arm64
+          test "$(lipo -archs "$binary")" = arm64
+          xcrun vtool -show-build "$binary" | tee "target/build-version-$TARGET.txt"
+          # Require one macOS load command with the supported deployment target.
+          awk '
+            $1 == "platform" { platforms++; if ($2 != "MACOS") bad = 1 }
+            $1 == "minos" { minima++; if (NF != 2 || $2 !~ /^15[.]0([.]0)?$/) bad = 1 }
+            END { if (bad || platforms != 1 || minima != 1) exit 1 }
+          ' "target/build-version-$TARGET.txt" || {
+            echo "Expected macOS minos 15.0 in the arm64 executable" >&2
+            exit 1
+          }
           otool -L "$binary" | tee "target/release-assets/linkage-$TARGET.txt"
           grep -F 'libfuse.2.dylib' "target/release-assets/linkage-$TARGET.txt"
           if grep -F 'MFMount' "target/release-assets/linkage-$TARGET.txt"; then

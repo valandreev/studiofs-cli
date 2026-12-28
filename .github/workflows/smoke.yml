@@ -35,7 +35,9 @@ jobs:
   # coverage requires a self-hosted runner. See docs/smoke-test-strategy.md.
   macos-macfuse:
     name: macOS macFUSE Smoke
-    runs-on: macos-latest
+    runs-on: macos-26
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     timeout-minutes: 20
     continue-on-error: true
     steps:
