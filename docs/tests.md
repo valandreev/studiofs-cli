@@ -359,8 +359,8 @@ Before a release, run `tools/release/e2e_gate.py` once on each release platform:
 Windows/WinFSP, Linux/FUSE and macOS/macFUSE. Run it from a clean commit,
 because the summary records the source commit. The script refuses uncommitted
 changes unless `--allow-dirty` is passed, and such a run is not release evidence.
-It needs Cargo, Python 3.11+, Docker Compose, the native mount driver, an
-authenticated `gh` CLI and local Git tags for the required published sources.
+It needs Cargo, Python 3.11+, Docker Compose, the native mount driver, access to
+public GitHub releases and local Git tags for the required published sources.
 On Windows, run `python` instead of `python3`.
 
 ```sh
@@ -376,17 +376,17 @@ Then it runs four steps, each with its own run id `<prefix>-<step>`:
 | `scenarios` | `studiofs-e2e run --scenario release-gate` with the release binary | Excludes fixture capture, the Janitor benchmark, the forward-compat matrix and Valkey-only scenarios. Scenarios for another OS, such as `mounted-macos-mmap-exec` off macOS, are reported as `skipped`. |
 | `valkey` | `studiofs-e2e run --scenario mounted-metadata-access-revocation-valkey --meta-backend valkey` | The Valkey-only release scenarios (`VALKEY_SCENARIOS` in the gate), which the PostgreSQL `release-gate` run would only skip. Part of `--scenarios-only`. |
 | `forward` | `tools/test_successor/run_compat_matrix.py --release-forward` | For 0.3 patches, upgrade from [the two required sources](persisted-format-compatibility.md#forward-verification-for-03-patches) on PostgreSQL and Valkey. Count 0.3.0 once for 0.3.1. |
-| `crash` | `tools/test_successor/run_compat_matrix.py --crash-rollback` | Separate synthetic successor and fault-injection controls, including the fenced `v0.2.4` and format-5 `v0.2.2` cases. |
+| `crash` | `tools/test_successor/run_compat_matrix.py --crash-rollback` | Synthetic successor and crash/rollback fault injection. Historical binaries are opt-in for standalone runs. |
 
-The forward step reads the workspace version from `Cargo.toml`. For 0.3.4
-it requires published `v0.3.0` and `v0.3.3` and their host archive checksums.
+The forward step reads the workspace version from `Cargo.toml`. For 0.3.5
+it requires published `v0.3.0` and `v0.3.4` and their host archive checksums.
 It verifies each archive, binary, tagged lockfile and build provenance before
 starting the backend runs. A missing release fails the step. Each source has
 a backend summary and separate PostgreSQL and Valkey sandboxes under
 `<root>/<prefix>-forward/`. Require four PostgreSQL cells and three Valkey
 cells per source, with no skips and a final tree for each run.
 
-Before it builds, the gate checks that `cargo`, `docker` and `gh` are on `PATH`
+Before it builds, the gate checks that `cargo` and `docker` are on `PATH`
 and that `docker info` reaches a running engine. On macOS that engine is
 OrbStack through its Docker context, so start OrbStack first. Every step runs even when an earlier one fails. The gate prints a summary,
 writes `target/e2e-runs/<prefix>-summary.json` with each step's status,
@@ -645,7 +645,7 @@ no regressions.
 `mounted-forward-compat-matrix` (alias `forward-compat-matrix`) is the opt-in
 mounted compatibility matrix. Its standalone synthetic mode runs the workspace baseline binary, the compiled
 `test-successor` binary (successor build, verified via
-`python3 tools/test_successor/build.py --require-complete`), and the published
+`python3 tools/test_successor/build.py --require-complete`), and optionally the published
 `v0.2.4` binary against isolated Docker Compose PostgreSQL and RustFS services
 with a separate local `redb` per client. It writes
 `artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json`
@@ -658,7 +658,7 @@ cross-backend runs) append to the `pairs` array in that report.
 python3 tools/test_successor/run_compat_matrix.py --run-id release-matrix --retain always
 ```
 
-The wrapper downloads and SHA-256-verifies the host's published `v0.2.4`
+With `--include-legacy`, the wrapper uses authenticated `gh` to download and SHA-256-verify the published `v0.2.4`
 binary on Windows, Linux and Apple-silicon macOS, and the `v0.2.2` binary
 when `--crash-rollback` is passed. `--v024-bin`/`--v022-bin` use a local binary
 instead, and `--skip-v024`/`--skip-v022` leave those cells out. The published
@@ -671,11 +671,10 @@ and adds that directory to `LD_LIBRARY_PATH`. libfuse 3.17+ still exports the
 On Windows/WinFSP, native POSIX `setxattr`/`getxattr` syscalls are reported as
 platform-gated (`skipped`), while the xattr capability cutover and refusal
 (`event.set_user_xattr.v1`) run on every platform. The fenced `v0.2.4` cell
-runs alongside the baseline and compiled successor pair wherever the wrapper
-has a published binary for the host.
+runs only when explicitly selected and a binary is available.
 
 For crash recovery, run the same registered scenario with the crash and rollback
-checks enabled. Verify the native v0.2.2 and v0.2.4 binaries against their
+checks enabled. For optional historical coverage, verify the native v0.2.2 and v0.2.4 binaries against their
 published release checksums. The v0.2.2 binary provides the format-5 adoption
 case. Use a fresh run ID and keep the report and CLI logs.
 

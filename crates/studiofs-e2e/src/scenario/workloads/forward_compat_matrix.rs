@@ -1,7 +1,7 @@
 //! Supported-release forward-compatibility integration and mounted E2E matrix.
 //!
 //! Runs the 0.2.5 baseline binary and the compiled, versioned `test-successor`
-//! binary — plus the published `v0.2.4` binary for the fenced-client
+//! binary — optionally with the published `v0.2.4` binary for the fenced-client
 //! upgrade cell — against isolated Compose PostgreSQL + RustFS services with a
 //! dedicated local `redb` database per client.
 //!
@@ -758,7 +758,10 @@ impl Scenario for MountedForwardCompatMatrix {
         // Run the published v0.2.4 -> 0.2.5 adoption/fencing pair first while the Compose
         // PostgreSQL database is still at core schema <= 1, before the compiled test-successor
         // applies its irreversible core schema v2 migration.
-        let (v024_pair, v024_cleanup_failed) = run_fenced_v024_pair(&config, &binaries);
+        // An unrequested historical cell is outside the gate, not a skipped requirement.
+        let v024_pair = (binaries.v024_bin.is_some() || binaries.require_v024)
+            .then(|| run_fenced_v024_pair(&config, &binaries));
+        let v024_cleanup_failed = v024_pair.as_ref().is_some_and(|(_, failed)| *failed);
         let v022_pair = if crash_rollback_enabled() && !v024_cleanup_failed {
             env::var_os(V022_BIN_ENV)
                 .map(PathBuf::from)
@@ -789,7 +792,10 @@ impl Scenario for MountedForwardCompatMatrix {
             run_baseline_successor_pair(context, &config, &compose, &binaries, &mut primary_pair)
         };
 
-        let mut pairs = vec![primary_pair, v024_pair];
+        let mut pairs = vec![primary_pair];
+        if let Some((pair, _)) = v024_pair {
+            pairs.push(pair);
+        }
         if let Some((pair, _)) = v022_pair {
             pairs.push(pair);
         }
@@ -1082,8 +1088,7 @@ fn resolve_matrix_binaries(baseline_bin: &Path) -> Result<MatrixBinaries, Scenar
 
     let v024_bin = env::var_os(V024_BIN_ENV)
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(default_cached_v024_bin);
+        .map(PathBuf::from);
     let require_v024 = env::var(REQUIRE_V024_ENV)
         .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
         .unwrap_or(false);
@@ -1096,16 +1101,6 @@ fn resolve_matrix_binaries(baseline_bin: &Path) -> Result<MatrixBinaries, Scenar
         source_commit,
         source_dirty,
     })
-}
-
-fn default_cached_v024_bin() -> Option<PathBuf> {
-    let exe = if cfg!(windows) {
-        "studiofs.exe"
-    } else {
-        "studiofs"
-    };
-    let candidate = PathBuf::from("target/sfs-1002-published/v0.2.4/bin").join(exe);
-    candidate.is_file().then_some(candidate)
 }
 
 fn query_version_identities(
@@ -2732,7 +2727,7 @@ fn run_fenced_v024_pair(
             CellStatus::Skipped
         };
         let detail = format!(
-            "published v0.2.4 binary not provided (set {V024_BIN_ENV} or run tools/test_successor/run_compat_matrix.py)"
+            "published v0.2.4 binary not provided (set {V024_BIN_ENV} or pass --include-legacy to run_compat_matrix.py)"
         );
         return (
             ReleasePairReport {

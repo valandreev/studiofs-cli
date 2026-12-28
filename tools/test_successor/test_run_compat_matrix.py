@@ -9,6 +9,8 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -49,6 +51,22 @@ class HostKeyTests(unittest.TestCase):
 
 
 class DownloadRetryTests(unittest.TestCase):
+    def test_public_retry_and_refusal(self):
+        with mock.patch.object(urllib.request, "build_opener") as build, mock.patch.object(rcm.time, "sleep") as sleep:
+            fetch = build.return_value.open
+            fetch.side_effect = [urllib.error.HTTPError("url", 503, "busy", {}, None), io.BytesIO(b"ok")]
+            self.assertEqual(rcm.public_release("v0.3.4"), b"ok")
+            sleep.assert_called_once_with(5)
+            fetch.side_effect = urllib.error.HTTPError("url", 403, "denied", {}, None)
+            with self.assertRaisesRegex(ValueError, "403"):
+                rcm.public_release("v0.3.4")
+            self.assertEqual(fetch.call_count, 3)
+
+    def test_refuse_untrusted_release_redirects(self):
+        for url in ("http://github.com/path", "https://example.org/path"):
+            with self.assertRaises(ValueError):
+                rcm.GitHubRedirect().redirect_request(None, None, 302, "", {}, url)
+
     def test_retries_transient_failure_then_succeeds(self) -> None:
         failure = rcm.subprocess.CalledProcessError(1, ["gh"])
         with mock.patch.object(rcm.subprocess, "run", side_effect=[failure, None]) as run, mock.patch.object(
@@ -330,18 +348,20 @@ class ForwardGateTests(unittest.TestCase):
         self.enterContext(mock.patch.object(rcm, "host_key", return_value=("windows", "x86_64")))
         self.enterContext(mock.patch.object(rcm, "studiofs_exe_name", return_value="studiofs"))
         self.enterContext(mock.patch.object(rcm, "libfuse3_soname_shim", return_value=None))
+        self.enterContext(mock.patch.object(urllib.request, "build_opener", return_value=mock.Mock(open=self.open_url)))
         self.enterContext(mock.patch.object(rcm.subprocess, "check_output", side_effect=self.output))
         self.enterContext(mock.patch.object(rcm.subprocess, "run", side_effect=self.run_command))
 
     def workspace(self, release):
         (self.repo / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{release}"\n')
 
-    def output(self, cmd, **kwargs):
-        if cmd[:3] == ["gh", "release", "view"]:
-            tag = cmd[3]
+    def open_url(self, url, timeout):
+        prefix = "https://api.github.com/repos/valandreev/studiofs-cli/releases/tags/"
+        if url.startswith(prefix):
+            tag = url.removeprefix(prefix)
             self.lookups.append(tag)
             if tag == self.missing:
-                raise rcm.subprocess.CalledProcessError(1, cmd)
+                raise urllib.error.HTTPError(url, 404, "missing", {}, None)
             name = f"studiofs-{tag[1:]}-x86_64-pc-windows.zip"
             info = {"source_commit": tag, "version": tag[1:], "binary_sha256": hashlib.sha256(tag.encode()).hexdigest(),
                     "cargo_lock_sha256": hashlib.sha256(self.lock.encode()).hexdigest()}
@@ -352,11 +372,14 @@ class ForwardGateTests(unittest.TestCase):
             self.archive = data.getvalue()
             digest = "0" * 64 if self.bad_checksum else hashlib.sha256(self.archive).hexdigest()
             self.checksum = f"{digest}  {name}\n".encode()
-            return json.dumps({"tagName": tag, "isDraft": self.draft, "isPrerelease": self.prerelease,
-                               "assets": [{"name": name}, {"name": name + ".sha256"}]}).encode()
-        if cmd[:3] == ["gh", "release", "download"]:
-            self.assertEqual(cmd[cmd.index("--pattern") + 1], self.checksum.decode().split()[1] + ".sha256")
-            return self.checksum
+            return io.BytesIO(json.dumps({"tag_name": tag, "draft": self.draft, "prerelease": self.prerelease,
+                                          "assets": [{"name": name}, {"name": name + ".sha256"}]}).encode())
+        name = self.checksum.decode().split()[1]
+        asset = f"https://github.com/valandreev/studiofs-cli/releases/download/{self.lookups[-1]}/{name}"
+        self.assertIn(url, (asset, asset + ".sha256"))
+        return io.BytesIO(self.archive if url == asset else self.checksum)
+
+    def output(self, cmd, **kwargs):
         if cmd[:2] == ["cargo", "metadata"]:
             return json.dumps(WorkspaceRedbTests.metadata({
                 "studiofs-cache": [("redb5", None)], "studiofs-meta": [("redb5", None)],
@@ -370,11 +393,7 @@ class ForwardGateTests(unittest.TestCase):
         self.fail(cmd)
 
     def run_command(self, cmd, **kwargs):
-        if cmd[:3] == ["gh", "release", "download"]:
-            self.assertIn(cmd[3], self.lookups, "unexpected release download")
-            name = cmd[cmd.index("--pattern") + 1]
-            (Path(cmd[cmd.index("--dir") + 1]) / name).write_bytes(self.archive)
-        elif cmd[1] == "backend-matrix":
+        if cmd[1] == "backend-matrix":
             inputs = json.loads(kwargs["env"][rcm.MIXED_RELEASE_INPUTS_ENV])
             self.executed.append(inputs["baseline_tag"])
             prefix = cmd[cmd.index("--run-id-prefix") + 1]
@@ -402,6 +421,45 @@ class ForwardGateTests(unittest.TestCase):
     def gate(self, *args):
         with mock.patch.object(sys, "argv", ["matrix", *args]):
             return rcm.main()
+
+    def test_crash_defaults_to_synthetic_even_with_legacy_environment(self):
+        legacy = {"STUDIOFS_E2E_V024_BIN", "STUDIOFS_E2E_V022_BIN", "STUDIOFS_E2E_REQUIRE_V024"}
+        with (
+            mock.patch.object(rcm, "download_release_asset", side_effect=AssertionError("legacy download")),
+            mock.patch.dict(rcm.os.environ, dict.fromkeys(legacy, "stale")),
+            mock.patch.object(rcm.subprocess, "run", return_value=rcm.subprocess.CompletedProcess([], 0)) as run,
+        ):
+            self.assertEqual(self.gate("--skip-build", "--crash-rollback"), 0)
+        run.assert_called_once()
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(env["STUDIOFS_E2E_CRASH_ROLLBACK"], "1")
+        self.assertFalse(legacy.intersection(env))
+
+    def test_explicit_legacy_paths(self):
+        binary = str(self.repo / "target/debug/studiofs")
+        with mock.patch.object(rcm.subprocess, "run", return_value=rcm.subprocess.CompletedProcess([], 0)) as run:
+            self.assertEqual(self.gate("--skip-build", "--crash-rollback", "--v024-bin", binary,
+                                       "--v022-bin", binary), 0)
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(env["STUDIOFS_E2E_V024_BIN"], binary)
+        self.assertEqual(env["STUDIOFS_E2E_V022_BIN"], str(Path(binary).resolve()))
+
+    def test_opt_in_download_respects_skip(self):
+        binary = self.repo / "target/debug/studiofs"
+        with (
+            mock.patch.object(rcm, "ensure_published_binary", side_effect=lambda repo, tag, path, skip:
+                              None if skip else binary),
+            mock.patch.object(rcm.subprocess, "run", return_value=rcm.subprocess.CompletedProcess([], 0)) as run,
+        ):
+            self.assertEqual(self.gate("--skip-build", "--crash-rollback", "--include-legacy", "--skip-v022"), 0)
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(env["STUDIOFS_E2E_V024_BIN"], str(binary))
+        self.assertNotIn("STUDIOFS_E2E_V022_BIN", env)
+
+    def test_public_patch_needs_no_gh(self):
+        self.workspace("0.3.5")
+        self.assertEqual(self.gate("--release-forward", "--skip-build"), 0)
+        self.assertEqual(self.executed, ["v0.3.0", "v0.3.4"])
 
     def test_exact_stable_sources_on_both_backends(self):
         for patch, tags in [(1, ["v0.3.0"]), (2, ["v0.3.0", "v0.3.1"]), (3, ["v0.3.0", "v0.3.2"]),
