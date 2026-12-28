@@ -5,23 +5,22 @@ Standalone synthetic mode:
 1. Builds and verifies the workspace and compiled `test-successor` binaries
    via `tools/test_successor/build.py --require-complete`.
 2. Builds `studiofs-e2e`.
-3. Downloads and SHA-256-verifies the host's published `v0.2.4` binary for
-   the fenced-client upgrade cell (or uses `--v024-bin`), and with
-   `--crash-rollback` the `v0.2.2` binary for format-5 adoption (or
-   `--v022-bin`). A host without a published asset skips those cells.
+3. Optionally add historical v0.2.4 and (with --crash-rollback) v0.2.2
+   cells via --include-legacy (verified gh downloads) or explicit binary paths.
 4. Runs `studiofs-e2e run mounted-forward-compat-matrix --infra compose` and
    prints the path to the published `forward-compat-matrix.json` artifact.
 
 For 0.3 patch candidates, --release-forward and --mixed-baseline-workspace
 upgrade published 0.3.0 and the preceding patch on PostgreSQL and Valkey.
 --historical-028 selects only the optional 0.2.8 migration. These modes
-require Python 3.11+, authenticated gh and the corresponding local Git tags.
+require Python 3.11+ and local Git tags. Only historical downloads need gh.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -30,6 +29,9 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -161,7 +163,36 @@ def read_archive_member(archive: Path, basename: str) -> bytes:
 DOWNLOAD_RETRY_DELAYS_SECONDS = (5, 20)
 
 
+class GitHubRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urlsplit(newurl)
+        if target.scheme != "https" or target.hostname not in {
+            "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+        }:
+            raise ValueError("unexpected GitHub release redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def public_release(tag: str, name: str | None = None) -> bytes:
+    project = "valandreev/studiofs-cli"
+    url = (f"https://github.com/{project}/releases/download/{tag}/{name}" if name else
+           f"https://api.github.com/repos/{project}/releases/tags/{tag}")
+    opener = urllib.request.build_opener(GitHubRedirect())
+    for delay in (*DOWNLOAD_RETRY_DELAYS_SECONDS, None):
+        try:
+            with opener.open(url, timeout=60) as response:
+                return response.read()
+        except (OSError, http.client.HTTPException) as error:
+            if delay is None or (isinstance(error, urllib.error.HTTPError) and error.code < 500):
+                raise ValueError(f"cannot read public release {tag} {name or 'metadata'}: {error}") from error
+            print(f"note: public release {tag} download failed; retrying in {delay}s", file=sys.stderr)
+            time.sleep(delay)
+
+
 def download_release_asset(repo: Path, tag: str, name: str, work_dir: Path) -> None:
+    if tag.startswith("v0.3."):
+        (work_dir / name).write_bytes(public_release(tag, name))
+        return
     command = ["gh", "release", "download", tag, "--pattern", name, "--dir", str(work_dir), "--clobber"]
     for delay in (*DOWNLOAD_RETRY_DELAYS_SECONDS, None):
         try:
@@ -174,26 +205,19 @@ def download_release_asset(repo: Path, tag: str, name: str, work_dir: Path) -> N
             time.sleep(delay)
 
 
-def published_patch_asset(repo: Path, tag: str) -> tuple[str, str]:
+def published_patch_asset(tag: str) -> tuple[str, str]:
     os_name, cpu = host_key()
     suffix = {"linux": "linux-gnu.tar.gz", "macos": "apple-darwin.tar.gz", "windows": "pc-windows.zip"}
     if os_name not in suffix or cpu not in ("x86_64", "aarch64"):
         raise ValueError(f"unsupported host for {tag}: {host_key()}")
     name = f"studiofs-{tag[1:]}-{cpu}-{suffix[os_name]}"
     sidecar = name + ".sha256"
-    try:
-        release = json.loads(subprocess.check_output(
-            ["gh", "release", "view", tag, "--json", "tagName,isDraft,isPrerelease,assets"], cwd=repo
-        ))
-        if release["tagName"] != tag or release["isDraft"] is not False or release["isPrerelease"] is not False:
-            raise ValueError(f"required stable release {tag} is not published")
-        if not {name, sidecar} <= {asset["name"] for asset in release["assets"]}:
-            raise ValueError(f"required release {tag} lacks {name} or its checksum")
-        checksum = subprocess.check_output(
-            ["gh", "release", "download", tag, "--pattern", sidecar, "--output", "-"], cwd=repo
-        ).decode("ascii").split()
-    except subprocess.CalledProcessError as error:
-        raise ValueError(f"cannot read required published release {tag} and checksum for {name}") from error
+    release = json.loads(public_release(tag))
+    if release["tag_name"] != tag or release["draft"] is not False or release["prerelease"] is not False:
+        raise ValueError(f"required stable release {tag} is not published")
+    if not {name, sidecar} <= {asset["name"] for asset in release["assets"]}:
+        raise ValueError(f"required release {tag} lacks {name} or its checksum")
+    checksum = public_release(tag, sidecar).decode("ascii").split()
     if len(checksum) != 2 or checksum[1] != name or not re.fullmatch("[0-9a-f]{64}", checksum[0]):
         raise ValueError(f"invalid published SHA-256 for {name}")
     return name, checksum[0]
@@ -223,7 +247,7 @@ def ensure_published_binary(
     work_dir = repo / "target" / "sfs-1002-published" / tag
     work_dir.mkdir(parents=True, exist_ok=True)
     archive = work_dir / name
-    # A cached archive can be partial: gh writes the destination in place.
+    # A previous partial download must never be used as a verified archive.
     if not archive.is_file() or sha256_file(archive) != expected:
         download_release_asset(repo, tag, name, work_dir)
     actual = sha256_file(archive)
@@ -372,7 +396,7 @@ def forward_tags(release: str, *, mixed: bool = False) -> tuple[str, ...]:
 def mixed_pair_inputs(repo: Path, tag: str = V025_TAG) -> tuple[Path, dict]:
     candidate_release = workspace_release(repo)
     patch = tag.startswith("v0.3.")
-    published = published_patch_asset(repo, tag) if patch else PUBLISHED_ASSETS.get((tag, *host_key()))
+    published = published_patch_asset(tag) if patch else PUBLISHED_ASSETS.get((tag, *host_key()))
     baseline = ensure_published_binary(repo, tag, None, False, asset=published)
     if baseline is None or published is None:
         raise ValueError(f"the required {tag} release asset is unavailable for {host_key()}")
@@ -428,11 +452,12 @@ def main() -> int:
     parser.add_argument("--retain", default="always")
     parser.add_argument("--port-range", default=None)
     parser.add_argument("--timeout", default=None)
+    parser.add_argument("--include-legacy", action="store_true", help="opt in to historical v0.2.4 and crash v0.2.2 cells")
     parser.add_argument("--v024-bin", default=None)
     parser.add_argument(
         "--v022-bin",
         default=None,
-        help="verified native v0.2.2 binary for format-5 adoption; used only with --crash-rollback, downloaded when omitted",
+        help="verified native v0.2.2 binary for format-5 adoption; used only with --crash-rollback",
     )
     parser.add_argument(
         "--skip-v022", action="store_true", help="with --crash-rollback, leave the v0.2.2 cell out"
@@ -451,7 +476,8 @@ def main() -> int:
     )
     args = parser.parse_args()
     published = args.mixed_baseline_workspace or args.release_forward or args.historical_028
-    if published and any((args.crash_rollback, args.v024_bin, args.v022_bin, args.skip_v024, args.skip_v022)):
+    if published and any((args.include_legacy, args.crash_rollback, args.v024_bin, args.v022_bin,
+                          args.skip_v024, args.skip_v022)):
         parser.error("published release mode runs independently of the synthetic and legacy cells")
     if args.mixed_baseline_workspace and args.skip_build:
         parser.error("--mixed-baseline-workspace builds the candidate from the current locked workspace")
@@ -460,7 +486,9 @@ def main() -> int:
     manifest_path = repo / "target" / "test-successor" / "manifest.json"
 
     env = os.environ.copy()
-    env.pop(MIXED_RELEASE_INPUTS_ENV, None)
+    for key in (MIXED_RELEASE_INPUTS_ENV, "STUDIOFS_E2E_V024_BIN", "STUDIOFS_E2E_V022_BIN",
+                "STUDIOFS_E2E_REQUIRE_V024", "STUDIOFS_E2E_CRASH_ROLLBACK"):
+        env.pop(key, None)
     tags = ()
     if published:
         release = workspace_release(repo)
@@ -569,14 +597,18 @@ def main() -> int:
     baseline_bin = repo / manifest["baseline_binary"]
     env["STUDIOFS_E2E_SUCCESSOR_MANIFEST"] = str(manifest_path)
     env["STUDIOFS_E2E_SUCCESSOR_BIN"] = str(repo / manifest["binary"])
-    v024_bin = ensure_published_binary(repo, V024_TAG, args.v024_bin, args.skip_v024)
+    v024_bin = ensure_published_binary(
+        repo, V024_TAG, args.v024_bin, args.skip_v024 or not (args.include_legacy or args.v024_bin)
+    )
     if v024_bin is not None:
         env["STUDIOFS_E2E_V024_BIN"] = str(v024_bin)
         env["STUDIOFS_E2E_REQUIRE_V024"] = "1"
         published_binaries.append(v024_bin)
     if args.crash_rollback:
         env["STUDIOFS_E2E_CRASH_ROLLBACK"] = "1"
-        v022_bin = ensure_published_binary(repo, V022_TAG, args.v022_bin, args.skip_v022)
+        v022_bin = ensure_published_binary(
+            repo, V022_TAG, args.v022_bin, args.skip_v022 or not (args.include_legacy or args.v022_bin)
+        )
         if v022_bin is not None:
             env["STUDIOFS_E2E_V022_BIN"] = str(v022_bin.resolve(strict=True))
             published_binaries.append(v022_bin)

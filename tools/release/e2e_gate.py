@@ -2,8 +2,8 @@
 """Pre-release mounted E2E gate: build everything and run every E2E scenario on this host.
 
 Run it once on each release platform (Windows/WinFSP, Linux/FUSE, macOS/macFUSE).
-It needs Cargo, Python 3, Docker Compose, the native mount driver and an
-authenticated `gh` CLI for published binaries. Forward upgrades need Python 3.11+.
+It needs Cargo, Python 3, Docker Compose, the native mount driver and access to
+public GitHub releases. Forward upgrades need Python 3.11+.
 
 Steps:
 1. Refuses a dirty worktree (release evidence must name a clean commit) unless
@@ -208,7 +208,7 @@ def main() -> int:
     if args.scenarios_only:
         args.allow_dirty = True
 
-    missing = [tool for tool in ("cargo", "docker", "gh") if shutil.which(tool) is None]
+    missing = [tool for tool in ("cargo", "docker") if shutil.which(tool) is None]
     if missing:
         print(f"missing required tools on PATH: {', '.join(missing)}", file=sys.stderr)
         return 2
