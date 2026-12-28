@@ -252,31 +252,7 @@ AND COALESCE((SELECT policy_epoch FROM volume_protocol WHERE vol=$1),0)=$7",
 pub(super) mod tests {
     use super::*;
     use crate::shared_metadata::byos::tests::*;
-    use studiofs_data::crypto::{
-        VolumeMasterKey,
-        byos::{Binding, Credentials, Sealed},
-    };
-    fn binding(k: credentials::Key) -> Binding {
-        Binding {
-            volume_uuid: uuid::Uuid::from_bytes(k.volume),
-            attachment_id: uuid::Uuid::from_bytes(k.attachment),
-            generation: k.generation.try_into().unwrap(),
-            cred_ref: uuid::Uuid::from_bytes(k.reference),
-        }
-    }
-    fn seal(k: credentials::Key) -> Result<credentials::Envelope> {
-        let sealed = binding(k)
-            .seal_for_install(
-                &VolumeMasterKey::from_bytes([42; 32]),
-                Credentials::new(&[31; 19], &[93; 37]).unwrap(),
-            )
-            .unwrap();
-        Ok(credentials::Envelope {
-            nonce: sealed.nonce,
-            body: sealed.body,
-            tag: sealed.tag,
-        })
-    }
+    use studiofs_data::crypto::{VolumeMasterKey, byos::Sealed};
     pub(in crate::pg_engine) async fn fixture_apply(
         client: &mut Client,
         vol: i64,
@@ -508,3 +484,7 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
         task.await.unwrap().unwrap();
     }
 }
+
+#[cfg(all(test, feature = "redis"))]
+#[path = "../redis_engine/byos/portable.rs"]
+mod portable;

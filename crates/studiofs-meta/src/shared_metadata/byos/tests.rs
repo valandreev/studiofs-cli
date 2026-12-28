@@ -407,3 +407,29 @@ fn replay_rejects_reused_root_and_exhaustion() {
         Err(Error::Exhausted)
     );
 }
+
+use studiofs_data::crypto::{
+    VolumeMasterKey,
+    byos::{Binding, Credentials},
+};
+pub(crate) fn binding(k: credentials::Key) -> Binding {
+    Binding {
+        volume_uuid: uuid::Uuid::from_bytes(k.volume),
+        attachment_id: uuid::Uuid::from_bytes(k.attachment),
+        generation: k.generation.try_into().unwrap(),
+        cred_ref: uuid::Uuid::from_bytes(k.reference),
+    }
+}
+pub(crate) fn seal(k: credentials::Key) -> Result<credentials::Envelope> {
+    let sealed = binding(k)
+        .seal_for_install(
+            &VolumeMasterKey::from_bytes([42; 32]),
+            Credentials::new(&[31; 19], &[93; 37]).unwrap(),
+        )
+        .unwrap();
+    Ok(credentials::Envelope {
+        nonce: sealed.nonce,
+        body: sealed.body,
+        tag: sealed.tag,
+    })
+}

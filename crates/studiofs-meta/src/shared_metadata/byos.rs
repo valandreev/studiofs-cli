@@ -7,7 +7,9 @@
     )
 )]
 use std::collections::BTreeMap;
+pub(crate) mod archive;
 mod codec;
+pub(crate) mod credentials;
 mod local;
 use codec::digest;
 #[cfg(test)]

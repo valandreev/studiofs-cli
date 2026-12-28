@@ -2,33 +2,7 @@
 use super::*;
 use crate::schema::AccessLevel;
 
-pub(super) struct Key {
-    pub(super) volume: Id,
-    pub(super) attachment: Id,
-    pub(super) generation: u64,
-    pub(super) reference: Id,
-}
-pub(super) struct Envelope {
-    pub(super) nonce: [u8; 24],
-    pub(super) body: Vec<u8>,
-    pub(super) tag: [u8; 16],
-}
-
-// The request owner supplies local sealing only. No provider or remote work
-// is permitted while publication locks are held.
-pub(super) type Seal<'a> = dyn FnMut(Key) -> Result<Envelope> + Send + 'a;
-
-impl Key {
-    fn new(volume: Id, identity: Identity, reference: Id) -> Self {
-        Self {
-            volume,
-            attachment: identity.attachment,
-            generation: identity.generation,
-            reference,
-        }
-    }
-}
-
+pub(super) use crate::shared_metadata::byos::credentials::*;
 pub(super) async fn change(
     tx: &Transaction<'_>,
     vol: i64,

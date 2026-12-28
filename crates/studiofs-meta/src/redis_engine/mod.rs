@@ -13,6 +13,7 @@
 pub mod binding;
 /// Deployment layout validation, explicit installation, sessions, and counters.
 pub mod bootstrap;
+pub(crate) mod byos;
 /// Chunked lease-fenced serving checkpoints, reader pins, reaping, and pruning.
 pub mod checkpoint;
 /// Feature cutover readiness read and atomic epoch CAS.

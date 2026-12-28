@@ -15,6 +15,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::shared_metadata::byos::{
+    Image, Protection, Stream,
+    archive::{Pair, refused, registration},
+};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
@@ -1249,6 +1253,14 @@ async fn export_volume(
     adapter: &RedisEventLogAdapter,
     volume_id: i64,
 ) -> Result<SharedVolumeExport, SharedAdminError> {
+    Ok(export_inner(adapter, volume_id, None).await?.0)
+}
+
+async fn export_inner(
+    adapter: &RedisEventLogAdapter,
+    volume_id: i64,
+    permit: Option<&Protection>,
+) -> Result<(SharedVolumeExport, Option<Pair>), SharedAdminError> {
     let ctx = admin_ctx();
     let transport = adapter.transport();
     let keys = adapter.volume_keys(volume_id).map_err(admin_meta)?;
@@ -1336,6 +1348,40 @@ async fn export_volume(
         .map(|record| (record.component, record.version))
         .collect();
 
+    // Sample the whole extension between ordinary head and allocator reads.
+    // It changes atomically even when the ordinary head does not advance.
+    let state_key = format!("{}:{{v:{volume_id}}}:byos:v1", adapter.prefix());
+    let present: bool = query_typed(
+        transport,
+        redis::cmd("EXISTS").arg(&state_key),
+        OP_EXPORT,
+        &ctx,
+    )
+    .await
+    .map_err(admin_meta)?;
+    let encoded = if present {
+        permit.ok_or_else(refused)?;
+        let mut probe = redis::cmd("EVAL_RO");
+        probe
+            .arg(include_str!("lua/byos_v1.lua"))
+            .arg(4)
+            .arg(&keys.meta)
+            .arg(&keys.proto)
+            .arg(&keys.sess_data)
+            .arg(&state_key)
+            .arg("read")
+            .arg(crate::decode_format_info(&descriptor.format_info_bytes)?.uuid);
+        let (status, h, bytes): (i64, i64, Option<Vec<u8>>) =
+            query_typed(transport, &probe, OP_EXPORT, &ctx)
+                .await
+                .map_err(admin_meta)?;
+        if status != 0 || h != target || bytes.is_none() {
+            return Err(refused());
+        }
+        bytes
+    } else {
+        None
+    };
     let after = read_head_state(transport, &keys, &ctx)
         .await
         .map_err(admin_meta)?;
@@ -1371,7 +1417,7 @@ async fn export_volume(
     let format = crate::decode_format_info(&descriptor.format_info_bytes)?;
     let block_size = i32::try_from(format.block_size)
         .map_err(|_| MetaError::Storage("stored block size is out of range".to_owned()))?;
-    Ok(SharedVolumeExport {
+    let export = SharedVolumeExport {
         volume: SharedVolumeRecord {
             volume_id,
             name: format.name,
@@ -1395,7 +1441,17 @@ async fn export_volume(
         counters,
         events,
         snapshot_entries,
-    })
+    };
+    let pair = encoded
+        .map(|bytes| {
+            let (volume, h) = registration(&export.volume.uuid, target)?;
+            let image = super::byos::decode(volume, h, &bytes)
+                .and_then(|stream| stream.current())
+                .map_err(|_| refused())?;
+            Pair::capture(&export, &image)
+        })
+        .transpose()?;
+    Ok((export, pair))
 }
 
 /// Key families of an existing volume that a load cannot reproduce, in the
@@ -1644,6 +1700,27 @@ async fn restore_volume(
     adapter: &Arc<RedisEventLogAdapter>,
     restore: SharedVolumeRestore<'_>,
 ) -> Result<i64, SharedAdminError> {
+    restore_inner(adapter, restore, None).await
+}
+
+async fn restore_inner(
+    adapter: &Arc<RedisEventLogAdapter>,
+    restore: SharedVolumeRestore<'_>,
+    extension: Option<(&Pair, &Protection)>,
+) -> Result<i64, SharedAdminError> {
+    // Reject mismatches and limits before reserving any target identity.
+    let extension = extension
+        .map(|(pair, _)| {
+            let checkpoint =
+                Image::restore(pair.cut, &pair.verify(restore)?).map_err(|_| refused())?;
+            super::byos::encode(&Stream {
+                checkpoint,
+                head: pair.cut,
+                tail: vec![],
+            })
+            .map_err(|_| refused())
+        })
+        .transpose()?;
     let ctx = admin_ctx();
     let transport = adapter.transport();
     let state = restore.state;
@@ -1732,6 +1809,7 @@ async fn restore_volume(
         backend: &backend,
         keys: &keys,
         restore: &restore,
+        extension: extension.as_deref(),
         renew_interval: restore.lease_renew_interval,
     }
     .run(
@@ -1754,6 +1832,7 @@ struct RestoreWrites<'a> {
     backend: &'a RedisVolumeAdminBackend,
     keys: &'a VolumeKeys,
     restore: &'a SharedVolumeRestore<'a>,
+    extension: Option<&'a [u8]>,
     renew_interval: Duration,
 }
 
@@ -1804,6 +1883,35 @@ impl RestoreWrites<'_> {
             decode_restore_reachability_reply(reply).map_err(admin_meta)?;
         }
 
+        // The ordinary restore stays undiscoverable until checkpoint publication.
+        // Stage a credential-free extension under the same pending identity.
+        if let Some(bytes) = self.extension {
+            let key = format!(
+                "{}:{{v:{}}}:byos:v1",
+                self.adapter.prefix(),
+                session.volume_id
+            );
+            let mut cmd = redis::cmd("EVAL");
+            cmd.arg(include_str!("lua/byos_v1.lua"))
+                .arg(4)
+                .arg(&self.keys.meta)
+                .arg(&self.keys.proto)
+                .arg(&self.keys.sess_data)
+                .arg(key)
+                .arg("stage")
+                .arg(uuid)
+                .arg(state.head_version)
+                .arg("")
+                .arg(bytes);
+            let reply = execute_durable(transport, &cmd, OP_RESTORE, &admin_ctx())
+                .await
+                .map_err(admin_meta)?;
+            let (status, _, _): (i64, u64, Option<Vec<u8>>) =
+                redis::from_redis_value(reply).map_err(|_| refused())?;
+            if status != 0 {
+                return Err(refused());
+            }
+        }
         // Publishing needs a fresh lease: it fences on the session token.
         self.backend.renew_session(session, &admin_ctx()).await?;
         let seed = SeedCheckpoint {
@@ -2113,6 +2221,30 @@ impl SharedMetadataAdminBackend for RedisMetadataAdminBackend {
             drop(self);
             Ok(())
         })
+    }
+}
+
+#[cfg(all(test, feature = "postgres"))]
+impl RedisMetadataAdminBackend {
+    pub(crate) async fn restore_pair(
+        &self,
+        export: &SharedVolumeExport,
+        pair: &Pair,
+        permit: &Protection,
+    ) -> Result<i64, SharedAdminError> {
+        restore_inner(
+            &self.adapter,
+            crate::shared_metadata::byos::archive::Rows(export).restore(),
+            Some((pair, permit)),
+        )
+        .await
+    }
+    pub(crate) async fn export_pair(
+        &self,
+        id: i64,
+        permit: &Protection,
+    ) -> Result<(SharedVolumeExport, Option<Pair>), SharedAdminError> {
+        export_inner(&self.adapter, id, Some(permit)).await
     }
 }
 
