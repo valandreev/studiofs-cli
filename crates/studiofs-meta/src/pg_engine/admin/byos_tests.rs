@@ -84,6 +84,8 @@ async fn byos_admin_round_trip() {
         .unwrap();
     let pair = pair.unwrap();
     assert_eq!(ordinary, export);
+    #[cfg(feature = "redis")]
+    valkey_round_trip(&export, &pair, &image).await;
     assert!(
         source
             .restore_volume(attachments::Rows(&ordinary).restore())
@@ -144,4 +146,83 @@ async fn byos_admin_round_trip() {
     assert_eq!(retired.cut.revision, 2);
     Box::new(dst).close().await.unwrap();
     Box::new(source).close().await.unwrap();
+}
+
+#[cfg(feature = "redis")]
+async fn valkey_round_trip(export: &SharedVolumeExport, pair: &attachments::Pair, image: &Image) {
+    use crate::redis_engine::metadata_admin::RedisMetadataAdminBackend;
+    use redis::AsyncCommands;
+    let port = std::env::var("SFS1180_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let url = format!("redis://127.0.0.1:{port}/0");
+    let prefix = uuid::Uuid::new_v4().simple().to_string();
+    let permit = Protection::Disposable;
+    let mut backend = RedisMetadataAdminBackend::connect(&url, &prefix)
+        .await
+        .unwrap();
+    let mut translated = export.clone();
+    let vk_pair = pair.rebind(&mut translated, &url, &permit).unwrap();
+    let id = backend
+        .restore_pair(&translated, &vk_pair, &permit)
+        .await
+        .unwrap();
+    assert!(
+        backend
+            .restore_pair(&translated, &vk_pair, &permit)
+            .await
+            .is_err()
+    );
+    let mut conn = redis::Client::open(("127.0.0.1", port))
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let identity = image.identity(&attach().slot).unwrap();
+    assert!(
+        !conn
+            .exists::<_, bool>(format!(
+                "{prefix}:{{v:{id}}}:byos:v1:credential:{}",
+                uuid::Uuid::from_bytes(identity.attachment)
+            ))
+            .await
+            .unwrap()
+    );
+    assert!(
+        backend.export_volume(id).await.is_err(),
+        "ordinary Valkey dump dropped the extension"
+    );
+    let state_key = format!("{prefix}:{{v:{id}}}:byos:v1");
+    conn.expire::<_, bool>(&state_key, 600).await.unwrap();
+    assert!(
+        backend.export_pair(id, &permit).await.is_err(),
+        "expiring extension exported"
+    );
+    conn.persist::<_, bool>(&state_key).await.unwrap();
+    let (mut back, sidecar) = backend.export_pair(id, &permit).await.unwrap();
+    let pair = sidecar.unwrap().rebind(&mut back, "", &permit).unwrap();
+    let mut pg = fixture().await;
+    pg.provision_schema().await.unwrap();
+    expand(&mut pg.client, &permit).await.unwrap();
+    let vol = attachments::paired_restore(&mut pg.client, &back, &pair, &permit)
+        .await
+        .unwrap();
+    let tx = pg.client.transaction().await.unwrap();
+    let actual = crate::pg_engine::byos::load(&tx, vol, start().volume, 0, false)
+        .await
+        .unwrap()
+        .current()
+        .unwrap();
+    assert_eq!(&actual, image);
+    assert_eq!(
+        tx.query_one("SELECT count(*) FROM byos_v1_credentials", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    tx.commit().await.unwrap();
+    Box::new(pg).close().await.unwrap();
+    Box::new(backend).close().await.unwrap();
 }
