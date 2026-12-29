@@ -18,6 +18,7 @@ struct Server {
     reads: Mutex<Vec<Range<u64>>>,
     changed: AtomicBool,
     size: Mutex<Option<u64>>,
+    requests: AtomicU64,
     heads: AtomicU64,
     fail: Mutex<Option<&'static str>>,
     pause_head: AtomicBool,
@@ -44,6 +45,7 @@ impl Server {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut lines = BufReader::new(&mut stream).lines();
             let request = lines.next_line().await.unwrap().unwrap();
+            self.requests.fetch_add(1, Ordering::SeqCst);
             let mut range = None;
             let mut condition = None;
             while let Some(line) = lines.next_line().await.unwrap() {
@@ -126,18 +128,25 @@ impl Server {
 }
 
 fn fixture(test: impl AsyncFnOnce(&Projection<'_, S3>, &RangeCache, &Server, Ino)) {
-    with_server(false, async |_, view, cache, server, ino| {
+    with_server(false, async |_, _, view, cache, server, ino| {
         test(&view, &cache, server, ino).await
     });
 }
 
 fn with_server(
     snapshot: bool,
-    test: impl AsyncFnOnce(&Arc<StudioVfs>, Projection<'_, S3>, RangeCache, &Server, Ino),
+    test: impl AsyncFnOnce(
+        &Arc<StudioVfs>,
+        &studiofs_meta::RedbMetaEngine,
+        Projection<'_, S3>,
+        RangeCache,
+        &Server,
+        Ino,
+    ),
 ) {
     let temp = studiofs_test_support::workspace_target_tempdir("byos-read-");
     let cache = RangeCache::open(temp.path(), 24 << 20, 16).unwrap();
-    let (rt, mut vfs, _meta) = make_unstarted_test_vfs(&temp, "byos-read");
+    let (rt, mut vfs, meta) = make_unstarted_test_vfs(&temp, "byos-read");
     if snapshot {
         Arc::get_mut(&mut vfs).unwrap().snapshot_roots = Some(Arc::default());
     }
@@ -163,7 +172,7 @@ fn with_server(
 
         let run = async {
             let ino = view.lookup(view.root, b"z").await.unwrap().ino;
-            test(&vfs, view, cache, &server, ino).await;
+            test(&vfs, &meta, view, cache, &server, ino).await;
         };
         tokio::select! {
             () = run => {},
@@ -638,7 +647,19 @@ fn detach_during_open_stat_denies_handle() {
 }
 
 fn shared(test: impl AsyncFnOnce(&Arc<StudioVfs>, &Projection<'_, S3>, &Server, Ino)) {
-    with_server(false, async |vfs, view, cache, server, ino| {
+    shared_with_meta(async |vfs, _, view, server, ino| test(vfs, view, server, ino).await);
+}
+
+fn shared_with_meta(
+    test: impl AsyncFnOnce(
+        &Arc<StudioVfs>,
+        &studiofs_meta::RedbMetaEngine,
+        &Projection<'_, S3>,
+        &Server,
+        Ino,
+    ),
+) {
+    with_server(false, async |vfs, meta, view, cache, server, ino| {
         let registry = registry::Registry::new(vec![view]).unwrap();
         let view = registry.owner(ino).unwrap();
         assert!(
@@ -651,7 +672,7 @@ fn shared(test: impl AsyncFnOnce(&Arc<StudioVfs>, &Projection<'_, S3>, &Server, 
                 .is_ok()
         );
         assert_eq!(vfs.lookup(view.root, b"z").unwrap().ino, ino);
-        test(vfs, &view, server, ino).await;
+        test(vfs, meta, &view, server, ino).await;
     });
 }
 
@@ -905,7 +926,7 @@ fn shared_projected_policy_inode_sync() {
 
 #[test]
 fn shared_projected_policy_snapshot_excludes_file_index() {
-    with_server(true, async |vfs, view, cache, server, ino| {
+    with_server(true, async |vfs, _, view, cache, server, ino| {
         let parent = view.parent;
         let registry = registry::Registry::new(vec![view]).unwrap();
         assert!(
@@ -938,5 +959,60 @@ fn shared_projected_policy_snapshot_excludes_file_index() {
         ));
         assert_eq!(buf, [42; 1]);
         assert!(server.reads.lock().is_empty());
+    });
+}
+
+#[test]
+fn shared_projected_maintenance_counts_only_ordinary_copy() {
+    use studiofs_meta::trash::MetaVolumeSettings;
+
+    shared_with_meta(async |vfs, meta, view, server, ino| {
+        meta.compare_and_set_logical_quota_bytes(0, Some(8))
+            .unwrap()
+            .unwrap();
+        let fh = vfs.open_file(ino, OpenFlags::RDONLY, false).unwrap();
+        let mut bytes = [0; 3];
+        assert_eq!(vfs.read_into_fh(fh, ino, 0, &mut bytes).await.unwrap(), 3);
+        assert_eq!(&bytes, b"abc");
+        let requests = server.requests.load(Ordering::SeqCst);
+        assert!(requests >= 3); // LIST, HEAD and ranged GET.
+        assert_eq!(vfs.logical_quota_status().unwrap().unwrap().used_bytes, 0);
+        let copy = vfs.create(view.parent, b"copy", 0, 0, 0o644).unwrap().ino;
+        let dst = vfs.open_file(copy, OpenFlags::RDWR, false).unwrap();
+        vfs.write_fh(dst, copy, 0, &bytes).await.unwrap();
+        vfs.release_fh(dst).await.unwrap();
+        assert_eq!(vfs.statfs().unwrap().files, 3);
+        assert_eq!(vfs.capacity_bytes().unwrap().free_bytes, 5);
+
+        // fsck scans both the inode table and the reachable namespace.
+        let engine = vfs.sync_meta();
+        let attrs = engine.list_inode_attrs().unwrap();
+        assert_eq!(attrs.len(), 3);
+        assert!(attrs.iter().any(|a| a.ino == copy && a.size == 3));
+        let entries = engine.readdir(view.parent).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].ino, copy);
+
+        // Backup's ordered cursor and the local snapshot export.
+        let path = engine.path_snapshot().unwrap();
+        let mut children = path.ordered_children(view.parent, b"", "fixture").unwrap();
+        let child = children.next().unwrap().unwrap();
+        assert_eq!(child.name, b"copy");
+        assert_eq!(child.attr.unwrap().ino, copy);
+        assert!(children.next().is_none());
+        let snapshot = meta.export_snapshot().unwrap();
+        let mut ids: Vec<_> = snapshot.inodes.iter().map(|row| row.0).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [ROOT_INO, view.parent, copy]);
+
+        // Janitor must retain exactly the ordinary payload.
+        let uploads = vfs.pending_uploads_for_inode(copy);
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(
+            engine.get_referenced_object_ids().unwrap(),
+            [uploads[0].1].into()
+        );
+        assert_eq!(server.requests.load(Ordering::SeqCst), requests);
+        vfs.release_fh(fh).await.unwrap();
     });
 }
