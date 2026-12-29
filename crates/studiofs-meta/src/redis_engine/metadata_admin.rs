@@ -439,8 +439,8 @@ async fn dynamic_volume_keys(
 
 /// Reads and validates a volume's BYOS extension state after fencing, returning
 /// its state key and every active or retired per-attachment credential key.
-/// Returns `Ok(None)` when the extension key is absent and fails closed if the
-/// stored state cannot be decoded against this volume's identity and head.
+/// Returns `Ok(None)` when the extension key is absent and enforces the 80 MiB
+/// cap atomically in Valkey via `EVAL_RO` before transferring any value bytes.
 async fn byos_teardown_keys(
     transport: &dyn RedisCommandTransport,
     prefix: &super::keyspace::RedisKeyPrefix,
@@ -450,18 +450,16 @@ async fn byos_teardown_keys(
     ctx: &RemoteCallContext,
 ) -> MetaResult<Option<(String, Vec<String>)>> {
     let state_key = super::byos::state_key(prefix, volume_id);
-    let mut get = redis::cmd("GET");
-    get.arg(&state_key);
-    let bytes = match query(transport, &get, OP_DELETE, ctx).await? {
-        redis::Value::Nil => return Ok(None),
-        redis::Value::BulkString(bytes) => bytes,
-        redis::Value::SimpleString(text) => text.into_bytes(),
-        _ => {
-            return Err(MetaError::Storage(
-                "volume BYOS extension state has unexpected type; refusing to delete".to_owned(),
-            ));
-        }
-    };
+    let present: bool = query_typed(
+        transport,
+        redis::cmd("EXISTS").arg(&state_key),
+        OP_DELETE,
+        ctx,
+    )
+    .await?;
+    if !present {
+        return Ok(None);
+    }
     let volume = uuid::Uuid::parse_str(volume_uuid)
         .map(|uuid| *uuid.as_bytes())
         .map_err(|_| {
@@ -469,21 +467,26 @@ async fn byos_teardown_keys(
                 "volume BYOS extension has invalid volume UUID; refusing to delete".to_owned(),
             )
         })?;
-    let mut hget = redis::cmd("HGET");
-    hget.arg(&keys.meta).arg("version");
-    let head = match query(transport, &hget, OP_DELETE, ctx).await? {
-        redis::Value::BulkString(raw) => std::str::from_utf8(&raw)
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok()),
-        redis::Value::SimpleString(text) => text.parse::<u64>().ok(),
-        _ => None,
+    let mut probe = redis::cmd("EVAL_RO");
+    probe
+        .arg(include_str!("lua/byos_v1.lua"))
+        .arg(4)
+        .arg(&keys.meta)
+        .arg(&keys.proto)
+        .arg(&keys.sess_data)
+        .arg(&state_key)
+        .arg("teardown")
+        .arg(volume_uuid);
+    let (status, head, bytes): (i64, u64, Option<Vec<u8>>) =
+        query_typed(transport, &probe, OP_DELETE, ctx).await?;
+    if status != 0 {
+        return Err(MetaError::Storage(
+            "volume BYOS extension state is corrupt; refusing to delete".to_owned(),
+        ));
     }
-    .ok_or_else(|| {
-        MetaError::Storage(
-            "volume metadata version is corrupt while BYOS extension exists; refusing to delete"
-                .to_owned(),
-        )
-    })?;
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
     let image = super::byos::decode(volume, head, &bytes)
         .and_then(|stream| stream.current())
         .map_err(|_| {
@@ -3023,7 +3026,7 @@ mod tests {
                 // snap:cat: one snapshot.
                 Value::Array(vec![bulk("snap-a"), bulk("{}")]),
                 // byos:v1: absent on an ordinary volume.
-                Value::Nil,
+                Value::Int(0),
             ],
             vec![
                 Value::Array(vec![bulk("ok")]), // reclaim-mode fence FCALL
@@ -3082,7 +3085,7 @@ mod tests {
                 Value::Nil,
                 Value::Nil,
                 Value::Nil,
-                Value::Nil, // byos:v1
+                Value::Int(0), // EXISTS byos:v1
             ],
             vec![
                 Value::Array(vec![bulk("aborted")]), // atomic abort of the staged token
@@ -3134,7 +3137,7 @@ mod tests {
                 Value::Nil,
                 Value::Array(vec![bulk("5"), bulk("1:0")]),
                 Value::Nil,
-                Value::Nil, // byos:v1
+                Value::Int(0), // EXISTS byos:v1
             ],
             vec![
                 Value::Array(vec![bulk("ok")]), // idempotent destroy fence
@@ -3351,7 +3354,13 @@ mod tests {
         let target = target(&format_bytes);
         let mut reads = replaced_name_reads(format_bytes.clone());
         reads.extend(replaced_name_reads(format_bytes));
-        reads.extend([Value::Nil, Value::Nil, Value::Nil, Value::Nil, Value::Nil]); // dynamic key hashes + byos:v1
+        reads.extend([
+            Value::Nil,
+            Value::Nil,
+            Value::Nil,
+            Value::Nil,
+            Value::Int(0),
+        ]); // dynamic key hashes + EXISTS byos:v1
         let (mut backend, scripted) = scripted_backend_with_writes(
             reads,
             vec![
@@ -3410,7 +3419,7 @@ mod tests {
                 Value::Nil,
                 Value::Nil,
                 Value::Nil,
-                Value::Nil, // byos:v1
+                Value::Int(0), // EXISTS byos:v1
             ],
             vec![
                 Value::Array(vec![bulk("ok")]), // idempotent destroy fence
@@ -3474,7 +3483,7 @@ mod tests {
                 Value::Nil,
                 Value::Nil,
                 Value::Nil,
-                Value::Nil, // byos:v1
+                Value::Int(0), // EXISTS byos:v1
             ],
             vec![
                 Value::Array(vec![bulk("aborted")]), // abort removes format_info
@@ -3747,12 +3756,16 @@ mod tests {
                 bulk("owner-token"), // post-fence registry re-read
                 bulk("1"),
                 bulk("1"),
-                Value::Nil, // chk:index
-                Value::Nil, // chk:staging
-                Value::Nil, // chk:reap
-                Value::Nil, // snap:cat
-                Value::BulkString(encoded),
-                bulk("4"), // HGET meta version
+                Value::Nil,    // chk:index
+                Value::Nil,    // chk:staging
+                Value::Nil,    // chk:reap
+                Value::Nil,    // snap:cat
+                Value::Int(1), // EXISTS byos:v1
+                Value::Array(vec![
+                    Value::Int(0),
+                    Value::Int(4),
+                    Value::BulkString(encoded),
+                ]),
             ],
             vec![
                 Value::Array(vec![bulk("ok")]), // reclaim-mode fence FCALL
@@ -3768,6 +3781,18 @@ mod tests {
             .expect("delete");
 
         let commands = scripted.commands.lock().unwrap().clone();
+        assert!(
+            commands
+                .iter()
+                .any(|line| line.starts_with("EVAL_RO ") && line.contains(&state_key)),
+            "BYOS teardown must read via bounded EVAL_RO: {commands:?}"
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|line| line == &format!("GET {state_key}")),
+            "BYOS teardown must not issue unbounded GET on {state_key}: {commands:?}"
+        );
         let cred_unlink = format!("UNLINK {}", expected_credentials.join(" "));
         let cred_pos = commands
             .iter()
@@ -3817,12 +3842,12 @@ mod tests {
                 bulk("owner-token"), // post-fence registry re-read
                 bulk("1"),
                 bulk("1"),
-                Value::Nil, // chk:index
-                Value::Nil, // chk:staging
-                Value::Nil, // chk:reap
-                Value::Nil, // snap:cat
-                bulk("broken"),
-                bulk("4"), // HGET meta version
+                Value::Nil,                                                   // chk:index
+                Value::Nil,                                                   // chk:staging
+                Value::Nil,                                                   // chk:reap
+                Value::Nil,                                                   // snap:cat
+                Value::Int(1),                                                // EXISTS byos:v1
+                Value::Array(vec![Value::Int(1), Value::Int(0), Value::Nil]), // EVAL_RO corrupt/oversized
             ],
             vec![Value::Array(vec![bulk("ok")])],
         );
@@ -3881,12 +3906,16 @@ mod tests {
                 bulk("owner-token"), // post-fence registry re-read
                 bulk("1"),
                 bulk("1"),
-                Value::Nil, // chk:index
-                Value::Nil, // chk:staging
-                Value::Nil, // chk:reap
-                Value::Nil, // snap:cat
-                Value::BulkString(encoded),
-                bulk("4"), // HGET meta version
+                Value::Nil,    // chk:index
+                Value::Nil,    // chk:staging
+                Value::Nil,    // chk:reap
+                Value::Nil,    // snap:cat
+                Value::Int(1), // EXISTS byos:v1
+                Value::Array(vec![
+                    Value::Int(0),
+                    Value::Int(4),
+                    Value::BulkString(encoded),
+                ]),
             ],
             vec![
                 Value::Array(vec![bulk("ok")]), // reclaim fence

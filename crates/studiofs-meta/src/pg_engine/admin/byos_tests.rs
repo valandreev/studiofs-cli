@@ -238,6 +238,45 @@ async fn valkey_round_trip(export: &SharedVolumeExport, pair: &attachments::Pair
         .await
         .unwrap();
     let saved: Vec<u8> = conn.get(&state_key).await.unwrap();
+    let net_output_bytes = |info: &str| -> u64 {
+        info.lines()
+            .find_map(|line| line.strip_prefix("total_net_output_bytes:"))
+            .and_then(|value| value.trim().parse().ok())
+            .expect("total_net_output_bytes in INFO stats")
+    };
+    conn.del::<_, ()>(&state_key).await.unwrap();
+    redis::cmd("SETRANGE")
+        .arg(&state_key)
+        .arg(80 * 1024 * 1024usize)
+        .arg("x")
+        .query_async::<usize>(&mut conn)
+        .await
+        .unwrap();
+    let before: String = redis::cmd("INFO")
+        .arg("stats")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!(
+        backend.delete_volume(id).await.is_err(),
+        "oversized extension released identity"
+    );
+    let after: String = redis::cmd("INFO")
+        .arg("stats")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!(
+        net_output_bytes(&after).saturating_sub(net_output_bytes(&before)) < 1024 * 1024,
+        "delete_volume transferred the oversized BYOS value before enforcing the 80 MiB cap"
+    );
+    assert!(
+        backend
+            .volume_name_exists(&translated.volume.name)
+            .await
+            .unwrap()
+    );
+    assert!(conn.exists::<_, bool>(&cred_key).await.unwrap());
     conn.set::<_, _, ()>(&state_key, b"broken").await.unwrap();
     assert!(
         backend.delete_volume(id).await.is_err(),

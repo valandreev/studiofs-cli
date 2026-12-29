@@ -23,15 +23,16 @@ local meta, proto, sessions, key = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
 if redis.call('TYPE',meta).ok ~= 'hash' then return corrupt end
 local m = redis.call('HMGET',meta,'uuid','state','version','metadata_format_version',
                      'write_requirement','publication_epoch')
-if m[1] ~= ARGV[2] or m[2] ~= 'active' then return denied end
+if m[1] ~= ARGV[2] or (m[2] ~= 'active' and (op ~= 'teardown' or m[2] ~= 'destroying')) then return denied end
 local head = uint(m[3])
 if not head then return corrupt end
 local kind = redis.call('TYPE',key).ok
-if kind ~= 'none' and (kind ~= 'string' or redis.call('PTTL',key) ~= -1
+if kind ~= 'none' and (kind ~= 'string'
+   or (op ~= 'teardown' and redis.call('PTTL',key) ~= -1)
    or redis.call('STRLEN',key) > 83886080) then return corrupt end
 local old = redis.call('GET',key)
 if old and not revision(old) then return corrupt end
-if op == 'read' and #ARGV == 2 then return {0,head,old} end
+if (op == 'read' or op == 'teardown') and #ARGV == 2 then return {0,head,old} end
 if #ARGV < 5 then return corrupt end
 if ARGV[3] ~= m[3] or (old or '') ~= ARGV[4] then return conflict end
 -- The binary binding is volume UUID, attachment UUID, generation and reference.
