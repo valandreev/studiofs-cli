@@ -423,6 +423,11 @@ fn readonly_source_and_ordinary_copy_and_proxy() {
             .await
             .unwrap()
             .unwrap();
+        use crate::vfs::OsCacheParticipation;
+        assert_eq!(
+            view.vfs.file_data_cache_participation(source.ino),
+            OsCacheParticipation::Disabled
+        );
         let copy = source.read(1, 3).await.unwrap();
         let vfs = view.vfs;
         for (name, data) in [(b"copy".as_slice(), copy.as_ref()), (b"proxy", b"local")] {
@@ -432,6 +437,10 @@ fn readonly_source_and_ordinary_copy_and_proxy() {
                     .await
                     .unwrap()
                     .is_none()
+            );
+            assert_eq!(
+                vfs.file_data_cache_participation(local),
+                OsCacheParticipation::Enabled
             );
             let fh = vfs.open_file(local, OpenFlags::RDWR, false).unwrap();
             assert_eq!(

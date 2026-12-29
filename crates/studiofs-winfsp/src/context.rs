@@ -32,6 +32,7 @@ use parking_lot::{Condvar, Mutex};
 use plans::{CreateCallbackPlan, RenameCallbackPlan};
 use studiofs_meta::types::{SetattrArgs, TimeSpec};
 use studiofs_meta::{FileType, Ino, InodeAttr, MetaError, ROOT_INO};
+use studiofs_vfs::vfs::OsCacheParticipation;
 use studiofs_vfs::{
     BridgeVfsErrorKind, LocalSyncPolicy, NamespacePathStyle, OpenFlags, ReadAheadOwner, StudioVfs,
     VfsError, classify_vfs_error, is_hidden_platform_root_metadata_name, normalize_attr_times,
@@ -1314,8 +1315,8 @@ impl StudioFsContext {
         create_options: u32,
         file_attributes: FILE_FLAGS_AND_ATTRIBUTES,
     ) -> bool {
-        if self.vfs.is_runtime_stats_file_ino(handle.ino)
-            || self.vfs.is_generated_trash_record_ino(handle.ino)
+        if (!handle.is_dir
+            && self.vfs.file_data_cache_participation(handle.ino) == OsCacheParticipation::Disabled)
             || !self
                 .metadata_cache_policy
                 .allows_read_only_admission(&self.vfs)
@@ -3689,6 +3690,17 @@ mod tests {
             handle.disable_os_cache,
             "overwrite/truncate opens must not keep a stale cached file image"
         );
+    }
+
+    #[test]
+    fn byos_file_data_bypasses_healthy_read_only_cache() {
+        let (_tmp, vfs, ctx, _queue) = make_test_context("byos-file-cache");
+        assert!(wait_until(Duration::from_secs(1), || vfs.coherence_allows_os_cache()));
+        let attr = vfs.create(ROOT_INO, b"ordinary", 0, 0, 0o644).unwrap();
+        let projected = StudioFileHandle::new(6 << 61, false, 1, OpenFlags::RDONLY);
+        let ordinary = StudioFileHandle::new(attr.ino, false, 2, OpenFlags::RDONLY);
+        assert!(ctx.should_disable_os_cache_for_handle(&projected, false, 0, 0));
+        assert!(!ctx.should_disable_os_cache_for_handle(&ordinary, false, 0, 0));
     }
 
     #[test]
