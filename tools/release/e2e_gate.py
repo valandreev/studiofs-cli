@@ -46,6 +46,7 @@ REPO = Path(__file__).resolve().parents[2]
 EXE = ".exe" if sys.platform == "win32" else ""
 STEPS = ("scenarios", "valkey", "forward", "crash")
 SCENARIO_STEPS = ("scenarios", "valkey")
+CLEANUP_INCOMPLETE = 3
 # Scenarios the PostgreSQL `release-gate` run would only skip.
 VALKEY_SCENARIOS = ("mounted-metadata-access-revocation-valkey",)
 MATRIX_ARTIFACT = Path("artifacts/scenarios/mounted-forward-compat-matrix/forward-compat-matrix.json")
@@ -96,8 +97,9 @@ def step_command(step: str, args: argparse.Namespace, run_id: str) -> list[str]:
     return cmd + common_args(args, run_id)
 
 
-def summarize(step: str, run_dir: Path, exit_code: int) -> dict:
+def summarize(step: str, run_dir: Path, exit_code: int, *, verify_pair: bool = False) -> dict:
     result = {"step": step, "run_id": run_dir.name, "exit_code": exit_code, "passed": exit_code == 0}
+    scenarios = []
     report_path = run_dir / "report.json"
     if report_path.is_file():
         report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -110,6 +112,9 @@ def summarize(step: str, run_dir: Path, exit_code: int) -> dict:
                 {"name": s["name"], "error": s.get("error"),
                  **({"kind": s["skip_kind"]} if "skip_kind" in s else {})} for s in scenarios if s.get("status") == status
             ]
+    if verify_pair:
+        result["passed"] = (result["passed"] and verified_scenarios(result)
+                            and all(s.get("status") in ("passed", "skipped") for s in scenarios))
     matrix_path = run_dir / MATRIX_ARTIFACT
     if matrix_path.is_file():
         result["matrix"] = json.loads(matrix_path.read_text(encoding="utf-8")).get("summary")
@@ -154,7 +159,7 @@ def contains_mount_point(run_dir: Path) -> bool:
 
 
 def clean_passed_run(result: dict, root: Path) -> None:
-    """Delete a passed step's run directory; failures only warn, since a leftover costs disk space."""
+    """Record cleanup separately so checkpointed runs can stop on retained directories."""
     run_dir = root / result["run_id"]
     result["cleaned"] = False
     if contains_mount_point(run_dir):
@@ -171,6 +176,28 @@ def clean_passed_run(result: dict, root: Path) -> None:
         return
     result["cleaned"] = True
     result.pop("report", None)  # the path is gone; the summary keeps the parsed results
+
+
+def verified_scenarios(row: dict) -> bool:
+    return (row.get("status") == "passed" and not row["failed"]
+            and row["scenarios"] > len(row["skipped"])
+            and all(s.get("kind") == "unsupported_platform" for s in row["skipped"]))
+
+
+def checkpoint(path: Path, progress: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    with temp.open("x", encoding="utf-8") as stream:
+        json.dump(progress, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temp.replace(path)
+    if os.name == "posix":
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 def main() -> int:
@@ -242,26 +269,27 @@ def main() -> int:
             run_id = run_id_for(args.run_id_prefix, step, iteration, args.repeat)
             print(f"=== iteration {iteration}/{args.repeat} step {step} (run id {run_id}) ===", flush=True)
             exit_code = run(step_command(step, args, run_id))
-            results.append({"iteration": iteration, **summarize(step, REPO / args.root / run_id, exit_code)})
+            result = summarize(step, REPO / args.root / run_id, exit_code, verify_pair=args.checkpoint)
+            results.append({"iteration": iteration, **result})
         if not all(r["passed"] for r in results):
             if iteration < args.repeat:
                 print(f"iteration {iteration} failed; skipping the remaining {args.repeat - iteration}", flush=True)
             break
         if args.cleanup and iteration < args.repeat:
-            for r in results:
-                if r["iteration"] == iteration:
-                    clean_passed_run(r, REPO / args.root)
+            current = results[-len(steps):]
             if args.checkpoint:
+                # Capture results once. Resume checks the pending directories independently.
+                for row in current:
+                    row["cleaned"] = False
                 path = REPO / args.root / f"{args.run_id_prefix}-progress.json"
-                progress = dict(run_id_prefix=args.run_id_prefix, source_commit=commit, source_dirty=bool(dirty),
-                                platform=sys.platform, repeat=args.repeat, iterations_run=iteration, steps=results)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                temp = path.with_suffix(".tmp")
-                with temp.open("x", encoding="utf-8") as stream:
-                    json.dump(progress, stream)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                temp.replace(path)
+                checkpoint(path, dict(run_id_prefix=args.run_id_prefix, source_commit=commit,
+                                      source_dirty=bool(dirty), platform=sys.platform, repeat=args.repeat,
+                                      iterations_run=iteration, steps=results))
+            for row in current:
+                clean_passed_run(row, REPO / args.root)
+            if args.checkpoint and not all(row["cleaned"] for row in current):
+                print("cleanup incomplete, inspect retained runs before resuming", file=sys.stderr)
+                return CLEANUP_INCOMPLETE
 
     summary = {
         "run_id_prefix": args.run_id_prefix,
