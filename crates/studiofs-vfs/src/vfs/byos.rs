@@ -1,0 +1,414 @@
+//! Internal per-binding overlay. ADR 0024 forbids installing this in a mount.
+//! The caller must supply a verified, unoccupied tracked slot from replay.
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "ADR 0024 blocks mounted dispatch on both backends"
+    )
+)]
+
+use super::{AccessLevel, FileType, Ino, InodeAttr, ROOT_INO, StudioVfs, VfsError, VfsResult};
+use cache::Cache;
+use inventory::Inventory;
+use parking_lot::Mutex;
+use std::{
+    collections::HashMap,
+    io::ErrorKind,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use studiofs_data::store::byos::{Error, Object, Provider};
+use studiofs_meta::DirEntry;
+use unicode_normalization::UnicodeNormalization;
+
+mod cache;
+mod inventory;
+mod policy;
+#[cfg(test)]
+mod tests;
+
+// Prefix 110. Tracked and scratch share the low 63 bits. Ignored allocation
+// skips this interval, leaving the high sentinel range for runtime stats.
+pub(super) const FIRST: Ino = 6 << 61;
+pub(super) const END: Ino = 7 << 61;
+pub(super) fn contains(ino: Ino) -> bool {
+    (FIRST..END).contains(&ino)
+}
+
+fn allocate() -> VfsResult<Ino> {
+    static NEXT: AtomicU64 = AtomicU64::new(FIRST);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        (n < END).then_some(n + 1)
+    })
+    .map_err(|_| io(ErrorKind::StorageFull))
+}
+
+fn io(kind: ErrorKind) -> VfsError {
+    std::io::Error::from(kind).into()
+}
+fn hidden() -> VfsError {
+    io(ErrorKind::NotFound)
+}
+fn provider_error(error: Error) -> ErrorKind {
+    match error {
+        Error::NotFound => ErrorKind::NotFound,
+        Error::AccessDenied => ErrorKind::PermissionDenied,
+        Error::RateLimited | Error::Transport => ErrorKind::WouldBlock,
+        _ => ErrorKind::InvalidData,
+    }
+}
+
+// Use canonical equivalence as well as the volume fold. Never send the
+// normalized spelling to the provider.
+fn key(name: &[u8]) -> Vec<u8> {
+    let normalized = String::from_utf8_lossy(name).nfc().collect::<String>();
+    studiofs_meta::fold_dentry_name(normalized.as_bytes()).into_owned()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    attachment: [u8; 16],
+    generation: u64,
+}
+
+#[derive(Clone)]
+struct Node {
+    path: String,
+    attr: InodeAttr,
+}
+
+#[derive(Default)]
+struct Nodes {
+    by_path: HashMap<(String, bool), Ino>,
+    by_ino: HashMap<Ino, Node>,
+}
+impl Nodes {
+    fn intern(&mut self, parent: Ino, path: String, dir: bool) -> VfsResult<Node> {
+        let key = (path.clone(), dir);
+        if let Some(ino) = self.by_path.get(&key) {
+            return Ok(self.by_ino[ino].clone());
+        }
+        // Stable identities are not cache entries. Refuse exhaustion instead
+        // of reassigning a number that may still be held by an open handle.
+        if self.by_ino.len() >= 65536 || path.len() > 1024 {
+            return Err(io(ErrorKind::FileTooLarge));
+        }
+        let ino = allocate()?;
+        let attr = if dir {
+            InodeAttr::new_dir(ino, parent, 0, 0, 0o555)
+        } else {
+            InodeAttr::new_file(ino, parent, 0, 0, 0o444)
+        };
+        let node = Node { path, attr };
+        self.by_path.insert(key, ino);
+        self.by_ino.insert(ino, node.clone());
+        Ok(node)
+    }
+}
+
+struct Epoch<I> {
+    listings: Cache<Inventory>,
+    stats: Cache<Object<I>>,
+}
+impl<I> Epoch<I> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            listings: Cache::default(),
+            stats: Cache::default(),
+        })
+    }
+}
+
+struct Projection<'a, P: Provider> {
+    vfs: &'a StudioVfs,
+    parent: Ino,
+    name: &'a str,
+    identity: Identity,
+    root: Ino,
+    provider: P,
+    nodes: Mutex<Nodes>,
+    active: Mutex<Option<Arc<Epoch<P::Identity>>>>,
+}
+
+impl<'a, P: Provider> Projection<'a, P> {
+    fn new(
+        vfs: &'a StudioVfs,
+        parent: Ino,
+        name: &'a str,
+        identity: Identity,
+        provider: P,
+    ) -> VfsResult<Self> {
+        super::validate_name(name.as_bytes())?;
+        let mut nodes = Nodes::default();
+        let root = nodes.intern(parent, String::new(), true)?.attr.ino;
+        Ok(Self {
+            vfs,
+            parent,
+            name,
+            identity,
+            root,
+            provider,
+            nodes: Mutex::new(nodes),
+            active: Mutex::new(Some(Epoch::new())),
+        })
+    }
+
+    // A local writer may be ahead of the verified cut. Check unfiltered
+    // names, even when the conflicting child itself is ACL-hidden. Capture
+    // pending names before redb, matching readdir settlement order.
+    fn occupied(&self) -> VfsResult<bool> {
+        let parent = self.parent;
+        let expected = key(self.name.as_bytes());
+        let matches = |name: &[u8]| key(name) == expected;
+        let pending = self
+            .vfs
+            .state
+            .namespace
+            .deferred
+            .inner
+            .lock()
+            .entries
+            .keys()
+            .any(|k| k.parent == parent && matches(&k.name));
+        let ignored = self
+            .vfs
+            .state
+            .metrics
+            .ignored_entries
+            .lock()
+            .by_name
+            .keys()
+            .any(|(p, name)| *p == parent && matches(name));
+        let meta = self.vfs.sync_meta();
+        Ok(pending
+            || ignored
+            || meta.readdir(parent)?.iter().any(|e| matches(&e.name))
+            || meta
+                .readdir_scratch(parent)?
+                .iter()
+                .any(|(name, _)| matches(name)))
+    }
+
+    fn access(&self) -> VfsResult<()> {
+        self.vfs
+            .enforce_public_access(self.parent, AccessLevel::ReadOnly)?;
+        if self
+            .vfs
+            .resolve_tracked_directory_path(self.parent)?
+            .is_none()
+            || self
+                .vfs
+                .directory_has_probable_trash_ancestor(self.parent)?
+            || self.occupied()?
+        {
+            return Err(hidden());
+        }
+        Ok(())
+    }
+
+    fn epoch(&self) -> VfsResult<Arc<Epoch<P::Identity>>> {
+        self.access()?;
+        self.active.lock().clone().ok_or_else(hidden)
+    }
+
+    fn refresh(&self) -> VfsResult<()> {
+        self.access()?;
+        let mut active = self.active.lock();
+        *active.as_mut().ok_or_else(hidden)? = Epoch::new();
+        Ok(())
+    }
+
+    // Apply an already authorized retirement even if ACLs have since changed.
+    fn retire(&self, id: Identity) -> bool {
+        self.identity == id && self.active.lock().take().is_some()
+    }
+
+    async fn run<T>(
+        &self,
+        op: impl AsyncFnOnce(&Epoch<P::Identity>) -> VfsResult<T>,
+    ) -> VfsResult<T> {
+        let epoch = self.epoch()?;
+        let result = tokio::time::timeout(super::REMOTE_OBJECT_IO_TIMEOUT, op(&epoch)).await;
+        if !Arc::ptr_eq(&epoch, &self.epoch()?) {
+            return Err(hidden());
+        }
+        result.map_err(|_| io(ErrorKind::TimedOut))?
+    }
+
+    fn node(&self, ino: Ino) -> VfsResult<Node> {
+        self.nodes
+            .lock()
+            .by_ino
+            .get(&ino)
+            .cloned()
+            .ok_or_else(hidden)
+    }
+
+    // Check again at each provider boundary. A request already handed to
+    // the provider may finish after refresh or retirement.
+    fn authorize_request(&self, epoch: &Epoch<P::Identity>) -> Result<(), ErrorKind> {
+        self.vfs
+            .enforce_public_access(self.parent, AccessLevel::ReadOnly)
+            .map_err(|_| ErrorKind::NotFound)?;
+        if self
+            .active
+            .lock()
+            .as_deref()
+            .is_some_and(|active| std::ptr::eq(active, epoch))
+        {
+            Ok(())
+        } else {
+            Err(ErrorKind::NotFound)
+        }
+    }
+
+    async fn list(&self, epoch: &Epoch<P::Identity>, dir: &Node) -> VfsResult<Arc<Inventory>> {
+        if dir.attr.kind != FileType::Directory {
+            return Err(io(ErrorKind::NotADirectory));
+        }
+        epoch
+            .listings
+            .get(
+                dir.attr.ino,
+                inventory::scan(&self.provider, &dir.path, || self.authorize_request(epoch)),
+            )
+            .await
+    }
+
+    fn child(&self, parent: &Node, name: &str, dir: bool) -> VfsResult<Node> {
+        let path = if parent.path.is_empty() {
+            name.into()
+        } else {
+            format!("{}/{name}", parent.path)
+        };
+        self.nodes.lock().intern(parent.attr.ino, path, dir)
+    }
+
+    // Old inode requests cannot bypass a newly missing or ambiguous ancestor.
+    async fn resolve(&self, epoch: &Epoch<P::Identity>, ino: Ino) -> VfsResult<Node> {
+        let node = self.node(ino)?;
+        let mut current = self.node(self.root)?;
+        for name in node.path.split('/').filter(|n| !n.is_empty()) {
+            let listing = self.list(epoch, &current).await?;
+            let size = listing.children.get(name).ok_or_else(hidden)?;
+            current = self.child(&current, name, size.is_none())?;
+        }
+        if current.attr.ino != ino {
+            return Err(hidden());
+        }
+        Ok(node)
+    }
+
+    async fn stat(
+        &self,
+        epoch: &Epoch<P::Identity>,
+        node: &Node,
+    ) -> VfsResult<Arc<Object<P::Identity>>> {
+        epoch
+            .stats
+            .get(node.attr.ino, async {
+                self.authorize_request(epoch)?;
+                self.provider.stat(&node.path).await.map_err(provider_error)
+            })
+            .await
+    }
+
+    async fn attributes(&self, epoch: &Epoch<P::Identity>, mut node: Node) -> VfsResult<InodeAttr> {
+        if node.attr.kind == FileType::RegularFile {
+            let size = self.stat(epoch, &node).await?.size;
+            node.attr.size = size;
+            node.attr.committed_size = size;
+        }
+        Ok(node.attr)
+    }
+
+    async fn read_identity(&self, ino: Ino) -> VfsResult<(Identity, Arc<Object<P::Identity>>)> {
+        self.run(async |epoch| {
+            let node = self.resolve(epoch, ino).await?;
+            if node.attr.kind != FileType::RegularFile {
+                return Err(io(ErrorKind::IsADirectory));
+            }
+            Ok((self.identity, self.stat(epoch, &node).await?))
+        })
+        .await
+    }
+
+    async fn getattr(&self, ino: Ino) -> VfsResult<InodeAttr> {
+        if !contains(ino) {
+            return self.vfs.getattr(ino);
+        }
+        self.run(async |epoch| {
+            self.attributes(epoch, self.resolve(epoch, ino).await?)
+                .await
+        })
+        .await
+    }
+
+    async fn lookup(&self, parent: Ino, name: &[u8]) -> VfsResult<InodeAttr> {
+        if self.slot(parent, name) {
+            if name != self.name.as_bytes() {
+                return self.vfs.lookup(parent, name);
+            }
+            return self.getattr(self.root).await;
+        }
+        if !contains(parent) {
+            return self.vfs.lookup(parent, name);
+        }
+        self.run(async |epoch| {
+            let dir = self.resolve(epoch, parent).await?;
+            let listing = self.list(epoch, &dir).await?;
+            let name = std::str::from_utf8(name).map_err(|_| hidden())?;
+            let size = listing.children.get(name).ok_or_else(hidden)?;
+            self.attributes(epoch, self.child(&dir, name, size.is_none())?)
+                .await
+        })
+        .await
+    }
+
+    fn local_entries(&self, parent: Ino) -> VfsResult<Vec<DirEntry>> {
+        let mut entries = self.vfs.readdir(parent)?;
+        if self.parent == parent
+            && self.epoch().is_ok()
+            && !entries.iter().any(|e| self.slot(parent, &e.name))
+        {
+            entries.push(DirEntry {
+                name: self.name.as_bytes().to_vec(),
+                ino: self.root,
+                kind: FileType::Directory,
+            });
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        Ok(entries)
+    }
+
+    async fn page(
+        &self,
+        ino: Ino,
+        after: Option<&str>,
+        limit: usize,
+    ) -> VfsResult<(Vec<DirEntry>, inventory::Omissions)> {
+        self.run(async |epoch| {
+            let dir = self.resolve(epoch, ino).await?;
+            let listing = self.list(epoch, &dir).await?;
+            let mut entries = Vec::new();
+            for (name, size) in listing
+                .children
+                .iter()
+                .filter(|(n, _)| after.is_none_or(|a| n.as_str() > a))
+                .take(limit.min(1024))
+            {
+                let attr = self.child(&dir, name, size.is_none())?.attr;
+                entries.push(DirEntry {
+                    name: name.as_bytes().to_vec(),
+                    ino: attr.ino,
+                    kind: attr.kind,
+                });
+            }
+            Ok((entries, listing.omitted))
+        })
+        .await
+    }
+}

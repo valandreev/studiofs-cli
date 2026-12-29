@@ -24,6 +24,7 @@
 mod acl;
 mod bootstrap;
 mod buffer_pool;
+mod byos;
 #[path = "commit.rs"]
 mod commit;
 mod config;

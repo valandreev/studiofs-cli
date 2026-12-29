@@ -131,9 +131,27 @@ impl StudioVfs {
             .then(|| ignored.attr.clone())
     }
 
+    fn allocate_ignored_ino(&self) -> Ino {
+        // Keep the existing infallible interface, but never wrap into tracked IDs.
+        self.state
+            .metrics
+            .next_ignored_ino
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |ino| {
+                let next = ino.checked_add(1)?;
+                if next == super::byos::FIRST {
+                    Some(super::byos::END)
+                } else {
+                    (next <= super::runtime_stats_surface::RUNTIME_STATS_FILE_INO).then_some(next)
+                }
+            })
+            .expect("synthetic ignored inode space exhausted")
+    }
+
     /// Returns whether `ino` identifies a synthesized ignored entry, excluding the runtime stats file.
     pub fn is_synthesized_ignored_ino(&self, ino: Ino) -> bool {
-        ino >= super::FIRST_IGNORED_INO && !self.is_runtime_stats_file_ino(ino)
+        ino >= super::FIRST_IGNORED_INO
+            && !super::byos::contains(ino)
+            && !self.is_runtime_stats_file_ino(ino)
     }
 
     pub(super) fn is_retained_view_ino(&self, ino: Ino) -> bool {
@@ -471,11 +489,7 @@ impl StudioVfs {
             return existing.attr.clone();
         }
 
-        let ino = self
-            .state
-            .metrics
-            .next_ignored_ino
-            .fetch_add(1, Ordering::Relaxed);
+        let ino = self.allocate_ignored_ino();
         let attr = match kind {
             FileType::Directory => InodeAttr::new_dir(ino, parent, uid, gid, mode & 0o7777),
             FileType::RegularFile => InodeAttr::new_file(ino, parent, uid, gid, mode & 0o7777),
@@ -582,11 +596,7 @@ impl StudioVfs {
         let ino = if let Some(&existing_ino) = registry.by_name.get(&new_key) {
             existing_ino
         } else {
-            let new_ino = self
-                .state
-                .metrics
-                .next_ignored_ino
-                .fetch_add(1, Ordering::Relaxed);
+            let new_ino = self.allocate_ignored_ino();
             registry.by_name.insert(new_key.clone(), new_ino);
             registry
                 .children_by_parent
@@ -630,11 +640,7 @@ impl StudioVfs {
         let ino = if let Some(&existing_ino) = registry.by_name.get(&key) {
             existing_ino
         } else {
-            let new_ino = self
-                .state
-                .metrics
-                .next_ignored_ino
-                .fetch_add(1, Ordering::Relaxed);
+            let new_ino = self.allocate_ignored_ino();
             registry.by_name.insert(key.clone(), new_ino);
             registry
                 .children_by_parent
