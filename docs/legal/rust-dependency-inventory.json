@@ -4,7 +4,7 @@
   "inputs": {
     "lockfile": {
       "path": "Cargo.lock",
-      "sha256": "6c908900952a0baba713fb9589712d8329b16781d0649adb743ab7a60ce88ecc",
+      "sha256": "46e96889687b64d8e0d33aa630cf3136ac4d852ed5eba453bd714636aa07944c",
       "sha256_input": "LF-normalized bytes"
     },
     "metadata_snapshot": {
@@ -15,23 +15,23 @@
     "windows-x86_64": {
       "triple": "x86_64-pc-windows-msvc",
       "selection_source": "cargo tree -e normal,build package set and features; roles propagated through target-filtered metadata restricted to that set",
-      "package_count": 352
+      "package_count": 353
     },
     "linux-x86_64": {
       "triple": "x86_64-unknown-linux-gnu",
       "selection_source": "cargo tree -e normal,build package set and features; roles propagated through target-filtered metadata restricted to that set",
-      "package_count": 378
+      "package_count": 379
     },
     "macos-aarch64": {
       "triple": "aarch64-apple-darwin",
       "selection_source": "cargo tree -e normal,build package set and features; roles propagated through target-filtered metadata restricted to that set",
-      "package_count": 379
+      "package_count": 380
     }
   },
   "package_counts": {
-    "lock_rows": 669,
+    "lock_rows": 670,
     "registry_third_party": 657,
-    "workspace": 12
+    "workspace": 13
   },
   "packages": [
     {
@@ -1562,7 +1562,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -1576,7 +1576,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -2409,7 +2409,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -2576,7 +2576,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -2685,7 +2685,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -2807,7 +2807,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -2896,7 +2896,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -2966,7 +2966,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -3149,7 +3149,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -3233,7 +3233,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -4070,7 +4070,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -4084,7 +4084,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -4599,7 +4599,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -4613,7 +4613,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -5787,7 +5787,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -5800,8 +5800,22 @@
         },
         {
           "from": {
+            "name": "studiofs-data",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-data"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -6771,7 +6785,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -6785,7 +6799,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -7431,7 +7445,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -7996,7 +8010,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -8014,7 +8028,7 @@
         {
           "from": {
             "name": "studiofs-linux-fuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-linux-fuse"
           },
@@ -8392,7 +8406,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -8406,7 +8420,7 @@
         {
           "from": {
             "name": "studiofs-cache",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-cache"
           },
@@ -8420,7 +8434,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -8864,7 +8878,7 @@
         {
           "from": {
             "name": "studiofs-linux-fuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-linux-fuse"
           },
@@ -8878,7 +8892,7 @@
         {
           "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -9841,7 +9855,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -10308,7 +10322,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -10322,7 +10336,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -12546,7 +12560,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -13296,7 +13310,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -13561,7 +13575,7 @@
         {
           "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -13575,7 +13589,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -14152,7 +14166,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -14754,7 +14768,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -14768,7 +14782,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -14782,7 +14796,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -14796,7 +14810,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -14810,7 +14824,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -15519,7 +15533,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -16066,7 +16080,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -17013,7 +17027,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -17234,7 +17248,7 @@
         {
           "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -17759,7 +17773,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -17881,7 +17895,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -17899,7 +17913,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -17965,7 +17979,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -17979,7 +17993,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -18558,7 +18572,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -18980,7 +18994,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -20475,7 +20489,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -21454,7 +21468,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -21468,7 +21482,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -21560,7 +21574,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -21706,7 +21720,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -21787,7 +21801,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -22180,7 +22194,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -22563,7 +22577,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -22754,6 +22768,20 @@
             "name": "hyper",
             "version": "1.13.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "studiofs-data",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-data"
           },
           "dependency_kinds": [
             {
@@ -22986,7 +23014,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -23233,7 +23261,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -24170,7 +24198,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -25208,7 +25236,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -25222,7 +25250,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -25236,7 +25264,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -25250,7 +25278,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -25941,7 +25969,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -27396,7 +27424,7 @@
         {
           "from": {
             "name": "studiofs-linux-fuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-linux-fuse"
           },
@@ -27409,8 +27437,22 @@
         },
         {
           "from": {
+            "name": "studiofs-data",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-data"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(target_os = \"macos\")"
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -27554,7 +27596,7 @@
         {
           "from": {
             "name": "studiofs-bridge",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-bridge"
           },
@@ -27568,7 +27610,7 @@
         {
           "from": {
             "name": "studiofs-cache",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-cache"
           },
@@ -27582,7 +27624,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -27622,7 +27664,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -27947,7 +27989,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -29215,7 +29257,7 @@
         {
           "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -29229,7 +29271,7 @@
         {
           "from": {
             "name": "studiofs-cache",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-cache"
           },
@@ -29243,7 +29285,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -29584,6 +29626,20 @@
             "name": "postgres-protocol",
             "version": "0.6.12",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "studiofs-data",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-data"
           },
           "dependency_kinds": [
             {
@@ -30173,7 +30229,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -32746,7 +32802,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -33106,7 +33162,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -34816,7 +34872,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -36458,7 +36514,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -36472,7 +36528,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -36486,7 +36542,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -36500,7 +36556,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -36759,7 +36815,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -37450,7 +37506,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -37805,7 +37861,7 @@
         {
           "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -37819,7 +37875,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -37846,7 +37902,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -37860,7 +37916,7 @@
         {
           "from": {
             "name": "studiofs-bridge",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-bridge"
           },
@@ -37874,7 +37930,7 @@
         {
           "from": {
             "name": "studiofs-cache",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-cache"
           },
@@ -37888,7 +37944,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -38540,7 +38596,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -39493,7 +39549,7 @@
         {
           "from": {
             "name": "studiofs-linux-fuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-linux-fuse"
           },
@@ -40116,12 +40172,28 @@
       "distribution_obligation_profile": "spdx:db11fec9946737df",
       "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
       "target_scope_classification": "selected-for-studiofs-target",
-      "nonproduction_scope_hints": [],
+      "nonproduction_scope_hints": [
+        "has-target-conditioned-edge"
+      ],
       "resolved_incoming_dependency_edges": [
         {
           "from": {
+            "name": "studiofs-data",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-data"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(any(windows, target_os = \"linux\", target_os = \"macos\"))"
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -40135,7 +40207,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -40149,7 +40221,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -40788,7 +40860,7 @@
         {
           "from": {
             "name": "zbus_macros",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -40871,7 +40943,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -40885,7 +40957,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -41354,7 +41426,7 @@
         {
           "from": {
             "name": "zbus_macros",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -41518,7 +41590,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -41773,7 +41845,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -41955,7 +42027,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -42506,7 +42578,7 @@
         {
           "from": {
             "name": "zbus_macros",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -42757,7 +42829,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -43090,7 +43162,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -43154,7 +43226,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -43212,13 +43284,14 @@
       "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
       "target_scope_classification": "selected-for-studiofs-target",
       "nonproduction_scope_hints": [
-        "has-workspace-or-dependency-dev-edge"
+        "has-workspace-or-dependency-dev-edge",
+        "has-target-conditioned-edge"
       ],
       "resolved_incoming_dependency_edges": [
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -43231,8 +43304,22 @@
         },
         {
           "from": {
+            "name": "studiofs-data",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-data"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(any(windows, target_os = \"linux\", target_os = \"macos\"))"
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "studiofs-cache",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-cache"
           },
@@ -43246,7 +43333,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -43260,7 +43347,7 @@
         {
           "from": {
             "name": "studiofs-test-support",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-test-support"
           },
@@ -43352,7 +43439,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -43366,7 +43453,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -43380,9 +43467,23 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "studiofs-vfs",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-vfs"
           },
           "dependency_kinds": [
             {
@@ -43721,16 +43822,94 @@
               "target": null
             }
           ]
+        },
+        {
+          "from": {
+            "name": "studiofs-vfs",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-vfs"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
         }
       ],
       "targets": {
         "windows-x86_64": {
           "roles": [
-            "host-build"
+            "host-build",
+            "runtime"
           ],
           "enabled_features": [
+            "default",
+            "perf",
+            "perf-backtrack",
+            "perf-cache",
+            "perf-dfa",
+            "perf-inline",
+            "perf-literal",
+            "perf-onepass",
             "std",
-            "unicode-perl"
+            "unicode",
+            "unicode-age",
+            "unicode-bool",
+            "unicode-case",
+            "unicode-gencat",
+            "unicode-perl",
+            "unicode-script",
+            "unicode-segment"
+          ]
+        },
+        "linux-x86_64": {
+          "roles": [
+            "runtime"
+          ],
+          "enabled_features": [
+            "default",
+            "perf",
+            "perf-backtrack",
+            "perf-cache",
+            "perf-dfa",
+            "perf-inline",
+            "perf-literal",
+            "perf-onepass",
+            "std",
+            "unicode",
+            "unicode-age",
+            "unicode-bool",
+            "unicode-case",
+            "unicode-gencat",
+            "unicode-perl",
+            "unicode-script",
+            "unicode-segment"
+          ]
+        },
+        "macos-aarch64": {
+          "roles": [
+            "runtime"
+          ],
+          "enabled_features": [
+            "default",
+            "perf",
+            "perf-backtrack",
+            "perf-cache",
+            "perf-dfa",
+            "perf-inline",
+            "perf-literal",
+            "perf-onepass",
+            "std",
+            "unicode",
+            "unicode-age",
+            "unicode-bool",
+            "unicode-case",
+            "unicode-gencat",
+            "unicode-perl",
+            "unicode-script",
+            "unicode-segment"
           ]
         }
       }
@@ -43822,7 +44001,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -44115,6 +44294,7 @@
             "runtime"
           ],
           "enabled_features": [
+            "default",
             "std",
             "unicode",
             "unicode-age",
@@ -44131,6 +44311,7 @@
             "runtime"
           ],
           "enabled_features": [
+            "default",
             "std",
             "unicode",
             "unicode-age",
@@ -44147,6 +44328,7 @@
             "runtime"
           ],
           "enabled_features": [
+            "default",
             "std",
             "unicode",
             "unicode-age",
@@ -44301,7 +44483,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -44447,7 +44629,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -44640,7 +44822,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -44654,7 +44836,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -45451,6 +45633,24 @@
       "resolved_incoming_dependency_edges": [
         {
           "from": {
+            "name": "studiofs-data",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-data"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(any(target_os = \"linux\", target_os = \"macos\"))"
+            },
+            {
+              "kind": "normal",
+              "target": "cfg(target_os = \"macos\")"
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "polling",
             "version": "3.11.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -45517,7 +45717,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -45618,6 +45818,7 @@
             "alloc",
             "default",
             "fs",
+            "process",
             "std"
           ]
         }
@@ -45731,7 +45932,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -45745,7 +45946,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -45759,7 +45960,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -46748,7 +46949,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -47285,7 +47486,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -47505,7 +47706,7 @@
         {
           "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -47740,7 +47941,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -47754,7 +47955,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -47768,7 +47969,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -47782,7 +47983,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -47796,7 +47997,7 @@
         {
           "from": {
             "name": "studiofs-scenario",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-scenario"
           },
@@ -47810,7 +48011,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -47876,7 +48077,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -48027,7 +48228,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -48482,7 +48683,7 @@
         {
           "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -48548,7 +48749,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -48562,7 +48763,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -48576,7 +48777,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -48590,7 +48791,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -48604,7 +48805,7 @@
         {
           "from": {
             "name": "studiofs-scenario",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-scenario"
           },
@@ -48618,7 +48819,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -48747,7 +48948,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -49260,7 +49461,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -49274,7 +49475,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -49288,7 +49489,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -49302,7 +49503,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -49316,7 +49517,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -50230,7 +50431,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -50926,7 +51127,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -51172,7 +51373,7 @@
     },
     {
       "name": "studiofs",
-      "version": "0.3.1",
+      "version": "0.3.6",
       "source": null,
       "checksum": null,
       "package_kind": "workspace",
@@ -51181,12 +51382,12 @@
       "repository": "https://github.com/valandreev/studiofs-cli",
       "manifest": {
         "path": "crates/studiofs/Cargo.toml",
-        "sha256": "69c6a238d2c75ff9aafbdb302d4f6cf1d0ba9b6b87a3324a513a468355a1a035"
+        "sha256": "b4d43e7d2c06803caf16e86fa944b73eba60731f21e4fbdeadb4c8186df74861"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "69c6a238d2c75ff9aafbdb302d4f6cf1d0ba9b6b87a3324a513a468355a1a035"
+          "sha256": "b4d43e7d2c06803caf16e86fa944b73eba60731f21e4fbdeadb4c8186df74861"
         }
       ],
       "cargo_cache_checksum_evidence": null,
@@ -51204,15 +51405,77 @@
           "roles": [
             "runtime"
           ],
-          "enabled_features": []
+          "enabled_features": [
+            "default",
+            "shared-demand"
+          ]
         },
         "linux-x86_64": {
           "roles": [
             "runtime"
           ],
-          "enabled_features": []
+          "enabled_features": [
+            "default",
+            "shared-demand"
+          ]
         },
         "macos-aarch64": {
+          "roles": [
+            "runtime"
+          ],
+          "enabled_features": [
+            "default",
+            "shared-demand"
+          ]
+        }
+      }
+    },
+    {
+      "name": "studiofs-backup-ntfs",
+      "version": "0.3.6",
+      "source": null,
+      "checksum": null,
+      "package_kind": "workspace",
+      "license_expression": "GPL-3.0-only",
+      "license_expression_id": "spdx:ffbc986889d4c74b",
+      "repository": null,
+      "manifest": {
+        "path": "crates/studiofs-backup-ntfs/Cargo.toml",
+        "sha256": "89c357cca91f5608715fcedd2e4c0dc4f1aa00998efb01e2e749ef001338b8b5"
+      },
+      "license_evidence": [
+        {
+          "path": "Cargo.toml",
+          "sha256": "89c357cca91f5608715fcedd2e4c0dc4f1aa00998efb01e2e749ef001338b8b5"
+        }
+      ],
+      "cargo_cache_checksum_evidence": null,
+      "source_integrity_status": "not-applicable",
+      "license_evidence_status": "missing",
+      "distribution_obligation_profile": "spdx:ffbc986889d4c74b",
+      "distribution_obligation_profile_reference": "docs/legal/rust-dependency-audit.md#distribution-profiles",
+      "target_scope_classification": "selected-for-studiofs-target",
+      "nonproduction_scope_hints": [
+        "has-target-conditioned-edge"
+      ],
+      "resolved_incoming_dependency_edges": [
+        {
+          "from": {
+            "name": "studiofs-data",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-data"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(windows)"
+            }
+          ]
+        }
+      ],
+      "targets": {
+        "windows-x86_64": {
           "roles": [
             "runtime"
           ],
@@ -51222,7 +51485,7 @@
     },
     {
       "name": "studiofs-bridge",
-      "version": "0.3.1",
+      "version": "0.3.6",
       "source": null,
       "checksum": null,
       "package_kind": "workspace",
@@ -51252,7 +51515,7 @@
         {
           "from": {
             "name": "studiofs-linux-fuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-linux-fuse"
           },
@@ -51266,7 +51529,7 @@
         {
           "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -51280,7 +51543,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -51315,7 +51578,7 @@
     },
     {
       "name": "studiofs-cache",
-      "version": "0.3.1",
+      "version": "0.3.6",
       "source": null,
       "checksum": null,
       "package_kind": "workspace",
@@ -51345,7 +51608,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -51363,7 +51626,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -51398,7 +51661,7 @@
     },
     {
       "name": "studiofs-data",
-      "version": "0.3.1",
+      "version": "0.3.6",
       "source": null,
       "checksum": null,
       "package_kind": "workspace",
@@ -51407,12 +51670,12 @@
       "repository": null,
       "manifest": {
         "path": "crates/studiofs-data/Cargo.toml",
-        "sha256": "a257c21d970f9992d0a4c304ff4ac59c8c3a4e4623b36b75d0821cbacc0ad785"
+        "sha256": "19d2191dbafaa8dc057cf9234b32681f554493b6f94b382071334cb28bf44647"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "a257c21d970f9992d0a4c304ff4ac59c8c3a4e4623b36b75d0821cbacc0ad785"
+          "sha256": "19d2191dbafaa8dc057cf9234b32681f554493b6f94b382071334cb28bf44647"
         }
       ],
       "cargo_cache_checksum_evidence": null,
@@ -51428,7 +51691,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -51446,7 +51709,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -51464,7 +51727,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -51478,7 +51741,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -51513,7 +51776,7 @@
     },
     {
       "name": "studiofs-e2e",
-      "version": "0.3.1",
+      "version": "0.3.6",
       "source": null,
       "checksum": null,
       "package_kind": "workspace",
@@ -51544,7 +51807,7 @@
     },
     {
       "name": "studiofs-linux-fuse",
-      "version": "0.3.1",
+      "version": "0.3.6",
       "source": null,
       "checksum": null,
       "package_kind": "workspace",
@@ -51574,7 +51837,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -51597,7 +51860,7 @@
     },
     {
       "name": "studiofs-macfuse",
-      "version": "0.3.1",
+      "version": "0.3.6",
       "source": null,
       "checksum": null,
       "package_kind": "workspace",
@@ -51627,7 +51890,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -51650,7 +51913,7 @@
     },
     {
       "name": "studiofs-meta",
-      "version": "0.3.1",
+      "version": "0.3.6",
       "source": null,
       "checksum": null,
       "package_kind": "workspace",
@@ -51659,12 +51922,12 @@
       "repository": null,
       "manifest": {
         "path": "crates/studiofs-meta/Cargo.toml",
-        "sha256": "8a1a044111b79bcb3ea3aec48a5409bde16bd47213a77c640569ada7a401841b"
+        "sha256": "d9e70a51572f8501219d1c03fcff5fa591f45bc24e1577f112a21f2f5963d8b7"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "8a1a044111b79bcb3ea3aec48a5409bde16bd47213a77c640569ada7a401841b"
+          "sha256": "d9e70a51572f8501219d1c03fcff5fa591f45bc24e1577f112a21f2f5963d8b7"
         }
       ],
       "cargo_cache_checksum_evidence": null,
@@ -51680,7 +51943,7 @@
         {
           "from": {
             "name": "studiofs-linux-fuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-linux-fuse"
           },
@@ -51694,7 +51957,7 @@
         {
           "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -51708,7 +51971,7 @@
         {
           "from": {
             "name": "studiofs-bridge",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-bridge"
           },
@@ -51722,7 +51985,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -51736,7 +51999,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -51750,7 +52013,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -51764,7 +52027,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -51778,7 +52041,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -51825,7 +52088,7 @@
     },
     {
       "name": "studiofs-scenario",
-      "version": "0.3.1",
+      "version": "0.3.6",
       "source": null,
       "checksum": null,
       "package_kind": "workspace",
@@ -51856,7 +52119,7 @@
     },
     {
       "name": "studiofs-test-support",
-      "version": "0.3.1",
+      "version": "0.3.6",
       "source": null,
       "checksum": null,
       "package_kind": "workspace",
@@ -51887,7 +52150,7 @@
         {
           "from": {
             "name": "studiofs-linux-fuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-linux-fuse"
           },
@@ -51901,7 +52164,7 @@
         {
           "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -51915,7 +52178,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -51929,7 +52192,7 @@
         {
           "from": {
             "name": "studiofs-cache",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-cache"
           },
@@ -51943,7 +52206,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -51957,7 +52220,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -51971,7 +52234,7 @@
         {
           "from": {
             "name": "studiofs-scenario",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-scenario"
           },
@@ -51985,7 +52248,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -51999,7 +52262,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -52015,7 +52278,7 @@
     },
     {
       "name": "studiofs-vfs",
-      "version": "0.3.1",
+      "version": "0.3.6",
       "source": null,
       "checksum": null,
       "package_kind": "workspace",
@@ -52024,12 +52287,12 @@
       "repository": null,
       "manifest": {
         "path": "crates/studiofs-vfs/Cargo.toml",
-        "sha256": "9e21f19ff976470fded9694040492e37203577ac081d11bd9888d4596e9ff5ec"
+        "sha256": "ea257b3fa32c3ccdd8f8528956efba151c20dd00416137c4039586d9f91ee578"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "9e21f19ff976470fded9694040492e37203577ac081d11bd9888d4596e9ff5ec"
+          "sha256": "ea257b3fa32c3ccdd8f8528956efba151c20dd00416137c4039586d9f91ee578"
         }
       ],
       "cargo_cache_checksum_evidence": null,
@@ -52045,7 +52308,7 @@
         {
           "from": {
             "name": "studiofs-linux-fuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-linux-fuse"
           },
@@ -52059,7 +52322,7 @@
         {
           "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -52073,7 +52336,7 @@
         {
           "from": {
             "name": "studiofs-bridge",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-bridge"
           },
@@ -52087,7 +52350,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -52101,7 +52364,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -52115,7 +52378,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -52132,25 +52395,34 @@
           "roles": [
             "runtime"
           ],
-          "enabled_features": []
+          "enabled_features": [
+            "local-demand",
+            "shared-demand"
+          ]
         },
         "linux-x86_64": {
           "roles": [
             "runtime"
           ],
-          "enabled_features": []
+          "enabled_features": [
+            "local-demand",
+            "shared-demand"
+          ]
         },
         "macos-aarch64": {
           "roles": [
             "runtime"
           ],
-          "enabled_features": []
+          "enabled_features": [
+            "local-demand",
+            "shared-demand"
+          ]
         }
       }
     },
     {
       "name": "studiofs-winfsp",
-      "version": "0.3.1",
+      "version": "0.3.6",
       "source": null,
       "checksum": null,
       "package_kind": "workspace",
@@ -52180,7 +52452,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -52565,7 +52837,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -52579,7 +52851,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -52593,7 +52865,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -53191,7 +53463,7 @@
         {
           "from": {
             "name": "zbus_macros",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -53529,7 +53801,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -53543,7 +53815,7 @@
         {
           "from": {
             "name": "studiofs-linux-fuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-linux-fuse"
           },
@@ -53557,7 +53829,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -53571,7 +53843,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -53658,7 +53930,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -53816,7 +54088,7 @@
         {
           "from": {
             "name": "studiofs-cache",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-cache"
           },
@@ -53829,8 +54101,22 @@
         },
         {
           "from": {
+            "name": "studiofs-data",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-data"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "dev",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "studiofs-scenario",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-scenario"
           },
@@ -53844,7 +54130,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -53897,7 +54183,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -53911,7 +54197,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -53925,7 +54211,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -53939,7 +54225,7 @@
         {
           "from": {
             "name": "studiofs-test-support",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-test-support"
           },
@@ -53953,7 +54239,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -54132,7 +54418,7 @@
         {
           "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -54146,7 +54432,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -54290,7 +54576,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -54304,7 +54590,7 @@
         {
           "from": {
             "name": "studiofs-cache",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-cache"
           },
@@ -54318,7 +54604,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -54332,7 +54618,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -54346,7 +54632,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -54360,7 +54646,7 @@
         {
           "from": {
             "name": "studiofs-scenario",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-scenario"
           },
@@ -54374,7 +54660,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -55732,8 +56018,26 @@
       "resolved_incoming_dependency_edges": [
         {
           "from": {
+            "name": "studiofs",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "dev",
+              "target": null
+            },
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -55751,7 +56055,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -55821,7 +56125,7 @@
         {
           "from": {
             "name": "studiofs-linux-fuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-linux-fuse"
           },
@@ -55835,7 +56139,7 @@
         {
           "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -55849,7 +56153,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -56052,22 +56356,8 @@
         },
         {
           "from": {
-            "name": "studiofs",
-            "version": "0.3.1",
-            "source": null,
-            "workspace_path": "crates/studiofs"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "normal",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
             "name": "studiofs-cache",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-cache"
           },
@@ -56081,7 +56371,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -56095,7 +56385,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -56109,7 +56399,7 @@
         {
           "from": {
             "name": "studiofs-test-support",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-test-support"
           },
@@ -56369,8 +56659,26 @@
       "resolved_incoming_dependency_edges": [
         {
           "from": {
+            "name": "studiofs-vfs",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-vfs"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "dev",
+              "target": null
+            },
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -56383,22 +56691,8 @@
         },
         {
           "from": {
-            "name": "studiofs-vfs",
-            "version": "0.3.1",
-            "source": null,
-            "workspace_path": "crates/studiofs-vfs"
-          },
-          "dependency_kinds": [
-            {
-              "kind": "dev",
-              "target": null
-            }
-          ]
-        },
-        {
-          "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -56412,7 +56706,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -56426,7 +56720,7 @@
         {
           "from": {
             "name": "studiofs-test-support",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-test-support"
           },
@@ -56560,7 +56854,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -56659,7 +56953,7 @@
         {
           "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -56725,7 +57019,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -56739,7 +57033,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -56753,7 +57047,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -56767,7 +57061,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -56878,7 +57172,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -57792,7 +58086,7 @@
         {
           "from": {
             "name": "studiofs-linux-fuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-linux-fuse"
           },
@@ -57806,7 +58100,7 @@
         {
           "from": {
             "name": "studiofs-macfuse",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-macfuse"
           },
@@ -57820,7 +58114,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -58016,7 +58310,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -58030,7 +58324,7 @@
         {
           "from": {
             "name": "studiofs-bridge",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-bridge"
           },
@@ -58044,7 +58338,7 @@
         {
           "from": {
             "name": "studiofs-cache",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-cache"
           },
@@ -58058,7 +58352,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -58072,7 +58366,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -58086,7 +58380,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -58126,7 +58420,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -58215,7 +58509,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -58567,7 +58861,7 @@
         {
           "from": {
             "name": "studiofs-cache",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-cache"
           },
@@ -58581,7 +58875,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -58595,7 +58889,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -58609,7 +58903,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -58759,7 +59053,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -59248,7 +59542,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -59541,6 +59835,20 @@
             "name": "stringprep",
             "version": "0.1.5",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": null
+            }
+          ]
+        },
+        {
+          "from": {
+            "name": "studiofs-vfs",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-vfs"
           },
           "dependency_kinds": [
             {
@@ -60181,7 +60489,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -60195,7 +60503,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -60209,7 +60517,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -60223,7 +60531,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -60501,7 +60809,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -60519,7 +60827,7 @@
         {
           "from": {
             "name": "studiofs-vfs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-vfs"
           },
@@ -60593,7 +60901,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -60607,7 +60915,7 @@
         {
           "from": {
             "name": "studiofs-cache",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-cache"
           },
@@ -60621,7 +60929,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -60635,7 +60943,7 @@
         {
           "from": {
             "name": "studiofs-e2e",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-e2e"
           },
@@ -60649,7 +60957,7 @@
         {
           "from": {
             "name": "studiofs-test-support",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-test-support"
           },
@@ -60676,7 +60984,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -63235,7 +63543,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -63249,7 +63557,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -63263,7 +63571,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -63709,6 +64017,20 @@
         },
         {
           "from": {
+            "name": "studiofs-meta",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-meta"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(windows)"
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "walkdir",
             "version": "2.5.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -63918,7 +64240,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -63932,7 +64254,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -65974,6 +66296,20 @@
         },
         {
           "from": {
+            "name": "studiofs-backup-ntfs",
+            "version": "0.3.6",
+            "source": null,
+            "workspace_path": "crates/studiofs-backup-ntfs"
+          },
+          "dependency_kinds": [
+            {
+              "kind": "normal",
+              "target": "cfg(windows)"
+            }
+          ]
+        },
+        {
+          "from": {
             "name": "tempfile",
             "version": "3.27.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -66027,7 +66363,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -66880,7 +67216,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -66953,7 +67289,7 @@
         {
           "from": {
             "name": "studiofs-winfsp",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-winfsp"
           },
@@ -67032,7 +67368,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -67178,7 +67514,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -67303,7 +67639,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -68366,7 +68702,7 @@
         {
           "from": {
             "name": "studiofs-cache",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-cache"
           },
@@ -68380,7 +68716,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -68684,22 +69020,22 @@
     },
     {
       "name": "zbus",
-      "version": "5.19.0",
+      "version": "5.19.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907",
+      "checksum": "2da099b19fd41254aef284ef9072100ec53f8f456bad64bd819155c333253b0b",
       "package_kind": "third-party",
       "license_expression": "MIT",
       "license_expression_id": "spdx:e5dcffe836b6ec8a",
       "repository": "https://github.com/z-galaxy/zbus/",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#zbus@5.19.0/Cargo.toml",
-        "sha256": "e7d3f2da900f6d134b59397e46885600ba9cd395e6249e388fc6e687d301b19e"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#zbus@5.19.1/Cargo.toml",
+        "sha256": "7bba47278768b69c26d706218064586e077c56324f3a3b15ad41168491798d0f"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "e7d3f2da900f6d134b59397e46885600ba9cd395e6249e388fc6e687d301b19e",
-          "archive_member_sha256": "e7d3f2da900f6d134b59397e46885600ba9cd395e6249e388fc6e687d301b19e",
+          "sha256": "7bba47278768b69c26d706218064586e077c56324f3a3b15ad41168491798d0f",
+          "archive_member_sha256": "7bba47278768b69c26d706218064586e077c56324f3a3b15ad41168491798d0f",
           "archive_member_status": "verified"
         },
         {
@@ -68711,8 +69047,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/zbus-5.19.0.crate",
-        "sha256": "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
+        "path": "registry/cache/crates-io/zbus-5.19.1.crate",
+        "sha256": "2da099b19fd41254aef284ef9072100ec53f8f456bad64bd819155c333253b0b"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -68754,22 +69090,22 @@
     },
     {
       "name": "zbus_macros",
-      "version": "5.19.0",
+      "version": "5.19.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40",
+      "checksum": "6dc816465340e04d4ee24d162b2884cc783a034fa2ab235a7542a6cc6250abdb",
       "package_kind": "third-party",
       "license_expression": "MIT",
       "license_expression_id": "spdx:e5dcffe836b6ec8a",
       "repository": "https://github.com/z-galaxy/zbus/",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#zbus_macros@5.19.0/Cargo.toml",
-        "sha256": "2d070e1af4595fc7c46e6164d7d62d197f41778e299def3c2efd8dd71df02695"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#zbus_macros@5.19.1/Cargo.toml",
+        "sha256": "aaa6103847fcae46c464784e34ba5485af3130fc3a0c6dd37153c3b28cc20013"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "2d070e1af4595fc7c46e6164d7d62d197f41778e299def3c2efd8dd71df02695",
-          "archive_member_sha256": "2d070e1af4595fc7c46e6164d7d62d197f41778e299def3c2efd8dd71df02695",
+          "sha256": "aaa6103847fcae46c464784e34ba5485af3130fc3a0c6dd37153c3b28cc20013",
+          "archive_member_sha256": "aaa6103847fcae46c464784e34ba5485af3130fc3a0c6dd37153c3b28cc20013",
           "archive_member_status": "verified"
         },
         {
@@ -68781,8 +69117,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/zbus_macros-5.19.0.crate",
-        "sha256": "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40"
+        "path": "registry/cache/crates-io/zbus_macros-5.19.1.crate",
+        "sha256": "6dc816465340e04d4ee24d162b2884cc783a034fa2ab235a7542a6cc6250abdb"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -68794,7 +69130,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -68858,7 +69194,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -68871,7 +69207,7 @@
         {
           "from": {
             "name": "zbus_macros",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -69534,7 +69870,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -69548,7 +69884,7 @@
         {
           "from": {
             "name": "studiofs-meta",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-meta"
           },
@@ -70062,7 +70398,7 @@
         {
           "from": {
             "name": "studiofs",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs"
           },
@@ -70220,7 +70556,7 @@
         {
           "from": {
             "name": "studiofs-data",
-            "version": "0.3.1",
+            "version": "0.3.6",
             "source": null,
             "workspace_path": "crates/studiofs-data"
           },
@@ -70482,7 +70818,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -70495,7 +70831,7 @@
         {
           "from": {
             "name": "zbus_macros",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -70638,7 +70974,7 @@
         {
           "from": {
             "name": "zbus_macros",
-            "version": "5.19.0",
+            "version": "5.19.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [

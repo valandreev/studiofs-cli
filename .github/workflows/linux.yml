@@ -93,7 +93,6 @@ jobs:
           python3 - <<'PY'
           import json
           import sys
-          from datetime import UTC, date, datetime
 
           try:
               with open("cargo-audit.json", encoding="utf-8") as fh:
@@ -111,14 +110,8 @@ jobs:
                   print("-", advisory.get("id"), package.get("name"), package.get("version"))
               sys.exit(1)
 
-          # cargo-audit 0.22.1 reports ignored IDs but cannot expire them.
-          ignored = report["settings"]["ignore"]
-          if ignored not in ([], ["RUSTSEC-2026-0724"]):
+          if report["settings"]["ignore"] != []:
               sys.exit("Unapproved cargo audit exception")
-          if ignored:
-              if datetime.now(UTC).date() >= date(2027, 2, 15):
-                  sys.exit("RUSTSEC-2026-0724 exception expired (SFS-1349)")
-              print("RUSTSEC-2026-0724 temporarily accepted until 2027-02-15 UTC (SFS-1349)")
 
           for kind, warnings in sorted(report.get("warnings", {}).items()):
               if warnings:
