@@ -539,6 +539,23 @@ mod tests {
     }
 
     #[test]
+    fn directory_namespace_rejects_scratch_replacement_of_read_only_directory() {
+        assert_directory_denied(|vfs, _| {
+            let scratch = vfs
+                .store_scratch_entry(
+                    b"scratch",
+                    InodeAttr::new_dir(0, ROOT_INO, 1000, 1000, 0o755),
+                )
+                .unwrap();
+            let result = vfs.rename(ROOT_INO, b"scratch", ROOT_INO, b"protected", true);
+            if result.is_err() {
+                assert_eq!(vfs.lookup(ROOT_INO, b"scratch").unwrap().ino, scratch.ino);
+            }
+            result
+        });
+    }
+
+    #[test]
     fn directory_namespace_preserves_inherited_and_parent_rights() {
         let tmp = studiofs_test_support::workspace_target_tempdir("acl-directory-rights-");
         let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "rights", VfsConfig::default());

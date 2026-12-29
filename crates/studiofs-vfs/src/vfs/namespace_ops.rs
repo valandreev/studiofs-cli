@@ -5398,6 +5398,9 @@ impl StudioVfs {
                 }
                 .into());
             }
+            if entry.kind == FileType::Directory {
+                self.enforce_access(entry.ino, AccessLevel::ReadWrite)?;
+            }
             self.enforce_no_known_foreign_hard_lock(entry.ino)?;
             if self.has_deferred_namespace_children(entry.ino) {
                 return Err(MetaError::DirNotEmpty(entry.ino).into());
