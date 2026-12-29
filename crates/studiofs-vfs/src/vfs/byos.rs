@@ -435,6 +435,9 @@ impl<'a, P: Provider> Projection<'a, P> {
         if dir.attr.kind != FileType::Directory {
             return Err(io(ErrorKind::NotADirectory));
         }
+        if self.immediate && self.vfs.byos.files.get().is_some() {
+            return epoch.listings.ready(dir.attr.ino);
+        }
         epoch
             .listings
             .get(
@@ -473,6 +476,9 @@ impl<'a, P: Provider> Projection<'a, P> {
         epoch: &Epoch<P::Identity>,
         node: &Node,
     ) -> VfsResult<Arc<Object<P::Identity>>> {
+        if self.immediate && self.vfs.byos.files.get().is_some() {
+            return epoch.stats.ready(node.attr.ino);
+        }
         epoch
             .stats
             .get(node.attr.ino, async {

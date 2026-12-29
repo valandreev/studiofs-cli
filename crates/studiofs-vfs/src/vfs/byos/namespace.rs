@@ -6,7 +6,15 @@ use registry::{Index, Registry};
 type Listing = (Vec<DirEntry>, HashMap<Ino, InodeAttr>);
 
 #[derive(Default)]
-pub(in crate::vfs) struct Namespace(std::sync::OnceLock<Arc<dyn Dispatch>>);
+pub(in crate::vfs) struct Namespace {
+    metadata: std::sync::OnceLock<Arc<dyn Dispatch>>,
+    pub(in crate::vfs) files: std::sync::OnceLock<Files>,
+}
+
+pub(in crate::vfs) struct Files {
+    pub(super) index: parking_lot::RwLock<Arc<Index<studiofs_data::store::byos::S3>>>,
+    pub(super) cache: studiofs_cache::byos::RangeCache,
+}
 
 pub(in crate::vfs) trait Dispatch: Send + Sync {
     fn lookup(
@@ -31,7 +39,10 @@ impl StudioVfs {
         if self.snapshot_roots.is_some() {
             return None;
         }
-        self.byos.0.get().cloned()
+        if let Some(files) = self.byos.files.get() {
+            return Some(files.index.read().clone());
+        }
+        self.byos.metadata.get().cloned()
     }
 }
 
@@ -39,13 +50,13 @@ impl StudioVfs {
 impl Registry<'_, super::tests::Fake> {
     pub(super) fn install_fixture(&self) {
         assert!(self.vfs.snapshot_roots.is_none());
-        assert!(self.vfs.byos.0.set(self.index.clone()).is_ok());
+        assert!(self.vfs.byos.metadata.set(self.index.clone()).is_ok());
     }
 }
 
 // Never block a synchronous metadata callback or start a provider runtime.
 impl<P: Provider> Projection<'_, P> {
-    fn ready<T>(mut self, op: impl AsyncFnOnce(&Self) -> VfsResult<T>) -> VfsResult<T> {
+    pub(super) fn ready<T>(mut self, op: impl AsyncFnOnce(&Self) -> VfsResult<T>) -> VfsResult<T> {
         self.immediate = true;
         op(&self)
             .now_or_never()

@@ -10801,6 +10801,9 @@ impl StudioVfs {
             return OsCacheOpenDecision::replace(OsCacheReason::UnknownHandle);
         };
         let ino = open_file.ino;
+        if byos::contains(ino) {
+            return OsCacheOpenDecision::replace(OsCacheReason::Disabled);
+        }
         open_file.prepare_os_cache_once(
             || OsCacheForegroundHandleLease::begin(Arc::clone(&self.os_cache)),
             |writer_registered| {
@@ -11032,6 +11035,9 @@ impl StudioVfs {
         read_ahead_owner: ReadAheadOwner,
     ) -> VfsResult<u64> {
         self.reject_snapshot_root(ino)?;
+        if byos::contains(ino) {
+            return self.open_projected(ino, flags, trunc, check_authority);
+        }
         let _timer = VfsForegroundWriteTimer::new(self, VfsForegroundWriteOp::OpenFile);
         let scratch_cleanup_epoch = *self.handle_table.scratch_cleanup_epoch.read();
         let required_access = if Self::write_access_requested(flags, trunc) {

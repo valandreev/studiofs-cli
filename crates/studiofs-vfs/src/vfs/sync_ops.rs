@@ -793,6 +793,9 @@ impl StudioVfs {
     {
         let Some((open_file, remaining, remaining_write, release)) =
             self.handle_table.close_with(fh, |open_file, remaining| {
+                if super::byos::contains(open_file.ino) {
+                    return;
+                }
                 self.state.writer_stack.mark_closed(open_file.fh);
                 before_handle_close(open_file, remaining);
             })
@@ -800,6 +803,9 @@ impl StudioVfs {
             debug!("release_fh: unknown fh={}", fh);
             return None;
         };
+        if super::byos::contains(open_file.ino) {
+            return None;
+        }
         self.ignore_rules
             .forget_cleaned_up_writer(open_file.ino, fh);
         if open_file.flags.allows_write() && remaining_write == 0 {
@@ -1655,6 +1661,9 @@ impl StudioVfs {
         let Some(open_file) = self.handle_table.get(fh) else {
             return Ok(ExplicitFlushOutcome::default());
         };
+        if super::byos::contains(open_file.ino) {
+            return Ok(ExplicitFlushOutcome::default());
+        }
         if self.is_synthesized_ignored_ino(open_file.ino) {
             let _ignored = self.visible_ignored_entry_snapshot(open_file.ino)?;
             self.enforce_access(open_file.ino, AccessLevel::ReadOnly)?;
@@ -1863,6 +1872,18 @@ impl StudioVfs {
         buffer: &mut [u8],
     ) -> VfsResult<u32> {
         self.reject_snapshot_root(ino)?;
+        if super::byos::contains(ino) {
+            return self
+                .read_projected_into(Some(fh), ino, offset, buffer)
+                .await;
+        }
+        if self.byos.files.get().is_some()
+            && self
+                .get_open_file(fh)
+                .is_some_and(|file| super::byos::contains(file.ino))
+        {
+            return Err(super::VfsError::OperationNotSupported);
+        }
         // RAM read-ahead chunks are looked up and awaited before this read
         // takes its file-session permit; see `ram_readahead` for why.
         let ram_readahead_handle = self.ram_readahead_handle(fh, ino);

@@ -43,6 +43,17 @@ impl<T> Cache<T> {
         Ok(map.entry(ino).or_default().clone())
     }
 
+    // Synchronous file callbacks cannot poll the transport, even once.
+    pub(super) fn ready(&self, ino: Ino) -> VfsResult<Arc<T>> {
+        self.0
+            .lock()
+            .get(&ino)
+            .and_then(|cell| cell.get())
+            .filter(|(at, _)| at.elapsed() < TTL)
+            .and_then(|(_, result)| result.as_ref().ok().cloned())
+            .ok_or(VfsError::WouldBlock)
+    }
+
     pub(super) async fn get(
         &self,
         ino: Ino,
