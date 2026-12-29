@@ -31,7 +31,7 @@ fn readonly() -> VfsError {
     io(ErrorKind::ReadOnlyFilesystem)
 }
 
-fn excluded(name: &[u8]) -> bool {
+pub(super) fn excluded(name: &[u8]) -> bool {
     let folded = key(name);
     matches!(
         folded.as_slice(),
@@ -60,16 +60,33 @@ impl<P: Provider> Projection<'_, P> {
 
     fn check_slot(&self, Slot(parent, name): Slot<'_>) -> VfsResult<()> {
         self.check_inode(parent)?;
-        if self.slot(parent, name) {
-            self.epoch()?;
+        if self.slot(parent, name) && !self.retired() {
+            self.check_parent()?;
             return Err(readonly());
         }
         Ok(())
     }
 
+    // A newer local entry can be removed or moved away. Keep the active
+    // slot reserved against creation and replacement even during a conflict.
+    fn check_source(&self, slot: Slot<'_>) -> VfsResult<()> {
+        let Slot(parent, name) = slot;
+        if self.slot(parent, name) && !self.retired() {
+            self.check_parent()?;
+            if self.occupied()? {
+                self.local_collision(name)?;
+                return Ok(());
+            }
+        }
+        self.check_slot(slot)
+    }
+
     // Compare the current tracked ancestry, including equivalent spellings
     // and replacement targets. Never rely on an ACL-filtered listing.
     fn ancestor(&self, Slot(parent, name): Slot<'_>) -> VfsResult<bool> {
+        if self.retired() {
+            return Ok(false);
+        }
         let mut current = self.parent;
         let meta = self.vfs.sync_meta();
         for _ in 0..1024 {
@@ -83,7 +100,7 @@ impl<P: Provider> Projection<'_, P> {
                     .iter()
                     .any(|entry| entry.ino == current && key(&entry.name) == key(name));
                 if protected {
-                    self.epoch()?;
+                    self.check_parent()?;
                 }
                 return Ok(protected);
             }
@@ -131,13 +148,13 @@ impl<P: Provider> Projection<'_, P> {
                 self.check_slot(to)?;
             }
             Unlink(from) | Rmdir(from) => {
-                self.check_slot(from)?;
+                self.check_source(from)?;
                 if self.ancestor(from)? {
                     return Err(readonly());
                 }
             }
             Rename(from, to) => {
-                self.check_slot(from)?;
+                self.check_source(from)?;
                 self.check_slot(to)?;
                 if self.ancestor(to)? || (self.ancestor(from)? && !self.safe_destination(to)?) {
                     return Err(readonly());

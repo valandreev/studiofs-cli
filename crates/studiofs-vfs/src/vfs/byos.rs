@@ -192,21 +192,50 @@ impl<'a, P: Provider> Projection<'a, P> {
                 .any(|(name, _)| matches(name)))
     }
 
-    fn access(&self) -> VfsResult<()> {
+    // Ordinary lookup can fold case. During a collision only dispatch a
+    // spelling actually listed by the local namespace, never an alias.
+    fn local_collision(&self, name: &[u8]) -> VfsResult<InodeAttr> {
+        let entry = self
+            .vfs
+            .readdir(self.parent)?
+            .into_iter()
+            .find(|entry| entry.name == name)
+            .ok_or_else(hidden)?;
+        let attr = self.vfs.lookup(self.parent, name)?;
+        if attr.ino != entry.ino {
+            return Err(hidden());
+        }
+        Ok(attr)
+    }
+
+    fn check_parent(&self) -> VfsResult<()> {
         self.vfs
             .enforce_public_access(self.parent, AccessLevel::ReadOnly)?;
-        if self
+        let path = self
             .vfs
             .resolve_tracked_directory_path(self.parent)?
-            .is_none()
-            || self
-                .vfs
-                .directory_has_probable_trash_ancestor(self.parent)?
-            || self.occupied()?
-        {
+            .ok_or_else(hidden)?;
+        let top = if self.parent == ROOT_INO {
+            self.name.as_bytes()
+        } else {
+            path.split(|&b| b == b'/').next().unwrap_or_default()
+        };
+        if policy::excluded(top) {
             return Err(hidden());
         }
         Ok(())
+    }
+
+    fn access(&self) -> VfsResult<()> {
+        self.check_parent()?;
+        if self.occupied()? {
+            return Err(hidden());
+        }
+        Ok(())
+    }
+
+    fn retired(&self) -> bool {
+        self.active.lock().is_none()
     }
 
     fn epoch(&self) -> VfsResult<Arc<Epoch<P::Identity>>> {
@@ -349,8 +378,15 @@ impl<'a, P: Provider> Projection<'a, P> {
 
     async fn lookup(&self, parent: Ino, name: &[u8]) -> VfsResult<InodeAttr> {
         if self.slot(parent, name) {
-            if name != self.name.as_bytes() {
+            if self.retired() {
                 return self.vfs.lookup(parent, name);
+            }
+            self.check_parent()?;
+            if self.occupied()? {
+                return self.local_collision(name);
+            }
+            if name != self.name.as_bytes() {
+                return Err(hidden());
             }
             return self.getattr(self.root).await;
         }

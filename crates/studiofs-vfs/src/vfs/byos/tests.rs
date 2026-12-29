@@ -26,14 +26,22 @@ impl Provider for Fake {
         }
         use Entry::{Directory as D, File as F};
         let (mut entries, next) = match (directory, cursor) {
+            ("endless", _) => (vec![], Some(1)),
+            ("oversized", _) => ((0..8193).map(|i| F(i.to_string(), 1)).collect(), None),
             ("", None) => (
-                vec![F("a".into(), 1), D("dual".into()), F("bad?".into(), 2)],
+                vec![
+                    F("a".into(), 1),
+                    F("é".into(), 1),
+                    D("dual".into()),
+                    F("bad?".into(), 2),
+                ],
                 Some(1),
             ),
             ("", Some(1)) => (vec![], Some(2)),
             ("", Some(2)) => (
                 vec![
                     F("A".into(), 1),
+                    F("e\u{301}".into(), 1),
                     F("dual".into(), 1),
                     F("z".into(), 4),
                     D("dir".into()),
@@ -100,6 +108,16 @@ fn ignored_allocator_skips_projection() {
         assert_eq!(alloc(b"before"), FIRST - 1);
         assert_eq!(alloc(b"after"), END);
         assert!(!vfs.is_synthesized_ignored_ino(FIRST));
+        let sentinel = super::super::runtime_stats_surface::RUNTIME_STATS_FILE_INO;
+        vfs.state
+            .metrics
+            .next_ignored_ino
+            .store(sentinel - 1, Ordering::Relaxed);
+        assert_eq!(alloc(b"last"), sentinel - 1);
+        assert_eq!(
+            vfs.state.metrics.next_ignored_ino.load(Ordering::Relaxed),
+            sentinel
+        );
     });
 }
 #[test]
@@ -124,11 +142,11 @@ fn collisions_cross_pages() {
             listing,
             inventory::Omissions {
                 invalid: 1,
-                ambiguous: 2,
+                ambiguous: 4,
                 file_and_directory: 2
             }
         );
-        for name in ["dual", "a", "A", "bad?", "Z"] {
+        for name in ["dual", "a", "A", "bad?", "Z", "é", "e\u{301}"] {
             assert!(view.lookup(view.root, name.as_bytes()).await.is_err());
         }
         assert_eq!(view.provider.calls.load(Ordering::Relaxed), 3);
@@ -352,6 +370,13 @@ fn conflicting_local_alias_suspends_existing_view() {
         let local = vfs.mkdir(parent, b"MOUNT", 0, 0, 0o755).unwrap();
         assert!(view.getattr(id).await.is_err());
         assert!(view.lookup(parent, b"Mount").await.is_err());
+        assert_eq!(view.lookup(parent, b"MOUNT").await.unwrap().ino, local.ino);
+        assert!(view.lookup(parent, b"mount").await.is_err());
+        assert_eq!(
+            view.route(Rmdir(Slot(parent, b"MOUNT"))).unwrap(),
+            Action::Local
+        );
+        assert!(view.route(Rmdir(Slot(parent, b"Mount"))).is_err());
         assert!(
             view.local_entries(parent)
                 .unwrap()
@@ -465,4 +490,107 @@ fn no_access_hides_binding_on_destructive_ancestor_probe() {
             Err(VfsError::Meta(studiofs_meta::MetaError::InodeNotFound(_)))
         ));
     });
+}
+
+#[test]
+fn exact_local_collision_keeps_local_lookup_and_removal() {
+    fixture(async |vfs, parent| {
+        let view = view(vfs, parent);
+        let local = vfs.mkdir(parent, b"Mount", 0, 0, 0o755).unwrap();
+        assert_eq!(view.lookup(parent, b"Mount").await.unwrap().ino, local.ino);
+        assert!(view.getattr(view.root).await.is_err());
+        let slot = Slot(parent, b"Mount");
+        assert_eq!(view.route(Rmdir(slot)).unwrap(), Action::Local);
+        assert_eq!(
+            view.route(Rename(slot, Slot(parent, b"saved"))).unwrap(),
+            Action::Local
+        );
+        protected(view.route(Mkdir(slot)));
+        protected(view.route(Rmdir(Slot(ROOT_INO, b"parent"))));
+        vfs.set_acl_rule(parent, "*", AccessLevel::NoAccess)
+            .unwrap();
+        assert!(view.lookup(parent, b"Mount").await.is_err());
+        assert!(view.route(Rmdir(slot)).is_err());
+    });
+}
+
+#[test]
+fn retirement_releases_slot_and_ancestors_but_not_old_inodes() {
+    fixture(async |vfs, parent| {
+        let view = view(vfs, parent);
+        assert!(view.retire(view.identity));
+        assert_eq!(
+            view.route(Mkdir(Slot(parent, b"Mount"))).unwrap(),
+            Action::Local
+        );
+        let local = vfs.mkdir(parent, b"Mount", 0, 0, 0o755).unwrap();
+        assert_eq!(view.lookup(parent, b"Mount").await.unwrap().ino, local.ino);
+        assert_eq!(
+            view.route(Rmdir(Slot(ROOT_INO, b"parent"))).unwrap(),
+            Action::Local
+        );
+        assert!(view.route(Write(view.root)).is_err());
+    });
+}
+
+#[test]
+fn excluded_ancestor_alias_hides_warm_projection() {
+    fixture(async |vfs, parent| {
+        let view = view(vfs, parent);
+        let child = view.lookup(view.root, b"z").await.unwrap();
+        vfs.rename(ROOT_INO, b"parent", ROOT_INO, b".trash", false)
+            .unwrap();
+        assert!(view.getattr(child.ino).await.is_err());
+        assert!(view.lookup(parent, b"Mount").await.is_err());
+    });
+}
+
+#[tokio::test]
+async fn saturated_cache_rejects_new_work_and_retries_transient_errors() {
+    let cache = Cache::<usize>::default();
+    let mut pending = Vec::new();
+    for ino in 0..64 {
+        let mut request = Box::pin(cache.get(ino, std::future::pending()));
+        assert!(futures::poll!(&mut request).is_pending());
+        pending.push(request);
+    }
+    assert!(matches!(
+        cache.get(64, async { Ok(1) }).await,
+        Err(VfsError::WouldBlock)
+    ));
+    drop(pending);
+    assert!(
+        cache
+            .get(64, async { Err(ErrorKind::WouldBlock) })
+            .await
+            .is_err()
+    );
+    assert_eq!(*cache.get(64, async { Ok(2) }).await.unwrap(), 2);
+}
+
+#[test]
+fn stable_inode_registry_refuses_exhaustion() {
+    let mut nodes = Nodes::default();
+    assert!(nodes.intern(1, "x".repeat(1025), false).is_err());
+    let first = nodes.intern(1, "x".repeat(1024), false).unwrap();
+    for n in 1..65536 {
+        nodes.intern(1, n.to_string(), false).unwrap();
+    }
+    assert!(nodes.intern(1, "overflow".into(), false).is_err());
+    assert_eq!(
+        nodes.intern(1, first.path, false).unwrap().attr.ino,
+        first.attr.ino
+    );
+}
+
+#[tokio::test]
+async fn bounded_scan_never_exposes_partial_inventory() {
+    let fake = Fake::default();
+    for path in ["endless", "oversized"] {
+        assert!(matches!(
+            inventory::scan(&fake, path, || Ok(())).await,
+            Err(ErrorKind::FileTooLarge)
+        ));
+    }
+    assert_eq!(fake.calls.load(Ordering::Relaxed), 257);
 }
