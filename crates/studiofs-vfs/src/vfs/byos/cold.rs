@@ -14,12 +14,12 @@ const WAIT: Duration =
 #[derive(Default)]
 pub(super) struct Loader {
     owner: OnceLock<(Weak<StudioVfs>, tokio::runtime::Handle)>,
-    waiting: AtomicUsize,
+    waiting: Arc<AtomicUsize>,
 }
 
-struct Waiting<'a>(&'a AtomicUsize);
+struct Waiting(Arc<AtomicUsize>);
 
-impl Drop for Waiting<'_> {
+impl Drop for Waiting {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
@@ -32,12 +32,17 @@ impl Loader {
             .set((Arc::downgrade(vfs), tokio::runtime::Handle::current()));
     }
 
-    fn wait(&self) -> VfsResult<Waiting<'_>> {
+    #[cfg(test)]
+    pub(super) fn waiting_count(&self) -> usize {
+        self.waiting.load(Ordering::Acquire)
+    }
+
+    fn wait(&self) -> VfsResult<Waiting> {
         self.waiting
             .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < MAX_WAITING).then_some(count + 1)
             })
-            .map(|_| Waiting(&self.waiting))
+            .map(|_| Waiting(self.waiting.clone()))
             .map_err(|_| VfsError::WouldBlock)
     }
 
@@ -55,12 +60,15 @@ impl Loader {
             return Err(VfsError::WouldBlock);
         }
         let vfs = vfs.upgrade().ok_or_else(hidden)?;
-        let _waiting = self.wait()?;
+        let waiting = self.wait()?;
         let (reply, result) = mpsc::sync_channel(1);
         let driver = runtime.clone();
         runtime.spawn_blocking(move || {
+            let _waiting = waiting;
             driver.block_on(async {
                 let stopped = vfs.state.shutdown.shutdown_notify.notified();
+                tokio::pin!(stopped);
+                stopped.as_mut().enable();
                 if vfs.shutdown_requested() {
                     return;
                 }

@@ -105,6 +105,9 @@ pub struct AttachRequest {
 /// Collects fresh namespace evidence for every commit attempt.
 pub type Evidence<'a> = dyn Fn() -> AttachmentResult<SlotEvidence> + 'a;
 
+/// Evaluates effective parent access at the verified cut before reading a credential.
+pub type AccessCheck<'a> = dyn Fn() -> AttachmentResult<AccessLevel> + 'a;
+
 /// Shared attachment control for one mounted volume.
 pub trait AttachmentStore: Send + Sync {
     /// Whether the last observed volume policy admits attachments.
@@ -145,6 +148,6 @@ pub trait AttachmentStore: Send + Sync {
     fn credential(
         &self,
         target: &Attachment,
-        access: AccessLevel,
+        access: &AccessCheck<'_>,
     ) -> AttachmentResult<SealedCredential>;
 }

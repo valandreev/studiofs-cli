@@ -103,7 +103,7 @@ impl StudioVfs {
         &self,
         check: impl FnOnce(Arc<dyn Dispatch>) -> VfsResult<()>,
     ) -> VfsResult<Option<parking_lot::MutexGuard<'_, ()>>> {
-        if self.projections().is_none() {
+        if self.projections().is_none() && !self.external_attachments_enabled() {
             return Ok(None);
         }
         let guard = self.byos.rename_commit.lock();

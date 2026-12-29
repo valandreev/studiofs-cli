@@ -136,7 +136,13 @@ fn contract(server: &str) {
     let view = sb.refresh().unwrap().unwrap();
     assert_eq!(view.active.as_slice(), std::slice::from_ref(&first));
     assert_eq!(b.lookup(ROOT_INO, b"shared").unwrap().ino, parent);
-    let row = sb.credential(&first, AccessLevel::ReadOnly).unwrap();
+    let read_only = || Ok(AccessLevel::ReadOnly);
+    let no_access = || Ok(AccessLevel::NoAccess);
+    assert_eq!(
+        sb.credential(&first, &no_access).err(),
+        Some(AttachmentError::Denied)
+    );
+    let row = sb.credential(&first, &read_only).unwrap();
     let opened = binding(CredentialBinding {
         volume: view.volume,
         attachment: first.id,
@@ -158,6 +164,10 @@ fn contract(server: &str) {
     // only the other peer has published.
     assert_eq!(
         sb.attach(&request(parent, b"media"), &free, sealer()),
+        Err(AttachmentError::Occupied)
+    );
+    assert_eq!(
+        sb.attach(&request(parent, b"MEDIA"), &free, sealer()),
         Err(AttachmentError::Occupied)
     );
     a.create_dir(parent, b"Taken", 0, 0, 0o755).unwrap();
@@ -206,7 +216,7 @@ fn contract(server: &str) {
         std::slice::from_ref(&winner)
     );
     assert!(matches!(
-        sa.credential(&first, AccessLevel::ReadOnly),
+        sa.credential(&first, &read_only),
         Err(AttachmentError::Stale)
     ));
     assert_eq!(sa.retire(&first, &free), Err(AttachmentError::Stale));

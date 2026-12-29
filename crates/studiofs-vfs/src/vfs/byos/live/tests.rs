@@ -288,8 +288,14 @@ impl AttachmentStore for Peer {
     fn credential(
         &self,
         target: &Attachment,
-        _: AccessLevel,
+        access: &studiofs_meta::attachments::AccessCheck<'_>,
     ) -> AttachmentResult<SealedCredential> {
+        if !self.activated() {
+            return Err(AttachmentError::NotEnabled);
+        }
+        if access()? == AccessLevel::NoAccess {
+            return Err(AttachmentError::Denied);
+        }
         let rows = self.shared.rows.lock();
         let row = rows.iter().find(|(attachment, _)| attachment == target);
         let row = row.ok_or(AttachmentError::Stale)?;
@@ -752,6 +758,108 @@ fn live_stalled_source_is_bounded_and_isolated() {
             2
         );
         assert_eq!(source.requests.load(Ordering::SeqCst), requests);
+    });
+}
+
+#[test]
+fn live_read_only_mount_serves_attachments_and_refuses_changes() {
+    let source = Source::start();
+    let store = store();
+    let writer = mount("live-ro-writer", &store);
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-live-ro-");
+    let (runtime, mut ro_vfs, meta) = make_unstarted_test_vfs(&temp, "live-ro-reader");
+    let mut format = studiofs_meta::MetaFormat::get_format_info(meta.as_ref()).unwrap();
+    format.uuid = store.volume.to_string();
+    studiofs_meta::MetaFormat::set_format_info(meta.as_ref(), &format).unwrap();
+    let shared = ro_vfs.mkdir(ROOT_INO, b"shared", 0, 0, 0o755).unwrap().ino;
+    assert_eq!(shared, writer.shared);
+    Arc::get_mut(&mut ro_vfs).unwrap().read_only_mount = true;
+    assert!(ro_vfs.byos.control.store.set(store.peer()).is_ok());
+    let _guard = runtime.enter();
+    ro_vfs.spawn_background_task(ro_vfs.clone().background_external_attachments());
+
+    writer._runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            connect(&writer.vfs, source.at("camera")).await;
+            // Read-only mount refuses mutating control operations...
+            assert!(matches!(
+                ro_vfs.check_external_control(),
+                Err(ExternalError::ReadOnly)
+            ));
+            assert!(matches!(
+                ro_vfs
+                    .connect_external("shared/other".into(), source.at("camera"), keys())
+                    .await,
+                Err(ExternalError::ReadOnly)
+            ));
+            assert!(matches!(
+                ro_vfs.disconnect_external("shared/media".into()).await,
+                Err(ExternalError::ReadOnly)
+            ));
+            // ...but still projects and reads the shared read-only attachment.
+            eventually(async || root(&ro_vfs, shared).await.is_ok()).await;
+            let media = root(&ro_vfs, shared).await.unwrap().ino;
+            let clip = callback(&ro_vfs, move |vfs| vfs.lookup(media, b"clip.mov"))
+                .await
+                .unwrap();
+            assert_eq!(
+                ro_vfs.read(clip.ino, 0, 64).await.unwrap(),
+                &b"0123456789"[..]
+            );
+            assert_eq!(ro_vfs.external_attachments().len(), 1);
+            for vfs in [&writer.vfs, &ro_vfs] {
+                vfs.shutdown(Duration::from_secs(5)).await.unwrap();
+            }
+        })
+        .await
+        .expect("read-only attachment test timed out");
+    });
+}
+
+#[test]
+fn live_connect_sets_verified_grace_immediately() {
+    let source = Source::start();
+    let store = store();
+    // Do not start background_external_attachments so `verified` is only set by connect.
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-live-grace-");
+    let (runtime, vfs, meta) = make_unstarted_test_vfs(&temp, "live-grace");
+    let mut format = studiofs_meta::MetaFormat::get_format_info(meta.as_ref()).unwrap();
+    format.uuid = store.volume.to_string();
+    studiofs_meta::MetaFormat::set_format_info(meta.as_ref(), &format).unwrap();
+    assert!(vfs.byos.control.store.set(store.peer()).is_ok());
+    let shared = vfs.mkdir(ROOT_INO, b"shared", 0, 0, 0o755).unwrap().ino;
+
+    runtime.block_on(async {
+        connect(&vfs, source.at("camera")).await;
+        // A transient metadata failure immediately after connect must honor GRACE.
+        vfs.suspend_external(&AttachmentError::Unavailable);
+        let rows = vfs.external_attachments();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].health, ExternalHealth::Healthy);
+        assert!(root(&vfs, shared).await.is_ok());
+        vfs.shutdown(Duration::from_secs(5)).await.unwrap();
+    });
+}
+
+#[test]
+fn live_shutdown_unblocks_stalled_cold_load_promptly() {
+    run(async |a, _, shared, _, source| {
+        connect(a, source.at("camera")).await;
+        let media = root(a, shared).await.unwrap().ino;
+        source.stalled.store(true, Ordering::SeqCst);
+        let vfs = a.clone();
+        let stalled = tokio::task::spawn_blocking(move || vfs.readdir(media));
+        // Wait until the cold loader has actually entered its waiting slot.
+        eventually(async || a.byos.cold.waiting_count() == 1).await;
+        let started = Instant::now();
+        a.shutdown(Duration::from_secs(5)).await.unwrap();
+        let result = stalled.await.unwrap();
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "shutdown waited too long for stalled cold load: {:?}",
+            started.elapsed()
+        );
     });
 }
 

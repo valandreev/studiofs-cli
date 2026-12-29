@@ -2013,7 +2013,7 @@ cargo test -p studiofs-meta --lib compat::
 
 ### External attachments (BYOS)
 
-Default tests cover the binding rules, the mounted behaviour over a synthetic
+Default tests cover the binding rules, the mounted behavior over a synthetic
 source, the IPC gate and the CLI inputs:
 
 ```bash

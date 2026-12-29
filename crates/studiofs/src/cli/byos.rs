@@ -125,21 +125,29 @@ impl ByosConnectArgs {
             let file = std::fs::File::open(path).context("open the credentials file")?;
             return pair(file);
         }
-        env(ACCESS_KEY_ENV).zip(env(SECRET_KEY_ENV)).ok_or_else(|| {
-            anyhow!(
+        match (env(ACCESS_KEY_ENV), env(SECRET_KEY_ENV)) {
+            (Some(access), Some(secret)) => Ok((access, secret)),
+            (Some(_), None) | (None, Some(_)) => {
+                Err(anyhow!("Set both {ACCESS_KEY_ENV} and {SECRET_KEY_ENV}."))
+            }
+            (None, None) => Err(anyhow!(
                 "No credentials given. Use --credentials-file, {ACCESS_KEY_ENV} with \
                      {SECRET_KEY_ENV}, or --access-key with --secret-key."
-            )
-        })
+            )),
+        }
     }
 }
 
 fn pair(source: impl Read) -> Result<(String, String)> {
     let mut text = String::new();
     source
-        .take(MAX_CREDENTIALS_BYTES)
+        .take(MAX_CREDENTIALS_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(|_| anyhow!("Could not read the credentials."))?;
+    ensure!(
+        text.len() <= MAX_CREDENTIALS_BYTES as usize,
+        "Credentials file is too large."
+    );
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     match (lines.next(), lines.next(), lines.next()) {
         (Some(access), Some(secret), None) => Ok((access.into(), secret.into())),
@@ -199,7 +207,9 @@ fn target(
                 .starts_with(&base)
                 .then(|| (Path::new(&base).components().count(), session))
         })
-        .max_by_key(|(depth, _)| *depth)
+        .max_by_key(|(depth, session)| {
+            (*depth, utils::is_live_session(session), !session.read_only)
+        })
         .ok_or_else(invalid)?;
     ensure!(
         utils::is_live_session(&session) && !session.read_only,
@@ -268,6 +278,25 @@ mod tests {
             );
         }
 
+        // Oversized credentials file must be rejected rather than silently truncated.
+        let oversized = format!("ak\n{}\n", "s".repeat(MAX_CREDENTIALS_BYTES as usize + 64));
+        std::fs::write(&file, oversized).unwrap();
+        let error = format!("{:#}", args.credentials(env).unwrap_err());
+        assert!(!error.contains("ssss"), "{error}");
+
+        // Setting only one of the two env vars reports a clear error.
+        let only_access = |name: &str| (name == ACCESS_KEY_ENV).then(|| "ak".to_owned());
+        let error = arguments(&[])
+            .credentials(only_access)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(ACCESS_KEY_ENV)
+                && error.contains(SECRET_KEY_ENV)
+                && error.contains("both"),
+            "{error}"
+        );
+
         assert_eq!(
             arguments(&[]).credentials(env).unwrap(),
             expected("env-24", "env-24")
@@ -297,6 +326,20 @@ mod tests {
         for path in ["slot", "/mount", "/mount2/slot", "/mount/../slot"] {
             assert!(target(Path::new(path), vec![session.clone()]).is_err());
         }
+        // Same-depth tie prefers the live writable session over a stale or read-only duplicate.
+        let mut stale_same_depth = session.clone();
+        stale_same_depth.read_only = true;
+        stale_same_depth.session_id = "ro".into();
+        let (picked, rel) = target(
+            Path::new("/mount/slot"),
+            vec![session.clone(), stale_same_depth],
+        )
+        .unwrap();
+        assert_eq!(
+            (picked.session_id.as_str(), rel.as_str()),
+            ("session", "slot")
+        );
+
         let outer = session.clone();
         session.mount_point = "/mount/nested".into();
         let path = Path::new("/mount/nested/Renders/Slot ");

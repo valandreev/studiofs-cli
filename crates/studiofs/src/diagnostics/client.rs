@@ -806,7 +806,7 @@ impl LocalDiagnosticsClient {
             auth_token: self.discovery.auth_token.clone(),
             request: operation,
         });
-        if serde_json::to_vec(&request).map_or(0, |frame| frame.len())
+        if serde_json::to_vec(&request).map_or(usize::MAX, |frame| frame.len())
             >= MAX_DIAGNOSTICS_REQUEST_FRAME_BYTES
         {
             return Err(ByosFailure::InvalidSource.error().into());

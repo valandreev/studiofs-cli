@@ -180,6 +180,11 @@ impl Slot {
             && !self.name.iter().any(|c| matches!(c, 0 | b'/' | b'\\'))
     }
 }
+fn fold_slot_name(name: &[u8]) -> Vec<u8> {
+    use unicode_normalization::UnicodeNormalization;
+    let normalized = String::from_utf8_lossy(name).nfc().collect::<String>();
+    crate::fold_dentry_name(normalized.as_bytes()).into_owned()
+}
 impl Image {
     pub(crate) fn empty(cut: Cut) -> Self {
         Self {
@@ -209,7 +214,10 @@ impl Image {
                 if !source.valid() || *credential == [0; 16] {
                     return Err(Error::Denied);
                 }
-                if self.active.contains_key(&r.slot) {
+                let folded = fold_slot_name(&r.slot.name);
+                if self.active.keys().any(|slot| {
+                    slot.parent == r.slot.parent && fold_slot_name(&slot.name) == folded
+                }) {
                     return Err(Error::Occupied);
                 }
             }

@@ -1555,7 +1555,7 @@ impl PgMetaEngine {
         let remote_runtime = runtime::RemoteRuntime::new("studiofs-pg-remote-runtime")?;
         // A deferred mount postpones catch-up, never controller admission.
         // Finish the read-only probes before even reserving a client slot.
-        let write_refusal = if let Some(access) = &mount_access {
+        let (write_refusal, initial_byos_epoch) = if let Some(access) = &mount_access {
             let writable_live = access.writable_live;
             #[cfg(all(test, feature = "test-successor"))]
             let expansion_barrier = access.expansion_barrier.clone();
@@ -1567,13 +1567,13 @@ impl PgMetaEngine {
                     if !writable_live || !migrations::has_rolling_steps()
                         || probe.backend_kind() != MetadataBackend::Postgres
                     {
-                        let (_, _, _, write) = Self::read_mount_policy(probe, volume_id, true).await?;
-                        return Ok::<_, MetaError>(write.err());
+                        let (_, epoch, byos, write) = Self::read_mount_policy(probe, volume_id, true).await?;
+                        return Ok::<_, MetaError>((write.err(), byos.then_some(epoch)));
                     }
                     let ctx = crate::shared_metadata::RemoteCallContext::with_timeout(
                         probe.port_deadline_budget(), tokio_util::sync::CancellationToken::new());
                     probe.revalidate_remote_layout(&ctx, true).await?;
-                    let (_, _, _, write) = Self::read_mount_policy(probe.clone(), volume_id, false).await?;
+                    let (_, epoch, byos, write) = Self::read_mount_policy(probe.clone(), volume_id, false).await?;
                     if write.is_ok() {
                         #[cfg(all(test, feature = "test-successor"))]
                         if let Some(barrier) = expansion_barrier {
@@ -1582,13 +1582,13 @@ impl PgMetaEngine {
                         probe.expand_on_mount().await?;
                     }
                     probe.revalidate_remote_layout(&ctx, false).await?;
-                    Ok::<_, MetaError>(write.err())
+                    Ok::<_, MetaError>((write.err(), byos.then_some(epoch)))
                 })
                 .await
                 .map_err(|_| MetaError::Timeout("metadata mount admission timed out; recheck with `studiofs mupdate <volume> --dry-run` before retrying".into()))?
             })?
         } else {
-            None
+            (None, None)
         };
         if repair_local_graph_recovery_pending {
             // Auto-repair records the marker before admission. Reset the cursors
@@ -1766,7 +1766,7 @@ impl PgMetaEngine {
             lock_worker_start_lock: Mutex::new(()),
             background_workers: PgBackgroundWorkers::new(),
             metadata_invalidation_notify,
-            attachments: attachments::State::default(),
+            attachments: attachments::State::with_initial(initial_byos_epoch),
             shared_s3_credentials_observer: Mutex::new(None),
             metadata_notify_received: AtomicU64::new(0),
             metadata_notify_reconnects: AtomicU64::new(0),

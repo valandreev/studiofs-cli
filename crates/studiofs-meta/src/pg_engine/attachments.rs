@@ -2,7 +2,7 @@
 //! session lease, policy epoch and both heads; this module only prepares them.
 use super::{MetadataSyncSource, PgMetaEngine, shared_backend::SharedBackendHandle};
 use crate::attachments::{
-    AttachRequest, Attachment, AttachmentStore, AttachmentView, CredentialBinding,
+    AccessCheck, AttachRequest, Attachment, AttachmentStore, AttachmentView, CredentialBinding,
     CredentialSealer, Evidence, SealedCredential,
 };
 use crate::engine::MetaFormat;
@@ -33,6 +33,12 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn with_initial(epoch: Option<u64>) -> Self {
+        let state = Self::default();
+        state.observe(epoch);
+        state
+    }
+
     pub(super) fn observe(&self, epoch: Option<u64>) {
         let epoch = epoch.unwrap_or(0);
         if self.epoch.swap(epoch, Ordering::AcqRel) != epoch {
@@ -480,15 +486,33 @@ impl AttachmentStore for PgMetaEngine {
         Ok(())
     }
 
-    fn credential(&self, target: &Attachment, access: AccessLevel) -> Result<SealedCredential> {
+    fn credential(
+        &self,
+        target: &Attachment,
+        access: &AccessCheck<'_>,
+    ) -> Result<SealedCredential> {
+        if !self.activated() {
+            return Err(Error::NotEnabled);
+        }
+        let _control = self
+            .attachments
+            .control
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let (slot, identity) = imported(target);
         for _ in 0..COMMIT_ATTEMPTS {
-            let cut = self.attachment_stream()?.head;
+            let Some(image) = self.attachment_image()? else {
+                return Err(Error::Absent);
+            };
+            let level = access()?;
+            if level == AccessLevel::NoAccess {
+                return Err(Error::Denied);
+            }
             let task = Task::Fetch {
-                cut,
+                cut: image.cut,
                 slot: slot.clone(),
                 identity,
-                access,
+                access: level,
             };
             match self.attachment_task(None, task) {
                 Err(Error::Conflict) => {}

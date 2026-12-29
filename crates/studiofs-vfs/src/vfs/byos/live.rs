@@ -307,9 +307,14 @@ impl StudioVfs {
         Ok(())
     }
 
+    pub(super) fn external_attachments_enabled(&self) -> bool {
+        self.snapshot_roots.is_none()
+            && self.with_external_store(|store| Ok(store.activated())) == Ok(true)
+    }
+
     /// Follows shared attachment changes until shutdown.
     pub(in crate::vfs) async fn background_external_attachments(self: Arc<Self>) {
-        if self.read_only_mount || self.snapshot_roots.is_some() {
+        if self.snapshot_roots.is_some() {
             return;
         }
         let Ok(changes) = self.with_external_store(|store| Ok(store.changes())) else {
@@ -525,11 +530,12 @@ impl StudioVfs {
         volume: uuid::Uuid,
         attachment: &Attachment,
     ) -> AttachmentResult<(String, String)> {
-        let access = self
-            .effective_access_level(attachment.parent)
-            .map_err(|_| AttachmentError::Denied)?;
+        let access = || {
+            self.effective_access_level(attachment.parent)
+                .map_err(|_| AttachmentError::Denied)
+        };
         let SealedCredential { nonce, body, tag } =
-            self.with_external_store(|store| store.credential(attachment, access))?;
+            self.with_external_store(|store| store.credential(attachment, &access))?;
         let binding = sealed_identity(CredentialBinding {
             volume,
             attachment: attachment.id,
@@ -654,6 +660,7 @@ impl StudioVfs {
         let checked = provider(&source, &holder).map_err(ExternalError::Source)?;
         let vfs = self.clone();
         let reservation = provider(&source, &holder).map_err(ExternalError::Source)?;
+        let display_path = path.clone();
         // Refuse a taken or forbidden path before contacting the provider.
         let pending = blocking(move || {
             let (parent, name) = vfs.external_slot(&path)?;
@@ -695,9 +702,11 @@ impl StudioVfs {
         let vfs = self.clone();
         let attached = blocking(move || {
             // Local creation, replacement and ancestor removal see the slot as
-            // taken from here on. The evidence below then covers earlier ones.
+            // taken from here on. Re-verify authority and slot after the probe.
             vfs.change_external_index(|index| index.with(pending.clone()))
                 .map_err(|_| ExternalError::Occupied)?;
+            vfs.authorize_external_change(pending.parent)?;
+            vfs.check_external_slot(&pending)?;
             let seal = vfs
                 .external_master_key()
                 .map(|master| sealer(master, credentials));
@@ -714,6 +723,16 @@ impl StudioVfs {
             let _ = self.change_external_index(|index| Ok(index.without(RESERVED)));
         }
         let attached = attached?;
+        let fallback = ExternalAttachment {
+            path: display_path.trim_start_matches('/').to_owned(),
+            id: attached.id,
+            generation: attached.generation,
+            bucket: attached.source.bucket.clone(),
+            prefix: attached.source.prefix.clone(),
+            credential: ExternalCredential::Present,
+            health: ExternalHealth::Healthy,
+            skipped: 0,
+        };
         let generation = attached.generation;
         self.install_external(
             volume,
@@ -722,10 +741,12 @@ impl StudioVfs {
             ExternalCredential::Present,
             Contact::Ready,
         );
-        self.external_attachments()
+        self.byos.control.state.lock().verified = Some(Instant::now());
+        Ok(self
+            .external_attachments()
             .into_iter()
             .find(|row| row.generation == generation)
-            .ok_or(ExternalError::Local)
+            .unwrap_or(fallback))
     }
 
     fn check_external_slot(&self, pending: &Arc<Binding<S3>>) -> Result<(), ExternalError> {

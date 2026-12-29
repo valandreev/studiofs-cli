@@ -597,6 +597,67 @@ fn replay_rejects_reused_root_and_exhaustion() {
     );
 }
 
+#[test]
+fn folded_and_unicode_equivalent_attachment_slots_are_rejected() {
+    let mut image = Image::empty(start());
+    let first = Request {
+        id: [21; 16],
+        expected: image.cut,
+        slot: Slot {
+            parent: 7,
+            name: b"Media".to_vec(),
+        },
+        op: attach().op,
+    };
+    image.apply(&first, true).unwrap();
+
+    // Case-folded equivalent in the same parent must fail with Occupied.
+    let same_case = Request {
+        id: [22; 16],
+        expected: image.cut,
+        slot: Slot {
+            parent: 7,
+            name: b"media".to_vec(),
+        },
+        op: attach().op,
+    };
+    assert_eq!(image.prepare(&same_case), Err(Error::Occupied));
+
+    // Different parent may reuse the name.
+    let other_parent = Request {
+        id: [23; 16],
+        expected: image.cut,
+        slot: Slot {
+            parent: 8,
+            name: b"media".to_vec(),
+        },
+        op: attach().op,
+    };
+    image.apply(&other_parent, true).unwrap();
+
+    // NFC vs NFD canonical equivalent in the same parent must also fail with Occupied.
+    let nfc = Request {
+        id: [24; 16],
+        expected: image.cut,
+        slot: Slot {
+            parent: 7,
+            name: "caf\u{00e9}".as_bytes().to_vec(),
+        },
+        op: attach().op,
+    };
+    image.apply(&nfc, true).unwrap();
+    let nfd = Request {
+        id: [25; 16],
+        expected: image.cut,
+        slot: Slot {
+            parent: 7,
+            name: "cafe\u{0301}".as_bytes().to_vec(),
+        },
+        op: attach().op,
+    };
+    assert_eq!(image.prepare(&nfd), Err(Error::Occupied));
+}
+
 use studiofs_data::crypto::{
     VolumeMasterKey,
     byos::{Binding, Credentials},
