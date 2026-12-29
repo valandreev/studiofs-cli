@@ -1,4 +1,7 @@
 use super::*;
+use crate::contract_harness::{ContractCoreFixture, ContractCoreOp, contract_format_info};
+use crate::shared_metadata::replication::local_state::LOCAL_PG_VERSION_COUNTER;
+use crate::{MetaInodes, MetaNamespace};
 pub(crate) fn start() -> Cut {
     Cut {
         volume: [1; 16],
@@ -213,6 +216,81 @@ pub(crate) async fn read(b: &mut dyn Backend, c: &RemoteCallContext) -> Image {
     };
     s.current().unwrap()
 }
+fn peer_fixture() -> ContractCoreFixture {
+    let mut format = contract_format_info("peer");
+    format.uuid = uuid::Uuid::from_bytes(start().volume).to_string();
+    let fixture = ContractCoreFixture::new_with_format_info("peer", format).unwrap();
+    fixture
+        .meta()
+        .set_counter(LOCAL_PG_VERSION_COUNTER, start().head)
+        .unwrap();
+    fixture
+}
+
+#[test]
+fn byos_peer_reopens_retirement_before_accepting_a_new_generation() {
+    let mut fixture = peer_fixture();
+    let mut image = Image::empty(start());
+    let first = image.apply(&attach(), true).unwrap();
+    let active = Stream {
+        checkpoint: image.clone(),
+        head: image.cut,
+        tail: vec![],
+    };
+    assert_eq!(
+        fixture.meta().project_attachments(&active),
+        Ok(image.clone())
+    );
+    image
+        .apply(
+            &Request {
+                id: [6; 16],
+                expected: image.cut,
+                op: Operation::Retire(first),
+                ..attach()
+            },
+            true,
+        )
+        .unwrap();
+    let retired = Stream {
+        checkpoint: image.clone(),
+        head: image.cut,
+        tail: vec![],
+    };
+    assert_eq!(
+        fixture.reopen_meta().unwrap().project_attachments(&retired),
+        Ok(image.clone())
+    );
+    let local = fixture.reopen_meta().unwrap();
+    assert_eq!(local.project_attachments(&active), Err(Error::Corrupt));
+    image.cut.head += 1;
+    let next = image
+        .prepare(&Request {
+            id: [7; 16],
+            expected: image.cut,
+            ..attach()
+        })
+        .unwrap();
+    image.advance(&next).unwrap();
+    let replacement = Stream {
+        head: image.cut,
+        tail: vec![next.wire().unwrap()],
+        ..retired.clone()
+    };
+    assert_eq!(local.project_attachments(&replacement), Err(Error::Stale));
+    assert_eq!(local.project_attachments(&retired), Ok(retired.checkpoint));
+    local
+        .set_counter(LOCAL_PG_VERSION_COUNTER, image.cut.head)
+        .unwrap();
+    let projected = local.project_attachments(&replacement).unwrap();
+    assert_eq!(projected.retired.get(&first.attachment), Some(&first));
+    assert_eq!(
+        projected.identity(&attach().slot).unwrap().generation,
+        first.generation + 1
+    );
+    assert_eq!(projected, image);
+}
+
 // Shared by adapters. Supply two independent clients of one fresh volume.
 pub(crate) async fn contract(first: &mut dyn Backend, peer: &mut dyn Backend) {
     let ctx = context();
@@ -244,6 +322,20 @@ pub(crate) async fn contract(first: &mut dyn Backend, peer: &mut dyn Backend) {
     let live = read(peer, &ctx).await;
     assert_eq!(live.active[&winner.slot].identity, id);
     assert_eq!(live.cut.head, start().head);
+    let mut fixture = peer_fixture();
+    let ordinary = fixture
+        .apply_op(ContractCoreOp::CreateFile {
+            parent: 1,
+            name: b"ordinary".to_vec(),
+            mode: 0o600,
+        })
+        .unwrap()
+        .created_attr()
+        .unwrap();
+    assert_eq!(
+        replay_peer(peer, &ctx, &fixture.meta()).await.unwrap(),
+        live
+    );
     let occupied = Request {
         id: [10; 16],
         expected: live.cut,
@@ -277,6 +369,15 @@ pub(crate) async fn contract(first: &mut dyn Backend, peer: &mut dyn Backend) {
     let end = read(first, &ctx).await;
     assert_eq!(end.retired.get(&id.attachment), Some(&id));
     assert!(end.active.is_empty());
+    let reopened = fixture.reopen_meta().unwrap();
+    let retired = replay_peer(peer, &ctx, &reopened).await.unwrap();
+    assert_eq!(retired, end);
+    assert_eq!(retired.generation, id.generation);
+    assert_eq!(reopened.lookup(1, b"ordinary").unwrap().ino, ordinary.ino);
+    assert_eq!(
+        reopened.get_counter(LOCAL_PG_VERSION_COUNTER).unwrap(),
+        start().head
+    );
 }
 
 #[test]

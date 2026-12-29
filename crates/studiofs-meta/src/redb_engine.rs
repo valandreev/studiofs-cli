@@ -29,6 +29,7 @@ pub(crate) mod layout;
 pub use self::layout::RedbSnapshot;
 use self::layout::*;
 
+mod byos;
 mod fs_ops;
 mod logical_usage;
 mod path_snapshot;

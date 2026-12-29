@@ -294,6 +294,19 @@ pub(crate) trait Backend: Send {
     fn execute<'a>(&'a mut self, ctx: &'a RemoteCallContext, command: Command<'a>) -> Call<'a>;
 }
 
+/// Sample the extension even when ordinary replay reports no new batches.
+/// A failed or missing read never authorizes serving the persisted projection.
+pub(crate) async fn replay_peer(
+    backend: &mut dyn Backend,
+    ctx: &RemoteCallContext,
+    local: &crate::RedbMetaEngine,
+) -> Result<Image> {
+    let Reply::Stream(stream) = backend.execute(ctx, Command::Read).await? else {
+        return Err(Error::Corrupt);
+    };
+    local.project_attachments(&stream)
+}
+
 fn observe(previous: Option<Cut>, stream: Option<&Stream>) -> Result<Option<Image>> {
     if let Some(old) = previous {
         let current = stream.ok_or(Error::Corrupt)?.head;
