@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{AclMeta, LockTier, OrderedMutex};
 use std::collections::HashMap;
+use studiofs_meta::MetaNamespace;
 use tracing::trace;
 
 #[cfg(test)]
@@ -177,7 +178,19 @@ impl StudioVfs {
                 break level;
             }
 
-            let attr = self.getattr_unchecked(current)?;
+            let attr = match self.getattr_unchecked(current) {
+                Err(VfsError::Meta(MetaError::InodeNotFound(missing)))
+                    if depth == 1 && missing == current =>
+                {
+                    break Self::surviving_link_access(
+                        self.sync_meta().as_ref(),
+                        &self.acl_principal,
+                        ino,
+                        missing,
+                    )?;
+                }
+                result => result?,
+            };
             if current == ROOT_INO || attr.parent == 0 || attr.parent == current {
                 break AccessLevel::ReadWrite;
             }
@@ -189,13 +202,62 @@ impl StudioVfs {
         Ok(access_level)
     }
 
-    fn effective_access_level_meta<M: ?Sized + AclMeta + studiofs_meta::MetaEngineCore>(
+    // A non-directory's parent is only a hint after rename or unlink. When it
+    // disappears, an inode-wide grant must respect every confirmed live parent.
+    fn surviving_link_access<
+        M: ?Sized + AclMeta + studiofs_meta::MetaEngineCore + MetaNamespace,
+    >(
+        meta: &M,
+        principal: &str,
+        ino: Ino,
+        missing: Ino,
+    ) -> MetaResult<AccessLevel> {
+        let attr = meta.get_attr(ino)?;
+        if attr.kind == super::FileType::Directory || attr.parent != missing {
+            return Err(MetaError::InodeNotFound(missing));
+        }
+        let mut access = None;
+        let mut last_parent = None;
+        for (parent, name) in meta.entry_bindings_for_inode(ino)? {
+            if last_parent == Some(parent) {
+                continue;
+            }
+            match meta.lookup(parent, &name) {
+                Ok(entry) if entry.ino == ino => {}
+                Ok(_) | Err(MetaError::EntryNotFound { .. }) => continue,
+                Err(error) => return Err(error),
+            }
+            last_parent = Some(parent);
+            let level = Self::walk_acl_meta(meta, principal, parent, 1)?;
+            if access.is_none_or(|previous| (level as u8) < previous as u8) {
+                access = Some(level);
+            }
+        }
+        access.ok_or(MetaError::InodeNotFound(missing))
+    }
+
+    fn effective_access_level_meta<
+        M: ?Sized + AclMeta + studiofs_meta::MetaEngineCore + MetaNamespace,
+    >(
         meta: &M,
         principal: &str,
         ino: Ino,
     ) -> MetaResult<AccessLevel> {
+        match Self::walk_acl_meta(meta, principal, ino, 0) {
+            Err(MetaError::InodeNotFound(missing)) if missing != ino => {
+                Self::surviving_link_access(meta, principal, ino, missing)
+            }
+            result => result,
+        }
+    }
+
+    fn walk_acl_meta<M: ?Sized + AclMeta + studiofs_meta::MetaEngineCore>(
+        meta: &M,
+        principal: &str,
+        ino: Ino,
+        mut depth: usize,
+    ) -> MetaResult<AccessLevel> {
         let mut current = ino;
-        let mut depth = 0usize;
         loop {
             if depth >= 4096 {
                 return Ok(AccessLevel::NoAccess);
@@ -595,6 +657,43 @@ mod tests {
         vfs.rmdir(ROOT_INO, b"destination").unwrap();
         rt.block_on(vfs.shutdown(std::time::Duration::from_secs(2)))
             .unwrap();
+    }
+
+    #[test]
+    fn surviving_link_inherits_live_parent_acl_after_hint_removal() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("acl-link-");
+        let (rt, vfs, _) = make_unstarted_test_vfs(&tmp, "link", VfsConfig::default());
+        let _guard = rt.enter();
+        let old = vfs.mkdir(ROOT_INO, b"old", 0, 0, 0o755).unwrap();
+        let live = vfs.mkdir(ROOT_INO, b"live", 0, 0, 0o755).unwrap();
+        let file = vfs.create(old.ino, b"file", 0, 0, 0o644).unwrap();
+        // The first surviving binding is writable. It cannot override a
+        // more restrictive parent of another link to the same inode.
+        vfs.link(file.ino, ROOT_INO, b"other").unwrap();
+        vfs.link(file.ino, live.ino, b"link").unwrap();
+        vfs.unlink(old.ino, b"file").unwrap();
+        vfs.rmdir(ROOT_INO, b"old").unwrap();
+
+        vfs.set_acl_rule(live.ino, "*", AccessLevel::ReadOnly)
+            .unwrap();
+        assert_eq!(
+            vfs.effective_access_level(file.ino).unwrap(),
+            AccessLevel::ReadOnly
+        );
+        vfs.bump_acl_namespace_epoch();
+        assert!(matches!(
+            rt.block_on(vfs.enforce_access_async(file.ino, AccessLevel::ReadWrite)),
+            Err(VfsError::Meta(MetaError::AccessDenied {
+                actual: AccessLevel::ReadOnly,
+                ..
+            }))
+        ));
+        vfs.set_acl_rule(live.ino, "*", AccessLevel::NoAccess)
+            .unwrap();
+        assert_eq!(
+            vfs.effective_access_level(file.ino).unwrap(),
+            AccessLevel::NoAccess
+        );
     }
 
     #[test]
