@@ -133,16 +133,7 @@ async fn strict_scope() {
         })
         .await;
     }
-    for key in [
-        "safeish/file",
-        "safe/%2E%2E",
-        "safe/a/b",
-        "safe//",
-        "safe/%FF",
-        "safe/%abz",
-        "safe/%xy",
-        "safe/nonempty/",
-    ] {
+    for key in ["safeish/file", "safe/a/b", "safe/%xy"] {
         let reply = list(&item(key, 1), "");
         exchange("safe", &[&reply], async |s| {
             assert!(matches!(s.list_page("", None).await, Err(Error::Protocol)));
@@ -375,25 +366,95 @@ async fn list_spaces_and_pluses_round_trip_to_exact_head() {
     assert!(requests[1].starts_with("HEAD /bucket/my%20%2B/a%20b%2Bc%20%252B HTTP/"));
 }
 
+fn fixture_cursor() -> Cursor {
+    Cursor {
+        scope: Arc::new(()),
+        prefix: "safe/".into(),
+        token: String::new(),
+        tokens: Default::default(),
+        seen: Default::default(),
+    }
+}
+
+fn parse_fixture(cursor: Cursor, items: &str, token: &str) -> Result<Page<Cursor>> {
+    let response = list(items, token);
+    let xml = response.split_once("\r\n\r\n").unwrap().1;
+    cursor.parse(xml.as_bytes())
+}
+
+#[test]
+fn scoped_invalid_names_keep_siblings() {
+    let mut items = item("safe/ok", 4);
+    for name in ["%FF", "%2E%2E", "a%5Cb", "a%00b", "/"] {
+        items.push_str(&item(&format!("safe/{name}"), 0));
+    }
+    items.push_str(&item("safe/nonempty/", 4));
+    let page = parse_fixture(fixture_cursor(), &items, "").unwrap();
+    assert_eq!(page.omitted_invalid, 6);
+    assert_eq!(page.entries, [Entry::File("ok".into(), 4)]);
+}
+
+#[test]
+fn both_kinds_reach_inventory_once() {
+    let file = item("safe/x", 1);
+    let dir = "<CommonPrefixes><Prefix>safe/x/</Prefix></CommonPrefixes>";
+    for pair in [format!("{file}{dir}"), format!("{dir}{file}")] {
+        let page = parse_fixture(fixture_cursor(), &format!("{pair}{pair}"), "").unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert!(page.entries.contains(&Entry::Directory("x".into())));
+        assert!(page.entries.contains(&Entry::File("x".into(), 1)));
+    }
+
+    let token = "<NextContinuationToken>next</NextContinuationToken>";
+    for (early, late) in [(file.as_str(), dir), (dir, file.as_str())] {
+        let first = parse_fixture(fixture_cursor(), early, token).unwrap();
+        let second =
+            parse_fixture(first.next.unwrap(), &format!("{late}{early}{late}"), "").unwrap();
+        assert_eq!(first.entries.len(), 1);
+        assert_eq!(second.entries.len(), 1);
+        assert_ne!(first.entries, second.entries);
+    }
+}
+
+#[test]
+fn scoped_listing_preserves_pagination_and_protocol_checks() {
+    let token = "<NextContinuationToken>next</NextContinuationToken>";
+    let first = parse_fixture(fixture_cursor(), &item("safe/%FF", 1), token).unwrap();
+    assert!(first.entries.is_empty());
+    assert_eq!(first.omitted_invalid, 1);
+    let cursor = first.next.unwrap();
+    assert!(matches!(
+        parse_fixture(cursor.clone(), "", token),
+        Err(Error::Protocol)
+    ));
+    let second = parse_fixture(cursor, &item("safe/%2B+%252F", 7), "").unwrap();
+    assert_eq!(second.entries, [Entry::File("+ %2F".into(), 7)]);
+    assert_eq!(second.omitted_invalid, 0);
+    assert!(second.next.is_none());
+    for key in ["other/%FF", "safeish/x", "safe/a/b", "safe/%xy"] {
+        assert!(matches!(
+            parse_fixture(fixture_cursor(), &item(key, 1), ""),
+            Err(Error::Protocol)
+        ));
+    }
+}
+
 #[tokio::test]
-async fn reject_collisions_and_foreign_cursors() {
+async fn preserve_cross_page_collisions_and_reject_foreign_cursors() {
     let file = item("x", 1);
     let dir = item("x/", 0);
-    let both = list(&format!("{file}{dir}"), "");
     let first = list(&file, "<NextContinuationToken>next</NextContinuationToken>");
-    let second = list(&dir, "");
-    exchange("", &[&both, &first, &second], async |s| {
-        assert!(matches!(s.list_page("", None).await, Err(Error::Protocol)));
+    let second = list(&format!("{dir}{file}{dir}"), "");
+    exchange("", &[&first, &second], async |s| {
         let page = s.list_page("", None).await.unwrap();
+        assert_eq!(page.entries, [Entry::File("x".into(), 1)]);
         let other = adapter("http://127.0.0.1", "").unwrap();
         assert!(matches!(
             other.list_page("", page.next.clone()).await,
             Err(Error::InvalidInput)
         ));
-        assert!(matches!(
-            s.list_page("", page.next).await,
-            Err(Error::Protocol)
-        ));
+        let page = s.list_page("", page.next).await.unwrap();
+        assert_eq!(page.entries, [Entry::Directory("x".into())]);
     })
     .await;
 }

@@ -35,6 +35,12 @@ the same volume as 0.3.0. Admission still requires the appropriate capabilities
 and access rights. A release string or an empty session list cannot grant
 write authority or justify a cutover.
 
+[ADR 0024](0024-byos-attachment-contract.md) records the sole BYOS exception.
+Only explicit activation on the selected volume may exclude supported older
+clients. Both namespace and retirement-history capabilities stay required
+for all roles, including after detach. The generic deactivation rule below
+does not apply. Ordinary volumes retain the rolling upgrade contract.
+
 The planned 0.3.0 rollout on format 7 requires no shared-format change.
 Replace the binary and remount. The 0.3.0 mount runs no DDL.
 

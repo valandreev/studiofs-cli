@@ -831,6 +831,7 @@ pub(super) fn dispatch_protocol(
             },
         ),
         // Only the connection handler can serve a negotiated stream.
+        DiagnosticsRequest::Byos(_) => paths::PathError::InvalidRequest.response(),
         DiagnosticsRequest::Tier { .. } => paths::PathError::InvalidRequest.response(),
         DiagnosticsRequest::Find(_) => find::unsupported(),
         DiagnosticsRequest::PathStatus {

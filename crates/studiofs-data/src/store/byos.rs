@@ -9,12 +9,7 @@ use opendal::{Buffer, HttpBody, HttpTransport};
 use reqsign_aws_v4::RequestSigner;
 use reqsign_core::Context;
 use serde::Deserialize;
-use std::{
-    collections::{HashMap, HashSet},
-    ops::Range,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashSet, ops::Range, sync::Arc, time::Duration};
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -50,6 +45,8 @@ pub enum Entry {
 }
 pub struct Page<C> {
     pub entries: Vec<Entry>,
+    /// Scoped children that could not be represented as relative names.
+    pub omitted_invalid: usize,
     pub next: Option<C>,
 }
 pub struct Object<I> {
@@ -63,6 +60,8 @@ pub trait Provider: Send + Sync {
     type Identity: Send + Sync;
     type Cursor: Clone + Send;
     /// Follow next even for a marker-only page. Names are relative to directory.
+    /// Group candidates across all pages before exposing names. A file and
+    /// directory with the same name must both reach the inventory.
     fn list_page(
         &self,
         directory: &str,
@@ -92,7 +91,15 @@ pub struct Identity {
     version: Option<String>,
 }
 
-/// Retains one name per observed child and one token per page for cycle and
+impl Identity {
+    /// Exact strong tag and optional version for an attachment-scoped range cache.
+    /// The opaque identity is still required to issue a conditioned request.
+    pub fn validators(&self) -> (&str, Option<&str>) {
+        (&self.etag, self.version.as_deref())
+    }
+}
+
+/// Retains one name per observed child kind and one token per page for cycle and
 /// duplicate detection. Clone before a request if it may need a manual retry.
 #[derive(Clone)]
 pub struct Cursor {
@@ -101,7 +108,7 @@ pub struct Cursor {
     token: String,
     tokens: HashSet<String>,
     // Markers and common prefixes can straddle pages.
-    seen: HashMap<String, bool>,
+    seen: HashSet<(String, bool)>,
 }
 
 fn canonical(path: &str) -> bool {
@@ -297,7 +304,7 @@ impl Provider for S3 {
             prefix: prefix.clone(),
             token: String::new(),
             tokens: HashSet::new(),
-            seen: HashMap::new(),
+            seen: HashSet::new(),
         });
         if !Arc::ptr_eq(&self.scope, &cursor.scope) || cursor.prefix != prefix {
             return Err(Error::InvalidInput);
@@ -347,8 +354,8 @@ enum Item {
 }
 
 // S3 listing fields use + or %20 for space and %2B for a literal plus.
-// Decode once, rejecting malformed escapes and lossy UTF-8 aliases.
-fn decode(encoded: &str) -> Result<String> {
+// Decode once and reject malformed escapes. parse omits non-UTF-8 children.
+fn decode(encoded: &str) -> Result<Vec<u8>> {
     let mut bytes = encoded.bytes();
     let mut out = Vec::with_capacity(encoded.len());
     while let Some(b) = bytes.next() {
@@ -366,7 +373,7 @@ fn decode(encoded: &str) -> Result<String> {
             out.push(b)
         }
     }
-    String::from_utf8(out).map_err(|_| Error::Protocol)
+    Ok(out)
 }
 
 impl Cursor {
@@ -381,30 +388,38 @@ impl Cursor {
             return Err(Error::Protocol);
         }
         let mut entries = Vec::new();
+        let mut omitted_invalid = 0;
         for item in items {
             let (key, size) = match item {
                 Item::Contents { key, size } => (decode(&key)?, Some(size)),
                 Item::CommonPrefixes { prefix } => (decode(&prefix)?, None),
                 Item::Other => continue,
             };
-            let relative = key.strip_prefix(&self.prefix).ok_or(Error::Protocol)?;
+            let relative = key
+                .strip_prefix(self.prefix.as_bytes())
+                .ok_or(Error::Protocol)?;
             if relative.is_empty() && size == Some(0) && !self.prefix.is_empty() {
                 continue;
             }
-            let directory = relative.ends_with('/');
-            let name = relative.strip_suffix('/').unwrap_or(relative);
-            if !canonical(name) || name.contains('/') {
+            let directory = relative.ends_with(b"/");
+            let name = relative.strip_suffix(b"/").unwrap_or(relative);
+            if name.contains(&b'/') || (!directory && size.is_none()) {
                 return Err(Error::Protocol);
             }
-            let entry = match (directory, size) {
-                (true, None | Some(0)) => Entry::Directory(name.into()),
-                (false, Some(len)) => Entry::File(name.into(), len),
-                _ => return Err(Error::Protocol),
+            let Ok(name) = std::str::from_utf8(name) else {
+                omitted_invalid += 1;
+                continue;
             };
-            match self.seen.insert(name.into(), directory) {
-                None => entries.push(entry),
-                Some(old) if old != directory => return Err(Error::Protocol),
-                _ => {}
+            if !canonical(name) || (directory && size.is_some_and(|len| len != 0)) {
+                omitted_invalid += 1;
+                continue;
+            }
+            if self.seen.insert((name.into(), directory)) {
+                entries.push(if directory {
+                    Entry::Directory(name.into())
+                } else {
+                    Entry::File(name.into(), size.ok_or(Error::Protocol)?)
+                });
             }
         }
         if let Some(token) = next {
@@ -415,6 +430,7 @@ impl Cursor {
         }
         Ok(Page {
             entries,
+            omitted_invalid,
             next: truncated.then_some(self),
         })
     }

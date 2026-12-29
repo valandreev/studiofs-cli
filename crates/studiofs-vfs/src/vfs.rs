@@ -24,6 +24,7 @@
 mod acl;
 mod bootstrap;
 mod buffer_pool;
+mod byos;
 #[path = "commit.rs"]
 mod commit;
 mod config;
@@ -10688,6 +10689,20 @@ impl StudioVfs {
     // =========================================================================
     // File Handle Operations
     // =========================================================================
+
+    /// Native file-data cache eligibility for the inode being opened.
+    /// Projected reads must recheck the binding and object version on every read.
+    /// Enabled leaves the bridge's ordinary admission policy in control.
+    pub fn file_data_cache_participation(&self, ino: Ino) -> OsCacheParticipation {
+        if byos::contains(ino)
+            || self.is_runtime_stats_file_ino(ino)
+            || self.is_generated_trash_record_ino(ino)
+        {
+            OsCacheParticipation::Disabled
+        } else {
+            OsCacheParticipation::Enabled
+        }
+    }
 
     /// Prepare one file handle for participation in a platform OS page cache.
     ///

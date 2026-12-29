@@ -3,6 +3,7 @@ use super::*;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum DiagnosticsRequest {
+    Byos(ByosRequest),
     Tier {
         auth_token: String,
         query: studiofs_vfs::vfs::tier::TierQuery,
@@ -305,4 +306,12 @@ pub(super) enum DiagnosticsResponse {
         code: String,
         message: String,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ByosRequest {
+    pub auth_token: String,
+    pub operation: ByosOperation,
+    pub path: String,
 }

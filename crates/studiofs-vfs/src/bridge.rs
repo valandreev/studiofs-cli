@@ -34,6 +34,8 @@ pub enum BridgeVfsErrorKind {
     CrossDevice,
     /// Access was denied for the requested operation.
     PermissionDenied,
+    /// The filesystem does not permit mutations.
+    ReadOnlyFilesystem,
     /// Metadata persistence is degraded and new mutations are blocked.
     MetadataPersistenceDegraded,
     /// The operation can be retried.
@@ -185,6 +187,7 @@ fn classify_fetch_error(error: &FetchError) -> BridgeVfsErrorKind {
 
 fn classify_io_error(kind: ErrorKind) -> BridgeVfsErrorKind {
     match kind {
+        ErrorKind::ReadOnlyFilesystem => BridgeVfsErrorKind::ReadOnlyFilesystem,
         ErrorKind::StorageFull => BridgeVfsErrorKind::StorageFull,
         ErrorKind::NotFound => BridgeVfsErrorKind::NotFound,
         ErrorKind::PermissionDenied => BridgeVfsErrorKind::PermissionDenied,

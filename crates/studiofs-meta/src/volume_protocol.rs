@@ -27,6 +27,17 @@ use crate::version::SHARED_WRITE_REQUIREMENT;
 /// Epoch of a freshly provisioned policy.
 pub const INITIAL_POLICY_EPOCH: u64 = 1;
 
+// Published mupdate removes one feature per Deactivate. Either surviving
+// write capability prevents it from lowering the floor back to 1 (ADR 0024).
+const BYOS: [&str; 2] = ["byos.namespace.v1", "byos.history.v1"];
+const BYOS_FLOOR: u16 = 2;
+const BYOS_RECOVERY: &str = "BYOS activation is irreversible. Preserve the journal and staged payloads. Use a BYOS-capable client for recovery before publishing.";
+
+fn byos_required(sets: &ProtocolRequirements) -> bool {
+    BYOS.iter()
+        .any(|name| sets.features.get(*name) == Some(&FeatureState::Required))
+}
+
 /// Lifecycle of a feature on one volume (Expand–Migrate–Activate–Contract).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -227,6 +238,16 @@ impl VolumeProtocol {
         {
             return Err(ProtocolRejection::Inconsistent(name.clone()));
         }
+        if byos_required(sets)
+            && (self.write_requirement < BYOS_FLOOR
+                || !BYOS.iter().all(|name| {
+                    sets.read.contains(*name)
+                        && sets.write.contains(*name)
+                        && sets.maintain.contains(*name)
+                }))
+        {
+            return Err(ProtocolRejection::CutoverRefused(BYOS_RECOVERY.into()));
+        }
         if self.write_requirement < SHARED_WRITE_REQUIREMENT.min_supported {
             return Err(ProtocolRejection::WriteRequirement {
                 found: self.write_requirement,
@@ -334,6 +355,21 @@ impl VolumeProtocol {
     ) -> crate::MetaResult<()> {
         use crate::{MetaError, UpgradeRequiredReason};
         self.validate()?;
+        // Combined mount checks would otherwise report only the numeric
+        // publication floor and omit the recovery instructions.
+        if !operations.is_empty()
+            && byos_required(&self.requirements)
+            && let Some(name) = BYOS.into_iter().find(|name| !client.read.contains(name))
+        {
+            return Err(MetaError::UpgradeRequired {
+                reason: UpgradeRequiredReason::VolumeProtocolUnknown {
+                    detail: format!(
+                        "{} ({name}). {BYOS_RECOVERY}",
+                        crate::compat::ReasonCode::ReadCapabilityMissing.as_str()
+                    ),
+                },
+            });
+        }
         if operations.contains(&crate::compat::Operation::Publication)
             && let Some(reason) = self.publication_write_requirement_refusal()
         {
@@ -418,6 +454,15 @@ pub fn check_update(
     proposed: &VolumeProtocol,
     actor: &ClientCapabilities,
 ) -> Result<bool, ProtocolRejection> {
+    check_transition(current, proposed, actor, None)
+}
+
+fn check_transition(
+    current: &VolumeProtocol,
+    proposed: &VolumeProtocol,
+    actor: &ClientCapabilities,
+    request: Option<&CutoverRequest>,
+) -> Result<bool, ProtocolRejection> {
     proposed.validate()?;
     let (old, new) = (&current.requirements, &proposed.requirements);
     for (name, from) in &old.features {
@@ -460,7 +505,31 @@ pub fn check_update(
         }
     }
     let found = proposed.write_requirement;
-    let rule = if found > SHARED_WRITE_REQUIREMENT.current {
+    let ceiling = if byos_required(new) {
+        // Internal proof only. Neither the shipping binary nor a raw policy
+        // update can claim level 2. Keep ordinary writer stamps at level 1.
+        if !cfg!(test)
+            || !request.is_some_and(|r| {
+                r.feature == BYOS[0]
+                    && r.phase == CutoverPhase::Activate
+                    && r.offline_client_policy == OfflineClientPolicy::AcceptFence
+            })
+            || !BYOS.iter().all(|name| {
+                actor.read.contains(name)
+                    && actor.write.contains(name)
+                    && actor.maintain.contains(name)
+            })
+        {
+            return Err(ProtocolRejection::CutoverRefused(BYOS_RECOVERY.into()));
+        }
+        BYOS_FLOOR
+    } else {
+        if byos_required(old) {
+            return Err(ProtocolRejection::CutoverRefused(BYOS_RECOVERY.into()));
+        }
+        SHARED_WRITE_REQUIREMENT.current
+    };
+    let rule = if found > ceiling {
         Some("it exceeds what this binary can publish")
     } else if new.write.difference(&old.write).next().is_some() {
         (found <= current.write_requirement).then_some("adding a write capability must raise it")
@@ -803,6 +872,44 @@ pub(crate) fn build_proposed_protocol(
     current: &VolumeProtocol,
     request: &CutoverRequest,
 ) -> Result<VolumeProtocol, ProtocolRejection> {
+    if BYOS.contains(&request.feature.as_str()) {
+        if !cfg!(test) {
+            return Err(ProtocolRejection::CutoverRefused(
+                "BYOS is unavailable. Keep the current volume policy and preserve local work."
+                    .into(),
+            ));
+        }
+        if request.phase == CutoverPhase::Activate {
+            if request.feature != BYOS[0]
+                || request.roles
+                    != BTreeSet::from([
+                        CapabilityRole::Read,
+                        CapabilityRole::Write,
+                        CapabilityRole::Maintain,
+                    ])
+                || request.offline_client_policy != OfflineClientPolicy::AcceptFence
+                || request
+                    .write_requirement
+                    .is_some_and(|floor| floor != BYOS_FLOOR)
+            {
+                return Err(ProtocolRejection::CutoverRefused(
+                    "Explicitly accept fencing offline peers and require all BYOS roles together."
+                        .into(),
+                ));
+            }
+            let mut next = current.clone();
+            for name in BYOS {
+                next.requirements
+                    .features
+                    .insert(name.into(), FeatureState::Required);
+                next.requirements.read.insert(name.into());
+                next.requirements.write.insert(name.into());
+                next.requirements.maintain.insert(name.into());
+            }
+            next.write_requirement = BYOS_FLOOR;
+            return Ok(next);
+        }
+    }
     let mut proposed = current.clone();
     let current_state = current.requirements.features.get(&request.feature).copied();
     match request.phase {
@@ -956,8 +1063,16 @@ pub fn evaluate_cutover_readiness(
         ),
     };
 
+    let (reversible, rollback_boundary) = if byos_required(&current.requirements)
+        || (BYOS.contains(&request.feature.as_str()) && request.phase == CutoverPhase::Activate)
+    {
+        (false, BYOS_RECOVERY.into())
+    } else {
+        (reversible, rollback_boundary)
+    };
+
     let proposed = match build_proposed_protocol(current, request) {
-        Ok(proposed) => match check_update(current, &proposed, actor) {
+        Ok(proposed) => match check_transition(current, &proposed, actor, Some(request)) {
             Ok(_) => Some(proposed),
             Err(err @ ProtocolRejection::UnknownCapability(_))
             | Err(err @ ProtocolRejection::UnsupportedCheckpoint { .. }) => {
@@ -1400,7 +1515,7 @@ mod tests {
         }
     }
 
-    fn ready_shared_state() -> CutoverSharedState {
+    pub(super) fn ready_shared_state() -> CutoverSharedState {
         CutoverSharedState {
             remote_head_version: 10,
             checkpoint_version: 10,
@@ -1710,5 +1825,151 @@ mod tests {
             policy.write_requirement_refusal_detail(),
             Some(format!("write_requirement_newer ({newer})"))
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod byos_policy {
+    use super::*;
+    use crate::compat::Operation;
+
+    pub(crate) fn fixture(backend: MetadataBackend) -> (ClientCapabilities, Vec<CutoverRequest>) {
+        let mut actor = ClientCapabilities::for_backend(backend);
+        let mut steps = Vec::new();
+        for name in BYOS {
+            actor.read.insert(name);
+            actor.write.insert(name);
+            actor.maintain.insert(name);
+            for phase in [CutoverPhase::Expand, CutoverPhase::Migrate] {
+                steps.push(CutoverRequest {
+                    feature: name.into(),
+                    phase,
+                    roles: BTreeSet::new(),
+                    write_requirement: None,
+                    offline_client_policy: OfflineClientPolicy::BlockUnknownWork,
+                });
+            }
+        }
+        steps.push(CutoverRequest {
+            feature: BYOS[0].into(),
+            phase: CutoverPhase::Activate,
+            roles: BTreeSet::from([
+                CapabilityRole::Read,
+                CapabilityRole::Write,
+                CapabilityRole::Maintain,
+            ]),
+            write_requirement: None,
+            offline_client_policy: OfflineClientPolicy::AcceptFence,
+        });
+        (actor, steps)
+    }
+
+    #[test]
+    fn explicit_activation_only_and_no_rollback() {
+        for backend in [MetadataBackend::Postgres, MetadataBackend::RedisCompatible] {
+            let legacy = ClientCapabilities::for_backend(backend);
+            let (actor, steps) = fixture(backend);
+            let mut policy = VolumeProtocol::baseline_for(backend);
+            let operations = Operation::ALL;
+            let decision = |p: &VolumeProtocol, c: &ClientCapabilities| {
+                p.compatibility_decision(
+                    c,
+                    VolumeRequirements::baseline_for(backend),
+                    Some(CheckpointDescriptor::BASELINE),
+                    &BTreeMap::new(),
+                )
+            };
+            for step in steps {
+                assert_eq!(policy.write_requirement, 1);
+                for client in [&legacy, &ClientCapabilities::oldest_supported(backend)] {
+                    assert!(
+                        operations
+                            .iter()
+                            .all(|op| decision(&policy, client).allows(*op))
+                    );
+                }
+                let inspect = |request, client| {
+                    evaluate_cutover_readiness(
+                        &policy,
+                        request,
+                        client,
+                        &[],
+                        &CutoverLocalState::default(),
+                        &tests::ready_shared_state(),
+                    )
+                };
+                let report = inspect(&step, &actor);
+                assert!(report.is_ready(), "{:?}", report.blockers);
+                if step.phase == CutoverPhase::Activate {
+                    assert!(!report.reversible);
+                    assert!(!inspect(&step, &legacy).is_ready());
+                    let mut partial = step.clone();
+                    partial.roles.remove(&CapabilityRole::Maintain);
+                    assert!(!inspect(&partial, &actor).is_ready());
+                    let mut implicit = step.clone();
+                    implicit.offline_client_policy = OfflineClientPolicy::BlockUnknownWork;
+                    assert!(!inspect(&implicit, &actor).is_ready());
+                    assert!(
+                        check_update(&policy, report.proposed.as_ref().unwrap(), &actor).is_err()
+                    );
+                }
+                policy = report.proposed.unwrap();
+                policy.epoch = report.next_epoch;
+            }
+            assert_eq!((policy.epoch, policy.write_requirement), (6, 2));
+            let refusal = policy
+                .check_operations_with_client(
+                    &legacy,
+                    VolumeRequirements::baseline_for(backend),
+                    None,
+                    &BTreeMap::new(),
+                    &[
+                        Operation::Bootstrap,
+                        Operation::Replay,
+                        Operation::Publication,
+                    ],
+                )
+                .unwrap_err();
+            assert!(
+                matches!(refusal, MetaError::UpgradeRequired { reason: UpgradeRequiredReason::VolumeProtocolUnknown { detail } } if detail.contains("read_capability_missing") && detail.contains("journal") && detail.contains("staged payloads"))
+            );
+            for op in operations {
+                assert!(!decision(&policy, &legacy).allows(op));
+                assert!(decision(&policy, &actor).allows(op));
+            }
+            let mut stripped = policy.clone();
+            stripped.write_requirement = 1;
+            assert!(stripped.validate().is_err());
+            for name in BYOS {
+                stripped
+                    .requirements
+                    .features
+                    .insert(name.into(), FeatureState::Compatible);
+                stripped.requirements.read.remove(name);
+                stripped.requirements.write.remove(name);
+                stripped.requirements.maintain.remove(name);
+                let mut malformed = policy.clone();
+                malformed.requirements.maintain.remove(name);
+                assert!(malformed.validate().is_err());
+                let mut rollback = policy.clone();
+                rollback
+                    .requirements
+                    .features
+                    .insert(name.into(), FeatureState::Compatible);
+                rollback.requirements.read.remove(name);
+                rollback.requirements.write.remove(name);
+                rollback.requirements.maintain.remove(name);
+                assert!(
+                    rollback
+                        .requirements
+                        .write
+                        .iter()
+                        .any(|cap| !BASELINE_WRITE_CAPABILITIES.contains(&cap.as_str()))
+                );
+                assert!(check_update(&policy, &rollback, &actor).is_err());
+            }
+            stripped.validate().unwrap();
+            assert!(check_update(&policy, &stripped, &actor).is_err());
+        }
     }
 }

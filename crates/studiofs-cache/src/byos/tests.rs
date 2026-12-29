@@ -257,7 +257,7 @@ async fn restart_validates_content_and_reclaims_only_external_files() {
     assert!(RangeCache::open(root.path(), 0, 0).is_err());
     c.read(&a, &s, 0..1, sample).await.unwrap();
     let key = c.claim(&a, &s.object(), &(0..1))[0].key.clone();
-    assert_eq!(key.len(), 64);
+    assert_eq!(key.len(), 128);
     assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
     let dir = root.path().join("byos").join(&key[..2]);
     let file = dir.join(key);
@@ -303,4 +303,27 @@ async fn range_limits_and_last_u64_chunk() {
         Ok((1, 255, 255))
     );
     assert!(s.calls().into_iter().eq(Some(s.size - CHUNK + 1..s.size)));
+}
+
+#[tokio::test]
+async fn retired_generation_reclaims_in_batches_after_reopen() {
+    let (root, c, a) = setup();
+    let next = attachment(2);
+    let mut s = Fake::new(8);
+    for i in 0..15 {
+        s.key = i.to_string();
+        // Exercise more than one batch in a single cache.
+        c.read(&a, &s, 0..1, sample).await.unwrap();
+    }
+    c.read(&next, &s, 0..1, sample).await.unwrap();
+    drop(c);
+    let c = RangeCache::open(root.path(), 64 * M, 64).unwrap();
+    a.retire();
+    assert!(c.reclaim_retired(&a).await.unwrap());
+    assert_eq!(c.usage(), 8 * 40);
+    assert!(!c.reclaim_retired(&a).await.unwrap());
+    assert_eq!(c.usage(), 40);
+    assert!(c.reclaim_retired(&next).await.is_err());
+    c.read(&next, &s, 0..1, sample).await.unwrap();
+    assert_eq!(s.calls().len(), 16);
 }

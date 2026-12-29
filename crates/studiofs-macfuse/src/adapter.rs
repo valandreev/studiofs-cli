@@ -1453,7 +1453,8 @@ impl StudioVfsAdapter {
         open_result: VfsResult<u64>,
     ) -> Result<OpenReply, i32> {
         let fh = open_result.map_err(|error| vfs_err_to_errno(&error))?;
-        let policy = if self.vfs.is_generated_trash_record_ino(ino) {
+        let participation = self.vfs.file_data_cache_participation(ino);
+        let policy = if participation == OsCacheParticipation::Disabled {
             let _ = self
                 .vfs
                 .prepare_os_cache_open(fh, OsCacheParticipation::Disabled);
@@ -1498,7 +1499,7 @@ impl StudioVfsAdapter {
         fh: u64,
         available_memory: Option<u64>,
     ) -> MacFuseOpenCachePolicy {
-        if self.vfs.is_generated_trash_record_ino(ino) {
+        if self.vfs.file_data_cache_participation(ino) == OsCacheParticipation::Disabled {
             let _ = self
                 .vfs
                 .prepare_os_cache_open(fh, OsCacheParticipation::Disabled);
@@ -2971,6 +2972,28 @@ mod open_cache_snapshot_tests {
     use studiofs_meta::{InodeAttr, UploadState};
     use studiofs_vfs::contract_harness::{CONTRACT_ROOT_INO, ContractVfsFixture};
     use studiofs_vfs::vfs::OpenFlags;
+
+    #[test]
+    fn byos_file_data_forces_direct_io_even_without_keep_cache() {
+        let fixture = ContractVfsFixture::new("macfuse-byos-cache").unwrap();
+        let vfs = fixture.vfs();
+        let attr = vfs
+            .create(CONTRACT_ROOT_INO, b"ordinary", 501, 20, 0o644)
+            .unwrap();
+        let adapter = StudioVfsAdapter::new(vfs.clone(), fixture.runtime().handle().clone());
+        let policy = MacFuseOpenCachePolicy {
+            direct_io: false,
+            keep_cache: false,
+            write_capable: false,
+        };
+        for ino in [6 << 61, attr.ino] {
+            let fh = vfs.open_file(attr.ino, OpenFlags::RDONLY, false).unwrap();
+            let opened = adapter.open_with_result(ino, policy, Ok(fh)).unwrap();
+            assert_eq!(opened.direct_io(), ino != attr.ino);
+            assert!(!opened.keep_cache());
+            adapter.release(attr.ino, fh).unwrap();
+        }
+    }
 
     #[test]
     fn open_without_cache_must_not_imply_write_capable_handle() {
