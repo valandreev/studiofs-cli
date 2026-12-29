@@ -1940,9 +1940,17 @@ mod tests {
         let mut changes = vfs.subscribe_ignore_rules_changes();
         runtime.block_on(async {
             let worker = tokio::spawn(Arc::clone(&vfs).background_ignore_rules());
+            let root = BTreeSet::from([Vec::new()]);
             vfs.wait_for_ignore_rules_bootstrap().await;
             write_rule_file(&vfs, ROOT_INO, b"*.tmp\n").await;
-            wait_for_class(&vfs, &mut changes, b"file.tmp", ScratchClass::Scratch).await;
+            wait_for_announced(
+                &vfs,
+                &mut changes,
+                b"file.tmp",
+                ScratchClass::Scratch,
+                &root,
+            )
+            .await;
 
             meta.apply_replica_serving_state(&[studiofs_meta::MetaEvent::RemoveEntry {
                 parent: ROOT_INO,
@@ -1951,9 +1959,15 @@ mod tests {
             .expect("apply foreign removal");
             // Stand in for the running metadata invalidation worker.
             vfs.drain_semantic_invalidations();
-            let announced =
-                wait_for_class(&vfs, &mut changes, b"file.tmp", ScratchClass::Tracked).await;
-            assert_eq!(announced, BTreeSet::from([Vec::new()]));
+            let announced = wait_for_announced(
+                &vfs,
+                &mut changes,
+                b"file.tmp",
+                ScratchClass::Tracked,
+                &root,
+            )
+            .await;
+            assert_eq!(announced, root);
 
             vfs.state.shutdown.background_shutdown_token.cancel();
             worker.await.unwrap();

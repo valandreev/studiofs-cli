@@ -5926,7 +5926,17 @@ impl StudioVfs {
             .mount_runtime
             .set(tokio::runtime::Handle::current());
         if self.read_only_mount {
-            return Ok(());
+            let Some(_channels) = self.startup.claim_channels_for_start()? else {
+                return Ok(());
+            };
+            let start_result = catch_startup_panic(|| {
+                if self.snapshot_roots.is_none() && self.snapshot_mount_fence.is_none() {
+                    self.spawn_background_task(self.clone().background_external_attachments());
+                }
+                Ok(())
+            });
+            self.startup.finish_start(&start_result);
+            return start_result;
         }
         self.state
             .namespace

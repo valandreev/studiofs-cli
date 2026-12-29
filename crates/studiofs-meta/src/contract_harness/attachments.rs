@@ -7,8 +7,8 @@ use crate::engine::MetaFormat;
 use crate::schema::{FormatInfo, shared_metadata_config};
 use crate::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
 use crate::volume_protocol::{
-    CapabilityRole, CutoverBlocker, CutoverLocalState, CutoverPhase, CutoverRequest,
-    OfflineClientPolicy,
+    CapabilityRole, CutoverLocalState, CutoverPhase, CutoverRequest, CutoverSharedState,
+    OfflineClientPolicy, VolumeProtocol,
 };
 use crate::{MetaResult, RedbMetaEngine, connect_shared_metadata_admin};
 use std::path::Path;
@@ -76,6 +76,13 @@ fn step(
     }
 }
 
+fn checkpoint_ready_for_activation(current: &VolumeProtocol, shared: &CutoverSharedState) -> bool {
+    shared.checkpoint_ready
+        && shared
+            .available_checkpoints
+            .contains(&current.requirements.checkpoint)
+}
+
 /// Whether a mount has published the serving checkpoint that activation needs.
 /// A volume created by the CLI has none until then.
 ///
@@ -88,26 +95,12 @@ fn step(
 /// Panics if the format does not name a shared volume.
 pub async fn attachment_checkpoint_published(dsn: &str, format: &FormatInfo) -> MetaResult<bool> {
     let mut admin = connect_shared_metadata_admin(dsn).await?;
-    let report = admin
+    let (current, shared) = admin
         .backend
-        .inspect_feature_cutover(
-            format.metadata.shared_volume_id().expect("shared volume"),
-            &format.uuid,
-            &step(
-                "byos.namespace.v1",
-                CutoverPhase::Expand,
-                &[],
-                OfflineClientPolicy::BlockUnknownWork,
-            ),
-            &ClientCapabilities::for_backend(format.metadata.backend),
-            &CutoverLocalState::default(),
-        )
+        .collect_cutover_shared_state(format.metadata.shared_volume_id().expect("shared volume"))
         .await?;
     admin.backend.abort().await;
-    Ok(!report
-        .blockers
-        .iter()
-        .any(|blocker| matches!(blocker, CutoverBlocker::MissingCompatibleCheckpoint { .. })))
+    Ok(checkpoint_ready_for_activation(&current, &shared))
 }
 
 /// Runs the irreversible policy cutover that admits external attachments.
@@ -162,4 +155,65 @@ pub async fn activate_attachments(dsn: &str, format: &FormatInfo) -> MetaResult<
     }
     admin.backend.abort().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compat::CheckpointDescriptor;
+
+    #[test]
+    fn checkpoint_probe_detects_missing_and_present_checkpoints() {
+        let protocol = VolumeProtocol::baseline();
+        let required = protocol.requirements.checkpoint;
+        let incompatible = CheckpointDescriptor {
+            format: required.format.saturating_add(1),
+            schema: required.schema,
+        };
+
+        assert!(!checkpoint_ready_for_activation(
+            &protocol,
+            &CutoverSharedState {
+                remote_head_version: 0,
+                checkpoint_version: 0,
+                checkpoint_ready: false,
+                available_checkpoints: Vec::new(),
+                snapshot_or_gc_active: false,
+                active_maintenance_detail: None,
+            },
+        ));
+        assert!(!checkpoint_ready_for_activation(
+            &protocol,
+            &CutoverSharedState {
+                remote_head_version: 3,
+                checkpoint_version: 0,
+                checkpoint_ready: false,
+                available_checkpoints: Vec::new(),
+                snapshot_or_gc_active: false,
+                active_maintenance_detail: None,
+            },
+        ));
+        assert!(!checkpoint_ready_for_activation(
+            &protocol,
+            &CutoverSharedState {
+                remote_head_version: 3,
+                checkpoint_version: 3,
+                checkpoint_ready: true,
+                available_checkpoints: vec![incompatible],
+                snapshot_or_gc_active: false,
+                active_maintenance_detail: None,
+            },
+        ));
+        assert!(checkpoint_ready_for_activation(
+            &protocol,
+            &CutoverSharedState {
+                remote_head_version: 3,
+                checkpoint_version: 3,
+                checkpoint_ready: true,
+                available_checkpoints: vec![required],
+                snapshot_or_gc_active: false,
+                active_maintenance_detail: None,
+            },
+        ));
+    }
 }

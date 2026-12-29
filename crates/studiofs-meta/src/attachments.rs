@@ -2,7 +2,7 @@
 //!
 //! Every operation requires a volume policy that both capabilities protect.
 //! Released builds cannot activate that policy, so they always report
-//! [`AttachmentError::NotEnabled`]. Provider access, credential sealing and
+//! [`AttachmentError::NotEnabled`](crate::attachments::AttachmentError::NotEnabled). Provider access, credential sealing and
 //! namespace checks belong to the caller; this port owns only the shared
 //! commit, its replay and the sealed credential row.
 use crate::schema::AccessLevel;

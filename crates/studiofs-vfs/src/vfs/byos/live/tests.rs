@@ -776,7 +776,8 @@ fn live_read_only_mount_serves_attachments_and_refuses_changes() {
     Arc::get_mut(&mut ro_vfs).unwrap().read_only_mount = true;
     assert!(ro_vfs.byos.control.store.set(store.peer()).is_ok());
     let _guard = runtime.enter();
-    ro_vfs.spawn_background_task(ro_vfs.clone().background_external_attachments());
+    ro_vfs.start().unwrap();
+    ro_vfs.start().unwrap();
 
     writer._runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(15), async {
