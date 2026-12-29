@@ -1078,6 +1078,91 @@ fn shared_namespace_preserves_preexisting_ordinary_collision() {
         assert!(vfs.lookup(parent, b"Mount").is_err());
         assert!(vfs.getattr(root).is_err());
         assert_eq!(vfs.readdir(parent).unwrap().len(), 1);
+        vfs.rmdir(parent, b"MOUNT").unwrap();
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+    });
+}
+
+#[test]
+fn shared_namespace_root_sources_are_read_only() {
+    fixture(async |vfs, parent| {
+        let first = view(vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+        protected(vfs.rename(parent, b"Mount", parent, b"saved", false));
+        protected(vfs.rmdir(parent, b"MOUNT"));
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+    });
+}
+
+#[test]
+fn shared_namespace_unlink_respects_access_and_protects_binding() {
+    fixture(async |vfs, parent| {
+        registry::Registry::new(vec![view(vfs, parent)])
+            .unwrap()
+            .install_fixture();
+        vfs.set_acl_rule(parent, "*", AccessLevel::ReadOnly)
+            .unwrap();
+        assert!(matches!(
+            vfs.unlink(parent, b"Mount"),
+            Err(VfsError::Meta(
+                studiofs_meta::MetaError::AccessDenied { .. }
+            ))
+        ));
+        vfs.set_acl_rule(parent, "*", AccessLevel::ReadWrite)
+            .unwrap();
+        protected(vfs.unlink(parent, b"mount"));
+        protected(vfs.unlink(ROOT_INO, b"parent"));
+    });
+}
+
+#[test]
+fn shared_namespace_preserves_ancestor_on_removal() {
+    fixture(async |vfs, parent| {
+        registry::Registry::new(vec![view(vfs, parent)])
+            .unwrap()
+            .install_fixture();
+        protected(vfs.rmdir(ROOT_INO, b"parent"));
+        assert_eq!(vfs.lookup(ROOT_INO, b"parent").unwrap().ino, parent);
+    });
+}
+
+#[test]
+fn shared_namespace_ancestor_follows_only_safe_moves() {
+    fixture(async |vfs, parent| {
+        let first = view(vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+        vfs.mkdir(ROOT_INO, b"other", 0, 0, 0o755).unwrap();
+        protected(vfs.rename(ROOT_INO, b"other", ROOT_INO, b"parent", true));
+        protected(vfs.rename(ROOT_INO, b"parent", ROOT_INO, b".Trashes", false));
+        vfs.rename(ROOT_INO, b"parent", ROOT_INO, b"moved", false)
+            .unwrap();
+        assert_eq!(vfs.lookup(ROOT_INO, b"moved").unwrap().ino, parent);
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+        protected(vfs.rmdir(ROOT_INO, b"moved"));
+        vfs.rmdir(ROOT_INO, b"other").unwrap();
+    });
+}
+
+#[test]
+fn shared_namespace_local_source_can_move_away_from_collision() {
+    fixture(async |vfs, parent| {
+        let local = vfs.create(parent, b"MOUNT", 0, 0, 0o644).unwrap();
+        let first = view(vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+        vfs.rename(parent, b"MOUNT", parent, b"saved", false)
+            .unwrap();
+        assert_eq!(vfs.lookup(parent, b"saved").unwrap().ino, local.ino);
+        vfs.unlink(parent, b"saved").unwrap();
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
     });
 }
 

@@ -6,7 +6,7 @@ pub(super) struct Slot<'a>(pub(super) Ino, pub(super) &'a [u8]);
 
 // All mutating operations are classified by their complete set of operands.
 // Both names and resolved inode identities must be checked before dispatch.
-#[cfg_attr(test, derive(Clone, Copy))]
+#[derive(Clone, Copy)]
 pub(super) enum Operation<'a> {
     Write(Ino),
     Setattr(Ino),

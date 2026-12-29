@@ -142,7 +142,6 @@ impl<P: Provider> Registry<'_, P> {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn route(&self, op: policy::Operation<'_>) -> VfsResult<policy::Action> {
         use policy::{Action, Operation::*, Slot};
         // A virtual operand is decisive: only its owner can validate it,

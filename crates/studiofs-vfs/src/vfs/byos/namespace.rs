@@ -1,6 +1,7 @@
 //! Shared namespace dispatch. Only the in-memory test fixture installs an index.
 use super::*;
 use futures::FutureExt;
+use policy::{Operation, Slot};
 use registry::{Index, Registry};
 
 type Listing = (Vec<DirEntry>, HashMap<Ino, InodeAttr>);
@@ -17,6 +18,16 @@ pub(in crate::vfs) struct Files {
 }
 
 pub(in crate::vfs) trait Dispatch: Send + Sync {
+    fn check_unlink(self: Arc<Self>, vfs: &StudioVfs, parent: Ino, name: &[u8]) -> VfsResult<()>;
+    fn check_rmdir(self: Arc<Self>, vfs: &StudioVfs, parent: Ino, name: &[u8]) -> VfsResult<()>;
+    fn check_rename(
+        self: Arc<Self>,
+        vfs: &StudioVfs,
+        parent: Ino,
+        name: &[u8],
+        new_parent: Ino,
+        new_name: &[u8],
+    ) -> VfsResult<()>;
     fn check_destination(
         self: Arc<Self>,
         vfs: &StudioVfs,
@@ -71,6 +82,31 @@ impl<P: Provider> Projection<'_, P> {
 }
 
 impl<P: Provider> Dispatch for Index<P> {
+    fn check_unlink(self: Arc<Self>, vfs: &StudioVfs, parent: Ino, name: &[u8]) -> VfsResult<()> {
+        Registry { vfs, index: self }.route(Operation::Unlink(Slot(parent, name)))?;
+        Ok(())
+    }
+
+    fn check_rmdir(self: Arc<Self>, vfs: &StudioVfs, parent: Ino, name: &[u8]) -> VfsResult<()> {
+        Registry { vfs, index: self }.route(Operation::Rmdir(Slot(parent, name)))?;
+        Ok(())
+    }
+
+    fn check_rename(
+        self: Arc<Self>,
+        vfs: &StudioVfs,
+        parent: Ino,
+        name: &[u8],
+        new_parent: Ino,
+        new_name: &[u8],
+    ) -> VfsResult<()> {
+        Registry { vfs, index: self }.route(Operation::Rename(
+            Slot(parent, name),
+            Slot(new_parent, new_name),
+        ))?;
+        Ok(())
+    }
+
     fn check_destination(
         self: Arc<Self>,
         vfs: &StudioVfs,

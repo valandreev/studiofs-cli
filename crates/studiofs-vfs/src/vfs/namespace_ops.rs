@@ -4184,6 +4184,9 @@ impl StudioVfs {
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
         super::validate_component(name)?;
         self.reject_runtime_stats_entry_mutation(parent, name)?;
+        if let Some(projections) = self.projections() {
+            projections.check_unlink(self, parent, name)?;
+        }
         if parent >= super::FIRST_IGNORED_INO && self.trash_subtree_unlink(parent, name).await? {
             namespace_mutations.record_removal(parent, name, std::iter::empty());
             return Ok(None);
@@ -4376,6 +4379,9 @@ impl StudioVfs {
             return Err(VfsError::OperationNotSupported);
         }
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
+        if let Some(projections) = self.projections() {
+            projections.check_rmdir(self, parent, name)?;
+        }
         if parent >= super::FIRST_IGNORED_INO && self.trash_subtree_rmdir(parent, name).await? {
             namespace_mutations.record_removal(parent, name, std::iter::empty());
             return Ok(None);
@@ -4730,7 +4736,9 @@ impl StudioVfs {
         validate_name(new_name)?;
         self.reject_runtime_stats_entry_mutation(parent, name)?;
         self.reject_runtime_stats_entry_mutation(new_parent, new_name)?;
-        self.check_projected_destination(new_parent, new_name)?;
+        if let Some(projections) = self.projections() {
+            projections.check_rename(self, parent, name, new_parent, new_name)?;
+        }
         let source_ignored = self.lookup_public_ignored_entry(parent, name);
         let local_sidecar_rename = parent == new_parent
             && self.is_trash_sidecar_draft(parent, name)
