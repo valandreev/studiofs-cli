@@ -54,7 +54,7 @@ pub(super) struct Handle<'a> {
     view: &'a Projection<'a, S3>,
     cache: &'a RangeCache,
     ino: Ino,
-    object: Arc<Object<Validator>>,
+    binding: Identity,
 }
 
 impl Projection<'_, S3> {
@@ -72,12 +72,12 @@ impl Projection<'_, S3> {
         if StudioVfs::write_access_requested(flags, trunc) {
             self.route(policy::Operation::Write(ino))?;
         }
-        let (_, object) = self.read_identity(ino).await?;
+        let (binding, _) = self.read_identity(ino).await?;
         Ok(Some(Handle {
             view: self,
             cache,
             ino,
-            object,
+            binding,
         }))
     }
 }
@@ -86,51 +86,73 @@ impl Handle<'_> {
     // The bridge supplies the seek offset. No ordinary file session, writer,
     // prefetch or publication is registered. Closing simply drops this borrow.
     pub(super) async fn read(&self, offset: u64, size: u32) -> Result<Bytes, ReadError> {
-        let epoch = self.view.epoch()?;
-        let (_, current) = self.view.read_identity(self.ino).await?;
-        if !Arc::ptr_eq(&epoch, &self.view.epoch()?) {
-            return Err(hidden().into());
+        let mut failed: Option<Arc<Object<Validator>>> = None;
+        loop {
+            // A fresh epoch forces path resolution and an exact HEAD. Rebuild
+            // the full range so the cache clips it against the new EOF.
+            let epoch = self.view.epoch()?;
+            let (binding, current) = self.view.read_identity(self.ino).await?;
+            if binding != self.binding || !Arc::ptr_eq(&epoch, &self.view.epoch()?) {
+                return Err(hidden().into());
+            }
+            let result = if failed
+                .as_ref()
+                .is_some_and(|old| old.identity.validators() == current.identity.validators())
+            {
+                // A lagging HEAD must not reopen the rejected warm cache.
+                Err(ReadError::VersionChanged)
+            } else {
+                self.fetch(&epoch, &current, offset, size).await
+            };
+
+            // Keep staged bytes private until access and retirement checks pass.
+            let access = self.view.access();
+            let mut active = self.view.active.lock();
+            let live = active
+                .as_mut()
+                .filter(|live| Arc::ptr_eq(live, &epoch))
+                .ok_or_else(hidden)?;
+            if !matches!(result, Err(ReadError::VersionChanged)) {
+                access?;
+                return result;
+            }
+            // Invalidate even on revocation or retry exhaustion. Neither may
+            // leave the rejected stat available to the next read.
+            *live = Epoch::new();
+            access?;
+            if failed.is_some() {
+                return Err(ReadError::VersionChanged);
+            }
+            failed = Some(current);
         }
-        if current.size != self.object.size
-            || current.identity.validators() != self.object.identity.validators()
-        {
-            return Err(ReadError::VersionChanged);
-        }
+    }
+
+    async fn fetch(
+        &self,
+        epoch: &Epoch<Validator>,
+        current: &Object<Validator>,
+        offset: u64,
+        size: u32,
+    ) -> Result<Bytes, ReadError> {
         let node = self.view.node(self.ino)?;
         let source = Request {
             view: self.view,
-            epoch: &epoch,
+            epoch,
             path: &node.path,
-            object: &current,
+            object: current,
         };
         let range = offset..offset.saturating_add(u64::from(size));
-        let result = tokio::time::timeout(
+        tokio::time::timeout(
             super::super::REMOTE_OBJECT_IO_TIMEOUT,
             self.cache
                 .read(&self.view.gate, &source, range, Bytes::copy_from_slice),
         )
-        .await;
-        // Keep staged bytes private until the post-I/O ACL and epoch checks pass.
-        let access = self.view.access();
-        let mut active = self.view.active.lock();
-        let live = active
-            .as_mut()
-            .filter(|live| Arc::ptr_eq(live, &epoch))
-            .ok_or_else(hidden)?;
-        // A changed object invalidates this epoch even when the caller lost
-        // access in flight. Restoring access must not resurrect a warm hit.
-        if matches!(
-            result,
-            Ok(Err(ranges::Error::Provider(Error::VersionChanged)))
-        ) {
-            *live = Epoch::new();
-            access?;
-            return Err(ReadError::VersionChanged);
-        }
-        access?;
-        result
-            .map_err(|_| io(ErrorKind::TimedOut))?
-            .map_err(ReadError::Cache)
+        .await
+        .map_err(|_| io(ErrorKind::TimedOut))?
+        .map_err(|error| match error {
+            ranges::Error::Provider(Error::VersionChanged) => ReadError::VersionChanged,
+            other => ReadError::Cache(other),
+        })
     }
 }
 
