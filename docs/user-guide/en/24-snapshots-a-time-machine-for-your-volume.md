@@ -154,7 +154,9 @@ Double-check the identifier before deleting. A copy of a file you still need to 
 
 A snapshot helps you retrieve an older version while the necessary metadata, objects, and volume key material remain available. It depends on the same infrastructure and does not create an independent copy of all the data somewhere else.
 
-Losing the shared metadata, the required S3 objects, or key material can cost you both your working files and the ability to use snapshots. Those situations call for backups and a tested recovery procedure. That is the subject of the next chapter.
+Losing the shared metadata, the required S3 objects, or key material can cost you both your working files and the ability to use snapshots. Those situations call for backups and a tested recovery procedure.
+
+See how to [mirror published files and recover them without StudioFS](https://github.com/valandreev/studiofs-cli/blob/main/docs/backup.md). The next chapter covers migrating metadata to a new PostgreSQL server.
 
 ---
 
