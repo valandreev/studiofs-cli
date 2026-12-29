@@ -152,6 +152,7 @@ impl<I> Epoch<I> {
 struct Projection<'a, P: Provider> {
     vfs: &'a StudioVfs,
     binding: Arc<Binding<P>>,
+    immediate: bool,
 }
 
 impl<P: Provider> std::ops::Deref for Projection<'_, P> {
@@ -207,6 +208,7 @@ impl<'a, P: Provider> Projection<'a, P> {
         let view = Self {
             vfs,
             binding: Arc::new(binding),
+            immediate: false,
         };
         view.invalidate_slot();
         Ok(view)
@@ -275,7 +277,7 @@ impl<'a, P: Provider> Projection<'a, P> {
         Ok(attr)
     }
 
-    fn check_parent(&self) -> VfsResult<()> {
+    fn parent_excluded(&self) -> VfsResult<bool> {
         self.vfs
             .enforce_public_access(self.parent, AccessLevel::ReadOnly)?;
         let path = self
@@ -287,7 +289,11 @@ impl<'a, P: Provider> Projection<'a, P> {
         } else {
             path.split(|&b| b == b'/').next().unwrap_or_default()
         };
-        if policy::excluded(top) {
+        Ok(policy::excluded(top))
+    }
+
+    fn check_parent(&self) -> VfsResult<()> {
+        if self.parent_excluded()? {
             return Err(hidden());
         }
         Ok(())
@@ -382,13 +388,20 @@ impl<'a, P: Provider> Projection<'a, P> {
         op: impl AsyncFnOnce(&Epoch<P::Identity>) -> VfsResult<T>,
     ) -> VfsResult<T> {
         let epoch = self.epoch()?;
-        let result = tokio::time::timeout(super::REMOTE_OBJECT_IO_TIMEOUT, op(&epoch)).await;
+        let result = if self.immediate {
+            // The synchronous caller polls once and never needs a Tokio timer.
+            op(&epoch).await
+        } else {
+            tokio::time::timeout(super::REMOTE_OBJECT_IO_TIMEOUT, op(&epoch))
+                .await
+                .unwrap_or_else(|_| Err(io(ErrorKind::TimedOut)))
+        };
         self.access()?;
         let state = self.active.lock();
         if !Arc::ptr_eq(&epoch, state.live()?) {
             return Err(hidden());
         }
-        result.map_err(|_| io(ErrorKind::TimedOut))?
+        result
     }
 
     fn node(&self, ino: Ino) -> VfsResult<Node> {
@@ -508,10 +521,9 @@ impl<'a, P: Provider> Projection<'a, P> {
 
     async fn lookup(&self, parent: Ino, name: &[u8]) -> VfsResult<InodeAttr> {
         if self.slot(parent, name) {
-            if self.retired() {
+            if self.retired() || self.parent_excluded()? {
                 return self.vfs.lookup_local_component(parent, name);
             }
-            self.check_parent()?;
             if self.occupied()? {
                 return self.local_collision(name);
             }

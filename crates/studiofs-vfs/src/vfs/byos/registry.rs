@@ -79,6 +79,7 @@ impl<'a, P: Provider> Registry<'a, P> {
         Projection {
             vfs: self.vfs,
             binding: self.index.views[index].clone(),
+            immediate: false,
         }
     }
 

@@ -1127,3 +1127,42 @@ fn shared_namespace_runtime_stats_has_no_projected_alias() {
         assert!(vfs.readdir(root).is_err());
     });
 }
+
+#[test]
+fn shared_namespace_review_plain_thread_needs_no_runtime() {
+    fixture(async |vfs, parent| {
+        registry::Registry::new(vec![view(vfs, parent)])
+            .unwrap()
+            .install_fixture();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    assert!(tokio::runtime::Handle::try_current().is_err());
+                    let root = vfs.lookup(parent, b"Mount").unwrap().ino;
+                    let file = vfs.lookup(root, b"z").unwrap().ino;
+                    assert_eq!(vfs.getattr(file).unwrap().size, 5);
+                    assert_eq!(vfs.readdir(root).unwrap().len(), 2);
+                    assert_eq!(vfs.readdir_with_attrs(root).unwrap()[1].entry.ino, file);
+                })
+                .join()
+                .unwrap();
+        });
+    });
+}
+
+#[test]
+fn shared_namespace_review_excluded_ancestor_preserves_local_child() {
+    fixture(async |vfs, parent| {
+        let first = view(vfs, parent);
+        let root = first.root;
+        let local = vfs.mkdir(parent, b"Mount", 0, 0, 0o755).unwrap().ino;
+        vfs.rename(ROOT_INO, b"parent", ROOT_INO, b".trash", false)
+            .unwrap();
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, local);
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+        assert!(vfs.getattr(root).is_err());
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, local);
+    });
+}

@@ -44,8 +44,13 @@ impl Registry<'_, super::tests::Fake> {
 }
 
 // Never block a synchronous metadata callback or start a provider runtime.
-fn ready<T>(op: impl Future<Output = VfsResult<T>>) -> VfsResult<T> {
-    op.now_or_never().unwrap_or(Err(VfsError::WouldBlock))
+impl<P: Provider> Projection<'_, P> {
+    fn ready<T>(mut self, op: impl AsyncFnOnce(&Self) -> VfsResult<T>) -> VfsResult<T> {
+        self.immediate = true;
+        op(&self)
+            .now_or_never()
+            .unwrap_or(Err(VfsError::WouldBlock))
+    }
 }
 
 impl<P: Provider> Dispatch for Index<P> {
@@ -67,34 +72,37 @@ impl<P: Provider> Dispatch for Index<P> {
             }
             registry.slot(parent, name)?
         };
-        Some(ready(view.lookup(parent, name)))
+        Some(view.ready(async |view| view.lookup(parent, name).await))
     }
 
     fn getattr(self: Arc<Self>, vfs: &StudioVfs, ino: Ino) -> VfsResult<InodeAttr> {
         let view = Registry { vfs, index: self }.owner(ino)?;
-        ready(view.getattr(ino))
+        view.ready(async |view| view.getattr(ino).await)
     }
 
     fn list(self: Arc<Self>, vfs: &StudioVfs, ino: Ino, attrs: bool) -> VfsResult<Listing> {
         let view = Registry { vfs, index: self }.owner(ino)?;
-        ready(view.run(async |epoch| {
-            let dir = view.resolve(epoch, ino).await?;
-            let inventory = view.list(epoch, &dir).await?;
-            let mut entries = Vec::with_capacity(inventory.children.len());
-            let mut attributes = HashMap::new();
-            for (name, size) in &inventory.children {
-                let child = view.child(&dir, name, size.is_none())?;
-                entries.push(DirEntry {
-                    name: name.as_bytes().to_vec(),
-                    ino: child.attr.ino,
-                    kind: child.attr.kind,
-                });
-                if attrs {
-                    attributes.insert(child.attr.ino, view.attributes(epoch, child).await?);
+        view.ready(async |view| {
+            view.run(async |epoch| {
+                let dir = view.resolve(epoch, ino).await?;
+                let inventory = view.list(epoch, &dir).await?;
+                let mut entries = Vec::with_capacity(inventory.children.len());
+                let mut attributes = HashMap::new();
+                for (name, size) in &inventory.children {
+                    let child = view.child(&dir, name, size.is_none())?;
+                    entries.push(DirEntry {
+                        name: name.as_bytes().to_vec(),
+                        ino: child.attr.ino,
+                        kind: child.attr.kind,
+                    });
+                    if attrs {
+                        attributes.insert(child.attr.ino, view.attributes(epoch, child).await?);
+                    }
                 }
-            }
-            Ok((entries, attributes))
-        }))
+                Ok((entries, attributes))
+            })
+            .await
+        })
     }
 
     fn append(
