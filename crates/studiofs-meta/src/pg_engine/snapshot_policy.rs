@@ -418,6 +418,7 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotPolicyStore for T {
                                     let entry = snapshot_control::capture_snapshot_in_transaction(
                                         &tx,
                                         &snapshot_control::SnapshotCaptureRequest {
+                                            root_request: None,
                                             volume_id,
                                             origin: SnapshotOrigin::Automatic,
                                             retention: policy.policy.retention(),

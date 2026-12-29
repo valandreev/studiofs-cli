@@ -801,6 +801,18 @@ pub fn is_hidden_platform_root_metadata_name(name: &[u8]) -> bool {
     name == b".Trashes"
 }
 
+pub(crate) fn reserved_projection_root(folded: &[u8]) -> bool {
+    matches!(
+        folded,
+        b".studiofs-retained"
+            | b".trash"
+            | b".trashes"
+            | b"$recycle.bin"
+            | b".spotlight-v100"
+            | b".fseventsd"
+    ) || folded.starts_with(b".trash-")
+}
+
 fn is_blocked_root_macos_metadata(name: &[u8]) -> bool {
     matches!(name, b".Spotlight-V100" | b".fseventsd")
 }
@@ -812,7 +824,15 @@ fn is_blocked_root_macos_metadata(name: &[u8]) -> bool {
 /// Attribute cache TTL — read-through attributes are valid for 1 second.
 const ATTR_CACHE_TTL: Duration = Duration::from_secs(1);
 /// Ignored-entry inodes are allocated from here upward.
-const FIRST_IGNORED_INO: Ino = 1 << 63;
+pub(crate) const FIRST_IGNORED_INO: Ino = 1 << 63;
+// Mount-local snapshot IDs occupy a hole in the upper ignored span.
+pub(crate) const SNAPSHOT_ROOT_START: Ino = 15 << 60;
+pub(crate) const SNAPSHOT_ROOT_END: Ino = SNAPSHOT_ROOT_START + (1 << 32);
+const _: () = assert!(
+    FIRST_IGNORED_INO < byos::FIRST
+        && byos::END < SNAPSHOT_ROOT_START
+        && SNAPSHOT_ROOT_END < runtime_stats_surface::RUNTIME_STATS_FILE_INO
+);
 pub(crate) const REMOTE_OBJECT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_JANITOR_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const DEFAULT_JANITOR_SKIP_NEWER_THAN: Duration = Duration::from_secs(15 * 60);
@@ -4262,6 +4282,7 @@ pub struct StudioVfs {
     scratch_promote_entry_limit: usize,
     /// Optional durable-lease fence for an immutable snapshot mount.
     snapshot_mount_fence: Option<SnapshotMountFence>,
+    pub(crate) snapshot_roots: Option<Arc<crate::snapshot_mount::roots::RootIndex>>,
     /// Data store for writes (uploads, deletes, GC).
     data_write: Arc<DataStore>,
     /// Optional Snapshot v2 materializer for PostgreSQL-backed mounts.
@@ -8620,6 +8641,40 @@ impl StudioVfs {
         }))
     }
 
+    fn is_snapshot_root(&self, ino: Ino) -> bool {
+        self.snapshot_roots
+            .as_ref()
+            .is_some_and(|roots| roots.get(ino).is_some())
+    }
+
+    fn snapshot_root_attr(&self, ino: Ino) -> VfsResult<Option<&InodeAttr>> {
+        let Some((_, attr)) = self
+            .snapshot_roots
+            .as_ref()
+            .and_then(|roots| roots.get(ino))
+        else {
+            return Ok(None);
+        };
+        self.enforce_access(attr.parent, AccessLevel::ReadOnly)?;
+        Ok(Some(attr))
+    }
+
+    /// Check the snapshot lease even when a bridge can serve a cached page.
+    /// Ordinary mounts retain their existing directory and displacement rules.
+    pub fn check_snapshot_directory(&self, ino: Ino) -> VfsResult<()> {
+        self.reject_snapshot_root(ino)?;
+        self.enforce_snapshot_mount_fence(ino)
+    }
+
+    /// Preserve parent visibility and lease errors before reporting a captured
+    /// attachment as unavailable, including before bridge-specific shortcuts.
+    pub fn reject_snapshot_root(&self, ino: Ino) -> VfsResult<()> {
+        if self.snapshot_root_attr(ino)?.is_some() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
+        }
+        Ok(())
+    }
+
     pub(super) fn enforce_snapshot_mount_fence(&self, ino: Ino) -> VfsResult<()> {
         if let Some(fence) = &self.snapshot_mount_fence {
             fence(ino)?;
@@ -10695,6 +10750,7 @@ impl StudioVfs {
     /// Enabled leaves the bridge's ordinary admission policy in control.
     pub fn file_data_cache_participation(&self, ino: Ino) -> OsCacheParticipation {
         if byos::contains(ino)
+            || self.is_snapshot_root(ino)
             || self.is_runtime_stats_file_ino(ino)
             || self.is_generated_trash_record_ino(ino)
         {
@@ -10974,6 +11030,7 @@ impl StudioVfs {
         check_authority: bool,
         read_ahead_owner: ReadAheadOwner,
     ) -> VfsResult<u64> {
+        self.reject_snapshot_root(ino)?;
         let _timer = VfsForegroundWriteTimer::new(self, VfsForegroundWriteOp::OpenFile);
         let scratch_cleanup_epoch = *self.handle_table.scratch_cleanup_epoch.read();
         let required_access = if Self::write_access_requested(flags, trunc) {

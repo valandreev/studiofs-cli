@@ -534,6 +534,7 @@ impl VfsBootstrap {
             debug_pending_path_suffix: debug_pending_path_suffix_reader(),
             scratch_promote_entry_limit: scratch_promote_entry_limit_from_env(),
             snapshot_mount_fence,
+            snapshot_roots: None,
             data_write: resources.data_write,
             snapshot_worker,
             snapshot_cleanup_worker,

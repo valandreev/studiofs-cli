@@ -2319,6 +2319,9 @@ impl StudioVfsAdapter {
 
     fn directory_parent(&self, ino: u64) -> Result<u64, i32> {
         self.vfs
+            .check_snapshot_directory(ino)
+            .map_err(|error| vfs_err_to_errno(&error))?;
+        self.vfs
             .getattr(ino)
             .map(|attr| if attr.parent == 0 { ino } else { attr.parent })
             .map_err(|error| vfs_err_to_errno(&error))
@@ -2386,6 +2389,9 @@ impl StudioVfsAdapter {
             .get(&file_handle)
             .cloned()
             .ok_or(libc::EBADF)?;
+        self.vfs
+            .check_snapshot_directory(ino)
+            .map_err(|error| vfs_err_to_errno(&error))?;
         let mut captured = handle.entries.lock();
         let entries = match captured.as_ref() {
             Some(entries) if !starts_enumeration => Arc::clone(entries),
@@ -2529,6 +2535,9 @@ impl StudioVfsAdapter {
         flags: u32,
     ) -> Result<(), i32> {
         if self.read_only {
+            self.vfs
+                .reject_snapshot_root(ino)
+                .map_err(|error| vfs_err_to_errno(&error))?;
             return Err(libc::EROFS);
         }
         let flags = macfuse_set_xattr_flags(name, flags);
@@ -2558,6 +2567,9 @@ impl StudioVfsAdapter {
     /// Remove a native extended attribute value.
     pub(crate) fn remove_xattr(&self, ino: u64, name: &[u8]) -> Result<(), i32> {
         if self.read_only {
+            self.vfs
+                .reject_snapshot_root(ino)
+                .map_err(|error| vfs_err_to_errno(&error))?;
             return Err(libc::EROFS);
         }
         self.vfs
@@ -5207,6 +5219,41 @@ mod tests {
             .expect("create file");
         let adapter = StudioVfsAdapter::new(fixture.vfs(), fixture.runtime().handle().clone());
         (fixture, adapter, attr)
+    }
+
+    #[test]
+    fn snapshot_placeholder_macfuse_and_fskit_directory_handles() {
+        let fixture = ContractVfsFixture::new("mac-snapshot").unwrap();
+        let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let vfs = fixture.snapshot_for_bridge(expired.clone()).unwrap();
+        let ino = vfs.lookup(ROOT_INO, b"offline").unwrap().ino;
+        let adapter = StudioVfsAdapter::new_with_read_only_for_test(
+            vfs,
+            fixture.runtime().handle().clone(),
+            true,
+        );
+        assert!(adapter.getattr(ino).is_ok());
+        assert_eq!(adapter.opendir(ino), Err(libc::EHOSTUNREACH));
+        assert_eq!(
+            adapter.set_xattr(ino, b"user.test", b"x", 0),
+            Err(libc::EHOSTUNREACH)
+        );
+        assert_eq!(
+            adapter.remove_xattr(ino, b"user.test"),
+            Err(libc::EHOSTUNREACH)
+        );
+        let handle = adapter.opendir(ROOT_INO).unwrap();
+        adapter
+            .directory_read_entries(ROOT_INO, handle, true)
+            .unwrap();
+        expired.store(true, Ordering::Release);
+        assert_eq!(
+            adapter
+                .directory_read_entries(ROOT_INO, handle, false)
+                .err(),
+            Some(libc::EACCES)
+        );
+        adapter.releasedir(handle).unwrap();
     }
 
     #[test]

@@ -4,6 +4,15 @@
 //! admission. Catalog state, immutable artifact bytes, and active mount leases
 //! come from the Snapshot v2 ports supplied by the metadata/runtime layer.
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Native snapshot placeholder routing is not integrated"
+    )
+)]
+pub(crate) mod roots;
+
 use crate::snapshot_worker::{SNAPSHOT_ARTIFACT_FORMAT_VERSION, SNAPSHOT_ARTIFACT_SCHEMA_VERSION};
 use crate::{StudioVfs, VfsConfigValidated, VfsResult};
 use crate::{VfsMeta, into_vfs_meta};
@@ -24,7 +33,8 @@ use studiofs_meta::snapshot::{
 };
 use studiofs_meta::snapshot_ports::{
     SnapshotArtifactBytes, SnapshotArtifactKind, SnapshotArtifactLocator, SnapshotArtifactStore,
-    SnapshotClock, SnapshotJobStore, SnapshotMountStore, SnapshotPortError, SnapshotPortFuture,
+    SnapshotCatalogRoots, SnapshotClock, SnapshotJobStore, SnapshotMountStore, SnapshotPortError,
+    SnapshotPortFuture,
 };
 #[cfg(test)]
 use studiofs_meta::snapshot_ports::{
@@ -190,6 +200,9 @@ impl Hash for SnapshotArtifactCacheKey {
 /// Errors raised while admitting or maintaining a bounded snapshot mount.
 #[derive(Debug, Error)]
 pub enum SnapshotMountError {
+    /// The native bridge cannot yet expose captured placeholders.
+    #[error("snapshot requires native snapshot root mapping, which is unavailable")]
+    NativeRootsUnsupported,
     /// The catalog entry is not in the only lifecycle state that is mountable.
     #[error("snapshot is not ready")]
     NotReady,
@@ -358,7 +371,18 @@ impl SnapshotMountSession {
         snapshot_id: &SnapshotId,
         owner: impl Into<String>,
     ) -> Result<SnapshotMount, SnapshotMountError> {
-        let owner = owner.into();
+        Ok(self
+            .admit(snapshot_id, owner.into(), roots::Target::Native)
+            .await?
+            .mount)
+    }
+
+    async fn admit(
+        &self,
+        snapshot_id: &SnapshotId,
+        owner: String,
+        target: roots::Target,
+    ) -> Result<roots::VerifiedSnapshot, SnapshotMountError> {
         if owner.trim().is_empty() {
             return Err(SnapshotMountError::Port(SnapshotPortError::permanent(
                 "invalid_mount_lease",
@@ -408,6 +432,12 @@ impl SnapshotMountSession {
             attempt: None,
             kind: SnapshotArtifactKind::Metadata,
         };
+        // Never infer a legacy snapshot from the artifact or a warm handle.
+        let expected = self
+            .jobs
+            .load_catalog_roots(snapshot_id)
+            .await
+            .map_err(map_port_error)?;
         // Anchor before the server call so request latency can only shorten the
         // local safety window, never extend it past the requested lease TTL.
         let lease_started = self.lease_clock.monotonic_now();
@@ -444,7 +474,8 @@ impl SnapshotMountSession {
             local_deadline: Mutex::new(local_deadline),
             lease_for: self.config.lease_for,
         });
-        let mounted = SnapshotMount {
+        let mut mounted = SnapshotMount {
+            roots: Arc::default(),
             lease_state: Arc::clone(&lease_state),
             metadata: Mutex::new(None),
             metadata_handles: Arc::clone(&self.metadata_handles),
@@ -456,6 +487,13 @@ impl SnapshotMountSession {
             .await
         {
             Ok(path) => path,
+            Err(error) => {
+                let _ = mounted.release().await;
+                return Err(error);
+            }
+        };
+        let roots = match roots::verify(&cache_path, &catalog, &expected, target) {
+            Ok(roots) => roots,
             Err(error) => {
                 let _ = mounted.release().await;
                 return Err(error);
@@ -483,7 +521,8 @@ impl SnapshotMountSession {
             let _ = mounted.release().await;
             return Err(SnapshotMountError::LeaseExpired);
         }
-        Ok(mounted)
+        mounted.roots = Arc::new(roots);
+        Ok(roots::VerifiedSnapshot { mount: mounted })
     }
 
     /// Removes locally tracked cache entries idle for seven days only when no
@@ -941,6 +980,7 @@ async fn renew_until_cancelled_state(
 
 /// A verified local snapshot session protected by a renewable durable lease.
 pub struct SnapshotMount {
+    roots: Arc<roots::RootIndex>,
     lease_state: Arc<SnapshotMountLeaseState>,
     metadata: Mutex<Option<Arc<dyn VfsMeta>>>,
     metadata_handles: Arc<Mutex<HashMap<SnapshotArtifactCacheKey, Arc<dyn VfsMeta>>>>,
@@ -981,7 +1021,7 @@ impl SnapshotMount {
                 "snapshot metadata is unavailable after mount lease release".to_string(),
             )
         })?;
-        StudioVfs::new_read_only_with_snapshot_mount_fence(
+        let mut vfs = StudioVfs::new_read_only_with_snapshot_mount_fence(
             metadata,
             data_config,
             cache_dir,
@@ -989,7 +1029,13 @@ impl SnapshotMount {
             memory_cache_budget_bytes,
             config,
             snapshot_mount_fence,
-        )
+        )?;
+        if !self.roots.is_empty() {
+            Arc::get_mut(&mut vfs)
+                .ok_or_else(|| crate::VfsError::Other("snapshot VFS already shared".into()))?
+                .snapshot_roots = Some(self.roots.clone());
+        }
+        Ok(vfs)
     }
 
     /// Returns the immutable identity of the mounted artifact.
@@ -1308,6 +1354,7 @@ struct TestJobStore {
 #[derive(Default)]
 struct TestJobState {
     catalogs: HashMap<SnapshotId, SnapshotCatalogEntry>,
+    pins: HashMap<SnapshotId, SnapshotCatalogRoots>,
     last_snapshot_id: Option<SnapshotId>,
 }
 
@@ -1326,6 +1373,20 @@ impl TestJobStore {
 
 #[cfg(test)]
 impl SnapshotJobStore for TestJobStore {
+    fn load_catalog_roots<'a>(
+        &'a self,
+        id: &'a SnapshotId,
+    ) -> SnapshotPortFuture<'a, SnapshotCatalogRoots> {
+        let pin = self
+            .state
+            .lock()
+            .pins
+            .get(id)
+            .cloned()
+            .unwrap_or(SnapshotCatalogRoots::Legacy);
+        Box::pin(async move { Ok(pin) })
+    }
+
     fn claim_next<'a>(
         &'a self,
         _worker: &'a SnapshotWorkerId,
@@ -1622,6 +1683,7 @@ impl SnapshotMountStore for TestMountStore {
 
 #[cfg(test)]
 mod tests {
+    include!("snapshot_mount/root_tests.rs");
     use jiff::Timestamp;
     use sha2::{Digest, Sha256};
     use std::fs;

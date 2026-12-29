@@ -1421,6 +1421,12 @@ impl StudioFsContext {
         self.handle_drain().close(ino, fh);
     }
 
+    fn check_directory_read(&self, ino: Ino) -> winfsp::Result<()> {
+        self.vfs
+            .check_snapshot_directory(ino)
+            .map_err(vfs_to_winfsp_err)
+    }
+
     fn open_file_handle_for_attr(
         &self,
         attr: &InodeAttr,
@@ -1832,6 +1838,11 @@ impl FileSystemContext for StudioFsContext {
             return Err(winfsp::FspError::from(STATUS_OBJECT_NAME_NOT_FOUND));
         }
         let attr = resolve_path(&self.vfs, file_name)?;
+        // FILE_LIST_DIRECTORY shares the FILE_READ_DATA bit. OpenFlags alone
+        // cannot distinguish a list request from an attributes-only stat.
+        if attr.kind == FileType::Directory && granted_access & FILE_READ_DATA_ACCESS != 0 {
+            self.check_directory_read(attr.ino)?;
+        }
         let write_local_sync_policy =
             write_local_sync_policy_from_create_options(raw_create_options);
         Self::write_open_file_info(file_info, &attr);
@@ -2115,6 +2126,7 @@ impl FileSystemContext for StudioFsContext {
             self.populate_directory_buffer(context, &lock)?;
         }
 
+        self.check_directory_read(context.ino)?;
         Ok(context.dir_buffer.read(marker, buffer))
     }
     fn set_delete(
@@ -2537,6 +2549,7 @@ impl AsyncFileSystemContext for StudioFsContext {
         if marker.is_none() {
             self.populate_directory_async(context).await?;
         }
+        self.check_directory_read(context.ino)?;
         Ok(context.dir_buffer.read(marker, buffer))
     }
 
@@ -3149,6 +3162,47 @@ mod tests {
         let stats = cache.snapshot();
         assert_eq!(stats.occupancy_entries, 0);
         assert_eq!(stats.occupancy_bytes, 0);
+    }
+
+    #[test]
+    fn snapshot_placeholder_metadata_open_and_enumeration() {
+        let fixture =
+            studiofs_vfs::contract_harness::ContractVfsFixture::new("win-snapshot").unwrap();
+        let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let vfs = fixture.snapshot_for_bridge(expired.clone()).unwrap();
+        let queue = WinfspInvalidationQueue::new(&vfs);
+        let ctx =
+            StudioFsContext::new_for_tests(vfs, Arc::new(Runtime::new().unwrap()), queue, true);
+        let name = U16CString::from_str(r"\offline").unwrap();
+        let open = |access| {
+            FileSystemContext::open(
+                &ctx,
+                name.as_ucstr(),
+                0,
+                access,
+                &mut empty_open_file_info(),
+            )
+        };
+        let handle = open(FILE_READ_ATTRIBUTES_ACCESS).unwrap();
+        assert!(handle.is_dir);
+        assert_eq!(
+            open(FILE_READ_DATA_ACCESS).err().unwrap().to_ntstatus(),
+            STATUS_BAD_NETWORK_PATH.0
+        );
+        assert_eq!(
+            ctx.check_directory_read(handle.ino)
+                .unwrap_err()
+                .to_ntstatus(),
+            STATUS_BAD_NETWORK_PATH.0
+        );
+        ctx.check_directory_read(ROOT_INO).unwrap();
+        expired.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            ctx.check_directory_read(ROOT_INO)
+                .unwrap_err()
+                .to_ntstatus(),
+            STATUS_ACCESS_DENIED.0
+        );
     }
 
     #[test]

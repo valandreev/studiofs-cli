@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [features]
+test-utils = []
 # Experimental in-process observer. No collection until explicitly enabled.
 local-demand = []
 shared-demand = ["local-demand", "studiofs-meta/redis", "dep:redis", "dep:tokio-postgres"]

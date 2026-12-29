@@ -1862,6 +1862,7 @@ impl StudioVfs {
         offset: u64,
         buffer: &mut [u8],
     ) -> VfsResult<u32> {
+        self.reject_snapshot_root(ino)?;
         // RAM read-ahead chunks are looked up and awaited before this read
         // takes its file-session permit; see `ram_readahead` for why.
         let ram_readahead_handle = self.ram_readahead_handle(fh, ino);

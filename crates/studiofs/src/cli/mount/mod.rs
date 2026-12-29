@@ -264,10 +264,10 @@ mod tests {
     };
     use studiofs_meta::snapshot_ports::{
         SnapshotArtifactBytes, SnapshotArtifactLocator, SnapshotArtifactScope,
-        SnapshotArtifactStore, SnapshotClaimOrFollow, SnapshotClock, SnapshotFailure,
-        SnapshotJobClaim, SnapshotJobStore, SnapshotMountStore, SnapshotPayloadProof,
-        SnapshotPortError, SnapshotPortFuture, SnapshotRetry, SnapshotStoredArtifact,
-        SnapshotWorkerId,
+        SnapshotArtifactStore, SnapshotCatalogRoots, SnapshotClaimOrFollow, SnapshotClock,
+        SnapshotFailure, SnapshotJobClaim, SnapshotJobStore, SnapshotMountStore,
+        SnapshotPayloadProof, SnapshotPortError, SnapshotPortFuture, SnapshotRetry,
+        SnapshotStoredArtifact, SnapshotWorkerId,
     };
 
     fn unsupported<'a, T>() -> SnapshotPortFuture<'a, T> {
@@ -291,6 +291,13 @@ mod tests {
     }
 
     impl SnapshotJobStore for CliJobStore {
+        fn load_catalog_roots<'a>(
+            &'a self,
+            _snapshot_id: &'a SnapshotId,
+        ) -> SnapshotPortFuture<'a, SnapshotCatalogRoots> {
+            Box::pin(async { Ok(SnapshotCatalogRoots::Legacy) })
+        }
+
         fn claim_next<'a>(
             &'a self,
             _worker: &'a SnapshotWorkerId,
@@ -665,10 +672,10 @@ mod tests {
         jobs.set_catalog(ready);
         artifacts.put(bytes.to_vec());
         assert!(
-            harness
-                .mount(&snapshot_id, "cli-corrupt-artifact")
-                .await
-                .is_err(),
+            matches!(
+                harness.mount(&snapshot_id, "cli-corrupt-artifact").await,
+                Err(studiofs_vfs::SnapshotMountError::ArtifactChecksumMismatch)
+            ),
             "the CLI mount path must verify the artifact before opening it"
         );
     }

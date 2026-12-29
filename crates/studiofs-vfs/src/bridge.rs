@@ -44,7 +44,7 @@ pub enum BridgeVfsErrorKind {
     TimedOut,
     /// Metadata storage requires repair before requests can proceed.
     RepairRequired,
-    /// The authoritative remote metadata service is unavailable.
+    /// The remote service or captured external root is unavailable.
     RemoteUnavailable,
     /// Insufficient resources are available to satisfy the request.
     InsufficientResources,
@@ -75,6 +75,9 @@ pub struct BridgeAttrTimes {
 pub fn classify_vfs_error(error: &VfsError) -> BridgeVfsErrorKind {
     match error {
         VfsError::Meta(meta_error) => classify_meta_error(meta_error),
+        VfsError::Io(error) if error.kind() == ErrorKind::NotConnected => {
+            BridgeVfsErrorKind::RemoteUnavailable
+        }
         VfsError::Io(io_error) => classify_storage_io_error(io_error),
         VfsError::Join(_) | VfsError::ShutdownJoin(_) => BridgeVfsErrorKind::CriticalRuntimeFailure,
         // Terminal local durability failure; do not expose it as a retryable timeout.

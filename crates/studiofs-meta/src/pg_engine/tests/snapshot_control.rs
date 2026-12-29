@@ -378,6 +378,7 @@ fn snapshot_schema_v2_replaces_legacy_snapshot_schema() {
 
 fn snapshot_request(volume_id: i64, origin: SnapshotOrigin) -> SnapshotCaptureRequest {
     SnapshotCaptureRequest {
+        root_request: None,
         volume_id,
         origin,
         retention: match origin {
@@ -1130,4 +1131,333 @@ fn error_and_report_redact_sentinel_values() {
     assert!(!rendered.contains("snapshot-user"));
     assert!(!rendered.contains("snapshot-password"));
     assert!(!rendered.contains("postgres://"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires the disposable pg1188sock Unix socket under target"]
+async fn pg_snapshot_roots_atomic_capture() {
+    use crate::pg_engine::snapshot_control::roots::{catalog, read};
+    use crate::shared_metadata::byos::{Image, Protection, tests};
+    use crate::snapshot::ServingCheckpoint;
+    use crate::snapshot::root_manifest::Manifest;
+    use crate::snapshot_ports::SnapshotCatalogRoots;
+    use crate::snapshot_ports::SnapshotRootSource;
+    let schema = format!("roots_{}", Uuid::new_v4().simple());
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host("/proc/self/cwd/../../target/pg1188sock")
+        .user("postgres")
+        .dbname("postgres")
+        .options(format!("-c search_path={schema}"));
+    let (mut client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+    let task = tokio::spawn(connection);
+    client
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    client
+        .batch_execute(crate::pg_engine::schema::studiofs_pg_schema_sql())
+        .await
+        .unwrap();
+    let cut = tests::start();
+    let checkpoint = ServingCheckpoint {
+        inodes: vec![(
+            2,
+            postcard::to_allocvec(&crate::schema::InodeAttr::new_dir(2, 1, 0, 0, 0o755)).unwrap(),
+        )],
+        ..Default::default()
+    };
+    let bytes = postcard::to_allocvec(&checkpoint).unwrap();
+    client
+        .execute(
+            "INSERT INTO volumes(vol,name,uuid,block_size) VALUES (1,'roots',$1,4096)",
+            &[&Uuid::from_bytes(cut.volume).to_string()],
+        )
+        .await
+        .unwrap();
+    client.execute("INSERT INTO metadata_state(vol,metadata_format_version,version,checkpoint_version,snapshot,checkpoint_sha256,checkpoint_publication_state,checkpoint_generation) VALUES(1,7,4,4,$1,$2,'published',1)", &[&bytes,&Sha256::digest(&bytes).to_vec()]).await.unwrap();
+    let mut request = snapshot_request(1, SnapshotOrigin::Manual);
+    let tx = client.transaction().await.unwrap();
+    let legacy = capture_snapshot_in_transaction(&tx, &request)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        read(&client, 1, legacy.snapshot_id.as_str()).await.unwrap(),
+        SnapshotRootSource::Legacy
+    ));
+    assert!(matches!(
+        catalog(&client, 1, &legacy.snapshot_id).await.unwrap(),
+        SnapshotCatalogRoots::Legacy
+    ));
+    crate::pg_engine::byos::expand(&mut client, &Protection::Disposable)
+        .await
+        .unwrap();
+    client
+        .batch_execute(crate::pg_engine::schema::SNAPSHOT_ROOTS_SQL)
+        .await
+        .unwrap();
+    request.root_request = Some([8; 16]);
+    let mut image = Image::empty(cut);
+    client
+        .execute(
+            "INSERT INTO byos_v1_state VALUES(1,1,0,0,4,$1)",
+            &[&image.export().unwrap()],
+        )
+        .await
+        .unwrap();
+    let tx = client.transaction().await.unwrap();
+    let empty = capture_snapshot_in_transaction(&tx, &request)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let record = image.prepare(&tests::attach()).unwrap();
+    image.advance(&record).unwrap();
+    client
+        .execute(
+            "INSERT INTO byos_v1_stream VALUES(1,1,$1)",
+            &[&record.wire().unwrap()],
+        )
+        .await
+        .unwrap();
+    client
+        .execute("UPDATE byos_v1_state SET revision=1", &[])
+        .await
+        .unwrap();
+    let automatic = snapshot_request(1, SnapshotOrigin::Automatic);
+    let tx = client.transaction().await.unwrap();
+    let active = capture_snapshot_in_transaction(&tx, &automatic)
+        .await
+        .unwrap();
+    assert_eq!(active.cut.cut_version(), empty.cut.cut_version());
+    assert_ne!(active.snapshot_id, empty.snapshot_id);
+    // A peer cannot advance either component of the cut until commit.
+    let (peer, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+    let peer_task = tokio::spawn(connection);
+    for table in ["metadata_state", "byos_v1_state"] {
+        let error = peer
+            .query_one(
+                &format!("SELECT vol FROM {table} WHERE vol=1 FOR UPDATE NOWAIT"),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code(),
+            Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+        );
+    }
+    drop(peer);
+    peer_task.await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+    drop(client);
+    task.await.unwrap().unwrap();
+
+    let (mut client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+    let task = tokio::spawn(connection);
+    let tx = client.transaction().await.unwrap();
+    let retry = capture_snapshot_in_transaction(&tx, &request)
+        .await
+        .unwrap();
+    assert_eq!(retry.snapshot_id, empty.snapshot_id);
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        read(&client, 1, legacy.snapshot_id.as_str()).await.unwrap(),
+        SnapshotRootSource::Legacy
+    ));
+    assert!(matches!(
+        catalog(&client, 1, &legacy.snapshot_id).await.unwrap(),
+        SnapshotCatalogRoots::Legacy
+    ));
+    for (entry, revision) in [(&empty, 0), (&active, 1)] {
+        let SnapshotRootSource::Required { cut, proof, bytes } =
+            read(&client, 1, entry.snapshot_id.as_str()).await.unwrap()
+        else {
+            panic!("missing root pin")
+        };
+        assert!(
+            catalog(&client, 1, &entry.snapshot_id).await.unwrap()
+                == SnapshotCatalogRoots::Required {
+                    cut: cut.clone(),
+                    proof
+                }
+        );
+        assert_eq!(cut.revision, revision);
+        assert_eq!(cut.head, 4);
+        assert_eq!(cut.volume, tests::start().volume);
+        let decoded = Manifest::decode(&bytes, &cut, proof).unwrap();
+        if revision == 0 {
+            assert!(decoded.roots().is_empty());
+        } else {
+            assert_eq!(decoded.roots().len(), 1);
+            assert_eq!(decoded.roots()[0].name, b"media");
+            assert_eq!(decoded.roots()[0].attachment, record.identity.attachment);
+        }
+    }
+    assert!(
+        client
+            .execute(
+                "UPDATE snapshot_catalog SET root_proof=NULL WHERE id=$1",
+                &[&active.snapshot_id.as_str()]
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .execute(
+                "UPDATE snapshot_source_checkpoints SET root_manifest=NULL WHERE snapshot_id=$1",
+                &[&active.snapshot_id.as_str()]
+            )
+            .await
+            .is_err()
+    );
+    let tx = client.transaction().await.unwrap();
+    tx.batch_execute("ALTER TABLE snapshot_catalog RENAME COLUMN root_revision TO lost_revision")
+        .await
+        .unwrap();
+    assert!(catalog(&tx, 1, &active.snapshot_id).await.is_err());
+    assert!(
+        read(&tx, 1, active.snapshot_id.as_str()).await.is_err(),
+        "partial schema must not downgrade a pinned snapshot"
+    );
+    tx.rollback().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    tx.batch_execute(
+        "ALTER TABLE snapshot_source_checkpoints DISABLE TRIGGER snapshot_root_manifest_immutable",
+    )
+    .await
+    .unwrap();
+    tx.execute("UPDATE snapshot_source_checkpoints SET root_manifest=(SELECT root_manifest FROM snapshot_source_checkpoints WHERE snapshot_id=$1) WHERE snapshot_id=$2", &[&empty.snapshot_id.as_str(),&active.snapshot_id.as_str()]).await.unwrap();
+    assert!(read(&tx, 1, active.snapshot_id.as_str()).await.is_err());
+    tx.rollback().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    tx.execute(
+        "UPDATE metadata_state SET snapshot=$1",
+        &[&postcard::to_allocvec(&ServingCheckpoint::default()).unwrap()],
+    )
+    .await
+    .unwrap();
+    assert!(
+        capture_snapshot_in_transaction(&tx, &automatic)
+            .await
+            .is_err(),
+        "missing root parent must reject capture"
+    );
+    tx.rollback().await.unwrap();
+    // An ordinary event after the checkpoint can invalidate a slot at H.
+    let tx = client.transaction().await.unwrap();
+    tx.execute("UPDATE metadata_state SET checkpoint_version=3", &[])
+        .await
+        .unwrap();
+    let child = crate::events::MetaEvent::SetAttr {
+        attr: crate::schema::InodeAttr::new_dir(3, 2, 0, 0, 0o755),
+    };
+    tx.execute(
+        "INSERT INTO event_log (vol,batch_version,event_type,event_payload,client_id)
+                VALUES (1,4,'set_attr',$1,'synthetic')",
+        &[&encode_event(&child).unwrap()],
+    )
+    .await
+    .unwrap();
+    capture_snapshot_in_transaction(&tx, &automatic)
+        .await
+        .expect("nonconflicting tail is replayable");
+    let event = crate::events::MetaEvent::AddEntry {
+        parent: 2,
+        name: b"MEDIA".to_vec(),
+        entry: crate::schema::DirEntryValue {
+            ino: 3,
+            kind: crate::schema::FileType::Directory,
+        },
+    };
+    tx.execute(
+        "INSERT INTO event_log (vol,batch_version,event_type,event_payload,client_id)
+                VALUES (1,4,'add_entry',$1,'synthetic')",
+        &[&encode_event(&event).unwrap()],
+    )
+    .await
+    .unwrap();
+    assert!(
+        capture_snapshot_in_transaction(&tx, &automatic)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    let rolled_back = capture_snapshot_in_transaction(&tx, &automatic)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(
+        read(&client, 1, rolled_back.snapshot_id.as_str())
+            .await
+            .is_err()
+    );
+    let count: i64 = client
+        .query_one("SELECT count(*) FROM snapshot_creation_jobs", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 3);
+    client
+        .execute(
+            "UPDATE snapshot_catalog SET lifecycle='deleting' WHERE id=$1",
+            &[&active.snapshot_id.as_str()],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "DELETE FROM snapshot_source_checkpoints WHERE snapshot_id=$1",
+            &[&active.snapshot_id.as_str()],
+        )
+        .await
+        .unwrap();
+    assert!(read(&client, 1, active.snapshot_id.as_str()).await.is_err());
+    let retained: Vec<u8> = client
+        .query_one(
+            "SELECT root_proof FROM snapshot_catalog WHERE id=$1",
+            &[&active.snapshot_id.as_str()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(retained.len(), 32);
+    let SnapshotCatalogRoots::Required { cut, proof } =
+        catalog(&client, 1, &active.snapshot_id).await.unwrap()
+    else {
+        panic!("lost catalog pin")
+    };
+    assert!(cut.snapshot == active.snapshot_id && cut.head == 4 && cut.revision == 1);
+    assert_eq!(proof.as_bytes().as_slice(), retained);
+    for value in [
+        "root_volume=decode(repeat('02',16),'hex')",
+        "root_proof=NULL",
+        "root_revision=NULL",
+        "root_volume=NULL",
+    ] {
+        let tx = client.transaction().await.unwrap();
+        tx.batch_execute(
+            "ALTER TABLE snapshot_catalog DISABLE TRIGGER snapshot_root_pin_immutable;
+             ALTER TABLE snapshot_catalog DROP CONSTRAINT snapshot_root_pin",
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            &format!("UPDATE snapshot_catalog SET {value} WHERE id=$1"),
+            &[&active.snapshot_id.as_str()],
+        )
+        .await
+        .unwrap();
+        assert!(catalog(&tx, 1, &active.snapshot_id).await.is_err());
+        tx.rollback().await.unwrap();
+    }
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    drop(client);
+    task.await.unwrap().unwrap();
 }

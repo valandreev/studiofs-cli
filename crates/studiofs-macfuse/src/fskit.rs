@@ -2981,6 +2981,45 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_placeholder_fskit_opendir_replies_unavailable() {
+        use std::io::{Read, Write};
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let fixture =
+            studiofs_vfs::contract_harness::ContractVfsFixture::new("fskit-snapshot").unwrap();
+        let vfs = fixture.snapshot_for_bridge(Default::default()).unwrap();
+        let ino = vfs.lookup(1, b"offline").unwrap().ino;
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        // SAFETY: ownership of the valid socket FD transfers to the channel.
+        let channel =
+            NonNull::new(unsafe { MFChannelCreateWithDeviceFileDescriptor(server.into_raw_fd()) })
+                .unwrap();
+        let control = FsKitControl::new(channel, None);
+        let runtime = fixture.runtime().handle();
+        let dispatcher = FsKitDispatcher::new(
+            Arc::new(CallbackState::new(vfs, runtime.clone(), true)),
+            runtime.clone(),
+            Arc::clone(&control),
+        );
+        let mut frame = vec![0_u8; size_of::<FuseInHeader>() + size_of::<FuseOpenIn>()];
+        let len = frame.len() as u32;
+        frame[..4].copy_from_slice(&len.to_ne_bytes());
+        frame[4..8].copy_from_slice(&FUSE_OPENDIR.to_ne_bytes());
+        frame[8..16].copy_from_slice(&17_u64.to_ne_bytes());
+        frame[16..24].copy_from_slice(&ino.to_ne_bytes());
+        peer.write_all(&frame).unwrap();
+        let retained = control.retained_channel().unwrap();
+        dispatcher.dispatch(FsKitMessage::receive(&retained).unwrap());
+        let mut reply = [0_u8; size_of::<FuseOutHeader>()];
+        peer.read_exact(&mut reply).unwrap();
+        let header = read_copy::<FuseOutHeader>(&reply, 0).unwrap();
+        assert_eq!((header.unique, header.error), (17, -libc::EHOSTUNREACH));
+        control.close();
+    }
+
+    #[test]
     fn fskit_destroy_replies_before_closing_transport() {
         use std::io::{Read, Write};
         use std::os::fd::IntoRawFd;

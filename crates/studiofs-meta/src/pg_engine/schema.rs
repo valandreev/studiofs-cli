@@ -1,5 +1,34 @@
 use crate::engine::MetaResult;
 
+/// Opt-in snapshot extension for attachment-aware installations. Apply once
+/// under the schema lock before supplying projections. Ordinary databases
+/// need no expansion. Source cleanup removes the manifest with its checkpoint.
+pub const SNAPSHOT_ROOTS_SQL: &str = r#"
+ALTER TABLE snapshot_catalog
+    ADD COLUMN root_revision bigint CHECK (root_revision >= 0),
+    ADD COLUMN root_volume bytea CHECK (octet_length(root_volume) = 16),
+    ADD COLUMN root_proof bytea CHECK (octet_length(root_proof) = 32),
+    ADD COLUMN root_request bytea CHECK (octet_length(root_request) = 16),
+    ADD CONSTRAINT snapshot_root_pin CHECK (
+        (root_revision IS NULL AND root_volume IS NULL AND root_proof IS NULL AND root_request IS NULL)
+        OR (root_revision IS NOT NULL AND root_volume IS NOT NULL AND root_proof IS NOT NULL)
+    );
+CREATE UNIQUE INDEX snapshot_root_request ON snapshot_catalog(vol,root_request)
+    WHERE root_request IS NOT NULL;
+ALTER TABLE snapshot_source_checkpoints
+    ADD COLUMN root_manifest bytea CHECK (octet_length(root_manifest) BETWEEN 1 AND 4194304);
+CREATE FUNCTION studiofs_snapshot_roots_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'immutable snapshot roots';
+END $$;
+CREATE TRIGGER snapshot_root_pin_immutable
+    BEFORE UPDATE OF root_revision,root_volume,root_proof,root_request ON snapshot_catalog
+    FOR EACH ROW EXECUTE FUNCTION studiofs_snapshot_roots_immutable();
+CREATE TRIGGER snapshot_root_manifest_immutable
+    BEFORE UPDATE OF root_manifest ON snapshot_source_checkpoints
+    FOR EACH ROW EXECUTE FUNCTION studiofs_snapshot_roots_immutable();
+"#;
+
 /// Returns the canonical fresh-install PostgreSQL DDL for StudioFS.
 ///
 /// This is the single schema definition used by initialization, dump/load, and

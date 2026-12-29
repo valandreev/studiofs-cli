@@ -21,7 +21,6 @@ use studiofs_meta::snapshot::{
     SnapshotArtifactDescriptor, SnapshotCatalogEntry, SnapshotCleanupClaim, SnapshotCreationState,
     SnapshotId, SnapshotLifecycle, SnapshotPolicyEvaluation, SnapshotSha256, SnapshotVolumeContext,
 };
-use studiofs_meta::snapshot_ports::SnapshotClaimOrFollow;
 use studiofs_meta::snapshot_ports::{
     SnapshotArtifactBytes, SnapshotArtifactKind, SnapshotArtifactLocator, SnapshotArtifactScope,
     SnapshotArtifactStore, SnapshotCleanupStore, SnapshotClock, SnapshotFailure, SnapshotJobClaim,
@@ -30,6 +29,7 @@ use studiofs_meta::snapshot_ports::{
     SnapshotReconstruction, SnapshotRetry, SnapshotSourceReader, SnapshotStoredArtifact,
     SnapshotWorkerId,
 };
+use studiofs_meta::snapshot_ports::{SnapshotClaimOrFollow, SnapshotRootSource};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -236,6 +236,23 @@ impl SnapshotArtifactStore for DataStoreSnapshotArtifactStore {
         source: &'a Path,
         expected_sha256: &'a SnapshotSha256,
     ) -> SnapshotPortFuture<'a, SnapshotStoredArtifact> {
+        self.publish_final_for_source(
+            attempt,
+            final_artifact,
+            source,
+            expected_sha256,
+            &SnapshotRootSource::Legacy,
+        )
+    }
+
+    fn publish_final_for_source<'a>(
+        &'a self,
+        attempt: &'a SnapshotArtifactLocator,
+        final_artifact: &'a SnapshotArtifactLocator,
+        source: &'a Path,
+        expected_sha256: &'a SnapshotSha256,
+        roots: &'a SnapshotRootSource,
+    ) -> SnapshotPortFuture<'a, SnapshotStoredArtifact> {
         Box::pin(async move {
             self.key(attempt)?;
             let final_key = self.key(final_artifact)?;
@@ -259,9 +276,15 @@ impl SnapshotArtifactStore for DataStoreSnapshotArtifactStore {
                 .map_err(|error| Self::map_data_error("publish snapshot artifact", error))?;
             if let Some(existing) = existing {
                 let existing = existing.to_bytes();
-                if existing != bytes {
-                    verify_snapshot_reconstruction(self.volume.clone(), bytes, existing.clone())
-                        .await?;
+                // Equal bytes alone do not prove that a required table exists.
+                if existing != bytes || matches!(roots, SnapshotRootSource::Required { .. }) {
+                    verify_snapshot_reconstruction(
+                        self.volume.clone(),
+                        bytes,
+                        existing.clone(),
+                        roots.clone(),
+                    )
+                    .await?;
                 }
                 return Ok(Self::stored(final_artifact.clone(), &final_key, &existing));
             }
@@ -478,6 +501,7 @@ async fn verify_snapshot_reconstruction(
     volume: SnapshotVolumeContext,
     rebuilt: Bytes,
     existing: Bytes,
+    roots: SnapshotRootSource,
 ) -> Result<(), SnapshotPortError> {
     tokio::task::spawn_blocking(move || {
         use studiofs_meta::{MetaFormat, RedbMetaEngine};
@@ -500,11 +524,18 @@ async fn verify_snapshot_reconstruction(
         };
         let (source, _source_path) = open(rebuilt)?;
         let (published, _published_path) = open(existing)?;
+        use studiofs_meta::snapshot::root_manifest::ArtifactRoots;
+        let expected = match &roots {
+            SnapshotRootSource::Legacy => ArtifactRoots::Legacy,
+            SnapshotRootSource::Required { cut, proof, .. } => {
+                ArtifactRoots::Required { cut, proof: *proof }
+            }
+        };
         let format = source.get_format_info().map_err(|_| mismatch())?;
         if format.name != volume.volume_name
             || format.uuid != volume.volume_uuid
             || !published
-                .matches_snapshot_reconstruction(&source)
+                .matches_snapshot_reconstruction_for_source(&source, expected)
                 .map_err(|_| mismatch())?
         {
             return Err(mismatch());
@@ -1190,6 +1221,18 @@ impl SnapshotWorker {
                     SnapshotIntegrityError::SourceIdentityMismatch,
                 ));
             }
+            let roots =
+                await_port(self.sources.load_root_source(&source_descriptor), cancel).await?;
+            if let SnapshotRootSource::Required { cut, .. } = &roots
+                && (cut.head != catalog.cut.cut_version()
+                    || cut.snapshot != catalog.snapshot_id
+                    || uuid::Uuid::parse_str(&self.volume.volume_uuid).ok()
+                        != Some(uuid::Uuid::from_bytes(cut.volume)))
+            {
+                return Err(SnapshotWorkerError::Integrity(
+                    SnapshotIntegrityError::SourceIdentityMismatch,
+                ));
+            }
             tokio::fs::create_dir_all(&attempt_root)
                 .await
                 .map_err(|_| SnapshotWorkerError::Io {
@@ -1203,7 +1246,19 @@ impl SnapshotWorker {
                 cancel,
             )
             .await?;
-            let payloads = collect_published_payloads(reconstruction.path.clone()).await?;
+            if matches!(roots, SnapshotRootSource::Required { .. })
+                && reconstruction.path != destination
+            {
+                return Err(SnapshotWorkerError::Integrity(
+                    SnapshotIntegrityError::InvalidMaterializerPath,
+                ));
+            }
+            let payloads = collect_published_payloads(
+                reconstruction.path.clone(),
+                roots.clone(),
+                self.volume.clone(),
+            )
+            .await?;
             let proofs = self.verify_payloads(&payloads, cancel).await?;
             *uploaded_attempt = Some(attempt_locator.clone());
             let stored_attempt = await_port(
@@ -1219,11 +1274,12 @@ impl SnapshotWorker {
             }
             self.renew_claim(claim, cancel).await?;
             let stored_final = await_port(
-                self.artifacts.publish_final(
+                self.artifacts.publish_final_for_source(
                     &attempt_locator,
                     &final_locator,
                     &reconstruction.path,
                     &stored_attempt.sha256,
+                    &roots,
                 ),
                 cancel,
             )
@@ -1839,11 +1895,87 @@ async fn await_reconstruction<'a>(
     }
 }
 
-async fn collect_published_payloads(path: PathBuf) -> Result<Vec<PayloadRef>, SnapshotWorkerError> {
+fn prepare_snapshot_roots(
+    engine: &studiofs_meta::RedbMetaEngine,
+    source: &SnapshotRootSource,
+    volume: &SnapshotVolumeContext,
+) -> Result<(), SnapshotWorkerError> {
+    use studiofs_meta::MetaFormat;
+    use studiofs_meta::snapshot::root_manifest::{ArtifactRoots, Manifest};
+    let invalid =
+        |_| SnapshotWorkerError::Integrity(SnapshotIntegrityError::InvalidReconstructedMetadata);
+    let mismatch =
+        || SnapshotWorkerError::Integrity(SnapshotIntegrityError::SourceIdentityMismatch);
+    // Reconstruction starts from ordinary metadata only. Never adopt an
+    // unpinned table from the input, even for a legacy source.
+    engine
+        .read_snapshot_roots(ArtifactRoots::Legacy)
+        .map_err(invalid)?;
+    let SnapshotRootSource::Required { cut, proof, bytes } = source else {
+        return Ok(());
+    };
+    let manifest = Manifest::decode(bytes, cut, *proof).map_err(|_| mismatch())?;
+    let format = engine.get_format_info().map_err(invalid)?;
+    if format.name != volume.volume_name || format.uuid != volume.volume_uuid {
+        return Err(mismatch());
+    }
+    validate_snapshot_roots(engine, &manifest)?;
+    engine.persist_snapshot_roots(&manifest).map_err(invalid)
+}
+
+pub(crate) fn snapshot_slot_key(name: &[u8]) -> Vec<u8> {
+    use unicode_normalization::UnicodeNormalization;
+    let normalized = String::from_utf8_lossy(name).nfc().collect::<String>();
+    studiofs_meta::fold_dentry_name(normalized.as_bytes()).into_owned()
+}
+
+pub(crate) fn validate_snapshot_roots(
+    engine: &studiofs_meta::RedbMetaEngine,
+    manifest: &studiofs_meta::snapshot::root_manifest::Manifest,
+) -> Result<(), SnapshotWorkerError> {
+    use studiofs_meta::{MetaInodes, MetaNamespace, schema::FileType};
+    let invalid =
+        |_| SnapshotWorkerError::Integrity(SnapshotIntegrityError::InvalidReconstructedMetadata);
+    let mismatch =
+        || SnapshotWorkerError::Integrity(SnapshotIntegrityError::SourceIdentityMismatch);
+    // Canonical encoding groups slots by parent. Scan each directory once.
+    for group in manifest.roots().chunk_by(|a, b| a.parent == b.parent) {
+        let parent = group[0].parent;
+        let attr = engine.get_attr(parent).map_err(invalid)?;
+        if attr.ino != parent
+            || attr.kind != FileType::Directory
+            || engine.snapshot_parent_is_alias(parent).map_err(invalid)?
+        {
+            return Err(mismatch());
+        }
+        let mut slots = std::collections::BTreeSet::new();
+        if group.iter().any(|r| {
+            let key = snapshot_slot_key(&r.name);
+            // This ordinary VFS entry has no dentry in the redb artifact.
+            (parent == studiofs_meta::ROOT_INO && key == crate::RUNTIME_STATS_FILE_NAME)
+                || !slots.insert(key)
+        }) || engine
+            .readdir(parent)
+            .map_err(invalid)?
+            .iter()
+            .any(|entry| slots.contains(&snapshot_slot_key(&entry.name)))
+        {
+            return Err(mismatch());
+        }
+    }
+    Ok(())
+}
+
+async fn collect_published_payloads(
+    path: PathBuf,
+    roots: SnapshotRootSource,
+    volume: SnapshotVolumeContext,
+) -> Result<Vec<PayloadRef>, SnapshotWorkerError> {
     tokio::task::spawn_blocking(move || {
         let engine = studiofs_meta::RedbMetaEngine::open(&path).map_err(|_| {
             SnapshotWorkerError::Integrity(SnapshotIntegrityError::InvalidReconstructedMetadata)
         })?;
+        prepare_snapshot_roots(&engine, &roots, &volume)?;
         let mut payloads = BTreeMap::<(u64, u32, u32), PayloadRef>::new();
         engine
             .visit_regular_file_base_chunks(|_, chunk| {
@@ -1880,6 +2012,7 @@ mod tests {
     use std::time::Duration;
     use studiofs_meta::EncryptionConfig;
     use studiofs_meta::schema::PayloadRef;
+    use studiofs_meta::snapshot::root_manifest::{ArtifactRoots, Cut, Manifest, Root};
     use studiofs_meta::snapshot::{
         SnapshotArtifactDescriptor, SnapshotCatalogEntry, SnapshotCleanupClaim,
         SnapshotCleanupLease, SnapshotCreationJob, SnapshotCreationLease, SnapshotCreationState,
@@ -2314,9 +2447,13 @@ mod tests {
             &[PayloadRef::new_full(77, 4), PayloadRef::new_partial(77, 2)],
         );
 
-        let payloads = collect_published_payloads(source_path)
-            .await
-            .expect("published payloads");
+        let payloads = collect_published_payloads(
+            source_path,
+            SnapshotRootSource::Legacy,
+            test_snapshot_state().0,
+        )
+        .await
+        .expect("published payloads");
         assert_eq!(
             payloads
                 .iter()
@@ -2504,6 +2641,268 @@ mod tests {
             .expect("payload proofs");
         assert_eq!(proofs.len(), 3);
         assert_eq!(payload_reader.batch_count.load(Ordering::SeqCst), 2);
+    }
+
+    fn captured(parent: u64, name: &[u8]) -> SnapshotRootSource {
+        let (_, catalog, _, _, _) = test_snapshot_state();
+        let cut = Cut {
+            volume: uuid::Uuid::parse_str(VOLUME_UUID).unwrap().into_bytes(),
+            snapshot: catalog.snapshot_id,
+            head: catalog.cut.cut_version(),
+            revision: 2,
+        };
+        let root = Root {
+            parent,
+            name: name.to_vec(),
+            attachment: [1; 16],
+            root: [2; 16],
+            generation: 1,
+        };
+        root_source(cut, vec![root])
+    }
+
+    fn root_source(cut: Cut, roots: Vec<Root>) -> SnapshotRootSource {
+        let bytes = Manifest::capture(cut.clone(), roots)
+            .unwrap()
+            .encode()
+            .unwrap();
+        SnapshotRootSource::Required {
+            cut,
+            proof: digest(&bytes),
+            bytes: bytes.into(),
+        }
+    }
+
+    fn root_fixture(dir: &Path) -> PathBuf {
+        use studiofs_meta::{MetaFormat, MetaFsOps, RedbMetaEngine};
+        let path = dir.join("ordinary.redb");
+        let db = RedbMetaEngine::open(&path).unwrap();
+        let mut info = studiofs_meta::contract_harness::contract_format_info("projectfs");
+        info.name = "projectfs".into();
+        info.uuid = VOLUME_UUID.to_owned();
+        db.set_format_info(&info).unwrap();
+        db.init_root(0, 0).unwrap();
+        db.create_file(1, "Café".as_bytes(), 0, 0, 0o600).unwrap();
+        path
+    }
+
+    async fn materialize_roots(
+        path: &Path,
+        roots: SnapshotRootSource,
+        artifacts: Arc<DataStoreSnapshotArtifactStore>,
+    ) -> Result<SnapshotArtifactLocator, SnapshotWorkerError> {
+        let (volume, catalog, claim, descriptor, now) = test_snapshot_state();
+        let locator = SnapshotArtifactLocator {
+            volume_id: volume.volume_id,
+            volume_uuid: volume.volume_uuid.clone(),
+            snapshot_id: catalog.snapshot_id.clone(),
+            attempt: None,
+            kind: SnapshotArtifactKind::Metadata,
+        };
+        let jobs = Arc::new(TestJobStore::new(claim.clone(), catalog));
+        let worker = SnapshotWorker::new(
+            volume,
+            SnapshotWorkerId::new("worker-a").unwrap(),
+            jobs.clone(),
+            Arc::new(CapturedReader {
+                base: TestSourceReader {
+                    descriptor,
+                    path: path.to_owned(),
+                },
+                roots,
+            }),
+            Arc::new(TestPayloadReader::empty()),
+            artifacts,
+            Arc::new(TestClock { now }),
+            SnapshotWorkerConfig::new(path.with_extension("work")),
+        )
+        .unwrap();
+        let result = worker
+            .materialize_claim(&claim, &CancellationToken::new(), &mut None)
+            .await;
+        assert_eq!(
+            jobs.published_artifact.lock().unwrap().is_some(),
+            result.is_ok()
+        );
+        result.map(|_| locator)
+    }
+
+    #[tokio::test]
+    async fn snapshot_root_worker_persists_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = root_fixture(dir.path());
+        let artifacts = Arc::new(memory_artifacts());
+        let roots = captured(1, b"external");
+        let key = materialize_roots(&path, roots.clone(), artifacts.clone())
+            .await
+            .unwrap();
+        let published = dir.path().join("published.redb");
+        std::fs::write(&published, artifacts.get(&key).await.unwrap().bytes).unwrap();
+        let db = studiofs_meta::RedbMetaEngine::open_read_only(&published).unwrap();
+        let SnapshotRootSource::Required { ref cut, proof, .. } = roots else {
+            unreachable!()
+        };
+        assert_eq!(
+            db.read_snapshot_roots(ArtifactRoots::Required { cut, proof })
+                .unwrap()
+                .unwrap()
+                .roots()[0]
+                .name,
+            b"external"
+        );
+        // Change the page layout without changing the logical reconstruction.
+        use studiofs_meta::{MetaFormat, RedbMetaEngine};
+        let ordinary = RedbMetaEngine::open(&path).unwrap();
+        let info = ordinary.get_format_info().unwrap();
+        ordinary.set_format_info(&info).unwrap();
+        ordinary.set_format_info(&info).unwrap();
+        drop(ordinary);
+        materialize_roots(&path, roots, artifacts.clone())
+            .await
+            .unwrap();
+        let attempt = SnapshotArtifactLocator {
+            attempt: Some(u64::try_from(test_snapshot_state().2.lease.fencing_token).unwrap()),
+            kind: SnapshotArtifactKind::Attempt,
+            ..key.clone()
+        };
+        assert_ne!(
+            artifacts.get(&attempt).await.unwrap().sha256,
+            artifacts.get(&key).await.unwrap().sha256
+        );
+        assert!(
+            materialize_roots(&path, captured(1, b"replacement"), artifacts)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_root_worker_rejects_wrong_ordinary_header() {
+        use studiofs_meta::{MetaFormat, RedbMetaEngine};
+        let dir = tempfile::tempdir().unwrap();
+        let path = root_fixture(dir.path());
+        let db = RedbMetaEngine::open(&path).unwrap();
+        let mut info = db.get_format_info().unwrap();
+        info.name = "different".into();
+        db.set_format_info(&info).unwrap();
+        drop(db);
+        assert!(
+            materialize_roots(&path, captured(1, b"x"), Arc::new(memory_artifacts()))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_root_worker_rejects_identical_legacy_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = root_fixture(dir.path());
+        let artifacts = Arc::new(memory_artifacts());
+        let key = materialize_roots(&path, SnapshotRootSource::Legacy, artifacts.clone())
+            .await
+            .unwrap();
+        let ordinary = artifacts.get(&key).await.unwrap();
+        let existing = dir.path().join("existing.redb");
+        std::fs::write(&existing, &ordinary.bytes).unwrap();
+        let attempt = SnapshotArtifactLocator {
+            attempt: Some(12),
+            kind: SnapshotArtifactKind::Attempt,
+            ..key.clone()
+        };
+        assert!(
+            artifacts
+                .publish_final_for_source(
+                    &attempt,
+                    &key,
+                    &existing,
+                    &ordinary.sha256,
+                    &captured(1, b"x")
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_root_worker_rejects_legacy_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = root_fixture(dir.path());
+        let artifacts = Arc::new(memory_artifacts());
+        materialize_roots(&path, SnapshotRootSource::Legacy, artifacts.clone())
+            .await
+            .unwrap();
+        assert!(
+            materialize_roots(&path, captured(1, b"external"), artifacts)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_root_worker_rejects_invalid_cut_proof_and_namespace() {
+        use studiofs_meta::{MetaFsOps, MetaNamespace, RedbMetaEngine};
+        let dir = tempfile::tempdir().unwrap();
+        let path = root_fixture(dir.path());
+        let db = RedbMetaEngine::open(&path).unwrap();
+        let file = db.lookup(1, "Café".as_bytes()).unwrap().ino;
+        let alias = db.create_dir(1, b"alias", 0, 0, 0o700).unwrap().ino;
+        let mut rows = db.export_snapshot().unwrap();
+        rows.directory_aliases.push((alias, 1));
+        db.import_snapshot(&rows).unwrap();
+        drop(db);
+        let mut bad = captured(1, b"x");
+        if let SnapshotRootSource::Required { proof, .. } = &mut bad {
+            *proof = digest(b"wrong");
+        }
+        let SnapshotRootSource::Required { cut, proof, bytes } = captured(1, b"x") else {
+            unreachable!()
+        };
+        let roots = Manifest::decode(&bytes, &cut, proof)
+            .unwrap()
+            .roots()
+            .to_vec();
+        let folded = Root {
+            parent: 1,
+            name: b"X".to_vec(),
+            attachment: [3; 16],
+            root: [4; 16],
+            generation: 2,
+        };
+        for source in [
+            bad,
+            root_source(
+                Cut {
+                    head: cut.head + 1,
+                    ..cut.clone()
+                },
+                roots.clone(),
+            ),
+            root_source(
+                Cut {
+                    volume: [7; 16],
+                    ..cut.clone()
+                },
+                roots.clone(),
+            ),
+            root_source(
+                Cut {
+                    snapshot: SnapshotId::parse("other.2026-12-29T00-00-00.000Z").unwrap(),
+                    ..cut.clone()
+                },
+                roots.clone(),
+            ),
+            root_source(cut, vec![roots[0].clone(), folded]),
+            captured(777, b"x"),
+            captured(file, b"x"),
+            captured(alias, b"x"),
+            captured(1, "CAFE\u{301}".as_bytes()),
+        ] {
+            assert!(
+                materialize_roots(&path, source, Arc::new(memory_artifacts()))
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     fn memory_artifacts() -> DataStoreSnapshotArtifactStore {
@@ -3729,6 +4128,39 @@ mod tests {
             _snapshot_id: &'a SnapshotId,
         ) -> SnapshotPortFuture<'a, SnapshotCatalogEntry> {
             Box::pin(async move { Ok(self.catalog.clone()) })
+        }
+    }
+
+    struct CapturedReader {
+        base: TestSourceReader,
+        roots: SnapshotRootSource,
+    }
+
+    impl SnapshotSourceReader for CapturedReader {
+        fn load_descriptor<'a>(
+            &'a self,
+            id: &'a SnapshotId,
+        ) -> SnapshotPortFuture<'a, SnapshotSourceDescriptor> {
+            self.base.load_descriptor(id)
+        }
+        fn load_root_source<'a>(
+            &'a self,
+            _: &'a SnapshotSourceDescriptor,
+        ) -> SnapshotPortFuture<'a, SnapshotRootSource> {
+            Box::pin(async { Ok(self.roots.clone()) })
+        }
+        fn reconstruct<'a>(
+            &'a self,
+            _: &'a SnapshotCut,
+            _: &'a SnapshotSourceDescriptor,
+            destination: &'a Path,
+        ) -> SnapshotPortFuture<'a, SnapshotReconstruction> {
+            Box::pin(async move {
+                tokio::fs::copy(&self.base.path, destination).await.unwrap();
+                Ok(SnapshotReconstruction {
+                    path: destination.to_owned(),
+                })
+            })
         }
     }
 

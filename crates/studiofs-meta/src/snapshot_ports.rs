@@ -505,7 +505,21 @@ pub struct SnapshotArtifactScope {
     pub snapshot_id: SnapshotId,
 }
 
-/// Catalog and creation-job operations implemented by PostgreSQL.
+/// Durable snapshot catalog expectation, independent of worker source bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SnapshotCatalogRoots {
+    /// No pin was recorded at registration.
+    Legacy,
+    /// The artifact must contain the matching manifest, even for zero roots.
+    Required {
+        /// Identity and revision recorded at capture.
+        cut: crate::snapshot::root_manifest::Cut,
+        /// Digest of the immutable manifest.
+        proof: SnapshotSha256,
+    },
+}
+
+/// Catalog and creation-job operations.
 pub trait SnapshotJobStore: Send + Sync {
     /// Claims the next queued or retryable job through a fenced CAS.
     fn claim_next<'a>(
@@ -552,6 +566,20 @@ pub trait SnapshotJobStore: Send + Sync {
         &'a self,
         snapshot_id: &'a SnapshotId,
     ) -> SnapshotPortFuture<'a, SnapshotCatalogEntry>;
+
+    /// Reads the retained pin independently of the artifact and creation source.
+    /// Stores without a reader cannot establish legacy status.
+    fn load_catalog_roots<'a>(
+        &'a self,
+        _snapshot_id: &'a SnapshotId,
+    ) -> SnapshotPortFuture<'a, SnapshotCatalogRoots> {
+        Box::pin(async {
+            Err(SnapshotPortError::permanent(
+                "snapshot_roots_unsupported",
+                "snapshot catalog root verification is unavailable",
+            ))
+        })
+    }
 
     /// Lists the authoritative catalog projection for the verified volume.
     fn list_catalog<'a>(&'a self) -> SnapshotPortFuture<'a, Vec<SnapshotCatalogEntry>> {
@@ -691,6 +719,22 @@ pub trait SnapshotPolicyStore: Send + Sync {
     ) -> SnapshotPortFuture<'a, ()>;
 }
 
+/// Immutable snapshot registration data. The pin is independent of the candidate bytes.
+#[derive(Clone)]
+pub enum SnapshotRootSource {
+    /// Ordinary sources have no root table.
+    Legacy,
+    /// The captured projection must be present and verified.
+    Required {
+        /// Identity retained at registration.
+        cut: crate::snapshot::root_manifest::Cut,
+        /// Independently retained canonical digest.
+        proof: SnapshotSha256,
+        /// Immutable candidate manifest.
+        bytes: std::sync::Arc<[u8]>,
+    },
+}
+
 /// Reconstructs the immutable read model for a captured cut.
 pub trait SnapshotSourceReader: Send + Sync {
     /// Loads the immutable source descriptor for a captured snapshot.
@@ -698,6 +742,15 @@ pub trait SnapshotSourceReader: Send + Sync {
         &'a self,
         snapshot_id: &'a SnapshotId,
     ) -> SnapshotPortFuture<'a, SnapshotSourceDescriptor>;
+    /// Load the immutable projection for this source. Manifest-aware adapters
+    /// must fail on missing required data and never consult current bindings.
+    fn load_root_source<'a>(
+        &'a self,
+        _descriptor: &'a SnapshotSourceDescriptor,
+    ) -> SnapshotPortFuture<'a, SnapshotRootSource> {
+        Box::pin(async { Ok(SnapshotRootSource::Legacy) })
+    }
+
     /// Writes a reconstruction below the caller-owned temporary root.
     fn reconstruct<'a>(
         &'a self,
@@ -760,6 +813,29 @@ pub trait SnapshotArtifactStore: Send + Sync {
         source: &'a Path,
         expected_sha256: &'a SnapshotSha256,
     ) -> SnapshotPortFuture<'a, SnapshotStoredArtifact>;
+    /// Publish using the source requirement for any comparison with an existing
+    /// final object. Legacy adapters cannot silently accept captured roots.
+    fn publish_final_for_source<'a>(
+        &'a self,
+        attempt: &'a SnapshotArtifactLocator,
+        final_artifact: &'a SnapshotArtifactLocator,
+        source: &'a Path,
+        expected_sha256: &'a SnapshotSha256,
+        roots: &'a SnapshotRootSource,
+    ) -> SnapshotPortFuture<'a, SnapshotStoredArtifact> {
+        match roots {
+            SnapshotRootSource::Legacy => {
+                self.publish_final(attempt, final_artifact, source, expected_sha256)
+            }
+            SnapshotRootSource::Required { .. } => Box::pin(async {
+                Err(SnapshotPortError::permanent(
+                    "unsupported_snapshot_roots",
+                    "artifact store cannot verify captured roots",
+                ))
+            }),
+        }
+    }
+
     /// Downloads an artifact by validated locator.
     fn get<'a>(
         &'a self,

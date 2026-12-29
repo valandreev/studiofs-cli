@@ -33,16 +33,7 @@ fn readonly() -> VfsError {
 }
 
 pub(super) fn excluded(name: &[u8]) -> bool {
-    let folded = key(name);
-    matches!(
-        folded.as_slice(),
-        b".studiofs-retained"
-            | b".trash"
-            | b".trashes"
-            | b"$recycle.bin"
-            | b".spotlight-v100"
-            | b".fseventsd"
-    ) || folded.starts_with(b".trash-")
+    crate::vfs::reserved_projection_root(&key(name))
 }
 
 impl<P: Provider> Projection<'_, P> {

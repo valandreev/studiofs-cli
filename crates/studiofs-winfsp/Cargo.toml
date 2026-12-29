@@ -15,6 +15,9 @@ tracing-subscriber.workspace = true
 dotenvy.workspace = true
 studiofs-test-support.workspace = true
 
+[target.'cfg(windows)'.dev-dependencies]
+studiofs-vfs = { workspace = true, features = ["test-utils"] }
+
 [target.'cfg(windows)'.dependencies]
 studiofs-bridge.workspace = true
 studiofs-vfs.workspace = true

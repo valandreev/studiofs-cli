@@ -26,4 +26,5 @@ cc = "1"
 pkg-config = "0.3"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+studiofs-vfs = { workspace = true, features = ["test-utils"] }
 studiofs-test-support.workspace = true

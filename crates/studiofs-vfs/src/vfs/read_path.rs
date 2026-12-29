@@ -2578,6 +2578,9 @@ impl StudioVfs {
     /// in-memory attribute immediately after a successful write should prefer
     /// [`peek_dirty_attr`](Self::peek_dirty_attr) to avoid a metadata round-trip.
     pub fn getattr(&self, ino: Ino) -> VfsResult<InodeAttr> {
+        if let Some(attr) = self.snapshot_root_attr(ino)? {
+            return Ok(attr.clone());
+        }
         if self.is_synthesized_ignored_ino(ino) {
             let ignored = self.visible_ignored_entry_snapshot(ino)?;
             self.enforce_access(ino, AccessLevel::ReadOnly)?;

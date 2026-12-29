@@ -142,9 +142,12 @@ impl StudioVfs {
     }
 
     /// Returns `true` when bridges must use zero entry/attribute kernel TTLs and
-    /// bypass cached directory snapshots (trash containers, generated records, and
-    /// retained views).
+    /// bypass cached directory snapshots (trash containers, generated records,
+    /// retained views, and unavailable snapshot roots).
     pub fn should_bypass_bridge_entry_cache(&self, ino: Ino) -> bool {
+        if self.is_snapshot_root(ino) {
+            return true;
+        }
         if self.is_synthesized_ignored_ino(ino) {
             return !self.is_runtime_stats_file_ino(ino);
         }

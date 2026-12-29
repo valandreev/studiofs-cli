@@ -350,3 +350,23 @@ impl Image {
         Ok(descriptor)
     }
 }
+
+#[cfg(any(feature = "postgres", feature = "redis"))]
+impl Image {
+    /// Project only active namespace identities for an immutable snapshot.
+    pub(crate) fn snapshot_roots(&self) -> Vec<crate::snapshot::root_manifest::Root> {
+        self.active
+            .iter()
+            .map(|(slot, binding)| {
+                let identity = binding.identity;
+                crate::snapshot::root_manifest::Root {
+                    parent: slot.parent,
+                    name: slot.name.clone(),
+                    attachment: identity.attachment,
+                    root: identity.root,
+                    generation: identity.generation,
+                }
+            })
+            .collect()
+    }
+}

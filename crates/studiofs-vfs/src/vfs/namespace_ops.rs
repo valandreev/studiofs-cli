@@ -2717,9 +2717,17 @@ impl StudioVfs {
     }
 
     pub(super) fn lookup_component_impl(&self, parent: Ino, name: &[u8]) -> VfsResult<InodeAttr> {
+        self.reject_snapshot_root(parent)?;
         self.enforce_access(parent, AccessLevel::ReadOnly)?;
         super::validate_component(name)?;
         self.reject_private_store_path(parent, name)?;
+        if let Some(attr) = self
+            .snapshot_roots
+            .as_ref()
+            .and_then(|roots| roots.lookup(parent, name))
+        {
+            return Ok(attr.clone());
+        }
         if parent == super::ROOT_INO
             && let Some(attr) = self.visible_trash_root(name)?
         {
@@ -3103,7 +3111,31 @@ impl StudioVfs {
             self.dir_prefetch.on_readdir_entries(ino, file_children);
         }
 
+        self.append_snapshot_roots(ino, &mut entries, &mut attrs_by_ino)?;
         Ok((entries, attrs_by_ino))
+    }
+
+    pub(crate) fn append_snapshot_roots(
+        &self,
+        parent: Ino,
+        entries: &mut Vec<DirEntry>,
+        attrs: &mut HashMap<Ino, InodeAttr>,
+    ) -> VfsResult<()> {
+        if let Some(roots) = &self.snapshot_roots {
+            let mut children = roots.children(parent).peekable();
+            if children.peek().is_some() {
+                self.enforce_access(parent, AccessLevel::ReadOnly)?;
+            }
+            for (root, attr) in children {
+                entries.push(DirEntry {
+                    name: root.name.clone(),
+                    ino: attr.ino,
+                    kind: attr.kind,
+                });
+                attrs.insert(attr.ino, attr.clone());
+            }
+        }
+        Ok(())
     }
 
     /// Return the coherence observation for a bridge-side directory snapshot.
@@ -3111,6 +3143,7 @@ impl StudioVfs {
         &self,
         ino: Ino,
     ) -> VfsResult<super::DirectoryEnumerationObservation> {
+        self.check_snapshot_directory(ino)?;
         let acl_epochs = self.acl_epochs();
         let access_level = self.effective_access_level(ino)?;
         let namespace = self.namespace_cache_token_for_parent(ino);
@@ -3133,6 +3166,7 @@ impl StudioVfs {
     /// The method applies ACL filtering, skips inaccessible entries, drops platform/root
     /// blocked entries when necessary, and hydrates the attribute cache.
     pub fn readdir(&self, ino: Ino) -> VfsResult<Vec<DirEntry>> {
+        self.reject_snapshot_root(ino)?;
         self.reject_private_store_dir(ino)?;
         if let Some(listing) = self.trash_container_listing(ino)? {
             return Ok(listing
@@ -3162,6 +3196,7 @@ impl StudioVfs {
 
     /// Read directory entries and child attributes from the same metadata batch.
     pub fn readdir_with_attrs(&self, ino: Ino) -> VfsResult<Vec<super::DirEntryWithAttr>> {
+        self.reject_snapshot_root(ino)?;
         self.reject_private_store_dir(ino)?;
         if let Some(listing) = self.trash_container_listing(ino)? {
             return Ok(listing
@@ -4060,6 +4095,7 @@ impl StudioVfs {
 
     /// Read the symlink target bytes for `ino`.
     pub fn readlink(&self, ino: Ino) -> VfsResult<Vec<u8>> {
+        self.reject_snapshot_root(ino)?;
         self.reject_private_store_ino(ino)?;
         self.enforce_access(ino, AccessLevel::ReadOnly)?;
         if self.is_synthesized_ignored_ino(ino) {

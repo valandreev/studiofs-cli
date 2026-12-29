@@ -1,4 +1,5 @@
 use super::*;
+mod artifact;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SnapshotImportMode {

@@ -150,6 +150,45 @@ impl ContractVfsFixture {
         Ok(fixture)
     }
 
+    /// Open a local read-only test projection with one unavailable directory.
+    #[cfg(feature = "test-utils")]
+    pub fn snapshot_for_bridge(
+        &self,
+        expired: Arc<std::sync::atomic::AtomicBool>,
+    ) -> ContractVfsResult<Arc<StudioVfs>> {
+        use studiofs_meta::AccessLevel;
+        let _guard = self.runtime().enter();
+        let mut vfs = StudioVfs::new_read_only_with_snapshot_mount_fence(
+            self.core.meta(),
+            &self.data_config,
+            &self
+                .core
+                .root_path()
+                .join("snapshot-cache")
+                .to_string_lossy(),
+            self.cache_size,
+            self.memory_cache_budget_bytes,
+            self.config.clone(),
+            Arc::new(move |ino| {
+                if expired.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(MetaError::AccessDenied {
+                        ino,
+                        principal: "snapshot-mount-lease".into(),
+                        required: AccessLevel::ReadOnly,
+                        actual: AccessLevel::NoAccess,
+                    }
+                    .into());
+                }
+                Ok(())
+            }),
+        )?;
+        let roots = crate::snapshot_mount::roots::RootIndex::synthetic();
+        Arc::get_mut(&mut vfs)
+            .expect("fresh test projection")
+            .snapshot_roots = Some(Arc::new(roots));
+        Ok(vfs)
+    }
+
     /// Set the graceful shutdown drain timeout used by reopen and drop cleanup.
     pub fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = timeout;

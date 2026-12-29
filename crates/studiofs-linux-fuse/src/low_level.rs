@@ -2349,7 +2349,12 @@ impl SessionState {
                 attr
             }
             // Directory fstat carries no file handle; keep a displaced open directory observable.
-            Err(libc::ENOENT) => self.open_directories.displaced(ino).ok_or(libc::ENOENT)?,
+            Err(libc::ENOENT) => {
+                self.vfs
+                    .reject_snapshot_root(ino)
+                    .map_err(|error| vfs_err_to_errno(&error))?;
+                self.open_directories.displaced(ino).ok_or(libc::ENOENT)?
+            }
             Err(errno) => return Err(errno),
         };
         Ok(self.attr_to_stat(&attr))
@@ -3261,6 +3266,9 @@ impl SessionState {
     /// The handle's `..` parent is captured at open, matching macFUSE; the root reports itself.
     fn open_dir(&self, attr: &InodeAttr) -> Result<NonNull<DirectoryHandle>, i32> {
         let ino = attr.ino;
+        self.vfs
+            .check_snapshot_directory(ino)
+            .map_err(|error| vfs_err_to_errno(&error))?;
         let liveness = self.inode_liveness.open_handle(ino);
         let raw = Box::into_raw(Box::new(DirectoryHandle {
             parent_ino: if attr.parent == 0 { ino } else { attr.parent },
@@ -3307,6 +3315,9 @@ impl SessionState {
         mut plus: Option<&mut Vec<(u64, FuseLookupReservation)>>,
     ) -> Result<(), i32> {
         let mut idx = usize::try_from(offset).map_err(|_| libc::EINVAL)?;
+        self.vfs
+            .check_snapshot_directory(ino)
+            .map_err(|error| vfs_err_to_errno(&error))?;
         let dir_attr = minimal_dir_stat(ino);
         // SAFETY: `handle` comes from `opendir` and remains owned by the
         // matching directory handle until `releasedir`.
@@ -3469,6 +3480,9 @@ impl SessionState {
 
     fn get_xattr(&self, ino: u64, name: &[u8]) -> Result<Option<Vec<u8>>, i32> {
         if is_posix_acl_xattr(name) {
+            self.vfs
+                .reject_snapshot_root(ino)
+                .map_err(|error| vfs_err_to_errno(&error))?;
             return Err(libc::EOPNOTSUPP);
         }
         self.vfs
@@ -3478,6 +3492,9 @@ impl SessionState {
 
     fn get_xattr_size(&self, ino: u64, name: &[u8]) -> Result<Option<usize>, i32> {
         if is_posix_acl_xattr(name) {
+            self.vfs
+                .reject_snapshot_root(ino)
+                .map_err(|error| vfs_err_to_errno(&error))?;
             return Err(libc::EOPNOTSUPP);
         }
         self.vfs
@@ -3487,9 +3504,15 @@ impl SessionState {
 
     fn set_xattr(&self, ino: u64, name: &[u8], value: &[u8], flags: u32) -> Result<(), i32> {
         if self.read_only {
+            self.vfs
+                .reject_snapshot_root(ino)
+                .map_err(|error| vfs_err_to_errno(&error))?;
             return Err(libc::EROFS);
         }
         if is_posix_acl_xattr(name) {
+            self.vfs
+                .reject_snapshot_root(ino)
+                .map_err(|error| vfs_err_to_errno(&error))?;
             return Err(libc::EOPNOTSUPP);
         }
         self.vfs
@@ -3499,6 +3522,9 @@ impl SessionState {
 
     fn remove_xattr(&self, ino: u64, name: &[u8]) -> Result<(), i32> {
         if self.read_only {
+            self.vfs
+                .reject_snapshot_root(ino)
+                .map_err(|error| vfs_err_to_errno(&error))?;
             return Err(libc::EROFS);
         }
         // An ACL value stored by an older build or a macFUSE peer stays removable;
@@ -5058,6 +5084,102 @@ mod tests {
             ]
         );
         drop(handle);
+    }
+
+    #[test]
+    fn snapshot_placeholder_directory_open_and_xattrs() {
+        let fixture =
+            studiofs_vfs::contract_harness::ContractVfsFixture::new("linux-snapshot-open").unwrap();
+        let vfs = fixture.snapshot_for_bridge(Default::default()).unwrap();
+        let attr = vfs.lookup(1, b"offline").unwrap();
+        let state = super::SessionState::new(
+            vfs,
+            fixture.runtime().handle().clone(),
+            true,
+            default_connection_config(),
+        );
+        assert_eq!(state.getattr(attr.ino).unwrap().st_ino, attr.ino);
+        assert_eq!(state.open_dir(&attr), Err(libc::EHOSTUNREACH));
+        assert_eq!(
+            state.get_xattr(attr.ino, b"security.capability"),
+            Err(libc::EHOSTUNREACH)
+        );
+        assert_eq!(
+            state.get_xattr_size(attr.ino, b"system.posix_acl_access"),
+            Err(libc::EHOSTUNREACH)
+        );
+        assert_eq!(state.list_xattrs(attr.ino), Err(libc::EHOSTUNREACH));
+        assert_eq!(
+            state.set_xattr(attr.ino, b"user.test", b"x", 0),
+            Err(libc::EHOSTUNREACH)
+        );
+        assert_eq!(
+            state.remove_xattr(attr.ino, b"user.test"),
+            Err(libc::EHOSTUNREACH)
+        );
+    }
+
+    #[test]
+    fn snapshot_placeholder_hidden_parent_skips_displaced_attrs() {
+        let fixture =
+            studiofs_vfs::contract_harness::ContractVfsFixture::new("linux-snapshot-hidden")
+                .unwrap();
+        let metadata = fixture.meta();
+        studiofs_meta::MetaAcl::set_acl_rule(
+            metadata.as_ref(),
+            1,
+            "*",
+            studiofs_meta::AccessLevel::NoAccess,
+        )
+        .unwrap();
+        let vfs = fixture.snapshot_for_bridge(Default::default()).unwrap();
+        let state = super::SessionState::new(
+            vfs,
+            fixture.runtime().handle().clone(),
+            true,
+            default_connection_config(),
+        );
+        let attr = studiofs_meta::schema::InodeAttr::new_dir(15_u64 << 60, 1, 0, 0, 0o555);
+        let _stale = state.open_directories.open(&attr);
+        assert_eq!(state.getattr_attr(attr.ino).err(), Some(libc::ENOENT));
+        assert_eq!(state.getattr(attr.ino).err(), Some(libc::ENOENT));
+    }
+
+    #[test]
+    fn snapshot_placeholder_fences_cached_pages() {
+        let fixture =
+            studiofs_vfs::contract_harness::ContractVfsFixture::new("linux-snapshot-page").unwrap();
+        let expired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let vfs = fixture.snapshot_for_bridge(expired.clone()).unwrap();
+        let state = super::SessionState::new(
+            vfs,
+            fixture.runtime().handle().clone(),
+            true,
+            default_connection_config(),
+        );
+        let handle = state.open_dir(&state.getattr_attr(1).unwrap()).unwrap();
+        // SAFETY: this test owns the handle until the final read returns.
+        let owner = unsafe { Box::from_raw(handle.as_ptr()) };
+        let handle = std::ptr::NonNull::from(owner.as_ref());
+        let mut buffer = state.directory_buffers.take(4096);
+        state
+            .readdir(std::ptr::null_mut(), 1, handle, 0, &mut buffer)
+            .unwrap();
+        expired.store(true, std::sync::atomic::Ordering::Release);
+        for offset in [2, 0] {
+            let mut buffer = state.directory_buffers.take(4096);
+            assert_eq!(
+                state.readdir(std::ptr::null_mut(), 1, handle, offset, &mut buffer),
+                Err(libc::EACCES)
+            );
+            assert!(buffer.as_slice().is_empty());
+            assert_eq!(
+                state
+                    .readdirplus(std::ptr::null_mut(), 1, handle, offset, &mut buffer)
+                    .err(),
+                Some(libc::EACCES)
+            );
+        }
     }
 
     #[test]
