@@ -4452,6 +4452,8 @@ impl StudioVfs {
         // Retire the removed directory's cached attributes with the parent's,
         // as rename does for a displaced inode; the metadata inode is gone.
         namespace_mutations.record_removal(parent, name, [removed_ino]);
+        // The target ACL check can cache write access to the now-removed parent.
+        self.bump_acl_namespace_epoch();
         self.record_committed_link_change(removed_ino, 0, None);
         let removed_dirty_attr = self.state.namespace.dirty_attrs.lock().remove(&removed_ino);
         let removed_attr = self
