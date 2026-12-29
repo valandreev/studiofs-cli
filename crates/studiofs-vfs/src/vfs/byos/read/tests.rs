@@ -126,15 +126,21 @@ impl Server {
 }
 
 fn fixture(test: impl AsyncFnOnce(&Projection<'_, S3>, &RangeCache, &Server, Ino)) {
-    with_server(async |_, view, cache, server, ino| test(&view, &cache, server, ino).await);
+    with_server(false, async |_, view, cache, server, ino| {
+        test(&view, &cache, server, ino).await
+    });
 }
 
 fn with_server(
+    snapshot: bool,
     test: impl AsyncFnOnce(&Arc<StudioVfs>, Projection<'_, S3>, RangeCache, &Server, Ino),
 ) {
     let temp = studiofs_test_support::workspace_target_tempdir("byos-read-");
     let cache = RangeCache::open(temp.path(), 24 << 20, 16).unwrap();
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&temp, "byos-read");
+    let (rt, mut vfs, _meta) = make_unstarted_test_vfs(&temp, "byos-read");
+    if snapshot {
+        Arc::get_mut(&mut vfs).unwrap().snapshot_roots = Some(Arc::default());
+    }
     rt.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = Server {
@@ -632,7 +638,7 @@ fn detach_during_open_stat_denies_handle() {
 }
 
 fn shared(test: impl AsyncFnOnce(&Arc<StudioVfs>, &Projection<'_, S3>, &Server, Ino)) {
-    with_server(async |vfs, view, cache, server, ino| {
+    with_server(false, async |vfs, view, cache, server, ino| {
         let registry = registry::Registry::new(vec![view]).unwrap();
         let view = registry.owner(ino).unwrap();
         assert!(
@@ -844,5 +850,93 @@ fn shared_projected_sync_open_and_warm_permissions() {
         ));
         assert_eq!(vfs.open_count(ino), 1);
         vfs.release_fh(fh).await.unwrap();
+    });
+}
+
+#[test]
+fn shared_projected_policy_strict_sync() {
+    shared(async |vfs, view, server, ino| {
+        let fh = vfs.open_file(ino, OpenFlags::RDONLY, false).unwrap();
+        let heads = server.heads.load(Ordering::SeqCst);
+        vfs.set_acl_rule(view.parent, "*", AccessLevel::NoAccess)
+            .unwrap();
+        vfs.flush_fh(fh).await.unwrap();
+        assert!(matches!(
+            vfs.fsync_fh(fh).await,
+            Err(VfsError::Meta(studiofs_meta::MetaError::InodeNotFound(parent))) if parent == view.parent
+        ));
+        vfs.set_acl_rule(view.parent, "*", AccessLevel::ReadOnly)
+            .unwrap();
+        assert!(
+            !vfs.fsync_fh_with_outcome(fh)
+                .await
+                .unwrap()
+                .flushed_local_dirty_state
+        );
+        let ticket = view.suspend();
+        assert!(
+            matches!(vfs.fsync_fh(fh).await, Err(VfsError::Io(e)) if e.kind() == ErrorKind::NotFound)
+        );
+        assert!(view.resume_verified(&ticket, view.identity));
+        vfs.fsync_fh(fh).await.unwrap();
+        assert!(view.retire(view.identity));
+        assert!(
+            matches!(vfs.fsync_fh(fh).await, Err(VfsError::Io(e)) if e.kind() == ErrorKind::NotFound)
+        );
+        vfs.flush_fh(fh).await.unwrap();
+        vfs.release_fh(fh).await.unwrap();
+        assert_eq!(vfs.open_count(ino), 0);
+        assert_eq!(server.heads.load(Ordering::SeqCst), heads);
+        assert!(server.reads.lock().is_empty());
+    });
+}
+
+#[test]
+fn shared_projected_policy_inode_sync() {
+    shared(async |vfs, view, _, ino| {
+        vfs.fsync(ino, false).await.unwrap();
+        vfs.fsync(ino, true).await.unwrap();
+        assert!(view.retire(view.identity));
+        assert!(
+            matches!(vfs.fsync(ino, false).await, Err(VfsError::Io(e)) if e.kind() == ErrorKind::NotFound)
+        );
+    });
+}
+
+#[test]
+fn shared_projected_policy_snapshot_excludes_file_index() {
+    with_server(true, async |vfs, view, cache, server, ino| {
+        let parent = view.parent;
+        let registry = registry::Registry::new(vec![view]).unwrap();
+        assert!(
+            vfs.byos
+                .files
+                .set(namespace::Files {
+                    index: parking_lot::RwLock::new(registry.index),
+                    cache
+                })
+                .is_ok()
+        );
+        assert!(vfs.projections().is_none());
+        let local = vfs.create(parent, b"ordinary", 0, 0, 0o644).unwrap().ino;
+        let fh = vfs.open_file(local, OpenFlags::RDONLY, false).unwrap();
+        let mut buf = [42; 1];
+        assert_eq!(vfs.read_into_fh(fh, local, 0, &mut buf).await.unwrap(), 0);
+        vfs.fsync_fh(fh).await.unwrap();
+        vfs.release_fh(fh).await.unwrap();
+        assert!(matches!(
+            vfs.open_file(ino, OpenFlags::RDONLY, false),
+            Err(VfsError::OperationNotSupported)
+        ));
+        assert!(matches!(
+            vfs.read(ino, 0, 1).await,
+            Err(VfsError::OperationNotSupported)
+        ));
+        assert!(matches!(
+            vfs.read_into(ino, 0, &mut buf).await,
+            Err(VfsError::OperationNotSupported)
+        ));
+        assert_eq!(buf, [42; 1]);
+        assert!(server.reads.lock().is_empty());
     });
 }

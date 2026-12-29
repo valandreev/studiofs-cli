@@ -208,6 +208,10 @@ impl From<ReadError> for VfsError {
 
 impl StudioVfs {
     fn projected_file(&self, ino: Ino) -> VfsResult<(Projection<'_, S3>, &RangeCache)> {
+        // A snapshot never resolves live attachments, even by a known inode.
+        if self.snapshot_roots.is_some() {
+            return Err(VfsError::OperationNotSupported);
+        }
         let files = self
             .byos
             .files
@@ -216,6 +220,12 @@ impl StudioVfs {
         let index = files.index.read().clone();
         let view = registry::Registry { vfs: self, index }.owner(ino)?;
         Ok((view, &files.cache))
+    }
+
+    pub(in crate::vfs) fn fsync_projected(&self, ino: Ino) -> VfsResult<()> {
+        let (view, _) = self.projected_file(ino)?;
+        view.route(policy::Operation::Fsync(ino))?;
+        Ok(())
     }
 
     pub(in crate::vfs) fn open_projected(

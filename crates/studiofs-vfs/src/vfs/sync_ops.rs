@@ -1762,7 +1762,16 @@ impl StudioVfs {
 
     /// Drain handle-local state, then execute the shared strict metadata barrier.
     pub async fn fsync_fh_with_outcome(&self, fh: u64) -> VfsResult<ExplicitFlushOutcome> {
-        let had_local_dirty_state = self.get_open_file(fh).is_some_and(|open_file| {
+        let file = self.get_open_file(fh);
+        // Explicit sync checks live ownership. A clean close may still flush
+        // and release its descriptor after retirement.
+        if let Some(open_file) = &file
+            && super::byos::contains(open_file.ino)
+        {
+            self.fsync_projected(open_file.ino)?;
+            return Ok(ExplicitFlushOutcome::default());
+        }
+        let had_local_dirty_state = file.is_some_and(|open_file| {
             self.inode_has_local_dirty_state(open_file.ino)
                 || self.state.writer_stack.has_dirty_writers(open_file.ino)
                 || self.inode_has_pending_uploads(open_file.ino)
@@ -1784,6 +1793,10 @@ impl StudioVfs {
         ino: Ino,
         datasync: bool,
     ) -> VfsResult<FsyncOutcome> {
+        if super::byos::contains(ino) {
+            self.fsync_projected(ino)?;
+            return Ok(FsyncOutcome::default());
+        }
         let ((), metadata_result) = tokio::join!(
             self.wait_for_deferred_release_inflight(ino),
             self.wait_for_deferred_namespace_metadata(ino)
