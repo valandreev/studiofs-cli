@@ -41,11 +41,13 @@ See the [architecture](architecture.md),
 | [0.2.8](release-notes/v0.2.8.md) | Mount access checks for 0.2.8 clients (older clients are not covered), cache and replay reliability, upload/Janitor safeguards and performance fixes. |
 | [0.3.0](release-notes/v0.3.0.md) | Rolling mixed-version upgrades, `compatibility`, binary self-update (`upgrade`), metadata update (`mupdate`) and Jiff-based time handling. |
 | [0.3.1](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.1) | Unified freshness-aware `status`, Doctor, non-mutating fsck checks, local diagnostic reports, installer, Linux FUSE ABI packages, Valkey daily snapshots and simultaneous live/snapshot mounts. |
+| [0.3.2](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.2) | [Local Dashboard](local-status-api.md) for known volumes and a [tray indicator](tray.md) showing sync across mounts. |
+| [0.3.3](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.3) | [Per-path sync and cache status](user-guide/en/22-settings-status-and-activity.md#check-a-file-or-folder) and `wait-synced` for scripted publication checks. |
+| [0.3.4](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.4) | [`studiofs find`](user-guide/en/34-find.md) searches live mount metadata without downloading file contents. |
+| [0.3.5](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.5) | [RustFS tiering](user-guide/en/rustfs-tiering.md), a soft hot-storage target and a [headless disaster-recovery mirror](backup.md) of current published files. |
 
-Publication status is taken from GitHub Releases. The repository's 0.2.7 and
-0.3.1 release-note files still carry historical draft labels; both versions have
-published stable releases with downloadable artifacts. Publication alone is not
-proof that every documented validation gate passed.
+GitHub Releases records publication. Some historical release notes in the
+repository still carry draft labels. See each release for its verification limits.
 
 For binary installation, platform requirements and verified artifacts see
 [GitHub Releases](https://github.com/valandreev/studiofs-cli/releases) and
@@ -69,7 +71,7 @@ imply that every platform gate has been rerun for the current revision.
 
 - Local acceptance, local durability, and peer availability are distinct states.
   Snapshots and metadata dumps alone are not a complete metadata-plus-payload
-  backup strategy. A current-file disaster-recovery mirror is planned for 0.3.5.
+  backup strategy. The 0.3.5 mirror follows deletions and keeps no history.
 - Platform and application compatibility require native workload evidence.
   Linux support distinguishes the FUSE ABI 3/4 release packages; use the
   current [platform requirements](releases.md#install-the-platform-requirements).
@@ -108,123 +110,46 @@ imply that every platform gate has been rerun for the current revision.
   GO/NO-GO decision. Default promotion and removal of legacy macFUSE are
   gated follow-ups; legacy macFUSE stays the default meanwhile.
 
-## 0.3.2 — Local Dashboard and tray (merged, pending release)
+## Storage and recovery in 0.3.5
 
-- One passwordless, read-only loopback Dashboard for locally known volumes in
-  the same client root, showing discovered but unmounted volumes as disconnected.
-  It exposes synchronization, metadata, cache, transfer and recent-error status
-  using the same diagnostics model as `status` and Doctor.
-- Starts automatically with a mount, prefers port 11515 and falls back to an
-  available port. `studiofs dashboard` opens it on demand; mounting does not
-  open a browser. No remote management or login is planned for this local UI.
-- One aggregate tray indicator per client root (and Windows desktop session):
-  per-volume details, red when any mount has pending or failed sync, and a
-  confirmed synchronized state only when every mount has fresh evidence.
-  The menu opens the Dashboard; Windows also supports double-click. macOS
-  and Linux use their native desktop menu behavior.
-- Platform requirement alignment, macFUSE mount-warning cleanup, redb 5.0.1
-  and Pyroscope 2.2.0 maintenance updates are included in main.
+On a configured, unversioned RustFS 1.1.0 source, `studiofs tier` sets hot
+or cold policy for files and directories. New entries inherit directory policy.
+StudioFS tags eligible published objects and RustFS performs the transition.
+The optional hot target guides automatic selection. It cannot guarantee
+physical occupancy or immediate reclamation. Keep an independent backup.
 
-See [local status API](local-status-api.md), [tray indicator](tray.md) and
-[diagnostics health model](diagnostics-sync-health.md). This is implemented
-work, not a claim that release artifacts or every native release gate have
-already been verified.
+After discovery, run `studiofs backup <volume> <target>` without a mount
+to mirror the latest published tree into a dedicated directory. The worker
+follows published changes, including deletions. The copy excludes unpublished
+edits, scratch, trash and snapshot history. It cannot restore the original
+metadata service or object layout.
+
+Use a local path or persistent Docker volume. Linux same-host mounted SMB
+checks passed with attribute loss. Mounted NFS on Linux remains untested.
+Network destinations on macOS and Windows remain unqualified. Direct FTP,
+FTPS and SFTP destinations are deferred. See the [backup guide](backup.md).
 
 ## Planned releases
 
-### 0.3.3 — Per-path sync & cache status
-
-- Extend `studiofs status` with path-scoped and optional recursive inspection
-  of file and directory sync state, logical size, pending bytes and cached bytes.
-- Add `studiofs wait-synced <path>` as a bounded publication barrier for
-  pipeline jobs. It waits for captured work rather than every future write;
-  it does not replace normal local durability or unmount guarantees.
-- Expose read-only virtual status xattrs on platforms with suitable support;
-  retain CLI/IPC access on all three platforms.
-- Perform bounded inspection through the live mounted process, with no
-  foreground remote lookups; incomplete or stale results must remain unknown.
-
-The [per-path status and barrier ADR](adr/0016-per-path-sync-status-and-barrier.md)
-is accepted. Implementation is still planned.
-
-### 0.3.4 — Instant metadata search (`studiofs find`)
-
-- Search the locally available namespace directly rather than making one
-  native filesystem call per directory entry. Filter by name, type, size,
-  modification time and depth; support script-friendly streamed output.
-- Use the mounted process's serving view over diagnostics IPC and a safe
-  local metadata query where applicable; do not open the same live redb
-  database from a second process or require S3/metadata-server round trips.
-- Measure million-inode traversal, bounded resource use and impact on
-  interactive work. Add sync-state filtering after per-path status.
-
-### 0.3.5 — Storage Tiering & Disaster Recovery
-
-See the [draft release notes](release-notes/v0.3.5.md) for verification limits.
-
-**Storage tiering**
-
-- Support explicit file/directory tier policy, including inherited policy and
-  provider-native storage classes or lifecycle tags where supported.
-- Qualify provider capabilities first. In particular, evaluate RustFS hot
-  storage transitioning to a remote S3-compatible cold tier (such as B2)
-  while clients continue reading through the same S3 endpoint.
-- Add optional `--hot-quota` as a soft occupancy target, independent of the
-  existing logical volume quota. Estimate logical hot bytes from provider evidence,
-  prioritize foreground I/O, and demote colder published objects with
-  bounded work and hysteresis. A quota target is not a promise of immediate
-  physical-space reclamation or a hard write limit.
-- Read cold data on demand; selectively restore frequently used payloads
-  rather than promoting a whole file for a single read. Show pending
-  transitions, observed placement and errors in diagnostics.
-- Keep immutable payload identities, encrypted data, snapshots, GC and
-  mixed-version access safe. Never delete live data to enforce a hot target.
-
-**Headless disaster-recovery backup**
-
-- After `studiofs discover <volume> --meta "$CONTROLLER_URL"`, run
-  `studiofs backup <volume> <path-to-backup>` on a separate machine or in
-  a container. Export the current published namespace into ordinary readable
-  files and directories without FUSE/WinFSP or a mounted StudioFS volume.
-- Complete an initial copy, then follow published metadata changes and reconcile
-  periodically. Add/update files and propagate confirmed deletions to a
-  dedicated destination. A source outage or incomplete listing must never
-  be interpreted as deletion.
-- Stream verified file generations, retry the latest generation if a file
-  changes during copying, preserve the previous complete copy until a new
-  file is ready, and keep progress across interruption. Do not pause Janitor
-  or require snapshot/GC pins. This is an eventually current mirror, not
-  a point-in-time snapshot or version-history backup.
-- Use [ordinary filesystem paths](backup.md) on local storage or a persistent
-  Docker volume. Linux also passed a same-host mounted SMB check with
-  attribute loss. Mounted NFS should work on Linux, but is untested.
-  Network destinations on macOS and Windows remain unqualified.
-  Direct FTP/FTPS/SFTP destinations are deferred.
-- Backup observes the published view, not unflushed local state, scratch,
-  trash or snapshot history. Backup reads must not inflate tier heat or
-  request hot promotion. This mirror is distinct from restoring the
-  original metadata/controller and object layout.
-
 ### 0.3.6 — Bring Your Own Storage (BYOS)
 
-- Attach an existing external S3-compatible bucket or prefix, including B2,
-  as a shared read-only directory in the StudioFS namespace.
-  Planned commands: `studiofs byos-connect <path>` and
-  `studiofs byos-disconnect <path>`. The attachment becomes visible across
-  compatible active clients without remounting.
-- Stream external objects directly and cache aligned ranges locally in a
-  separate, version-aware cache namespace. Do not upload external data into
-  the main StudioFS bucket merely because it was read. Explicitly copying
-  a file into a normal StudioFS directory creates an ordinary StudioFS file.
-- Protect the attachment and its contents from ordinary writes or removal,
-  including deletion through parent directories. Detach is explicit; define
-  open-handle behavior and refresh/retry after source version changes.
-- Support both metadata backends and Windows, Linux and macOS. Preserve
-  ordinary file operations for older supported clients, which must not
-  misinterpret or damage external attachments.
-- Initial provider is S3-compatible storage; Dropbox, Google Drive and other
-  providers are later extensions. External originals are not part of the
-  StudioFS hot quota or disaster-recovery mirror.
+BYOS is planned and unpublished. The goal is to attach an external
+S3-compatible bucket or prefix as a shared read-only directory. Reads would
+cache ranges locally without importing the originals into StudioFS storage.
+An explicit copy into an ordinary directory would create a StudioFS file.
+External originals would stay outside the hot quota and backup mirror.
+
+Only volumes with BYOS enabled would require StudioFS 0.3.6 or later on
+every client. Ordinary volumes retain the [rolling compatibility
+window](persisted-format-compatibility.md). Provider and platform support
+remain subject to verification.
+
+### 0.3.7 — Performance & Resource Efficiency
+
+Measure client throughput, playback latency, CPU and memory use, local I/O
+and controller metadata costs across Windows, Linux and macOS. Use those
+measurements to prioritize improvements while preserving durability and
+compatibility.
 
 ## Further proposals without a committed release
 
@@ -255,12 +180,12 @@ See the [draft release notes](release-notes/v0.3.5.md) for verification limits.
 - Browser access for external collaborators and evaluated WebDAV/SFTP gateways;
   optionally a separate S3-compatible API for logical files. Internal encrypted
   bucket fragments are not a public logical-file API.
-- Build on headless published-file access from the planned backup feature,
+- Build on headless published-file access from the backup worker,
   preserving namespace and publication semantics across portals and gateways.
 - An optional management hub, identity/device provisioning and revocation, and
   fleet health/version visibility. Keep direct self-hosted deployments with S3 and either PostgreSQL or Valkey
   viable; a hub must not become a foreground I/O dependency.
-- Full metadata-plus-payload backup/restore drills beyond the planned file mirror,
+- Full metadata-plus-payload backup/restore drills beyond the current file mirror,
   direct FTP/FTPS/SFTP backup destinations, storage health and
   provider-dependent cost visibility, and resumable S3 provider migration with
   integrity checks and explicit cutover/rollback gates.

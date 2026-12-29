@@ -13,15 +13,27 @@ changes in the background.
 
 [StudioFS 0.3.1](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.1)
 introduced Doctor and expanded status reporting.
-[0.3.2](docs/release-notes/v0.3.2.md) added the local dashboard.
-With [0.3.3](docs/release-notes/v0.3.3.md), use `studiofs status --path`
+[0.3.2](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.2) added the local dashboard
+and a tray indicator for sync across mounts.
+With [0.3.3](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.3), use `studiofs status --path`
 to check a clip or folder. Close the writer first, then run
 `studiofs wait-synced` to wait for publication. Other computers may still
 be catching up. See the [status guide](docs/user-guide/en/22-settings-status-and-activity.md#check-a-file-or-folder)
 and [upgrade guide](docs/user-guide/en/32-upgrades-and-version-compatibility.md).
 
-Since v0.3.4, you can use [`studiofs find`](docs/user-guide/en/34-find.md)
+Since [0.3.4](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.4), you can use [`studiofs find`](docs/user-guide/en/34-find.md)
 to search a running mount by name, size, time or publication state.
+
+[0.3.5](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.5) added
+[RustFS tiering](docs/user-guide/en/rustfs-tiering.md) with hot and cold policies
+and a soft hot-storage target. A [headless backup worker](docs/backup.md)
+mirrors the latest published files to an ordinary directory. It propagates
+deletions and keeps no version history.
+
+The [roadmap](docs/roadmap.md#planned-releases) covers planned read-only
+external storage attachments (BYOS) in 0.3.6 and performance and resource
+efficiency work in 0.3.7. Only BYOS-enabled volumes would require 0.3.6+
+clients. Ordinary volumes keep rolling compatibility.
 
 - **Mounted access to heavy media**
   Work directly with proxies, 4K, RAW footage, and other large assets from the
@@ -29,7 +41,8 @@ to search a running mount by name, size, time or publication state.
   object-storage latency; cached reads use local resources.
 
 - **A shared workspace with eventual convergence**
-  Clients exchange ordered metadata changes through PostgreSQL. Local edits
+  Clients exchange ordered metadata changes through PostgreSQL (the default)
+  or [Valkey](docs/redis-operations.md), selected per volume. Local edits
   become visible to peers after payload upload, metadata publication, and peer
   replay; clients can temporarily see different versions.
 
@@ -84,7 +97,7 @@ StudioFS is designed to remove that loop:
 
 - **Freedom of deployment**
   Run the system on your own infrastructure with an S3-compatible storage
-  backend, such as AWS S3, RustFS, or Backblaze B2, plus PostgreSQL for shared
+  backend, such as AWS S3, RustFS, or Backblaze B2, plus PostgreSQL or Valkey for shared
   metadata coordination.
 
 - **Remote payload encryption at rest**
@@ -99,14 +112,14 @@ StudioFS is designed to remove that loop:
 ## How It Works
 
 StudioFS combines S3-compatible object storage with local caching and
-PostgreSQL-backed metadata coordination:
+a shared metadata service.
 
 - **Cloud storage holds the assets**
   Published file payloads are stored as immutable encrypted fragments in
   S3-compatible storage.
 
-- **PostgreSQL coordinates the team**
-  PostgreSQL stores shared metadata, orders changes between clients, and helps
+- **PostgreSQL or Valkey coordinates the team**
+  The selected backend stores shared metadata, orders changes between clients, and helps
   clients discover file additions, deletes, renames, snapshots, and other
   metadata updates.
 
@@ -119,19 +132,19 @@ PostgreSQL-backed metadata coordination:
   Interactive filesystem operations use local state first. Metadata lives in the
   embedded `redb` database, written data becomes visible locally immediately,
   and background workers upload payloads and replicate metadata through
-  PostgreSQL. Shared file-lock coordination is an explicit exception that may
-  require foreground PostgreSQL access.
+  the shared backend. Shared file-lock coordination is an explicit exception that may
+  require foreground access to that backend.
 
 ## Technical Foundation
 
 StudioFS mounts S3-compatible object storage as a local cross-platform drive,
-using PostgreSQL for shared metadata storage and replication between clients.
+using PostgreSQL or Valkey for shared metadata storage and replication between clients.
 
 It is built around a local-first runtime model:
 
 - foreground filesystem operations work from local state,
 - file payloads are stored in immutable S3 objects,
-- shared metadata converges through PostgreSQL background sync,
+- shared metadata converges through background replication,
 - RAM and disk caches reduce repeated remote reads.
 
 ## Current Architecture
@@ -139,7 +152,7 @@ It is built around a local-first runtime model:
 ```
 StudioFS workspace
   ├── studiofs              CLI and runtime assembly
-  ├── studiofs-meta         local metadata + PostgreSQL delta sync
+  ├── studiofs-meta         local metadata + PostgreSQL or Valkey replication
   ├── studiofs-data         S3 object I/O + object format
   ├── studiofs-cache        local payload backend + upload queue
   ├── studiofs-vfs          filesystem core
@@ -155,9 +168,8 @@ StudioFS workspace
 Key points:
 
 - PostgreSQL is the default shared metadata backend. From 0.2.7 a volume can use a self-hosted Valkey 9.2.1 server instead; the backend is fixed per volume.
-- Local metadata lives in `redb`; PostgreSQL is used for bootstrap, checkpoints, and ordered delta replication.
+- Local metadata lives in `redb`; the shared backend provides bootstrap, checkpoints and ordered replication.
 - Writes become readable locally before remote upload/metadata publish fully completes.
-- Multi-client mounts converge through PostgreSQL sync.
 - Internals are highly inspired by JuiceFS Community Edition project.
 
 ## Features
@@ -264,6 +276,8 @@ studiofs mount myvolume Y:
 | `status` | Show volume status or check a mounted file or directory with `--path` |
 | `wait-synced` | Wait for a mounted path’s captured changes to reach shared storage |
 | [`find`](docs/user-guide/en/34-find.md) | Search the live mount and stream matching paths (since v0.3.4) |
+| [`tier`](docs/user-guide/en/rustfs-tiering.md) | Configure RustFS tiering and manage hot and cold placement |
+| [`backup`](docs/backup.md) | Mirror current published files to a dedicated directory without mounting the volume |
 | `settings` | Show or update persistent client settings and runtime tuning |
 | `trash-days` | Show or change the shared trash retention period in whole days |
 | `quota` | Show or change the shared logical byte quota (`unlimited` removes it) |
