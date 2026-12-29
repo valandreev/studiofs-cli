@@ -11,6 +11,11 @@ pub(super) struct Omissions {
     pub(super) ambiguous: usize,
     pub(super) file_and_directory: usize,
 }
+impl Omissions {
+    pub(super) fn total(self) -> usize {
+        self.invalid + self.ambiguous + self.file_and_directory
+    }
+}
 #[derive(Default)]
 pub(super) struct Inventory {
     pub(super) children: BTreeMap<String, Option<u64>>,
@@ -21,6 +26,7 @@ pub(super) async fn scan(
     provider: &impl Provider,
     path: &str,
     authorize: impl Fn() -> Result<(), ErrorKind>,
+    observe: impl Fn(Option<&Error>),
 ) -> Result<Inventory, ErrorKind> {
     let mut cursor = None;
     let mut groups = BTreeMap::<_, Vec<_>>::new();
@@ -28,10 +34,9 @@ pub(super) async fn scan(
     let mut remaining = MAX_ENTRIES;
     for _ in 0..MAX_PAGES {
         authorize()?;
-        let page = provider
-            .list_page(path, cursor)
-            .await
-            .map_err(provider_error)?;
+        let page = provider.list_page(path, cursor).await;
+        observe(page.as_ref().err());
+        let page = page.map_err(provider_error)?;
         remaining = remaining
             .checked_sub(page.entries.len())
             .and_then(|left| left.checked_sub(page.omitted_invalid))

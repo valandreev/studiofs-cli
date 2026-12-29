@@ -3437,6 +3437,10 @@ impl StudioVfs {
         if self.is_runtime_stats_file_ino(ino) {
             return Err(Self::runtime_stats_access_denied_error());
         }
+        if super::byos::contains(ino) {
+            // External inodes are never writable, so this names the refusal.
+            self.enforce_access(ino, AccessLevel::ReadWrite)?;
+        }
         self.enforce_access(ino, AccessLevel::ReadOnly)?;
         self.enforce_access(new_parent, AccessLevel::ReadWrite)?;
         validate_name(new_name)?;

@@ -1,18 +1,20 @@
-//! One immutable set of verified projections. This only selects a binding.
-//! The projection still checks visibility and authority on each operation.
+//! One immutable set of verified projections per cut. A change installs a new
+//! set that shares the stable inode owners, so running operations keep theirs.
+//! This only selects a binding. The projection still checks visibility and
+//! authority on each operation.
 use super::*;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
-type Owners = Arc<Mutex<HashMap<Ino, usize>>>;
+type Owners = Arc<Mutex<HashMap<Ino, u64>>>;
 
 pub(super) struct Membership {
     owners: Owners,
-    index: usize,
+    generation: u64,
 }
 
 impl Membership {
     pub(super) fn record(&self, ino: Ino) {
-        self.owners.lock().insert(ino, self.index);
+        self.owners.lock().insert(ino, self.generation);
     }
 }
 
@@ -21,87 +23,128 @@ pub(super) struct Registry<'a, P: Provider> {
     pub(super) index: Arc<Index<P>>,
 }
 
+// Generations are never reused, so an inode of a removed binding cannot
+// resolve to its replacement.
 pub(super) struct Index<P: Provider> {
-    views: Vec<Arc<Binding<P>>>,
-    slots: HashMap<(Ino, Vec<u8>), usize>,
+    views: BTreeMap<u64, Arc<Binding<P>>>,
+    slots: HashMap<(Ino, Vec<u8>), u64>,
     owners: Owners,
 }
 
+impl<P: Provider> Default for Index<P> {
+    fn default() -> Self {
+        Self {
+            views: BTreeMap::new(),
+            slots: HashMap::new(),
+            owners: Owners::default(),
+        }
+    }
+}
+
+impl<P: Provider> Index<P> {
+    fn copy(&self) -> Self {
+        Self {
+            views: self.views.clone(),
+            slots: self.slots.clone(),
+            owners: self.owners.clone(),
+        }
+    }
+
+    /// Next set with one more binding. The caller serializes changes.
+    pub(super) fn with(&self, binding: Arc<Binding<P>>) -> VfsResult<Self> {
+        let generation = binding.identity.generation;
+        let slot = (binding.parent, key(binding.name.as_bytes()));
+        let mut nodes = binding.nodes.lock();
+        if binding.parent >= super::super::FIRST_IGNORED_INO
+            || nodes.membership.is_some()
+            || matches!(*binding.active.lock(), Lifecycle::Retired)
+            || self
+                .views
+                .values()
+                .next()
+                .is_some_and(|view| view.volume != binding.volume)
+        {
+            return Err(io(ErrorKind::InvalidInput));
+        }
+        if self.slots.contains_key(&slot)
+            || self.views.values().any(|view| {
+                view.identity.generation == generation
+                    || view.identity.attachment == binding.identity.attachment
+            })
+        {
+            return Err(io(ErrorKind::AlreadyExists));
+        }
+        // Registration consumes the view, so nodes already handed out and
+        // nodes interned later share the same stable owner index.
+        self.owners
+            .lock()
+            .extend(nodes.by_ino.keys().map(|&ino| (ino, generation)));
+        nodes.membership = Some(Membership {
+            owners: self.owners.clone(),
+            generation,
+        });
+        drop(nodes);
+        let mut next = self.copy();
+        next.slots.insert(slot, generation);
+        next.views.insert(generation, binding);
+        Ok(next)
+    }
+
+    /// Next set without a binding that the caller has already retired.
+    pub(super) fn without(&self, generation: u64) -> Self {
+        let mut next = self.copy();
+        next.views.remove(&generation);
+        next.slots.retain(|_, owner| *owner != generation);
+        next.owners.lock().retain(|_, owner| *owner != generation);
+        next
+    }
+}
+
 impl<'a, P: Provider> Registry<'a, P> {
+    #[cfg(test)]
     pub(super) fn new(views: Vec<Projection<'a, P>>) -> VfsResult<Self> {
-        let mut slots = HashMap::new();
-        let mut attachments = HashSet::new();
-        let mut generations = HashSet::new();
-        let owners = Owners::default();
-        let first = views.first().ok_or_else(|| io(ErrorKind::InvalidInput))?;
-        let vfs = first.vfs;
-        for (index, view) in views.iter().enumerate() {
-            if !std::ptr::eq(view.vfs, vfs)
-                || view.volume != first.volume
-                || view.parent >= super::super::FIRST_IGNORED_INO
-                || view.nodes.lock().membership.is_some()
-                || view.retired()
-            {
+        let vfs = views
+            .first()
+            .ok_or_else(|| io(ErrorKind::InvalidInput))?
+            .vfs;
+        let mut index = Index::default();
+        for view in views {
+            if !std::ptr::eq(view.vfs, vfs) {
                 return Err(io(ErrorKind::InvalidInput));
             }
-            if !attachments.insert(view.identity.attachment)
-                || !generations.insert(view.identity.generation)
-                || slots
-                    .insert((view.parent, key(view.name.as_bytes())), index)
-                    .is_some()
-            {
-                return Err(io(ErrorKind::AlreadyExists));
-            }
-        }
-        for (index, view) in views.iter().enumerate() {
-            // Registration consumes the views, so nodes already handed out
-            // and nodes interned later share the same stable owner index.
-            let mut nodes = view.nodes.lock();
-            owners
-                .lock()
-                .extend(nodes.by_ino.keys().map(|&ino| (ino, index)));
-            nodes.membership = Some(Membership {
-                owners: owners.clone(),
-                index,
-            });
+            index = index.with(view.binding)?;
         }
         Ok(Self {
             vfs,
-            index: Arc::new(Index {
-                views: views.into_iter().map(|view| view.binding).collect(),
-                slots,
-                owners,
-            }),
+            index: Arc::new(index),
         })
     }
 
-    fn view(&self, index: usize) -> Projection<'a, P> {
-        Projection {
+    fn view(&self, generation: u64) -> Option<Projection<'a, P>> {
+        Some(Projection {
             vfs: self.vfs,
-            binding: self.index.views[index].clone(),
+            binding: self.index.views.get(&generation)?.clone(),
             immediate: false,
-        }
+        })
     }
 
     pub(super) fn views(&self) -> impl Iterator<Item = Projection<'a, P>> + '_ {
-        (0..self.index.views.len()).map(|index| self.view(index))
+        self.index
+            .views
+            .keys()
+            .filter_map(|&generation| self.view(generation))
     }
 
     pub(super) fn owner(&self, ino: Ino) -> VfsResult<Projection<'a, P>> {
-        let index = self
-            .index
-            .owners
-            .lock()
-            .get(&ino)
-            .copied()
-            .ok_or_else(hidden)?;
-        Ok(self.view(index))
+        let generation = self.index.owners.lock().get(&ino).copied();
+        generation
+            .and_then(|generation| self.view(generation))
+            .ok_or_else(hidden)
     }
 
     pub(super) fn slot(&self, parent: Ino, name: &[u8]) -> Option<Projection<'a, P>> {
-        let index = self.index.slots.get(&(parent, key(name)))?;
-        let view = self.view(*index);
-        (!view.retired()).then_some(view)
+        let generation = self.index.slots.get(&(parent, key(name)))?;
+        self.view(*generation).filter(|view| !view.retired())
     }
 }
 

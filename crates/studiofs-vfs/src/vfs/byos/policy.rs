@@ -7,6 +7,13 @@ pub(super) struct Slot<'a>(pub(super) Ino, pub(super) &'a [u8]);
 // All mutating operations are classified by their complete set of operands.
 // Both names and resolved inode identities must be checked before dispatch.
 #[derive(Clone, Copy)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the shared access check refuses the remaining mutations as writes"
+    )
+)]
 pub(super) enum Operation<'a> {
     Write(Ino),
     Setattr(Ino),
@@ -107,7 +114,7 @@ impl<P: Provider> Projection<'_, P> {
         Err(readonly())
     }
 
-    fn safe_destination(&self, Slot(parent, name): Slot<'_>) -> VfsResult<bool> {
+    pub(super) fn safe_destination(&self, Slot(parent, name): Slot<'_>) -> VfsResult<bool> {
         if parent >= super::super::FIRST_IGNORED_INO
             || self.vfs.is_scratch_inode(parent)?
             || self.vfs.inode_is_in_private_store(parent)?

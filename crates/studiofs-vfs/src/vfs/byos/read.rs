@@ -1,4 +1,4 @@
-//! Positioned reads for verified bindings only. Only tests install a file index.
+//! Positioned reads for verified bindings only.
 use super::*;
 use crate::vfs::OpenFlags;
 use bytes::Bytes;
@@ -30,10 +30,13 @@ impl Source for Request<'_> {
         self.view
             .authorize_request(self.epoch)
             .map_err(|_| Error::NotFound)?;
-        self.view
+        let bytes = self
+            .view
             .provider
             .read_range_if_match(&self.object.identity, range)
-            .await
+            .await;
+        self.view.report.object(bytes.as_ref().err());
+        bytes
     }
 }
 
@@ -58,7 +61,17 @@ pub(super) struct Handle<'a> {
 }
 
 impl Projection<'_, S3> {
+    // Inodes are never reused. Their registry owner pins the generation.
+    async fn check_open(&self, ino: Ino, flags: OpenFlags, trunc: bool) -> VfsResult<()> {
+        if StudioVfs::write_access_requested(flags, trunc) {
+            self.route(policy::Operation::Write(ino))?;
+        }
+        self.run(async |epoch| self.file_stat(epoch, ino).await.map(drop))
+            .await
+    }
+
     // None leaves the entire ordinary open/read/write/release pipeline to StudioVfs.
+    #[cfg(test)]
     pub(super) async fn open<'a>(
         &'a self,
         cache: &'a RangeCache,
@@ -69,26 +82,20 @@ impl Projection<'_, S3> {
         if !contains(ino) {
             return Ok(None);
         }
-        if StudioVfs::write_access_requested(flags, trunc) {
-            self.route(policy::Operation::Write(ino))?;
-        }
-        self.run(async |epoch| {
-            self.file_stat(epoch, ino).await?;
-            Ok(Some(Handle {
-                view: self,
-                cache,
-                ino,
-                binding: self.identity,
-            }))
-        })
-        .await
+        self.check_open(ino, flags, trunc).await?;
+        Ok(Some(Handle {
+            view: self,
+            cache,
+            ino,
+            binding: self.identity,
+        }))
     }
 }
 
 impl Handle<'_> {
     // The bridge supplies the seek offset. No ordinary file session, writer,
     // prefetch or publication is registered. Closing simply drops this borrow.
-    pub(super) async fn read(&self, offset: u64, size: u32) -> Result<Bytes, ReadError> {
+    async fn read(&self, offset: u64, size: u32) -> Result<Bytes, ReadError> {
         self.read_with(offset, size, Ok).await
     }
 
@@ -235,19 +242,14 @@ impl StudioVfs {
         trunc: bool,
         existing: bool,
     ) -> VfsResult<u64> {
-        let (view, cache) = self.projected_file(ino)?;
+        let (view, _) = self.projected_file(ino)?;
         if !existing {
             view.route(policy::Operation::Write(ino))?;
             return Err(VfsError::OperationNotSupported);
         }
-        view.ready(async |view| {
-            view.open(cache, ino, flags, trunc)
-                .await?
-                .ok_or_else(hidden)?;
-            // Inodes are never reused. Their registry owner pins the generation.
-            // Register only the descriptor, without prefetch or writer state.
-            Ok(self.handle_table.open(ino, flags, None, false).fh)
-        })
+        view.ready(async move |view| view.check_open(ino, flags, trunc).await)?;
+        // Register only the descriptor, without prefetch or writer state.
+        Ok(self.handle_table.open(ino, flags, None, false).fh)
     }
 
     pub(in crate::vfs) async fn read_projected(

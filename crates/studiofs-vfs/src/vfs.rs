@@ -76,6 +76,7 @@ mod writer_stack;
 
 pub use bootstrap::scratch_promote_entry_limit_from_env;
 /// Public VFS configuration types used by clients and tests.
+pub use byos::{ExternalAttachment, ExternalCredential, ExternalError, ExternalHealth};
 pub use config::{
     ExplicitFlushOutcome, LocalSyncPolicy, ReleaseFhOutcome, VfsConfig, VfsConfigRaw,
     VfsConfigValidated,
@@ -5675,6 +5676,7 @@ impl StudioVfs {
             vfs.background_local_payload_reclamation().await;
         });
         self.spawn_metadata_invalidation_worker();
+        self.spawn_background_task(self.clone().background_external_attachments());
         self.spawn_janitor_worker();
         self.spawn_snapshot_worker();
         self.spawn_snapshot_cleanup_worker();

@@ -2,25 +2,19 @@
 //! is required: this port never contacts a provider.
 #![cfg(all(feature = "postgres", feature = "redis", feature = "test-byos"))]
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use studiofs_data::crypto::{
     VolumeMasterKey,
     byos::{Binding, Credentials, Sealed},
 };
 use studiofs_meta::attachments::*;
-use studiofs_meta::compat::ClientCapabilities;
+use studiofs_meta::contract_harness::attachments::{
+    activate_attachments, provision_attachment_volume,
+};
 use studiofs_meta::engine::MetaFormat;
 use studiofs_meta::redb_engine::RedbMetaEngine;
-use studiofs_meta::schema::{AccessLevel, FormatInfo, ROOT_INO, shared_metadata_config};
-use studiofs_meta::shared_metadata::lifecycle::crypto::validate_volume_crypto_provisioning;
-use studiofs_meta::volume_protocol::{
-    CapabilityRole, CutoverLocalState, CutoverPhase, CutoverRequest, OfflineClientPolicy,
-};
-use studiofs_meta::{
-    MetaEngine, MetaError, MetaOpenOptions, connect_shared_metadata_admin,
-    open_meta_engine_with_options,
-};
-use uuid::Uuid;
+use studiofs_meta::schema::{AccessLevel, FormatInfo, ROOT_INO};
+use studiofs_meta::{MetaEngine, MetaError, MetaOpenOptions, open_meta_engine_with_options};
 
 const SECRET: &[u8] = b"provider-secret-value";
 
@@ -94,34 +88,10 @@ fn contract(server: &str) {
         .build()
         .unwrap();
     let dsn = std::env::var(server).expect("disposable test server required");
-    assert_eq!(url::Url::parse(&dsn).unwrap().host_str(), Some("127.0.0.1"));
-    let mut admin = rt.block_on(connect_shared_metadata_admin(&dsn)).unwrap();
-    rt.block_on(admin.backend.provision_schema()).unwrap();
     let tmp = studiofs_test_support::workspace_target_tempdir("attachments-");
-    let mut fmt = studiofs_meta::contract_harness::contract_format_info("attachments");
-    fmt.uuid = Uuid::new_v4().to_string();
-    fmt.name = format!("attachments-{}", fmt.uuid);
-    fmt.data_prefix = format!("{}/objects/", fmt.name);
-    let identity = validate_volume_crypto_provisioning(fmt.block_size, &fmt.encryption).unwrap();
-    let id = rt
-        .block_on(admin.backend.create_volume(
-            &fmt.name,
-            &fmt.uuid,
-            fmt.encryption.enabled,
-            &identity,
-        ))
+    let (fmt, checkpoint) = rt
+        .block_on(provision_attachment_volume(&dsn, &tmp.path().join("seed")))
         .unwrap();
-    fmt.metadata = shared_metadata_config(&admin.metadata_dsn, id);
-    let seed = RedbMetaEngine::open(tmp.path().join("seed")).unwrap();
-    seed.set_format_info(&fmt).unwrap();
-    seed.init_root(0, 0).unwrap();
-    let checkpoint = seed.export_serving_checkpoint_bytes().unwrap();
-    rt.block_on(admin.backend.seed_initial_metadata_state(
-        id,
-        &checkpoint,
-        &serde_json::to_vec(&fmt).unwrap(),
-    ))
-    .unwrap();
 
     // Before activation both operations refuse without creating any state.
     let early = client(&tmp.path().join("early"), &fmt, &checkpoint);
@@ -135,50 +105,7 @@ fn contract(server: &str) {
     early.prepare_for_close().unwrap();
     drop(early);
 
-    let actor = ClientCapabilities::for_backend(fmt.metadata.backend);
-    let mut epoch = None;
-    let step = |feature: &str, phase, roles: &[CapabilityRole], offline| CutoverRequest {
-        feature: feature.into(),
-        phase,
-        roles: roles.iter().copied().collect(),
-        write_requirement: None,
-        offline_client_policy: offline,
-    };
-    let mut steps = Vec::new();
-    for name in ["byos.namespace.v1", "byos.history.v1"] {
-        for phase in [CutoverPhase::Expand, CutoverPhase::Migrate] {
-            steps.push(step(
-                name,
-                phase,
-                &[],
-                OfflineClientPolicy::BlockUnknownWork,
-            ));
-        }
-    }
-    steps.push(step(
-        "byos.namespace.v1",
-        CutoverPhase::Activate,
-        &[
-            CapabilityRole::Read,
-            CapabilityRole::Write,
-            CapabilityRole::Maintain,
-        ],
-        OfflineClientPolicy::AcceptFence,
-    ));
-    for request in &steps {
-        let report = rt
-            .block_on(admin.backend.execute_feature_cutover(
-                id,
-                &fmt.uuid,
-                epoch,
-                request,
-                &actor,
-                "attachments-test",
-                &CutoverLocalState::default(),
-            ))
-            .unwrap();
-        epoch = Some(report.next_epoch);
-    }
+    rt.block_on(activate_attachments(&dsn, &fmt)).unwrap();
 
     let a = client(&tmp.path().join("a"), &fmt, &checkpoint);
     let b = client(&tmp.path().join("b"), &fmt, &checkpoint);
@@ -307,11 +234,6 @@ fn contract(server: &str) {
     for peer in [a, b] {
         peer.prepare_for_close().unwrap();
     }
-    rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(5), admin.backend.abort())
-            .await
-            .unwrap();
-    });
 }
 
 #[test]

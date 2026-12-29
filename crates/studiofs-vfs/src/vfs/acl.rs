@@ -157,6 +157,10 @@ impl StudioVfs {
 
     /// Computes effective access for an inode by walking up namespace ACL rules and caching the result.
     pub(super) fn effective_access_level(&self, ino: Ino) -> VfsResult<AccessLevel> {
+        if super::byos::contains(ino) {
+            self.enforce_projected_access(ino, AccessLevel::ReadOnly)?;
+            return Ok(AccessLevel::ReadOnly);
+        }
         if self.is_synthesized_ignored_ino(ino) {
             let ignored = self
                 .ignored_entry(ino)
@@ -361,6 +365,9 @@ impl StudioVfs {
         );
         self.enforce_metadata_serving_lifecycle()?;
         self.enforce_snapshot_mount_fence(ino)?;
+        if super::byos::contains(ino) {
+            return self.enforce_projected_access(ino, required);
+        }
         if private_guard {
             self.reject_private_store_ino(ino)?;
         }

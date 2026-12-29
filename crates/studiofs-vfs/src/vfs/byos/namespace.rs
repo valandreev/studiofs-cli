@@ -1,16 +1,30 @@
-//! Shared namespace dispatch. Only the in-memory test fixture installs an index.
+//! Shared namespace dispatch over the current set of bindings.
 use super::*;
-use futures::FutureExt;
 use policy::{Operation, Slot};
 use registry::{Index, Registry};
 
-type Listing = (Vec<DirEntry>, HashMap<Ino, InodeAttr>);
+pub(super) type Listing = (Vec<DirEntry>, HashMap<Ino, InodeAttr>);
 
-#[derive(Default)]
 pub(in crate::vfs) struct Namespace {
     pub(in crate::vfs) rename_commit: parking_lot::Mutex<()>,
+    #[cfg(test)]
     metadata: std::sync::OnceLock<Arc<dyn Dispatch>>,
     pub(in crate::vfs) files: std::sync::OnceLock<Files>,
+    pub(super) cold: cold::Loader,
+    pub(super) control: live::Control,
+}
+
+impl Namespace {
+    pub(in crate::vfs) fn new(cache_dir: &std::path::Path, cache_size: u64) -> Self {
+        Self {
+            rename_commit: parking_lot::Mutex::default(),
+            #[cfg(test)]
+            metadata: std::sync::OnceLock::new(),
+            files: std::sync::OnceLock::new(),
+            cold: cold::Loader::default(),
+            control: live::Control::new(cache_dir, cache_size),
+        }
+    }
 }
 
 pub(in crate::vfs) struct Files {
@@ -19,6 +33,12 @@ pub(in crate::vfs) struct Files {
 }
 
 pub(in crate::vfs) trait Dispatch: Send + Sync {
+    fn check_access(
+        self: Arc<Self>,
+        vfs: &StudioVfs,
+        ino: Ino,
+        required: AccessLevel,
+    ) -> VfsResult<()>;
     fn check_unlink(self: Arc<Self>, vfs: &StudioVfs, parent: Ino, name: &[u8]) -> VfsResult<()>;
     fn check_rmdir(self: Arc<Self>, vfs: &StudioVfs, parent: Ino, name: &[u8]) -> VfsResult<()>;
     fn check_rename(
@@ -60,7 +80,21 @@ impl StudioVfs {
         if let Some(files) = self.byos.files.get() {
             return Some(files.index.read().clone());
         }
-        self.byos.metadata.get().cloned()
+        #[cfg(test)]
+        return self.byos.metadata.get().cloned();
+        #[cfg(not(test))]
+        None
+    }
+
+    /// Inherited read access for an external inode. Any other request is refused
+    /// here, because every ordinary mutation checks its operands first.
+    pub(in crate::vfs) fn enforce_projected_access(
+        &self,
+        ino: Ino,
+        required: AccessLevel,
+    ) -> VfsResult<()> {
+        let projections = self.projections().ok_or_else(hidden)?;
+        projections.check_access(self, ino, required)
     }
 
     /// Run the final policy check at a namespace commit boundary. Hold the guard
@@ -69,11 +103,12 @@ impl StudioVfs {
         &self,
         check: impl FnOnce(Arc<dyn Dispatch>) -> VfsResult<()>,
     ) -> VfsResult<Option<parking_lot::MutexGuard<'_, ()>>> {
-        let Some(projections) = self.projections() else {
+        if self.projections().is_none() {
             return Ok(None);
-        };
+        }
         let guard = self.byos.rename_commit.lock();
-        check(projections)?;
+        // A connect can reserve its slot while this waited for the lock.
+        self.projections().map_or(Ok(()), check)?;
         Ok(Some(guard))
     }
 }
@@ -86,17 +121,21 @@ impl Registry<'_, super::tests::Fake> {
     }
 }
 
-// Never block a synchronous metadata callback or start a provider runtime.
-impl<P: Provider> Projection<'_, P> {
-    pub(super) fn ready<T>(mut self, op: impl AsyncFnOnce(&Self) -> VfsResult<T>) -> VfsResult<T> {
-        self.immediate = true;
-        op(&self)
-            .now_or_never()
-            .unwrap_or(Err(VfsError::WouldBlock))
+impl<P: Provider + 'static> Dispatch for Index<P> {
+    fn check_access(
+        self: Arc<Self>,
+        vfs: &StudioVfs,
+        ino: Ino,
+        required: AccessLevel,
+    ) -> VfsResult<()> {
+        let view = Registry { vfs, index: self }.owner(ino)?;
+        if required == AccessLevel::ReadWrite {
+            view.route(Operation::Write(ino))?;
+        }
+        view.epoch()?;
+        view.node(ino).map(drop)
     }
-}
 
-impl<P: Provider> Dispatch for Index<P> {
     fn check_unlink(self: Arc<Self>, vfs: &StudioVfs, parent: Ino, name: &[u8]) -> VfsResult<()> {
         Registry { vfs, index: self }.route(Operation::Unlink(Slot(parent, name)))?;
         Ok(())
@@ -156,37 +195,18 @@ impl<P: Provider> Dispatch for Index<P> {
             }
             registry.slot(parent, name)?
         };
-        Some(view.ready(async |view| view.lookup(parent, name).await))
+        let name = name.to_vec();
+        Some(view.ready(async move |view| view.lookup(parent, &name).await))
     }
 
     fn getattr(self: Arc<Self>, vfs: &StudioVfs, ino: Ino) -> VfsResult<InodeAttr> {
         let view = Registry { vfs, index: self }.owner(ino)?;
-        view.ready(async |view| view.getattr(ino).await)
+        view.ready(async move |view| view.getattr(ino).await)
     }
 
     fn list(self: Arc<Self>, vfs: &StudioVfs, ino: Ino, attrs: bool) -> VfsResult<Listing> {
         let view = Registry { vfs, index: self }.owner(ino)?;
-        view.ready(async |view| {
-            view.run(async |epoch| {
-                let dir = view.resolve(epoch, ino).await?;
-                let inventory = view.list(epoch, &dir).await?;
-                let mut entries = Vec::with_capacity(inventory.children.len());
-                let mut attributes = HashMap::new();
-                for (name, size) in &inventory.children {
-                    let child = view.child(&dir, name, size.is_none())?;
-                    entries.push(DirEntry {
-                        name: name.as_bytes().to_vec(),
-                        ino: child.attr.ino,
-                        kind: child.attr.kind,
-                    });
-                    if attrs {
-                        attributes.insert(child.attr.ino, view.attributes(epoch, child).await?);
-                    }
-                }
-                Ok((entries, attributes))
-            })
-            .await
-        })
+        view.ready(async move |view| view.entries(ino, attrs).await)
     }
 
     fn append(

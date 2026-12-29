@@ -625,7 +625,7 @@ async fn bounded_scan_never_exposes_partial_inventory() {
     let fake = Fake::default();
     for path in ["endless", "oversized", "over_with_omissions"] {
         assert!(matches!(
-            inventory::scan(&fake, path, || Ok(())).await,
+            inventory::scan(&fake, path, || Ok(()), |_| ()).await,
             Err(ErrorKind::FileTooLarge)
         ));
     }
@@ -1005,6 +1005,9 @@ fn shared_namespace_routes_distinct_roots_and_retires_only_one() {
             assert_eq!(children.len(), 2);
             let file = vfs.lookup(attr.ino, b"z").unwrap();
             assert_eq!(children[1].attr.as_ref().unwrap().ino, file.ino);
+            // The first listing answers sizes itself. A warm stat then wins.
+            assert_eq!(children[1].attr.as_ref().unwrap().size, 4);
+            let children = vfs.readdir_with_attrs(attr.ino).unwrap();
             assert_eq!(children[1].attr.as_ref().unwrap().size, 5);
             assert_eq!(vfs.getattr(file.ino).unwrap().mode, 0o444);
             let dir = vfs.lookup(attr.ino, b"dir").unwrap();
