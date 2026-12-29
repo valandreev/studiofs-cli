@@ -5086,6 +5086,123 @@ mod tests {
         drop(handle);
     }
 
+    // Avoid libc's buffered readdir so lease expiry occurs between kernel requests.
+    fn snapshot_directory_page(dir: &std::fs::File) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let mut page = [0u8; 128];
+        // SAFETY: dir stays open and page is writable for the supplied length.
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                dir.as_raw_fd(),
+                page.as_mut_ptr(),
+                page.len(),
+            )
+        };
+        usize::try_from(n).map_err(|_| std::io::Error::last_os_error())
+    }
+
+    #[test]
+    #[ignore = "requires /dev/fuse and fusermount3 on a Linux host"]
+    fn mounted_snapshot_placeholder() {
+        let fixture =
+            studiofs_vfs::contract_harness::ContractVfsFixture::new("linux-snapshot").unwrap();
+        let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let vfs = fixture
+            .verified_snapshot_for_bridge(expired.clone())
+            .unwrap();
+        let expected = vfs.lookup(1, b"offline").unwrap();
+        let ordinary = vfs.lookup(1, b"ordinary").unwrap();
+        let mount = studiofs_test_support::workspace_target_tempdir("snapshot-fuse-");
+        let path = mount.path().to_owned();
+        let state = super::SessionState::new(
+            vfs,
+            fixture.runtime().handle().clone(),
+            true,
+            default_connection_config(),
+        );
+        let mut session = super::Session::mount(state, &path, "snapshot-test").unwrap();
+        let worker = thread::spawn(move || {
+            let guard = UnmountGuard::new(path.clone());
+            let offline = path.join("offline");
+            let attr = std::fs::metadata(&offline).unwrap();
+            assert!(attr.is_dir());
+            assert_eq!(attr.ino(), expected.ino);
+            assert_eq!(attr.mode() & 0o777, 0o555);
+            assert_eq!(
+                std::fs::metadata(path.join("ordinary")).unwrap().ino(),
+                ordinary.ino
+            );
+            assert!(std::fs::read(path.join("ordinary")).unwrap().is_empty());
+            assert_eq!(
+                std::fs::File::create(path.join("new"))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EROFS)
+            );
+            for error in [
+                std::fs::read_dir(&offline).unwrap_err(),
+                std::fs::read(&offline).unwrap_err(),
+                std::fs::metadata(offline.join("child")).unwrap_err(),
+                std::fs::read(offline.join("child")).unwrap_err(),
+                get_xattr(&offline, b"user.test").unwrap_err(),
+                list_xattrs(&offline).unwrap_err(),
+            ] {
+                assert_eq!(error.raw_os_error(), Some(libc::EHOSTUNREACH), "{error}");
+            }
+            {
+                use std::os::unix::fs::DirEntryExt;
+                let entries = std::fs::read_dir(&path)
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect::<Vec<_>>();
+                let mut roots = entries.iter().filter(|e| e.file_name() == "offline");
+                assert_eq!(roots.next().unwrap().ino(), expected.ino);
+                assert!(roots.next().is_none());
+                let mut pages = entries
+                    .iter()
+                    .map(|e| e.file_name())
+                    .filter(|n| n.as_bytes().starts_with(b"page-"))
+                    .collect::<Vec<_>>();
+                pages.sort();
+                assert_eq!(
+                    pages,
+                    (0..128)
+                        .map(|i| std::ffi::OsString::from(format!("page-{i:03}")))
+                        .collect::<Vec<_>>()
+                );
+            }
+            let mut dir = std::fs::File::open(&path).unwrap();
+            assert!(snapshot_directory_page(&dir).unwrap() > 0);
+            assert!(snapshot_directory_page(&dir).unwrap() > 0);
+            expired.store(true, Ordering::Release);
+            assert_eq!(
+                snapshot_directory_page(&dir).unwrap_err().raw_os_error(),
+                Some(libc::EACCES)
+            );
+            dir.rewind().unwrap();
+            assert_eq!(
+                snapshot_directory_page(&dir).unwrap_err().raw_os_error(),
+                Some(libc::EACCES)
+            );
+            drop(dir);
+            assert!(
+                Command::new("fusermount3")
+                    .arg("-u")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            guard.disarm();
+        });
+        let result = session.run();
+        worker.join().unwrap();
+        result.unwrap();
+        drop(session);
+        mount.close().unwrap();
+    }
+
     #[test]
     fn snapshot_placeholder_directory_open_and_xattrs() {
         let fixture =

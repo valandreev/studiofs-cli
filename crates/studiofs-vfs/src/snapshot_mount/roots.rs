@@ -234,3 +234,72 @@ impl View<'_> {
         self.vfs.read(node.ordinary()?, offset, size).await
     }
 }
+
+/// Build a fixed local artifact for bridge tests. Only the writer sees the
+/// mutable database. Admission reads back the persisted bytes against the pin.
+#[cfg(feature = "test-utils")]
+pub(crate) fn bridge_artifact(
+    path: &Path,
+) -> studiofs_meta::MetaResult<(Arc<studiofs_meta::RedbMetaEngine>, RootIndex)> {
+    use studiofs_meta::snapshot::root_manifest::{Cut, Manifest};
+    use studiofs_meta::snapshot::{
+        SnapshotCreationState, SnapshotCut, SnapshotOrigin, SnapshotRetention,
+    };
+    use studiofs_meta::{MetaFsOps, RedbMetaEngine};
+
+    let now = Timestamp::UNIX_EPOCH;
+    let mut format = studiofs_meta::contract_harness::contract_format_info("bridge");
+    format.uuid = uuid::Uuid::from_bytes([1; 16]).to_string();
+    let volume = SnapshotVolumeContext::new(1, &format.name, &format.uuid).unwrap();
+    let snapshot_id = SnapshotId::from_cut(&format.name, now).unwrap();
+    let cut = SnapshotCut::new(1, 7, now).unwrap();
+    let pin = Cut {
+        snapshot: snapshot_id.clone(),
+        volume: [1; 16],
+        head: cut.cut_version(),
+        revision: 1,
+    };
+    let manifest = Manifest::capture(
+        pin.clone(),
+        vec![Root {
+            parent: 1,
+            name: b"offline".to_vec(),
+            attachment: [2; 16],
+            root: [3; 16],
+            generation: 1,
+        }],
+    )
+    .unwrap();
+    let proof = SnapshotSha256::from_bytes(Sha256::digest(manifest.encode().unwrap()).into());
+    let db = RedbMetaEngine::open(path)?;
+    db.set_format_info(&format)?;
+    db.init_root(0, 0)?;
+    db.create_file(1, b"ordinary", 0, 0, 0o644)?;
+    for i in 0..128 {
+        db.create_file(1, format!("page-{i:03}").as_bytes(), 0, 0, 0o644)?;
+    }
+    db.persist_snapshot_roots(&manifest)?;
+    drop(db);
+
+    let catalog = SnapshotCatalogEntry {
+        snapshot_id,
+        volume,
+        cut,
+        origin: SnapshotOrigin::Manual,
+        lifecycle: SnapshotLifecycle::Ready,
+        creation_state: SnapshotCreationState::Completed,
+        retention: SnapshotRetention::manual(None).unwrap(),
+        ready_at: Some(now),
+        expires_at: None,
+        artifact: None,
+        failure: None,
+    };
+    let roots = verify(
+        path,
+        &catalog,
+        &SnapshotCatalogRoots::Required { cut: pin, proof },
+        Target::Internal,
+    )
+    .expect("verify synthetic snapshot artifact");
+    Ok((Arc::new(RedbMetaEngine::open_read_only(path)?), roots))
+}
