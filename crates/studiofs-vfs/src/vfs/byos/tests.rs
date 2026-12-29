@@ -1078,6 +1078,8 @@ fn shared_namespace_preserves_preexisting_ordinary_collision() {
         assert!(vfs.lookup(parent, b"Mount").is_err());
         assert!(vfs.getattr(root).is_err());
         assert_eq!(vfs.readdir(parent).unwrap().len(), 1);
+        assert!(vfs.rmdir(parent, b"Mount").is_err());
+        protected(vfs.rename(parent, b"MOUNT", parent, b"Mount", true));
         vfs.rmdir(parent, b"MOUNT").unwrap();
         assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
     });
@@ -1158,6 +1160,11 @@ fn shared_namespace_local_source_can_move_away_from_collision() {
         registry::Registry::new(vec![first])
             .unwrap()
             .install_fixture();
+        assert!(vfs.unlink(parent, b"Mount").is_err());
+        assert!(
+            vfs.rename(parent, b"Mount", parent, b"saved", false)
+                .is_err()
+        );
         vfs.rename(parent, b"MOUNT", parent, b"saved", false)
             .unwrap();
         assert_eq!(vfs.lookup(parent, b"saved").unwrap().ino, local.ino);
@@ -1302,8 +1309,23 @@ fn shared_namespace_review_plain_thread_needs_no_runtime() {
 }
 
 #[test]
+fn shared_namespace_excluded_root_keeps_ordinary_rename() {
+    fixture(async |vfs, _| {
+        let first = binding(vfs, ROOT_INO, ".trash", 2, 2);
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+        vfs.mkdir(ROOT_INO, b"other", 0, 0, 0o755).unwrap();
+        vfs.rename(ROOT_INO, b"other", ROOT_INO, b".trash", false)
+            .unwrap();
+        vfs.rmdir(ROOT_INO, b".trash").unwrap();
+    });
+}
+
+#[test]
 fn shared_namespace_review_excluded_ancestor_preserves_local_child() {
     fixture(async |vfs, parent| {
+        vfs.mkdir(ROOT_INO, b"other", 0, 0, 0o755).unwrap();
         let first = view(vfs, parent);
         let root = first.root;
         let local = vfs.mkdir(parent, b"Mount", 0, 0, 0o755).unwrap().ino;
@@ -1315,5 +1337,12 @@ fn shared_namespace_review_excluded_ancestor_preserves_local_child() {
             .install_fixture();
         assert!(vfs.getattr(root).is_err());
         assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, local);
+        vfs.rename(parent, b"Mount", parent, b"saved", false)
+            .unwrap();
+        vfs.rename(parent, b"saved", parent, b"Mount", false)
+            .unwrap();
+        vfs.rmdir(parent, b"Mount").unwrap();
+        vfs.rmdir(ROOT_INO, b".trash").unwrap();
+        vfs.rmdir(ROOT_INO, b"other").unwrap();
     });
 }
