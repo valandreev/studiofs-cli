@@ -29,8 +29,10 @@ pub const INITIAL_POLICY_EPOCH: u64 = 1;
 
 // Published mupdate removes one feature per Deactivate. Either surviving
 // write capability prevents it from lowering the floor back to 1 (ADR 0024).
-const BYOS: [&str; 2] = ["byos.namespace.v1", "byos.history.v1"];
+pub(crate) const BYOS: [&str; 2] = ["byos.namespace.v1", "byos.history.v1"];
 const BYOS_FLOOR: u16 = 2;
+// Released binaries can never activate. `test-byos` refuses release profiles.
+const BYOS_ACTIVATION: bool = cfg!(any(test, feature = "test-byos"));
 const BYOS_RECOVERY: &str = "BYOS activation is irreversible. Preserve the journal and staged payloads. Use a BYOS-capable client for recovery before publishing.";
 
 fn byos_required(sets: &ProtocolRequirements) -> bool {
@@ -98,6 +100,22 @@ pub struct VolumeProtocol {
     pub write_requirement: u16,
     /// Required sets, checkpoint identity and feature states.
     pub requirements: ProtocolRequirements,
+}
+
+impl VolumeProtocol {
+    /// Whether every admitted reader, writer and maintainer understands
+    /// attachments. Partial or unfenced activation never counts.
+    #[must_use]
+    pub fn byos_activated(&self) -> bool {
+        let sets = &self.requirements;
+        self.write_requirement >= BYOS_FLOOR
+            && BYOS.iter().all(|name| {
+                sets.features.get(*name) == Some(&FeatureState::Required)
+                    && sets.read.contains(*name)
+                    && sets.write.contains(*name)
+                    && sets.maintain.contains(*name)
+            })
+    }
 }
 
 /// Why a policy change or a stored policy was rejected.
@@ -508,7 +526,7 @@ fn check_transition(
     let ceiling = if byos_required(new) {
         // Internal proof only. Neither the shipping binary nor a raw policy
         // update can claim level 2. Keep ordinary writer stamps at level 1.
-        if !cfg!(test)
+        if !BYOS_ACTIVATION
             || !request.is_some_and(|r| {
                 r.feature == BYOS[0]
                     && r.phase == CutoverPhase::Activate
@@ -889,7 +907,7 @@ pub(crate) fn build_proposed_protocol(
     request: &CutoverRequest,
 ) -> Result<VolumeProtocol, ProtocolRejection> {
     if BYOS.contains(&request.feature.as_str()) {
-        if !cfg!(test) {
+        if !BYOS_ACTIVATION {
             return Err(ProtocolRejection::CutoverRefused(
                 "BYOS is unavailable. Keep the current volume policy and preserve local work."
                     .into(),

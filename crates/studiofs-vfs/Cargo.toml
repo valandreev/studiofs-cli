@@ -10,6 +10,8 @@ workspace = true
 
 [features]
 test-utils = []
+# Test-only external attachment activation; refused by release profiles.
+test-byos = ["studiofs-meta/test-byos"]
 # Experimental in-process observer. No collection until explicitly enabled.
 local-demand = []
 shared-demand = ["local-demand", "studiofs-meta/redis", "dep:redis", "dep:tokio-postgres"]

@@ -104,7 +104,7 @@ impl Rows<'_> {
 
 impl Pair {
     // Verify the source before substituting only the destination transport.
-    #[cfg(all(feature = "redis", feature = "postgres"))]
+    #[cfg(all(test, feature = "redis", feature = "postgres"))]
     pub(crate) fn rebind(
         &self,
         export: &mut SharedVolumeExport,

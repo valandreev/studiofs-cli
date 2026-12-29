@@ -104,7 +104,7 @@ impl ClientCapabilities {
     /// Capabilities of the current baseline binary for `backend`.
     #[must_use]
     pub fn for_backend(backend: MetadataBackend) -> Self {
-        Self {
+        let client = Self {
             backend,
             volume_format: SHARED_VOLUME_FORMAT,
             read: BTreeSet::from([
@@ -122,7 +122,18 @@ impl ClientCapabilities {
             checkpoint_format: SERVING_CHECKPOINT_FORMAT,
             checkpoint_schema: SERVING_CHECKPOINT_SCHEMA,
             local_formats: vec![LOCAL_METADATA_LAYOUT, LOCAL_PAYLOAD_INDEX_FORMAT],
-        }
+        };
+        #[cfg(feature = "test-byos")]
+        let client = {
+            let mut client = client;
+            for name in crate::volume_protocol::BYOS {
+                client.read.insert(name);
+                client.write.insert(name);
+                client.maintain.insert(name);
+            }
+            client
+        };
+        client
     }
 
     /// Oldest supported rolling-upgrade writer on this backend (0.2.5 for
@@ -131,6 +142,8 @@ impl ClientCapabilities {
     pub fn oldest_supported(backend: MetadataBackend) -> Self {
         let mut client = Self::for_backend(backend);
         client.read = BTreeSet::from(BASELINE_WRITE_CAPABILITIES);
+        client.write = BTreeSet::from(BASELINE_WRITE_CAPABILITIES);
+        client.maintain = BTreeSet::from([CAP_MAINTENANCE_PAYLOAD_GC_V2]);
         if backend == MetadataBackend::RedisCompatible {
             client.read.insert(CAP_EVENT_REPLACE_BASE_SLICES_V1);
         }

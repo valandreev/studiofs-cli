@@ -52,7 +52,7 @@ async fn byos_admin_round_trip() {
         .unwrap();
     let ordinary = source.export_volume(vol).await.unwrap();
     let permit = Protection::Disposable;
-    expand(&mut source.client, &permit).await.unwrap();
+    expand(&mut source.client).await.unwrap();
     assert_eq!(source.export_volume(vol).await.unwrap(), ordinary);
     let mut request = attach();
     request.expected.head = 0;
@@ -108,7 +108,7 @@ async fn byos_admin_round_trip() {
             .get::<_, i64>(0),
         0
     );
-    expand(&mut dst.client, &permit).await.unwrap();
+    expand(&mut dst.client).await.unwrap();
     let mut changed = export.clone();
     changed.state.generation += 1;
     assert!(
@@ -204,7 +204,7 @@ async fn valkey_round_trip(export: &SharedVolumeExport, pair: &attachments::Pair
     let pair = sidecar.unwrap().rebind(&mut back, "", &permit).unwrap();
     let mut pg = fixture().await;
     pg.provision_schema().await.unwrap();
-    expand(&mut pg.client, &permit).await.unwrap();
+    expand(&mut pg.client).await.unwrap();
     let vol = attachments::paired_restore(&mut pg.client, &back, &pair, &permit)
         .await
         .unwrap();

@@ -143,6 +143,8 @@
 //! (`retained_restore_gate`, `FileSessionOperation` permits) and before
 //! `deferred.inner`, `LockTier` locks, and `redb` transactions, and is never
 //! held across an `.await`. It is outside `LockTier` and `LockOrderGuard`.
+//! Changes of the installed projection set take it too, before the index lock, so
+//! a final policy check sees the previous or the next complete set.
 //! It orders namespace callbacks of one mount only. Foreign metadata apply does
 //! not take it, so a peer rename can still move a projection ancestor.
 //!

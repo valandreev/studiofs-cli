@@ -766,7 +766,7 @@ impl LocalDiagnosticsClient {
                     }
                     if !(min..=min.max(FIND_PROTOCOL_VERSION)).contains(&session.protocol_version) {
                         if min == BYOS_PROTOCOL_VERSION {
-                            return Err(byos_unavailable().into());
+                            return Err(ByosFailure::NotEnabled.error().into());
                         }
                         return Err(DiagnosticsClientError {
                             code: "unsupported".into(),
@@ -791,33 +791,48 @@ impl LocalDiagnosticsClient {
         Ok(stream)
     }
 
-    pub(crate) async fn byos(&self, operation: ByosOperation, path: String) -> Result<()> {
+    /// Performs one attachment operation. Errors carry only fixed local text.
+    pub(crate) async fn byos(
+        &self,
+        operation: ByosOperation,
+    ) -> Result<Option<ByosAttachmentStatus>> {
+        let (limit, unknown) = match &operation {
+            ByosOperation::Check => (collector::DEADLINE, ByosFailure::Unavailable),
+            // Bounded source validation, then the shared commit.
+            ByosOperation::Connect { .. } => (Duration::from_secs(120), ByosFailure::Unknown),
+            ByosOperation::Disconnect { .. } => (Duration::from_secs(60), ByosFailure::Unknown),
+        };
         let request = DiagnosticsRequest::Byos(ByosRequest {
             auth_token: self.discovery.auth_token.clone(),
-            operation,
-            path,
+            request: operation,
         });
-        if serde_json::to_vec(&request)?.len() >= MAX_DIAGNOSTICS_REQUEST_FRAME_BYTES {
-            anyhow::bail!("BYOS request exceeds frame limit");
+        if serde_json::to_vec(&request).map_or(usize::MAX, |frame| frame.len())
+            >= MAX_DIAGNOSTICS_REQUEST_FRAME_BYTES
+        {
+            return Err(ByosFailure::InvalidSource.error().into());
         }
-        // Do not forward arbitrary peer messages or deserialize errors to stderr.
-        let result = tokio::time::timeout(collector::DEADLINE, async {
-            let stream = self.connect(Some(BYOS_PROTOCOL_VERSION)).await?;
-            send_request(stream, request).await
-        })
+        let stream = tokio::time::timeout(
+            collector::DEADLINE,
+            self.connect(Some(BYOS_PROTOCOL_VERSION)),
+        )
         .await;
-        match result {
-            Ok(Ok(DiagnosticsResponse::Error { code, .. })) if code == "feature_unavailable" => {
-                Err(byos_unavailable().into())
-            }
-            Ok(Err(error))
-                if error
+        let stream = match stream {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                let code = error
                     .downcast_ref::<DiagnosticsClientError>()
-                    .is_some_and(|e| e.code == "feature_unavailable") =>
-            {
-                Err(byos_unavailable().into())
+                    .map_or("", |error| error.code.as_str());
+                return Err(ByosFailure::from_code(code).error().into());
             }
-            _ => anyhow::bail!("BYOS control unavailable. Check the live mount and local access."),
+            Err(_) => return Err(ByosFailure::Unavailable.error().into()),
+        };
+        // Once sent, a lost reply leaves the outcome open.
+        match tokio::time::timeout(limit, send_request(stream, request)).await {
+            Ok(Ok(DiagnosticsResponse::Byos { attachment })) => Ok(attachment),
+            Ok(Ok(DiagnosticsResponse::Error { code, .. })) => {
+                Err(ByosFailure::from_code(&code).error().into())
+            }
+            _ => Err(unknown.error().into()),
         }
     }
 

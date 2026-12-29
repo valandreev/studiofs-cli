@@ -1,15 +1,8 @@
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Expansion requires the closed ADR 0024 protection gate"
-    )
-)]
 //! Opt-in expansion only. Nothing here runs in the normal migration chain.
 use crate::pg_engine::migrations::SCHEMA_ADVISORY_LOCK;
 use crate::shared_metadata::byos::*;
 use tokio_postgres::{Client, Transaction};
-mod credentials;
+pub(super) mod credentials;
 
 impl From<tokio_postgres::Error> for Error {
     fn from(_: tokio_postgres::Error) -> Self {
@@ -17,7 +10,7 @@ impl From<tokio_postgres::Error> for Error {
     }
 }
 
-pub(super) async fn expand(client: &mut Client, _permit: &Protection) -> Result<()> {
+pub(super) async fn expand(client: &mut Client) -> Result<()> {
     let tx = client.transaction().await?;
     tx.execute("SELECT pg_advisory_xact_lock($1)", &[&SCHEMA_ADVISORY_LOCK])
         .await?;
@@ -54,11 +47,10 @@ CREATE TABLE IF NOT EXISTS byos_v1_stream (
     Ok(())
 }
 
-struct Pg<'a> {
-    client: &'a mut Client,
-    volume: Id,
-    _permit: &'a Protection,
-    seal: &'a mut credentials::Seal<'a>,
+pub(super) struct Pg<'a> {
+    pub(super) client: &'a mut Client,
+    pub(super) volume: Id,
+    pub(super) seal: &'a mut credentials::Seal<'a>,
 }
 impl Backend for Pg<'_> {
     fn execute<'a>(&'a mut self, ctx: &'a RemoteCallContext, command: Command<'a>) -> Call<'a> {
@@ -88,15 +80,19 @@ pub(super) async fn load(
     head: u64,
     lock: bool,
 ) -> Result<Stream> {
+    let expanded: bool = tx
+        .query_one("SELECT to_regclass('byos_v1_state') IS NOT NULL", &[])
+        .await?
+        .try_get(0)?;
+    if !expanded {
+        return Err(Error::Absent);
+    }
     let query = if lock {
         "SELECT schema_version,revision,floor,checkpoint_head,image FROM byos_v1_state WHERE vol=$1 FOR UPDATE"
     } else {
         "SELECT schema_version,revision,floor,checkpoint_head,image FROM byos_v1_state WHERE vol=$1"
     };
-    let row = tx
-        .query_opt(query, &[&vol])
-        .await?
-        .ok_or(Error::Unavailable)?;
+    let row = tx.query_opt(query, &[&vol]).await?.ok_or(Error::Absent)?;
     if row.try_get::<_, i16>(0)? != 1 {
         return Err(Error::Unavailable);
     }
@@ -132,7 +128,48 @@ pub(super) async fn load(
     })
 }
 impl Pg<'_> {
-    async fn run(&mut self, command: Command<'_>) -> Result<Reply> {
+    // Every peer polls this. One repeatable snapshot gives a consistent cut
+    // without queueing behind, or blocking, ordinary publication.
+    async fn sample(&mut self) -> Result<Stream> {
+        let tx = self
+            .client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await?;
+        let row = tx
+            .query_one(
+                "SELECT v.vol,m.version FROM volumes v JOIN metadata_state m ON m.vol=v.vol
+                 WHERE v.uuid=$1",
+                &[&uuid::Uuid::from_bytes(self.volume).to_string()],
+            )
+            .await?;
+        let vol = row.try_get(0)?;
+        let head = counter(row.try_get(1)?)?;
+        let stream = load(&tx, vol, self.volume, head, false).await?;
+        stream.current()?;
+        tx.commit().await?;
+        Ok(stream)
+    }
+
+    /// Current ordinary head, for the first empty image of a volume.
+    pub(super) async fn head(&mut self) -> Result<u64> {
+        let row = self
+            .client
+            .query_one(
+                "SELECT m.version FROM volumes v JOIN metadata_state m ON m.vol=v.vol
+                 WHERE v.uuid=$1",
+                &[&uuid::Uuid::from_bytes(self.volume).to_string()],
+            )
+            .await?;
+        counter(row.try_get(0)?)
+    }
+
+    pub(super) async fn run(&mut self, command: Command<'_>) -> Result<Reply> {
+        if matches!(command, Command::Read) {
+            return Ok(Reply::Stream(self.sample().await?));
+        }
         let tx = self.client.transaction().await?;
         // Acquire the parent key-share lock before metadata_state on Restore so
         // the FK insert into byos_v1_state matches admin load/destroy's
@@ -189,7 +226,6 @@ impl Pg<'_> {
         let stream = load(&tx, vol, self.volume, head, true).await?;
         let mut image = stream.current()?;
         let reply = match command {
-            Command::Read => Reply::Stream(stream),
             Command::Checkpoint => {
                 let update = "UPDATE byos_v1_state SET floor=revision,
                               checkpoint_head=$2,image=$3 WHERE vol=$1";
@@ -247,9 +283,19 @@ AND COALESCE((SELECT policy_epoch FROM volume_protocol WHERE vol=$1),0)=$7",
                 {
                     return Err(Error::Denied);
                 }
+                // Peers wake through the ordinary metadata channel. Delivery
+                // is transactional and the periodic poll covers a lost hint.
+                tx.execute(
+                    "SELECT pg_notify($1, $2)",
+                    &[
+                        &crate::pg_engine::PgMetaEngine::metadata_notify_channel(vol),
+                        &head.to_string(),
+                    ],
+                )
+                .await?;
                 Reply::Applied(event.identity)
             }
-            Command::Restore(..) => return Err(Error::Conflict),
+            Command::Read | Command::Restore(..) => return Err(Error::Conflict),
         };
         tx.commit().await?;
         Ok(reply)
@@ -273,7 +319,6 @@ pub(super) mod tests {
         let mut pg = Pg {
             client,
             volume: start().volume,
-            _permit: &Protection::Disposable,
             seal: &mut seal,
         };
         if let Operation::Retire(id) = r.op {
@@ -318,9 +363,8 @@ CREATE TABLE client_sessions(vol bigint,session_id text,owner text,fencing_token
 INSERT INTO client_sessions VALUES (1,'02020202-0202-0202-0202-020202020202','fixture',1,1,now()+interval '1 hour');
 CREATE TABLE volume_protocol(vol bigint,policy_epoch bigint);
 INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
-        let permit = Protection::Disposable;
-        expand(&mut client, &permit).await.unwrap();
-        expand(&mut client, &permit).await.unwrap();
+        expand(&mut client).await.unwrap();
+        expand(&mut client).await.unwrap();
         let (mut second, connection) = tokio_postgres::Config::new()
             .host("127.0.0.1")
             .port(port)
@@ -349,7 +393,6 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
             let mut db = Pg {
                 client: &mut second,
                 volume: start().volume,
-                _permit: &permit,
                 seal: &mut seal,
             };
             let data = Image::empty(start()).portable(b"base").unwrap();
@@ -393,13 +436,11 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
         let mut first = Pg {
             client: &mut client,
             volume: start().volume,
-            _permit: &permit,
             seal: &mut seal,
         };
         let mut peer = Pg {
             client: &mut second,
             volume: start().volume,
-            _permit: &permit,
             seal: &mut seal,
         };
         contract(&mut first, &mut peer).await;

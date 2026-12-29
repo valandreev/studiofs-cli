@@ -18,6 +18,8 @@ default = ["shared-demand"]
 shared-demand = ["studiofs-vfs/shared-demand"]
 # Test-only successor build; refused by release profiles.
 test-successor = ["studiofs-meta/test-successor"]
+# Test-only external attachment activation; refused by release profiles.
+test-byos = ["studiofs-meta/test-byos", "studiofs-vfs/test-byos"]
 
 [build-dependencies]
 toml = "1.0.7"

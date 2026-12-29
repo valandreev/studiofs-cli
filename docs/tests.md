@@ -2011,6 +2011,28 @@ cargo test -p studiofs-meta --lib shared_metadata
 cargo test -p studiofs-meta --lib compat::
 ```
 
+### External attachments (BYOS)
+
+Default tests cover the binding rules, the mounted behavior over a synthetic
+source, the IPC gate and the CLI inputs:
+
+```bash
+cargo test -p studiofs-vfs --lib byos
+cargo test -p studiofs --bin studiofs byos
+```
+
+The ignored tests activate volumes irreversibly. Give them disposable loopback
+servers only. The feature `test-byos` cannot be built in a release profile. The
+last command also needs an S3 bucket (`STUDIOFS_S3_*`), `STUDIOFS_TEST_PG_DSN`,
+`STUDIOFS_TEST_REDIS_URL` and `fusermount3`; the others use
+`ATTACHMENTS_PG_URL` and `ATTACHMENTS_VALKEY_URL`:
+
+```bash
+cargo test -p studiofs-meta --features test-byos,redis --test attachments_live -- --ignored
+cargo test -p studiofs-vfs --features test-byos,studiofs-meta/redis --lib replicated_peers -- --ignored
+cargo test -p studiofs --features test-byos --test byos_mounted_test -- --ignored
+```
+
 ### Shared Metadata Adapter Boundaries
 
 These source and manifest checks run without external services.

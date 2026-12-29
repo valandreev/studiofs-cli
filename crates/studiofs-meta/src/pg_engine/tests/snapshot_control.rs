@@ -1222,7 +1222,7 @@ fn snapshot_root_fixture_rejects_other_targets() {
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
 async fn pg_snapshot_roots_atomic_capture() {
     use crate::pg_engine::snapshot_control::roots::{catalog, read};
-    use crate::shared_metadata::byos::{Image, Protection, tests};
+    use crate::shared_metadata::byos::{Image, tests};
     use crate::snapshot::ServingCheckpoint;
     use crate::snapshot::root_manifest::Manifest;
     use crate::snapshot_ports::SnapshotCatalogRoots;
@@ -1286,9 +1286,7 @@ async fn pg_snapshot_roots_atomic_capture() {
         catalog(&client, 1, &legacy.snapshot_id).await.unwrap(),
         SnapshotCatalogRoots::Legacy
     ));
-    crate::pg_engine::byos::expand(&mut client, &Protection::Disposable)
-        .await
-        .unwrap();
+    crate::pg_engine::byos::expand(&mut client).await.unwrap();
     client
         .batch_execute(crate::pg_engine::schema::SNAPSHOT_ROOTS_SQL)
         .await

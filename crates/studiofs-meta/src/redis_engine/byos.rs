@@ -1,18 +1,57 @@
-//! Private ADR 0024 prototype. No activation, ordinary FCALL or registry changes.
-#![cfg_attr(not(test), expect(dead_code, reason = "ADR 0024 blocks activation"))]
+//! ADR 0024 attachment stream. No ordinary FCALL, library or registry changes.
+use super::RedisEventLogAdapter;
 use super::keyspace::{RedisKeyPrefix, VolumeKeys};
+use super::notifications::{metadata_hint_payload, publish_hint};
+use super::publish::ensure_aof_barrier;
 use crate::shared_metadata::byos::*;
+#[cfg(test)]
 use redis::aio::MultiplexedConnection;
+use std::sync::Arc;
 
 #[cfg(test)]
 pub(crate) mod tests;
 
-struct Valkey {
-    conn: MultiplexedConnection,
+enum Link {
+    Shared(Arc<RedisEventLogAdapter>),
+    #[cfg(test)]
+    Direct(MultiplexedConnection),
+}
+impl Link {
+    // A committed change must be on disk before any peer can be told about it.
+    async fn send(
+        &mut self,
+        cmd: redis::Cmd,
+        durable: bool,
+        ctx: &RemoteCallContext,
+    ) -> Result<redis::Value> {
+        match self {
+            Self::Shared(adapter) if durable => adapter
+                .transport()
+                .execute_fcall_waitaof(&cmd, ctx)
+                .await
+                .map(|(value, _)| value)
+                .map_err(|error| match error {
+                    crate::redis_transport::RedisTransportError::NotDispatched(_) => {
+                        Error::Unavailable
+                    }
+                    _ => Error::Ambiguous,
+                }),
+            Self::Shared(adapter) => adapter
+                .transport()
+                .query_value(&cmd, ctx)
+                .await
+                .map_err(|_| Error::Unavailable),
+            #[cfg(test)]
+            Self::Direct(conn) => cmd.query_async(conn).await.map_err(|_| Error::Storage),
+        }
+    }
+}
+
+pub(crate) struct Valkey {
+    link: Link,
     keys: VolumeKeys,
     volume: uuid::Uuid,
     state: String,
-    _permit: Protection,
     seal: Box<credentials::Seal<'static>>,
 }
 impl Backend for Valkey {
@@ -36,21 +75,42 @@ pub(super) fn credential_key(state: &str, attachment: Id) -> String {
 }
 
 impl Valkey {
+    pub(crate) fn shared(
+        adapter: Arc<RedisEventLogAdapter>,
+        id: i64,
+        volume: Id,
+        seal: Box<credentials::Seal<'static>>,
+    ) -> Result<Self> {
+        let keys = adapter.volume_keys(id).map_err(|_| Error::Corrupt)?;
+        let state = state_key(adapter.prefix(), id);
+        Ok(Self {
+            link: Link::Shared(adapter),
+            keys,
+            volume: uuid::Uuid::from_bytes(volume),
+            state,
+            seal,
+        })
+    }
+
+    /// Current ordinary head, for the first empty image of a volume.
+    pub(crate) async fn head(&mut self, ctx: &RemoteCallContext) -> Result<u64> {
+        Ok(self.eval(self.script("read"), false, ctx).await?.0)
+    }
+
+    #[cfg(test)]
     fn new(
         conn: MultiplexedConnection,
         prefix: &RedisKeyPrefix,
         id: i64,
         volume: Id,
-        permit: Protection,
         seal: Box<credentials::Seal<'static>>,
     ) -> Result<Self> {
         let keys = VolumeKeys::new(prefix, id).map_err(|_| Error::Corrupt)?;
         Ok(Self {
-            conn,
+            link: Link::Direct(conn),
             keys,
             volume: uuid::Uuid::from_bytes(volume),
             state: state_key(prefix, id),
-            _permit: permit,
             seal,
         })
     }
@@ -112,6 +172,37 @@ pub(super) fn decode(volume: Id, head: u64, bytes: &[u8]) -> Result<Stream> {
 }
 
 impl Valkey {
+    // A recovered receipt may belong to a write whose fsync was never proven.
+    // Only a durable commit may be reported or announced to peers.
+    async fn confirm(&mut self, head: u64, recovered: bool, ctx: &RemoteCallContext) -> Result<()> {
+        #[cfg(test)]
+        if matches!(self.link, Link::Direct(_)) {
+            return Ok(());
+        }
+        #[cfg_attr(
+            not(test),
+            expect(irrefutable_let_patterns, reason = "tests add a direct link")
+        )]
+        let Link::Shared(adapter) = &self.link else {
+            return Ok(());
+        };
+        if recovered {
+            ensure_aof_barrier(
+                adapter.transport(),
+                &self.keys,
+                None,
+                std::time::Duration::ZERO,
+                ctx,
+            )
+            .await
+            .map_err(|_| Error::Ambiguous)?;
+        }
+        let hint = metadata_hint_payload(i64::try_from(head).unwrap_or(i64::MAX));
+        // The periodic poll covers a lost hint.
+        let _ = publish_hint(adapter.transport(), &self.keys.ch_meta, hint, ctx).await;
+        Ok(())
+    }
+
     fn script(&self, op: &str) -> redis::Cmd {
         self.bound_script(op, None)
     }
@@ -130,11 +221,15 @@ impl Valkey {
         cmd
     }
 
-    async fn eval(&mut self, cmd: redis::Cmd) -> Result<(u64, Option<Vec<u8>>)> {
-        let (status, head, bytes): (i64, u64, Option<Vec<u8>>) = cmd
-            .query_async(&mut self.conn)
-            .await
-            .map_err(|_| Error::Storage)?;
+    async fn eval(
+        &mut self,
+        cmd: redis::Cmd,
+        durable: bool,
+        ctx: &RemoteCallContext,
+    ) -> Result<(u64, Option<Vec<u8>>)> {
+        let reply = self.link.send(cmd, durable, ctx).await?;
+        let (status, head, bytes): (i64, u64, Option<Vec<u8>>) =
+            redis::from_redis_value(reply).map_err(|_| Error::Storage)?;
         match status {
             0 => Ok((head, bytes)),
             1 => Err(Error::Corrupt),
@@ -145,7 +240,7 @@ impl Valkey {
     }
 
     async fn run(&mut self, ctx: &RemoteCallContext, command: Command<'_>) -> Result<Reply> {
-        let (head, old) = self.eval(self.script("read")).await?;
+        let (head, old) = self.eval(self.script("read"), false, ctx).await?;
         let volume = *self.volume.as_bytes();
         let mut change = None;
         let (mut cmd, stream, reply) = if let Command::Restore(cut, baseline, data) = command {
@@ -163,7 +258,7 @@ impl Valkey {
                 Reply::Stored,
             )
         } else {
-            let mut stream = decode(volume, head, old.as_deref().ok_or(Error::Unavailable)?)?;
+            let mut stream = decode(volume, head, old.as_deref().ok_or(Error::Absent)?)?;
             let mut image = stream.current()?;
             match command {
                 Command::Read => return Ok(Reply::Stream(stream)),
@@ -174,13 +269,14 @@ impl Valkey {
                 }
                 Command::Apply(r, a) => {
                     if let Some(id) = image.receipt(r)? {
+                        self.confirm(head, true, ctx).await?;
                         return Ok(Reply::Applied(id));
                     }
                     a.validate(r)?;
                     let event = image.prepare(r)?;
                     let id = event.identity;
-                    let (action, reference) = match r.op {
-                        Operation::Attach { credential, .. } => ("install", credential),
+                    let (action, reference) = match &r.op {
+                        Operation::Attach { credential, .. } => ("install", *credential),
                         Operation::Retire(_) => ("retire", image.credential(&r.slot, id)?),
                     };
                     let binding = bound_bytes(volume, id, reference);
@@ -221,19 +317,21 @@ impl Valkey {
             cmd.arg(action).arg(binding.as_slice()).arg(row);
         }
         ctx.check("byos_commit").map_err(|_| Error::Unavailable)?;
-        match (self.eval(cmd).await, command) {
+        match (self.eval(cmd, true, ctx).await, command) {
             // Two callers can both stage a fresh identity before one wins.
             // Resolve only the original request. Never retry against a new cut.
             (Err(Error::Conflict), Command::Apply(r, _)) => {
-                let (head, bytes) = self.eval(self.script("read")).await?;
-                let stream = decode(volume, head, &bytes.ok_or(Error::Unavailable)?)?;
-                stream
-                    .current()?
-                    .receipt(r)?
-                    .map(Reply::Applied)
-                    .ok_or(Error::Conflict)
+                let (head, bytes) = self.eval(self.script("read"), false, ctx).await?;
+                let stream = decode(volume, head, &bytes.ok_or(Error::Absent)?)?;
+                let id = stream.current()?.receipt(r)?.ok_or(Error::Conflict)?;
+                self.confirm(head, true, ctx).await?;
+                Ok(Reply::Applied(id))
             }
             (Err(error), _) => Err(error),
+            (Ok(_), Command::Apply(..)) => {
+                self.confirm(head, false, ctx).await?;
+                Ok(reply)
+            }
             (Ok(_), _) => Ok(reply),
         }
     }
@@ -249,7 +347,7 @@ fn bound_bytes(volume: Id, id: Identity, reference: Id) -> [u8; 56] {
     bytes
 }
 impl Valkey {
-    async fn fetch(
+    pub(crate) async fn fetch(
         &mut self,
         ctx: &RemoteCallContext,
         cut: Cut,
@@ -261,8 +359,8 @@ impl Valkey {
             return Err(Error::Denied);
         }
         let read = async {
-            let (head, old) = self.eval(self.script("read")).await?;
-            let old = old.ok_or(Error::Unavailable)?;
+            let (head, old) = self.eval(self.script("read"), false, ctx).await?;
+            let old = old.ok_or(Error::Absent)?;
             let image = decode(*self.volume.as_bytes(), head, &old)?.current()?;
             if image.cut != cut {
                 return Err(Error::Conflict);
@@ -270,7 +368,7 @@ impl Valkey {
             let binding = bound_bytes(cut.volume, id, image.credential(slot, id)?);
             let mut cmd = self.bound_script("fetch", Some(id));
             cmd.arg(head).arg(old).arg(binding.as_slice());
-            let (_, row) = self.eval(cmd).await?;
+            let (_, row) = self.eval(cmd, false, ctx).await?;
             let row = row.ok_or(Error::MissingCredential)?;
             if !(100..=131168).contains(&row.len()) || row[..56] != binding {
                 return Err(Error::Corrupt);

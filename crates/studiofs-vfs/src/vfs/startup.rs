@@ -310,4 +310,45 @@ mod tests {
             "idempotent second start should preserve Running lifecycle state"
         );
     }
+
+    #[test]
+    fn studio_vfs_read_only_start_spawns_external_attachments_once_and_skips_snapshots() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, mut vfs, _meta) = make_unstarted_test_vfs(&tmp, "start-read-only-live");
+        Arc::get_mut(&mut vfs).unwrap().read_only_mount = true;
+
+        let _guard = rt.enter();
+        vfs.start().expect("first read-only start");
+        assert_eq!(
+            vfs.state.shutdown.background_tasks.lock().len(),
+            1,
+            "live read-only start should spawn the external attachment worker"
+        );
+        vfs.start().expect("second read-only start is a no-op");
+        assert_eq!(
+            vfs.state.shutdown.background_tasks.lock().len(),
+            1,
+            "idempotent read-only start must not spawn duplicate workers"
+        );
+        rt.block_on(vfs.shutdown(Duration::from_secs(5))).unwrap();
+
+        let snap_tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (snap_rt, mut snap_vfs, _snap_meta) =
+            make_unstarted_test_vfs(&snap_tmp, "start-read-only-snapshot");
+        {
+            let inner = Arc::get_mut(&mut snap_vfs).unwrap();
+            inner.read_only_mount = true;
+            inner.snapshot_roots = Some(Arc::default());
+        }
+        let _snap_guard = snap_rt.enter();
+        snap_vfs.start().expect("snapshot start");
+        assert_eq!(
+            snap_vfs.state.shutdown.background_tasks.lock().len(),
+            0,
+            "snapshot mounts must not spawn the live external attachment worker"
+        );
+        snap_rt
+            .block_on(snap_vfs.shutdown(Duration::from_secs(5)))
+            .unwrap();
+    }
 }

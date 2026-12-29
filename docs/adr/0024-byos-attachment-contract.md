@@ -10,8 +10,10 @@ The [support window](../persisted-format-compatibility.md#scope-and-binding-deci
 continues unchanged for ordinary volumes, including other volumes on the same
 server. Only a volume explicitly selected for BYOS may require BYOS-capable
 0.3.6+ clients for all operations. No automatic activation on upgrade, mount,
-discovery, first attachment or session expiry. The current build does not
-advertise these capabilities. Only unit-test actors can perform the cutover.
+discovery, first attachment or session expiry. Shipping builds do not
+advertise these capabilities. Only test builds with the Cargo feature
+`test-byos` can perform the cutover. Release profiles refuse to compile that
+feature and packaging rejects a binary that contains its marker.
 
 An offline 0.3.0 or 0.3.5 writer can report local success creating a name
 that another peer has attached. Even an empty read-only directory is unsafe.
@@ -160,7 +162,12 @@ inodes disjoint from tracked, scratch and ignored ranges. Ignore rules cannot
 reclassify roots. Reject all content, attribute and namespace mutations,
 including cross-boundary moves, with EROFS or STATUS_MEDIA_WRITE_PROTECTED.
 Read-only flush and fsync are harmless. Keep provider calls outside locks and
-mount startup.
+mount startup. A kernel may refuse a change by mode bits with EACCES first.
+
+One mount worker installs verified states. A first directory access waits for
+one bounded provider listing. Listing entries take their size from that listing,
+not from one metadata request per object. An unreachable metadata service
+suspends views after a grace period, contradictory metadata at once.
 
 SFS-1188 keys handles, caches and in-flight results by attachment ID and
 generation. Serialize final delivery with detach apply, invalidate parent and

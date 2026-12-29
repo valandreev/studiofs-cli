@@ -870,6 +870,22 @@ and do not imply that every fault was exercised on every destination.
 | Commit and recovery | Interrupt before and after cursor commit, during streaming, after file sync and after atomic replacement before manifest commit. Inject full disk and replace failure. Observe only complete old or new bytes at the final path. Restart, verify pending work survives, recover owned temporaries and converge without rewriting unchanged files. |
 | Reconciliation | Race an ancestor move, rename over a managed file, unlink/recreate and a busy writer against initial traversal. Drop notifications and prune the tail. Prove outage, partial or empty replies and lost authority preserve output. Restore coverage and verify only confirmed managed removals propagate, including after restart. Check lag and pending work separately and inspect redacted shutdown diagnostics. |
 
+## External attachment gate (ADR 0024)
+
+[ADR 0024](adr/0024-byos-attachment-contract.md) keeps activation blocked in
+shipping builds. These checks cover the live control path. Setup for the ignored
+tests is in the [tests guide](tests.md#external-attachments-byos).
+
+| Invariant | Check |
+|---|---|
+| A refusal of any kind leaves no binding, no stored keys and no reserved name | `live_connect_refusals_leave_nothing_behind`, `attachments_live` |
+| Connect never replaces an entry, and a concurrent local create or ancestor removal loses to a pending commit | `live_commit_reserves_the_slot_and_its_ancestors` |
+| Peers converge on connect and disconnect without a remount on PostgreSQL and Valkey | `replicated_peers_converge_on_postgresql`, `replicated_peers_converge_on_valkey` |
+| Disconnect works while the source is unreachable or the keys are gone | `live_peers_follow_connect_offline_disconnect_and_reconnect`, `live_credential_loss_and_rotation_are_reported_without_blocking_removal` |
+| A stalled source blocks at most four callbacks for a bounded time and no ordinary file | `live_stalled_source_is_bounded_and_isolated` |
+| Keys never reach replies, status, errors or logs | `byos_gate_authenticates_and_never_echoes_input`, `byos_credentials_come_from_one_source_and_never_reach_errors`, `byos_mounted_test` |
+| The CLI drives the same contract through two FUSE mounts | `byos_mounted_test` |
+
 ## Tier policy gate (ADR 0023)
 
 [Manual tier policy](adr/0023-manual-tier-policy.md) is a contract.

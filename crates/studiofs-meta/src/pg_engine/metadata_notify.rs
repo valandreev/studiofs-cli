@@ -31,6 +31,8 @@ impl MetadataNotificationHooks for PgMetadataNotificationHooks {
             engine_arc
                 .metadata_notify_received
                 .fetch_add(1, Ordering::Relaxed);
+            // An attachment commit leaves the ordinary head unchanged.
+            engine_arc.attachments.wake();
         }
     }
 

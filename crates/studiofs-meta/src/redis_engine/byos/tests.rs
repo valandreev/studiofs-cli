@@ -13,29 +13,28 @@ async fn connect() -> MultiplexedConnection {
         .await
         .unwrap()
 }
+impl Valkey {
+    fn conn(&self) -> MultiplexedConnection {
+        match &self.link {
+            Link::Direct(conn) => conn.clone(),
+            Link::Shared(_) => unreachable!("fixtures use a direct connection"),
+        }
+    }
+}
 async fn peer(db: &Valkey) -> Valkey {
     Valkey {
-        conn: connect().await,
+        link: Link::Direct(connect().await),
         keys: db.keys.clone(),
         state: db.state.clone(),
         volume: db.volume,
-        _permit: Protection::Disposable,
         seal: Box::new(seal),
     }
 }
 
 async fn fixture() -> Valkey {
     let prefix = RedisKeyPrefix::new(uuid::Uuid::new_v4().simple().to_string()).unwrap();
-    let mut db = Valkey::new(
-        connect().await,
-        &prefix,
-        1,
-        start().volume,
-        Protection::Disposable,
-        Box::new(seal),
-    )
-    .unwrap();
-    db.conn
+    let db = Valkey::new(connect().await, &prefix, 1, start().volume, Box::new(seal)).unwrap();
+    db.conn()
         .hset_multiple::<_, _, _, ()>(
             &db.keys.meta,
             &[
@@ -50,12 +49,12 @@ async fn fixture() -> Valkey {
         )
         .await
         .unwrap();
-    db.conn
+    db.conn()
         .hset::<_, _, _, ()>(&db.keys.proto, "policy_epoch", 1)
         .await
         .unwrap();
     let f = authority(&attach()).fence;
-    db.conn.hset::<_,_,_,()>(&db.keys.sess_data, f.session_id.to_string(),
+    db.conn().hset::<_,_,_,()>(&db.keys.sess_data, f.session_id.to_string(),
         r#"{"owner":"fixture","active":true,"policy_epoch":1,"fencing_token":1,"lease_expires_at_ms":4000000000000}"#).await.unwrap();
     db
 }
@@ -84,7 +83,7 @@ async fn valkey_contract() {
     let identity = one.unwrap();
     assert!(
         first
-            .conn
+            .conn()
             .exists::<_, bool>(format!(
                 "{}:credential:{}",
                 first.state,
@@ -95,7 +94,7 @@ async fn valkey_contract() {
         "attachment committed without credential"
     );
     assert_eq!(two, Ok(identity));
-    peer.conn
+    peer.conn()
         .hset::<_, _, _, ()>(&peer.keys.meta, "version", 5)
         .await
         .unwrap();
@@ -164,13 +163,16 @@ async fn atomic_refusal() {
     let mut db = fixture().await;
     let ctx = context();
 
-    db.conn.lpush::<_, _, ()>(&db.state, "wrong").await.unwrap();
+    db.conn()
+        .lpush::<_, _, ()>(&db.state, "wrong")
+        .await
+        .unwrap();
     assert!(matches!(
         db.execute(&ctx, Command::Read).await,
         Err(Error::Corrupt)
     ));
     assert_eq!(
-        db.conn
+        db.conn()
             .lpop::<_, Option<String>>(&db.state, None)
             .await
             .unwrap()
@@ -185,7 +187,7 @@ async fn atomic_refusal() {
         ..attach()
     };
     let a = authority(&r);
-    let before: Vec<u8> = db.conn.get(&db.state).await.unwrap();
+    let before: Vec<u8> = db.conn().get(&db.state).await.unwrap();
     // Interleave an ordinary publish after staging a checkpoint at H.
     let mut stale = db.script("checkpoint");
     let image = read(&mut db, &ctx).await;
@@ -196,13 +198,19 @@ async fn atomic_refusal() {
     })
     .unwrap();
     stale.arg(4).arg(&before).arg(&compact);
-    peer.conn
+    peer.conn()
         .hset::<_, _, _, ()>(&peer.keys.meta, "version", 5)
         .await
         .unwrap();
-    assert_eq!(db.eval(stale).await, Err(Error::Conflict));
-    assert_eq!(db.conn.get::<_, Vec<u8>>(&db.state).await.unwrap(), before);
-    peer.conn
+    assert_eq!(
+        db.eval(stale, false, &context()).await,
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        db.conn().get::<_, Vec<u8>>(&db.state).await.unwrap(),
+        before
+    );
+    peer.conn()
         .hset::<_, _, _, ()>(&peer.keys.meta, "version", 4)
         .await
         .unwrap();
@@ -213,34 +221,43 @@ async fn atomic_refusal() {
         ("metadata_format_version", "8", "7"),
         ("state", "destroying", "active"),
     ] {
-        db.conn
+        db.conn()
             .hset::<_, _, _, ()>(&db.keys.meta, field, bad)
             .await
             .unwrap();
         assert!(submit(&mut db, &ctx, &r, &a).await.is_err());
-        assert_eq!(db.conn.get::<_, Vec<u8>>(&db.state).await.unwrap(), before);
-        db.conn
+        assert_eq!(
+            db.conn().get::<_, Vec<u8>>(&db.state).await.unwrap(),
+            before
+        );
+        db.conn()
             .hset::<_, _, _, ()>(&db.keys.meta, field, good)
             .await
             .unwrap();
     }
-    db.conn
+    db.conn()
         .hset::<_, _, _, ()>(&db.keys.proto, "policy_epoch", 2)
         .await
         .unwrap();
     assert_eq!(submit(&mut db, &ctx, &r, &a).await, Err(Error::Denied));
-    assert_eq!(db.conn.get::<_, Vec<u8>>(&db.state).await.unwrap(), before);
-    db.conn
+    assert_eq!(
+        db.conn().get::<_, Vec<u8>>(&db.state).await.unwrap(),
+        before
+    );
+    db.conn()
         .hset::<_, _, _, ()>(&db.keys.proto, "policy_epoch", 1)
         .await
         .unwrap();
-    db.conn
+    db.conn()
         .set::<_, _, ()>(&db.keys.sess_data, "wrong")
         .await
         .unwrap();
     assert_eq!(submit(&mut db, &ctx, &r, &a).await, Err(Error::Corrupt));
-    assert_eq!(db.conn.get::<_, Vec<u8>>(&db.state).await.unwrap(), before);
-    db.conn
+    assert_eq!(
+        db.conn().get::<_, Vec<u8>>(&db.state).await.unwrap(),
+        before
+    );
+    db.conn()
         .set::<_, _, ()>(&db.state, &before[..before.len() - 1])
         .await
         .unwrap();
@@ -249,7 +266,7 @@ async fn atomic_refusal() {
         Err(Error::Corrupt)
     ));
     assert_eq!(
-        db.conn.get::<_, Vec<u8>>(&db.state).await.unwrap(),
+        db.conn().get::<_, Vec<u8>>(&db.state).await.unwrap(),
         before[..before.len() - 1]
     );
 }
@@ -268,13 +285,16 @@ async fn credential_atomicity_and_replay() {
         .unwrap();
     let request = attach();
     let a = authority(&request);
-    let before: Vec<u8> = db.conn.get(&db.state).await.unwrap();
+    let before: Vec<u8> = db.conn().get(&db.state).await.unwrap();
     db.seal = Box::new(|_| Err(Error::MissingCredential));
     assert_eq!(
         submit(&mut db, &ctx, &request, &a).await,
         Err(Error::MissingCredential)
     );
-    assert_eq!(db.conn.get::<_, Vec<u8>>(&db.state).await.unwrap(), before);
+    assert_eq!(
+        db.conn().get::<_, Vec<u8>>(&db.state).await.unwrap(),
+        before
+    );
     db.seal = Box::new(seal);
     let id = submit(&mut db, &ctx, &request, &a).await.unwrap();
     db.seal = Box::new(|_| panic!("retry or retire called sealer"));
@@ -294,8 +314,8 @@ async fn credential_atomicity_and_replay() {
         db.state,
         uuid::Uuid::from_bytes(id.attachment)
     );
-    let row: Vec<u8> = db.conn.get(&key).await.unwrap();
-    let state: Vec<u8> = db.conn.get(&db.state).await.unwrap();
+    let row: Vec<u8> = db.conn().get(&key).await.unwrap();
+    let state: Vec<u8> = db.conn().get(&db.state).await.unwrap();
     let portable = live.portable(b"base").unwrap();
     for bytes in [&portable, &live.export().unwrap(), &state] {
         for secret in [
@@ -336,21 +356,21 @@ async fn credential_atomicity_and_replay() {
         submit(&mut db, &ctx, &retire, &denied).await,
         Err(Error::Denied)
     );
-    assert!(db.conn.get::<_, Vec<u8>>(&key).await.unwrap() == row);
+    assert!(db.conn().get::<_, Vec<u8>>(&key).await.unwrap() == row);
     let mut corrupt = row.clone();
     corrupt[40] ^= 1;
-    db.conn.set::<_, _, ()>(&key, &corrupt).await.unwrap();
+    db.conn().set::<_, _, ()>(&key, &corrupt).await.unwrap();
     assert_eq!(
         submit(&mut db, &ctx, &retire, &authority(&retire)).await,
         Err(Error::Corrupt)
     );
-    assert!(db.conn.get::<_, Vec<u8>>(&key).await.unwrap() == corrupt);
-    assert_eq!(db.conn.get::<_, Vec<u8>>(&db.state).await.unwrap(), state);
-    db.conn.set::<_, _, ()>(&key, row).await.unwrap();
+    assert!(db.conn().get::<_, Vec<u8>>(&key).await.unwrap() == corrupt);
+    assert_eq!(db.conn().get::<_, Vec<u8>>(&db.state).await.unwrap(), state);
+    db.conn().set::<_, _, ()>(&key, row).await.unwrap();
     submit(&mut db, &ctx, &retire, &authority(&retire))
         .await
         .unwrap();
-    assert!(db.conn.get::<_, Vec<u8>>(&key).await.unwrap().is_empty());
+    assert!(db.conn().get::<_, Vec<u8>>(&key).await.unwrap().is_empty());
     let retired = read(&mut other, &ctx).await;
     assert!(matches!(
         other.fetch(&ctx, retired.cut, slot, id, ReadOnly).await,

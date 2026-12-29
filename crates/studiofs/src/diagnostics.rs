@@ -153,6 +153,7 @@ fn test_workflow_attach_snapshot_output() -> Option<String> {
         .clone()
 }
 
+mod byos;
 mod client;
 #[cfg_attr(
     not(test),

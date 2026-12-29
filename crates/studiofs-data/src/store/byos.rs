@@ -1,4 +1,4 @@
-//! Read-only external storage. No attachment activation or mounted I/O.
+//! Read-only external storage. Attachment control belongs to the callers.
 use super::{
     RotatingS3Transport, S3CredentialHolder, effective_s3_region, normalize_s3_endpoint_transport,
 };
@@ -11,7 +11,7 @@ use reqsign_core::Context;
 use serde::Deserialize;
 use std::{collections::HashSet, ops::Range, sync::Arc, time::Duration};
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("invalid external storage configuration or path")]
     InvalidInput,

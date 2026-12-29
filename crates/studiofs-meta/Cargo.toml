@@ -13,6 +13,8 @@ default = ["postgres"]
 postgres = ["dep:futures", "dep:tokio-postgres", "dep:rustls", "dep:tokio-rustls", "dep:webpki-roots", "dep:url"]
 # Test-only successor build; refused by release profiles.
 test-successor = []
+# Test-only external attachment activation; refused by release profiles.
+test-byos = []
 # Redis-compatible transport. Off by default until the Redis engine lands.
 redis = ["dep:redis", "dep:base64", "dep:futures", "dep:rustls", "dep:tokio-rustls", "dep:webpki-roots", "dep:url"]
 

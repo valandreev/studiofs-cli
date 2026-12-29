@@ -555,7 +555,8 @@ pub async fn initialize_volume(
             name: format_info.name.clone(),
             uuid: format_info.uuid.clone(),
             metadata_format_version: SHARED_VOLUME_FORMAT.current,
-            write_requirement: SHARED_WRITE_REQUIREMENT.current,
+            // Provision the baseline floor. Only an explicit cutover raises it.
+            write_requirement: SHARED_WRITE_REQUIREMENT.min_supported,
             created_at_ms: now_ms,
             encryption_enabled: identity.encryption_enabled,
             encryption_format_version: identity.encryption_format_version,

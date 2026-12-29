@@ -35,6 +35,8 @@ ASSETS = (
 PACKAGED_MARKDOWN = {"INSTALL.md", "PLATFORM-DISTRIBUTION.md"}
 # Embedded only by the test-only `test-successor` feature.
 TEST_SUCCESSOR_MARKER = b"STUDIOFS-TEST-SUCCESSOR-BUILD"
+# Embedded only by the test-only `test-byos` feature.
+TEST_BYOS_MARKER = b"STUDIOFS-TEST-BYOS-BUILD"
 MARKDOWN_LINK = re.compile(r"(?<!!)\[([^\]]*)\]\(([^)\s]+)([^)]*)\)")
 
 
@@ -112,6 +114,8 @@ def create_package(
     binary_bytes = binary.read_bytes()
     if TEST_SUCCESSOR_MARKER in binary_bytes:
         raise ValueError("release blocked: binary was built with the test-successor feature")
+    if TEST_BYOS_MARKER in binary_bytes:
+        raise ValueError("release blocked: binary was built with the test-byos feature")
 
     inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
     counts = inventory.get("package_counts")

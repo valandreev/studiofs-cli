@@ -618,12 +618,31 @@ fn released_binary_status_and_wait_against_v7() {
 
 mod tier;
 
+fn byos_connect_request(path: &str) -> ByosOperation {
+    ByosOperation::Connect {
+        path: path.into(),
+        endpoint: "http://127.0.0.1:9".into(),
+        region: String::new(),
+        bucket: "fixture-bucket".into(),
+        prefix: String::new(),
+        access_key: "fixture-access".into(),
+        secret_key: "fixture-secret".into(),
+    }
+}
+
 #[test]
 fn byos_gate_authenticates_and_never_echoes_input() {
     let fixture = ContractVfsFixture::new("byos-gate").unwrap();
     serve(&fixture, async |d| {
-        for operation in ["connect", "disconnect"] {
-            let request = json!({"type":"byos","operation":operation,"path":"fixture-slot"});
+        for operation in [
+            ByosOperation::Check,
+            byos_connect_request("fixture-slot"),
+            ByosOperation::Disconnect {
+                path: "fixture-slot".into(),
+            },
+        ] {
+            let operation = serde_json::to_value(&operation).unwrap();
+            let request = json!({"type":"byos","request":operation});
             for (version, field, expected) in [
                 (7, None, "unsupported"),
                 (8, Some("auth_token"), "unauthorized"),
@@ -642,21 +661,42 @@ fn byos_gate_authenticates_and_never_echoes_input() {
             }
         }
         let error = LocalDiagnosticsClient::new(d.clone())
-            .byos(ByosOperation::Disconnect, "slot".into())
+            .byos(ByosOperation::Check)
             .await
             .unwrap_err();
         assert_eq!(
             error.downcast_ref::<DiagnosticsClientError>(),
-            Some(&byos_unavailable())
+            Some(&ByosFailure::NotEnabled.error())
         );
         LocalDiagnosticsClient::new(d).health().await.unwrap();
     });
 }
 
 #[tokio::test]
-async fn byos_client_only_sends_path_and_operation_after_negotiation() {
+async fn byos_client_sends_input_only_after_negotiation_and_renders_local_text() {
     let dir = mounts_dir_temp();
-    for version in [5, 6, 7, 8] {
+    let row = json!({
+        "path":"slot","attachment_id":Uuid::nil(),"generation":3,"bucket":"b","prefix":"",
+        "credential_state":"present","health":"healthy","skipped_incompatible_names":0
+    });
+    for (version, answer, expected) in [
+        (5, None, Err(ByosFailure::NotEnabled)),
+        (6, None, Err(ByosFailure::NotEnabled)),
+        (7, None, Err(ByosFailure::NotEnabled)),
+        (
+            8,
+            Some(json!({"type":"error","code":"occupied","message":"fixture-marker"})),
+            Err(ByosFailure::Occupied),
+        ),
+        (
+            8,
+            Some(json!({"type":"error","code":"fixture-code","message":"fixture-marker"})),
+            Err(ByosFailure::Unavailable),
+        ),
+        // The mount may have committed before the reply was lost.
+        (8, None, Err(ByosFailure::Unknown)),
+        (8, Some(json!({"type":"byos","attachment":row})), Ok(3)),
+    ] {
         let mut session = static_source().session_info();
         session.protocol_version = version;
         session.pid = std::process::id();
@@ -680,37 +720,34 @@ async fn byos_client_only_sends_path_and_operation_after_negotiation() {
             .await;
             if version < 8 {
                 assert!(peer.fill_buf().await.unwrap().is_empty());
-            } else {
-                let mut request = reply(&mut peer).await;
-                let auth = request
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("auth_token")
-                    .unwrap();
-                assert!(auth == d.auth_token);
-                assert_eq!(
-                    request,
-                    json!({"type":"byos","operation":"connect","path":"slot"})
-                );
-                write(
-                    &mut peer,
-                    &d,
-                    json!({"type":"error","code":"feature_unavailable","message":"fixture-marker"}),
-                )
-                .await;
+                return;
+            }
+            let request = reply(&mut peer).await;
+            assert!(request["auth_token"] == d.auth_token.as_str());
+            assert_eq!(request["request"]["operation"], "connect");
+            assert_eq!(request["request"]["path"], "slot");
+            if let Some(answer) = answer {
+                write(&mut peer, &d, answer).await;
             }
         };
         let client = LocalDiagnosticsClient::new(d.clone());
         let (_, result) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(server, client.byos(ByosOperation::Connect, "slot".into()))
+            tokio::join!(server, client.byos(byos_connect_request("slot")))
         })
         .await
         .unwrap();
-        let error = result.unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<DiagnosticsClientError>(),
-            Some(&byos_unavailable())
-        );
+        match (result, expected) {
+            (Ok(row), Ok(generation)) => assert_eq!(row.unwrap().generation, generation),
+            (Err(error), Err(failure)) => {
+                let expected = failure.error();
+                assert_eq!(
+                    error.downcast_ref::<DiagnosticsClientError>(),
+                    Some(&expected)
+                );
+                assert!(!format!("{error:?}").contains("fixture"));
+            }
+            other => panic!("{:?}", other.1),
+        }
         fs::remove_file(path).unwrap();
     }
 }

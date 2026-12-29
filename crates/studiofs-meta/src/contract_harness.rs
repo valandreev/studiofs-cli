@@ -1,5 +1,8 @@
 //! Shared Contract/Core fixtures for fast local metadata tests.
 
+#[cfg(all(feature = "test-byos", any(feature = "postgres", feature = "redis")))]
+pub mod attachments;
+
 use crate::engine::DeferredDeleteRecord;
 use crate::engine::MetaGc;
 use crate::schema::{

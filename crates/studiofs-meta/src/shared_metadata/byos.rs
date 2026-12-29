@@ -1,39 +1,64 @@
-//! Separate attachment stream. No ordinary publication or mount entry point.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "ADR 0024 forbids runtime integration until legacy publication is fenced"
-    )
-)]
+//! Separate attachment stream. Reached only through `attachments` on a volume
+//! whose policy requires both ADR 0024 capabilities.
 use std::collections::BTreeMap;
 pub(crate) mod archive;
 mod codec;
 pub(crate) mod credentials;
 mod local;
 use codec::digest;
+pub(crate) use local::installed;
 #[cfg(test)]
 pub(crate) mod tests;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Error {
+/// Attachment control failure. Messages never carry provider or backend text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    /// The volume policy does not admit attachments.
+    #[error("external attachments are not enabled on this volume")]
+    NotEnabled,
+    /// The backend did not answer in time; nothing was observed.
+    #[error("the metadata service is unavailable")]
     Unavailable,
+    /// A commit was sent but its reply was lost.
+    #[error("the outcome is unknown; check `studiofs status` before retrying")]
+    Ambiguous,
+    /// No attachment state exists for this volume yet.
+    #[error("no attachment state exists for this volume")]
+    Absent,
+    /// The parent directory exists only in the local journal.
+    #[error("the parent directory is not published yet")]
+    Unpublished,
+    /// The binding has no stored credential.
+    #[error("attachment credentials are missing")]
     MissingCredential,
+    /// Another change committed first.
+    #[error("the volume changed concurrently; retry")]
     Conflict,
+    /// Authority, ACL or input validation failed.
+    #[error("the change is not permitted")]
     Denied,
+    /// The target name is taken.
+    #[error("the target path already exists")]
     Occupied,
+    /// The named attachment is no longer current.
+    #[error("the attachment is no longer current")]
     Stale,
+    /// A request identifier was reused for different input.
+    #[error("the request identifier was already used")]
     Reuse,
+    /// Stored state failed verification.
+    #[error("attachment state failed verification")]
     Corrupt,
+    /// The metadata backend refused the operation.
+    #[error("attachment storage failed")]
     Storage,
+    /// A counter or size bound was reached.
+    #[error("the attachment history limit was reached")]
     Exhausted,
 }
-pub(crate) type Result<T> = std::result::Result<T, Error>;
-pub(crate) fn activation() -> Result<Protection> {
-    Err(Error::Unavailable)
-}
-
+/// Result of an attachment control operation.
+pub type Result<T> = std::result::Result<T, Error>;
 pub(crate) type Id = [u8; 16];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Cut {
@@ -43,18 +68,71 @@ pub(crate) struct Cut {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Ord, PartialOrd)]
 pub(crate) struct Slot {
-    parent: u64,
-    name: Vec<u8>,
+    pub(crate) parent: u64,
+    pub(crate) name: Vec<u8>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Identity {
     pub(crate) attachment: Id,
-    root: Id,
+    pub(crate) root: Id,
     pub(crate) generation: u64,
+}
+/// Non-secret provider location, replicated inside the descriptor so every peer
+/// builds the same scoped reader. Never put a credential in this record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    /// Origin only, for example `https://s3.eu-central-003.backblazeb2.com`.
+    pub endpoint: String,
+    /// Signing region.
+    pub region: String,
+    /// Bucket name.
+    pub bucket: String,
+    /// Key prefix without leading or trailing slashes; empty for the bucket.
+    pub prefix: String,
+}
+impl Source {
+    // Only an origin, so user information, query tokens and fragments cannot
+    // reach replication, checkpoints or status through the endpoint.
+    /// Whether the record is bounded and cannot carry a credential.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        let host = self
+            .endpoint
+            .strip_prefix("https://")
+            .or_else(|| self.endpoint.strip_prefix("http://"))
+            .map(|rest| rest.strip_suffix('/').unwrap_or(rest));
+        let clean = |text: &str| !text.chars().any(char::is_control);
+        self.endpoint.len() <= 512
+            && self.region.len() <= 128
+            && self.bucket.len() <= 255
+            && self.prefix.len() <= 1024
+            && host.is_some_and(|host| {
+                !host.is_empty()
+                    && host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+            })
+            && self
+                .region
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            && !matches!(self.bucket.as_str(), "" | "." | "..")
+            && self
+                .bucket
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+            && clean(&self.prefix)
+            && !self.prefix.contains('\\')
+            && (self.prefix.is_empty()
+                || self
+                    .prefix
+                    .split('/')
+                    .all(|part| !matches!(part, "" | "." | "..")))
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Operation {
-    Attach { config: Id, credential: Id },
+    Attach { source: Source, credential: Id },
     Retire(Identity),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,10 +150,10 @@ pub(crate) struct Record {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Descriptor {
-    slot: Slot,
+    pub(crate) slot: Slot,
     pub(crate) identity: Identity,
-    config: Id,
-    credential: Id,
+    pub(crate) source: Source,
+    pub(crate) credential: Id,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Receipt {
@@ -102,6 +180,11 @@ impl Slot {
             && !self.name.iter().any(|c| matches!(c, 0 | b'/' | b'\\'))
     }
 }
+fn fold_slot_name(name: &[u8]) -> Vec<u8> {
+    use unicode_normalization::UnicodeNormalization;
+    let normalized = String::from_utf8_lossy(name).nfc().collect::<String>();
+    crate::fold_dentry_name(normalized.as_bytes()).into_owned()
+}
 impl Image {
     pub(crate) fn empty(cut: Cut) -> Self {
         Self {
@@ -126,16 +209,19 @@ impl Image {
         if !r.slot.valid() || r.id == [0; 16] || self.cut.volume == [0; 16] {
             return Err(Error::Denied);
         }
-        match r.op {
-            Operation::Attach { config, credential } => {
-                if config == [0; 16] || credential == [0; 16] {
+        match &r.op {
+            Operation::Attach { source, credential } => {
+                if !source.valid() || *credential == [0; 16] {
                     return Err(Error::Denied);
                 }
-                if self.active.contains_key(&r.slot) {
+                let folded = fold_slot_name(&r.slot.name);
+                if self.active.keys().any(|slot| {
+                    slot.parent == r.slot.parent && fold_slot_name(&slot.name) == folded
+                }) {
                     return Err(Error::Occupied);
                 }
             }
-            Operation::Retire(id) if self.active.get(&r.slot).map(|d| d.identity) != Some(id) => {
+            Operation::Retire(id) if self.active.get(&r.slot).map(|d| d.identity) != Some(*id) => {
                 return Err(Error::Stale);
             }
             _ => {}
@@ -177,8 +263,8 @@ impl Image {
             head: self.cut.head,
             revision: event.revision,
         };
-        match r.op {
-            Operation::Attach { config, credential } => {
+        match &r.op {
+            Operation::Attach { source, credential } => {
                 if self.generation.checked_add(1) != Some(id.generation) || !self.fresh_identity(id)
                 {
                     return Err(Error::Corrupt);
@@ -188,14 +274,14 @@ impl Image {
                     Descriptor {
                         slot: r.slot.clone(),
                         identity: id,
-                        config,
-                        credential,
+                        source: source.clone(),
+                        credential: *credential,
                     },
                 );
                 self.generation = id.generation;
             }
             Operation::Retire(old) => {
-                if old != id {
+                if *old != id {
                     return Err(Error::Corrupt);
                 }
                 self.active.remove(&r.slot);
@@ -229,34 +315,62 @@ pub(crate) use super::{PublicationFence, RemoteCallContext};
 use crate::schema::AccessLevel;
 use std::{future::Future, pin::Pin};
 
-// A future coordinator must hold the local namespace lock while binding these
-// observations to the committed parent, canonical slot, principal and both heads.
-// No production constructor until ordinary publication can enforce exclusivity.
-#[derive(Debug, PartialEq, Eq)]
+/// Proof that every admitted publisher understands attachments. The epoch must
+/// match the session fence, which the backend rechecks inside the commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Protection {
+    Activated {
+        epoch: u64,
+    },
     #[cfg(test)]
     Disposable,
 }
+impl Protection {
+    pub(crate) fn from_policy(policy: &crate::volume_protocol::VolumeProtocol) -> Result<Self> {
+        if !policy.byos_activated() {
+            return Err(Error::NotEnabled);
+        }
+        Ok(Self::Activated {
+            epoch: policy.epoch,
+        })
+    }
+}
+// The coordinator binds these observations to the committed parent, canonical
+// slot, principal and both heads while the local slot is reserved.
+#[derive(Clone)]
 pub(crate) struct Authority {
-    _protection: Protection,
+    pub(crate) protection: Protection,
     pub(crate) fence: PublicationFence,
     pub(crate) cut: Cut,
-    slot: Slot,
-    writable: bool,
-    published_tracked_ancestry: bool,
-    parent_access: AccessLevel,
-    pending_or_equivalent_claim: bool,
-    nested_or_excluded: bool,
+    pub(crate) slot: Slot,
+    pub(crate) writable: bool,
+    pub(crate) published_tracked_ancestry: bool,
+    pub(crate) parent_access: AccessLevel,
+    pub(crate) pending_or_equivalent_claim: bool,
+    pub(crate) nested_or_excluded: bool,
 }
 impl Authority {
     pub(crate) fn validate(&self, r: &Request) -> Result<()> {
-        if self.cut != r.expected
+        let protected = match self.protection {
+            Protection::Activated { epoch } => epoch == self.fence.policy_epoch,
+            #[cfg(test)]
+            Protection::Disposable => true,
+        };
+        if !protected
+            || self.cut != r.expected
             || self.slot != r.slot
             || !self.writable
             || !self.published_tracked_ancestry
             || self.parent_access != AccessLevel::ReadWrite
-            || self.nested_or_excluded
         {
+            return Err(Error::Denied);
+        }
+        // Retirement touches only the exact attachment. A local name conflict
+        // or a move below an excluded root must not make it permanent.
+        if matches!(r.op, Operation::Retire(_)) {
+            return Ok(());
+        }
+        if self.nested_or_excluded {
             return Err(Error::Denied);
         }
         if self.pending_or_equivalent_claim {
@@ -294,58 +408,24 @@ pub(crate) trait Backend: Send {
     fn execute<'a>(&'a mut self, ctx: &'a RemoteCallContext, command: Command<'a>) -> Call<'a>;
 }
 
-/// Sample the extension even when ordinary replay reports no new batches.
-/// A failed or missing read never authorizes serving the persisted projection.
-pub(crate) async fn replay_peer(
-    backend: &mut dyn Backend,
-    ctx: &RemoteCallContext,
-    local: &crate::RedbMetaEngine,
-) -> Result<Image> {
-    if ctx.is_cancelled() {
-        return Err(Error::Unavailable);
-    }
-    let remaining = ctx.remaining().ok_or(Error::Unavailable)?;
-    let reply = tokio::select! {
-        biased;
-        () = ctx.cancel.cancelled() => return Err(Error::Unavailable),
-        result = tokio::time::timeout(remaining, backend.execute(ctx, Command::Read)) => {
-            result.map_err(|_| Error::Unavailable)??
-        }
-    };
-    ctx.check("attachment replay")
-        .map_err(|_| Error::Unavailable)?;
-    let Reply::Stream(stream) = reply else {
-        return Err(Error::Corrupt);
-    };
-    local.project_attachments(&stream)
-}
-
 /// One internal bootstrap, polling or reconnect wake. Never use the ordinary
 /// changed bit as a proxy for the independent attachment revision. A moving
-/// cut gets one fresh catchup and sample, then waits for the next wake.
-pub(crate) async fn refresh_peer(
-    permit: Option<&Protection>,
-    backend: &mut dyn Backend,
-    ctx: &RemoteCallContext,
+/// cut gets a bounded number of fresh samples, then waits for the next wake.
+/// A failed or missing read never authorizes serving the persisted projection.
+pub(crate) fn refresh_peer(
     local: &crate::RedbMetaEngine,
-    mut catch_up: impl FnMut() -> crate::MetaResult<bool>,
-) -> Result<Option<Image>> {
-    if permit.is_none() {
-        return Ok(None);
-    }
-    let mut sync = || {
-        ctx.check("attachment catchup")
-            .map_err(|_| Error::Unavailable)?;
-        catch_up().map_err(|_| Error::Unavailable)
-    };
-    sync()?;
-    match replay_peer(backend, ctx, local).await {
-        Err(Error::Stale) => {
-            sync()?;
-            replay_peer(backend, ctx, local).await.map(Some)
+    mut catch_up: impl FnMut() -> Result<()>,
+    mut read: impl FnMut() -> Result<Stream>,
+) -> Result<Image> {
+    let mut result = Err(Error::Stale);
+    for _ in 0..3 {
+        catch_up()?;
+        result = local.project_attachments(&read()?);
+        if result != Err(Error::Stale) {
+            break;
         }
-        result => result.map(Some),
     }
+    result
 }
 
 fn observe(previous: Option<Cut>, stream: Option<&Stream>) -> Result<Option<Image>> {
@@ -361,11 +441,10 @@ fn observe(previous: Option<Cut>, stream: Option<&Stream>) -> Result<Option<Imag
     stream.map(Stream::current).transpose()
 }
 
-// SFS-1182 owns the store. Only non-secret references can cross this port.
-trait CredentialAvailability {
-    fn available(&self, volume: Id, descriptor: &Descriptor) -> bool;
-}
 impl Image {
+    pub(crate) fn active(&self) -> impl Iterator<Item = &Descriptor> {
+        self.active.values()
+    }
     #[cfg(test)]
     pub(crate) fn identity(&self, slot: &Slot) -> Option<Identity> {
         self.active.get(slot).map(|d| d.identity)
@@ -386,22 +465,6 @@ impl Image {
             .filter(|d| d.identity == id)
             .map(|d| d.credential)
             .ok_or(Error::Stale)
-    }
-    fn for_read(
-        &self,
-        slot: &Slot,
-        expected: Identity,
-        credentials: &dyn CredentialAvailability,
-    ) -> Result<&Descriptor> {
-        let descriptor = self
-            .active
-            .get(slot)
-            .filter(|d| d.identity == expected)
-            .ok_or(Error::Stale)?;
-        if !credentials.available(self.cut.volume, descriptor) {
-            return Err(Error::MissingCredential);
-        }
-        Ok(descriptor)
     }
 }
 

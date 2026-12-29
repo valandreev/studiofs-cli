@@ -1,12 +1,5 @@
-//! Internal per-binding overlay. ADR 0024 forbids installing this in a mount.
-//! The caller must supply a verified, unoccupied tracked slot from replay.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "ADR 0024 blocks mounted dispatch on both backends"
-    )
-)]
+//! Per-binding overlay of one external prefix. `live` installs bindings only
+//! from a verified cut, on volumes whose policy admits them (ADR 0024).
 
 use super::{AccessLevel, FileType, Ino, InodeAttr, ROOT_INO, StudioVfs, VfsError, VfsResult};
 use cache::Cache;
@@ -17,7 +10,7 @@ use std::{
     io::ErrorKind,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
 };
 use studiofs_data::store::byos::{Error, Object, Provider};
@@ -25,7 +18,10 @@ use studiofs_meta::DirEntry;
 use unicode_normalization::UnicodeNormalization;
 
 mod cache;
+mod cold;
 mod inventory;
+mod live;
+pub use live::{ExternalAttachment, ExternalCredential, ExternalError, ExternalHealth};
 mod namespace;
 pub(super) use namespace::Namespace;
 mod policy;
@@ -149,6 +145,64 @@ impl<I> Epoch<I> {
     }
 }
 
+// Last answer of the provider. Only operations that needed it record one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Contact {
+    Unverified,
+    Ready,
+    Rejected,
+    Unreachable,
+    Missing,
+    Unsupported,
+}
+
+struct Report {
+    contact: AtomicU8,
+    // Per directory listed so far. Bounded by the node limit.
+    omitted: Mutex<HashMap<Ino, usize>>,
+}
+
+impl Report {
+    fn new(contact: Contact) -> Self {
+        Self {
+            contact: AtomicU8::new(contact as u8),
+            omitted: Mutex::default(),
+        }
+    }
+
+    fn record(&self, contact: Contact) {
+        self.contact.store(contact as u8, Ordering::Relaxed);
+    }
+
+    fn contact(&self) -> Contact {
+        use Contact::*;
+        let stored = self.contact.load(Ordering::Relaxed);
+        [Unverified, Ready, Rejected, Unreachable, Missing]
+            .into_iter()
+            .find(|contact| *contact as u8 == stored)
+            .unwrap_or(Unsupported)
+    }
+
+    // A changed or missing object says nothing about the source itself.
+    fn object(&self, error: Option<&Error>) {
+        match error {
+            Some(Error::NotFound | Error::VersionChanged | Error::InvalidRange) => {}
+            other => self.listing(other),
+        }
+    }
+
+    fn listing(&self, error: Option<&Error>) {
+        self.record(match error {
+            None => Contact::Ready,
+            Some(Error::NotFound) => Contact::Missing,
+            Some(Error::AccessDenied) => Contact::Rejected,
+            Some(Error::RateLimited | Error::Transport) => Contact::Unreachable,
+            Some(_) => Contact::Unsupported,
+        });
+    }
+}
+
 struct Projection<'a, P: Provider> {
     vfs: &'a StudioVfs,
     binding: Arc<Binding<P>>,
@@ -173,21 +227,22 @@ struct Binding<P: Provider> {
     gate: studiofs_cache::byos::Attachment,
     nodes: Mutex<Nodes>,
     active: Mutex<Lifecycle<P::Identity>>,
+    report: Report,
 }
 
-impl<'a, P: Provider> Projection<'a, P> {
+impl<P: Provider> Binding<P> {
     fn new(
-        vfs: &'a StudioVfs,
         parent: Ino,
         name: &str,
         volume: uuid::Uuid,
         identity: Identity,
         provider: P,
+        active: Lifecycle<P::Identity>,
     ) -> VfsResult<Self> {
         super::validate_name(name.as_bytes())?;
         let mut nodes = Nodes::default();
         let root = nodes.intern(parent, String::new(), true)?.attr.ino;
-        let binding = Binding {
+        Ok(Self {
             volume,
             parent,
             name: name.into(),
@@ -203,8 +258,24 @@ impl<'a, P: Provider> Projection<'a, P> {
                     .map_err(|_| io(ErrorKind::InvalidInput))?,
             ),
             nodes: Mutex::new(nodes),
-            active: Mutex::new(Lifecycle::Live(Epoch::new(Arc::new(())))),
-        };
+            active: Mutex::new(active),
+            report: Report::new(Contact::Unverified),
+        })
+    }
+}
+
+impl<'a, P: Provider> Projection<'a, P> {
+    #[cfg(test)]
+    fn new(
+        vfs: &'a StudioVfs,
+        parent: Ino,
+        name: &str,
+        volume: uuid::Uuid,
+        identity: Identity,
+        provider: P,
+    ) -> VfsResult<Self> {
+        let live = Lifecycle::Live(Epoch::new(Arc::new(())));
+        let binding = Binding::new(parent, name, volume, identity, provider, live)?;
         let view = Self {
             vfs,
             binding: Arc::new(binding),
@@ -356,6 +427,7 @@ impl<'a, P: Provider> Projection<'a, P> {
         self.active.lock().live().cloned()
     }
 
+    #[cfg(test)]
     fn refresh(&self) -> VfsResult<()> {
         self.access()?;
         let mut state = self.active.lock();
@@ -376,6 +448,7 @@ impl<'a, P: Provider> Projection<'a, P> {
         true
     }
 
+    #[cfg(test)]
     async fn reclaim_batch(
         &self,
         cache: &studiofs_cache::byos::RangeCache,
@@ -440,10 +513,18 @@ impl<'a, P: Provider> Projection<'a, P> {
         }
         epoch
             .listings
-            .get(
-                dir.attr.ino,
-                inventory::scan(&self.provider, &dir.path, || self.authorize_request(epoch)),
-            )
+            .get(dir.attr.ino, async {
+                let inventory = inventory::scan(
+                    &self.provider,
+                    &dir.path,
+                    || self.authorize_request(epoch),
+                    |error| self.report.listing(error),
+                )
+                .await?;
+                let omitted = inventory.omitted.total();
+                self.report.omitted.lock().insert(dir.attr.ino, omitted);
+                Ok(inventory)
+            })
             .await
     }
 
@@ -483,7 +564,9 @@ impl<'a, P: Provider> Projection<'a, P> {
             .stats
             .get(node.attr.ino, async {
                 self.authorize_request(epoch)?;
-                self.provider.stat(&node.path).await.map_err(provider_error)
+                let object = self.provider.stat(&node.path).await;
+                self.report.object(object.as_ref().err());
+                object.map_err(provider_error)
             })
             .await
     }
@@ -509,6 +592,7 @@ impl<'a, P: Provider> Projection<'a, P> {
         self.stat(epoch, &node).await
     }
 
+    #[cfg(test)]
     async fn read_identity(&self, ino: Ino) -> VfsResult<(Identity, Arc<Object<P::Identity>>)> {
         self.run(async |epoch| Ok((self.identity, self.file_stat(epoch, ino).await?)))
             .await
@@ -552,6 +636,7 @@ impl<'a, P: Provider> Projection<'a, P> {
         .await
     }
 
+    #[cfg(test)]
     fn local_entries(&self, parent: Ino) -> VfsResult<Vec<DirEntry>> {
         let mut entries = self.vfs.readdir(parent)?;
         if self.parent == parent
@@ -568,6 +653,36 @@ impl<'a, P: Provider> Projection<'a, P> {
         Ok(entries)
     }
 
+    // One listing request answers the entire directory. Sizes come from it
+    // unless a warm stat is newer. Opening a file always conditions on a stat.
+    async fn entries(&self, ino: Ino, attrs: bool) -> VfsResult<namespace::Listing> {
+        self.run(async |epoch| {
+            let dir = self.resolve(epoch, ino).await?;
+            let inventory = self.list(epoch, &dir).await?;
+            let mut entries = Vec::with_capacity(inventory.children.len());
+            let mut attributes = HashMap::new();
+            for (name, size) in &inventory.children {
+                let mut attr = self.child(&dir, name, size.is_none())?.attr;
+                entries.push(DirEntry {
+                    name: name.as_bytes().to_vec(),
+                    ino: attr.ino,
+                    kind: attr.kind,
+                });
+                if attrs {
+                    if let Some(size) = size {
+                        let warm = epoch.stats.ready(attr.ino);
+                        attr.size = warm.map_or(*size, |object| object.size);
+                        attr.committed_size = attr.size;
+                    }
+                    attributes.insert(attr.ino, attr);
+                }
+            }
+            Ok((entries, attributes))
+        })
+        .await
+    }
+
+    #[cfg(test)]
     async fn page(
         &self,
         ino: Ino,

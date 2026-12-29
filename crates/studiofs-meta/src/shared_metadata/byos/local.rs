@@ -24,6 +24,14 @@ fn storage<T>(_: T) -> Error {
     Error::Storage
 }
 
+pub(crate) fn installed(tx: &redb::ReadTransaction) -> Result<bool> {
+    match tx.open_table(STATE) {
+        Ok(table) => Ok(!table.is_empty().map_err(storage)?),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(_) => Err(Error::Storage),
+    }
+}
+
 impl Image {
     pub(super) fn install(&self, db: &Database, previous: Option<Cut>) -> Result<()> {
         self.validate()?;
