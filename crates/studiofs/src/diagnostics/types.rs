@@ -719,17 +719,185 @@ pub(super) struct SafeActionAuditBody {
     pub(super) audit_error: Option<String>,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Attachment control for one live mount. Deliberately not `Debug`: connect
+/// carries the only provider credential that ever crosses this channel.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ByosOperation {
-    Connect,
-    Disconnect,
+    /// Reports whether a change could be accepted now. Sent before the client
+    /// reads any credential.
+    Check,
+    Connect {
+        path: String,
+        endpoint: String,
+        region: String,
+        bucket: String,
+        prefix: String,
+        access_key: String,
+        secret_key: String,
+    },
+    Disconnect {
+        path: String,
+    },
 }
 
-pub(crate) fn byos_unavailable() -> DiagnosticsClientError {
-    DiagnosticsClientError {
-        code: "feature_unavailable".into(),
-        message: "BYOS is disabled until all supported writers can protect attachment paths (ADR 0024). Wait for a compatible release. Do not supply credentials.".into(),
+/// Every refusal the control channel can report. Both sides render the text
+/// locally, so a peer message can never reach the terminal or a log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ByosFailure {
+    NotEnabled,
+    ReadOnly,
+    InvalidPath,
+    AccessDenied,
+    Occupied,
+    NotAttached,
+    InvalidCredentials,
+    InvalidSource,
+    SourceDenied,
+    SourceMissing,
+    SourceUnavailable,
+    SourceUnsupported,
+    SourceTooLarge,
+    Unpublished,
+    Conflict,
+    Unknown,
+    Unavailable,
+}
+
+impl ByosFailure {
+    const ALL: [Self; 17] = [
+        Self::NotEnabled,
+        Self::ReadOnly,
+        Self::InvalidPath,
+        Self::AccessDenied,
+        Self::Occupied,
+        Self::NotAttached,
+        Self::InvalidCredentials,
+        Self::InvalidSource,
+        Self::SourceDenied,
+        Self::SourceMissing,
+        Self::SourceUnavailable,
+        Self::SourceUnsupported,
+        Self::SourceTooLarge,
+        Self::Unpublished,
+        Self::Conflict,
+        Self::Unknown,
+        Self::Unavailable,
+    ];
+
+    fn parts(self) -> (&'static str, &'static str) {
+        match self {
+            Self::NotEnabled => (
+                "feature_unavailable",
+                "External attachments (BYOS) are not enabled on this volume. They stay disabled until every supported client can protect attachment paths (ADR 0024). Wait for a release that supports activation. Do not supply credentials.",
+            ),
+            Self::ReadOnly => (
+                "read_only",
+                "The mount cannot change shared metadata now. Use a writable live mount and check `studiofs status`.",
+            ),
+            Self::InvalidPath => (
+                "invalid_path",
+                "The path must name an entry inside an existing shared directory, outside Trash and scratch areas.",
+            ),
+            Self::AccessDenied => (
+                "access_denied",
+                "Read-write access to the parent directory is required.",
+            ),
+            Self::Occupied => ("occupied", "The path already exists. Nothing was replaced."),
+            Self::NotAttached => (
+                "not_attached",
+                "No external attachment exists at this path.",
+            ),
+            Self::InvalidCredentials => (
+                "invalid_credentials",
+                "The access key or secret key is empty or too long.",
+            ),
+            Self::InvalidSource => (
+                "invalid_source",
+                "The endpoint, region, bucket or prefix is invalid. The endpoint must be an http:// or https:// origin without a path.",
+            ),
+            Self::SourceDenied => (
+                "source_denied",
+                "The external source refused the keys. They need list and read access to the prefix.",
+            ),
+            Self::SourceMissing => (
+                "source_missing",
+                "The external bucket was not found. Check the endpoint, region and bucket.",
+            ),
+            Self::SourceUnavailable => (
+                "source_unavailable",
+                "The external source did not answer in time. Nothing was attached. Retry later.",
+            ),
+            Self::SourceUnsupported => (
+                "source_unsupported",
+                "The external source sent an unexpected answer. Check that the endpoint is S3-compatible.",
+            ),
+            Self::SourceTooLarge => (
+                "source_too_large",
+                "The top directory of the source has too many entries to show. Choose a narrower prefix.",
+            ),
+            Self::Unpublished => (
+                "unpublished",
+                "The parent directory is not published yet. Wait with `studiofs wait-synced` and retry.",
+            ),
+            Self::Conflict => (
+                "conflict",
+                "The volume changed at the same time. Check `studiofs status` and retry.",
+            ),
+            Self::Unknown => (
+                "unknown_outcome",
+                "The outcome is unknown. Check `studiofs status` before you retry.",
+            ),
+            Self::Unavailable => (
+                "unavailable",
+                "External attachment control is unavailable. Check the live mount, its metadata service and local access.",
+            ),
+        }
+    }
+
+    pub(super) fn from_code(code: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|failure| failure.parts().0 == code)
+            .unwrap_or(Self::Unavailable)
+    }
+
+    pub(crate) fn error(self) -> DiagnosticsClientError {
+        let (code, message) = self.parts();
+        DiagnosticsClientError {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl From<studiofs_vfs::ExternalError> for ByosFailure {
+    fn from(error: studiofs_vfs::ExternalError) -> Self {
+        use studiofs_data::store::byos::Error as Source;
+        use studiofs_meta::attachments::AttachmentError as Meta;
+        use studiofs_vfs::ExternalError as E;
+        match error {
+            E::NotEnabled => Self::NotEnabled,
+            E::ReadOnly => Self::ReadOnly,
+            E::InvalidPath => Self::InvalidPath,
+            E::AccessDenied => Self::AccessDenied,
+            E::Occupied => Self::Occupied,
+            E::NotAttached => Self::NotAttached,
+            E::InvalidCredentials => Self::InvalidCredentials,
+            E::Source(Source::InvalidInput) => Self::InvalidSource,
+            E::Source(Source::AccessDenied) => Self::SourceDenied,
+            E::Source(Source::NotFound) => Self::SourceMissing,
+            E::Source(Source::RateLimited | Source::Transport) | E::SourceTimeout => {
+                Self::SourceUnavailable
+            }
+            E::Source(_) => Self::SourceUnsupported,
+            E::SourceTooLarge => Self::SourceTooLarge,
+            E::Metadata(Meta::Unpublished) => Self::Unpublished,
+            E::Metadata(Meta::Conflict | Meta::Stale) => Self::Conflict,
+            E::Metadata(Meta::Ambiguous) => Self::Unknown,
+            E::Metadata(Meta::Denied) => Self::ReadOnly,
+            E::Metadata(_) | E::Local => Self::Unavailable,
+        }
     }
 }
 
@@ -746,36 +914,76 @@ pub(crate) struct ByosAttachmentStatus {
     pub skipped_incompatible_names: u64,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+impl From<studiofs_vfs::ExternalAttachment> for ByosAttachmentStatus {
+    fn from(row: studiofs_vfs::ExternalAttachment) -> Self {
+        use studiofs_vfs::{ExternalCredential, ExternalHealth};
+        Self {
+            path: row.path,
+            attachment_id: row.id,
+            generation: row.generation,
+            bucket: row.bucket,
+            prefix: row.prefix,
+            credential_state: match row.credential {
+                ExternalCredential::Present => ByosCredentialState::Present,
+                ExternalCredential::Pending => ByosCredentialState::Pending,
+                ExternalCredential::Missing => ByosCredentialState::Missing,
+                ExternalCredential::Rejected => ByosCredentialState::Rejected,
+            },
+            health: match row.health {
+                ExternalHealth::Healthy => ByosHealth::Healthy,
+                ExternalHealth::Unverified => ByosHealth::Unverified,
+                ExternalHealth::Unavailable => ByosHealth::Unavailable,
+                ExternalHealth::Conflict => ByosHealth::Conflict,
+                ExternalHealth::Suspended => ByosHealth::Suspended,
+            },
+            skipped_incompatible_names: row.skipped,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ByosCredentialState {
     Present,
+    /// Not read yet by this mount.
+    Pending,
     Missing,
-    Revoked,
+    /// Refused by the provider, for example after a key rotation.
+    Rejected,
 }
 
 impl ByosCredentialState {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Present => "present",
+            Self::Pending => "pending",
             Self::Missing => "missing",
-            Self::Revoked => "revoked",
+            Self::Rejected => "rejected",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ByosHealth {
     Healthy,
+    /// No provider request was needed since the mount started.
+    Unverified,
     Unavailable,
+    /// A local entry uses the same name and stays visible instead.
+    Conflict,
+    /// Not verified against shared metadata recently.
+    Suspended,
 }
 
 impl ByosHealth {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Healthy => "healthy",
+            Self::Unverified => "unverified",
             Self::Unavailable => "unavailable",
+            Self::Conflict => "conflict",
+            Self::Suspended => "suspended",
         }
     }
 }

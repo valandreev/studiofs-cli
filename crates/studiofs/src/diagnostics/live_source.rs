@@ -58,8 +58,12 @@ impl LiveMountDiagnosticsSource {
         let sample = self.vfs.sample_write_path(detailed);
         let pending_upload_bytes_complete = Some(sample.pending_upload_bytes_complete);
         DiagnosticsHealthSnapshot {
-            // ADR 0024 forbids installing active attachments.
-            byos: Vec::new(),
+            byos: self
+                .vfs
+                .external_attachments()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             tier: crate::tier_status::Tier::from_worker(self.vfs.tier_status()),
             generated_unix_ms,
             ingress: self.vfs.ingress_stats(),

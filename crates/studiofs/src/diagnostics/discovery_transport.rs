@@ -452,9 +452,7 @@ where
                     message: "BYOS requires diagnostics protocol v8".into(),
                 }
             } else {
-                // ADR 0024. No path lookup, credentials, provider or binding access.
-                let DiagnosticsClientError { code, message } = byos_unavailable();
-                DiagnosticsResponse::Error { code, message }
+                byos::answer(source.as_ref(), request.request).await
             };
             return find::write_reply(&mut writer, response).await;
         }

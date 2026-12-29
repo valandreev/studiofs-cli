@@ -302,6 +302,11 @@ pub(super) enum DiagnosticsResponse {
     ScratchRestore {
         outcome: studiofs_vfs::ScratchRestoreOutcome,
     },
+    /// The affected attachment; absent for a successful check.
+    Byos {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachment: Option<ByosAttachmentStatus>,
+    },
     Error {
         code: String,
         message: String,
@@ -312,6 +317,5 @@ pub(super) enum DiagnosticsResponse {
 #[serde(deny_unknown_fields)]
 pub(super) struct ByosRequest {
     pub auth_token: String,
-    pub operation: ByosOperation,
-    pub path: String,
+    pub request: ByosOperation,
 }

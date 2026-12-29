@@ -166,7 +166,8 @@ pub(crate) fn argument_error_exit() -> Option<i32> {
         } else if arg == "byos-connect" || arg == "byos-disconnect" {
             let _ = writeln!(
                 std::io::stderr(),
-                "Expected a mounted path only. BYOS is unavailable. Do not supply credentials."
+                "Invalid {arg} arguments. See studiofs {arg} --help",
+                arg = arg.to_string_lossy()
             );
             return Some(2);
         } else if arg == "backup" {
@@ -207,12 +208,8 @@ pub(crate) fn argument_error_exit() -> Option<i32> {
 impl Cli {
     pub(crate) fn read_only_exit(&self) -> anyhow::Result<Option<i32>> {
         match &self.command {
-            Commands::ByosConnect(args) => args
-                .execute(crate::diagnostics::ByosOperation::Connect)
-                .map(Some),
-            Commands::ByosDisconnect(args) => args
-                .execute(crate::diagnostics::ByosOperation::Disconnect)
-                .map(Some),
+            Commands::ByosConnect(args) => args.execute().map(Some),
+            Commands::ByosDisconnect(args) => args.execute().map(Some),
             Commands::Tier(args) => args.execute().map(Some),
             Commands::Find(args) => args.execute().map(Some),
             Commands::Status(args) => args.execute().map(Some),
@@ -289,10 +286,10 @@ enum Commands {
     Umount(umount::UmountArgs),
     Perf(perf::PerfArgs),
     Scratch(scratch::ScratchArgs),
-    /// Connect external storage (unavailable, do not supply credentials)
-    ByosConnect(byos::ByosArgs),
-    /// Disconnect external storage (currently unavailable)
-    ByosDisconnect(byos::ByosArgs),
+    /// Show an external S3 prefix read-only at a new path of a live mount
+    ByosConnect(byos::ByosConnectArgs),
+    /// Remove an external attachment; external objects stay unchanged
+    ByosDisconnect(byos::ByosDisconnectArgs),
     Dashboard(dashboard::DashboardArgs),
     /// Diagnose a volume without mounting or repairing it
     Doctor(doctor::DoctorArgs),
@@ -383,13 +380,29 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
-    fn byos_accepts_only_a_mounted_path() {
-        for command in ["byos-connect", "byos-disconnect"] {
-            assert!(parse_for_test(&[command, "/mount/slot"]).is_ok());
-            assert!(parse_for_test(&[command]).is_err());
-            assert!(parse_for_test(&[command, "/mount/slot", "--key", "fixture"]).is_err());
-            assert!(parse_for_test(&[command, "/mount/slot", "fixture"]).is_err());
-        }
+    fn byos_arguments_match_init_and_keep_disconnect_credential_free() {
+        let source = [
+            "byos-connect",
+            "/m/slot",
+            "--endpoint",
+            "http://e",
+            "--bucket",
+            "b",
+        ];
+        let connect = |extra: &[&str]| parse_for_test(&[&source[..], extra].concat());
+        let keys = ["--access-key", "a", "--secret-key", "s"];
+        assert!(connect(&[]).is_ok());
+        assert!(connect(&["--region", "r", "--prefix", "p"]).is_ok());
+        assert!(connect(&keys).is_ok());
+        assert!(connect(&["--credentials-file", "-"]).is_ok());
+        assert!(connect(&keys[..2]).is_err());
+        assert!(connect(&keys[2..]).is_err());
+        assert!(connect(&[&keys[..], &["--credentials-file", "-"]].concat()).is_err());
+        assert!(parse_for_test(&["byos-connect", "/m/slot"]).is_err());
+
+        assert!(parse_for_test(&["byos-disconnect", "/m/slot"]).is_ok());
+        assert!(parse_for_test(&["byos-disconnect"]).is_err());
+        assert!(parse_for_test(&["byos-disconnect", "/m/slot", "--secret-key", "s"]).is_err());
     }
 
     #[test]
