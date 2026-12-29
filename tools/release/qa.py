@@ -66,11 +66,11 @@ def gate_counts(data, scope, prefix, repeat, final, partial=False):
         require(row["step"] == step and row["iteration"] == iteration and row["run_id"] == run
                 and row["passed"] is True and row["exit_code"] == 0, "failed or unordered step")
         if iteration < repeat:
-            require(row["cleaned"] is True, "inspect retained mounts")
+            require(row["cleaned"] is True or (partial and iteration == n and row["cleaned"] is False),
+                    "invalid cleanup evidence")
         if step in gate.SCENARIO_STEPS:
             skipped = row["skipped"]
-            require(row["status"] == "passed" and not row["failed"] and row["scenarios"] > len(skipped)
-                    and all(s["kind"] == "unsupported_platform" for s in skipped), "unexpected scenario outcome")
+            require(gate.verified_scenarios(row), "unexpected scenario outcome")
             result.append(dict(run=run, passed=row["scenarios"] - len(skipped), skipped=[s["name"] for s in skipped]))
         else:
             cells = row["matrix"]
@@ -141,6 +141,13 @@ def position(args, state):
             if name == "pairs":
                 require("proof" in row and row["proof"] == evidence(args, state, row),
                         "unverified pair checkpoint, inspect retained mounts and evidence")
+                for step in row["proof"]["counts"]:
+                    path = args.logs / "runs" / step["run"]
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        continue
+                    raise ValueError(f"cleanup incomplete, inspect retained run {path}")
                 if row["status"] == "interrupted":
                     pairs += len(row["proof"]["counts"]) // 2
                 else:
@@ -203,7 +210,10 @@ def execute(args, state, stages, pairs):
                     state["backend"] = backend_identity(scope["fixture"])
                 row["proof"] = proof
             else:
-                if row["status"] != "interrupted":
+                if stage == "pairs" and row["exit"] == gate.CLEANUP_INCOMPLETE:
+                    row["status"] = "interrupted"
+                    row["reason"] = "cleanup incomplete, inspect retained runs"
+                elif row["status"] != "interrupted":
                     row["status"] = "failed"
                 if stage == "pairs":
                     row["proof"] = evidence(args, state, row)

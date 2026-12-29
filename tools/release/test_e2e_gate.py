@@ -233,9 +233,64 @@ class QualificationTests(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt):
                     e2e_gate.main()
             data = json.loads((Path(tmp) / "qa-progress.json").read_bytes())
-            sync.assert_called_once()
+            self.assertEqual(sync.call_count, 2 if e2e_gate.os.name == "posix" else 1)
             self.assertEqual(len(data["steps"]), 2)
             self.assertEqual(data["steps"][0]["skipped"][0]["kind"], "unsupported_platform")
+
+    def test_checkpoint_failure_preserves_reports_and_previous_progress(self):
+        for point in ("before", "write", "replace", "mount", "timed_out", "missing", "failed"):
+            with self.subTest(point=point), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                progress = root / "qa-progress.json"
+                argv = ["gate", "--root", tmp, "--scenarios-only", "--skip-build", "--repeat", "4",
+                        "--cleanup", "--checkpoint", "--run-id-prefix", "qa"]
+
+                def simulate(cmd):
+                    run = root / cmd[cmd.index("--run-id") + 1]
+                    run.mkdir()
+                    if "-r2-" in run.name:
+                        if point == "before":
+                            (root / "qa-progress.tmp").touch()
+                        if point == "missing":
+                            return 0
+                    status = point if point in ("timed_out", "failed") and "-r2-" in run.name else "passed"
+                    report = dict(status="passed", scenarios=[dict(name="ok", status=status)])
+                    (run / "report.json").write_text(json.dumps(report))
+                    return 0
+
+                dump = json.dump
+
+                def write(data, stream):
+                    if point == "write" and progress.exists():
+                        stream.write("{")
+                        raise KeyboardInterrupt
+                    dump(data, stream)
+
+                replace = Path.replace
+
+                def publish(src, dst):
+                    if point == "replace" and progress.exists():
+                        raise KeyboardInterrupt
+                    return replace(src, dst)
+
+                def mounted(path):
+                    return point == "mount" and "-r2-" in path.name
+
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(Path, "replace", publish), \
+                        mock.patch.object(json, "dump", write), \
+                        mock.patch.object(e2e_gate.shutil, "which", return_value="x"), \
+                        mock.patch.object(e2e_gate.subprocess, "run", return_value=mock.Mock(returncode=0)), \
+                        mock.patch.object(e2e_gate, "git", return_value=""), mock.patch.object(e2e_gate, "run", simulate), \
+                        mock.patch.object(e2e_gate, "contains_mount_point", mounted):
+                    if point in ("before", "write", "replace"):
+                        with self.assertRaises(FileExistsError if point == "before" else KeyboardInterrupt):
+                            e2e_gate.main()
+                        self.assertTrue(progress.with_suffix(".tmp").exists())
+                    else:
+                        self.assertEqual(e2e_gate.main(), 3 if point == "mount" else 1)
+                self.assertEqual(json.loads(progress.read_bytes())["iterations_run"], 2 if point == "mount" else 1)
+                self.assertEqual(len(list(root.glob("qa-r2-*"))), 2)
+                self.assertFalse(list(root.glob("qa-r3-*")))
 
     def test_fixture_guards(self):
         import qa_fixture as qa
@@ -262,6 +317,11 @@ class QualificationTests(unittest.TestCase):
 
 
     def test_entrypoint_recovery_and_refusals(self):
+        for cleaned in (0, 1, 2, "blocked"):
+            with self.subTest(cleaned=cleaned):
+                self.check_recovery(cleaned)
+
+    def check_recovery(self, cleaned):
         import contextlib
         import io
         import qa
@@ -273,7 +333,7 @@ class QualificationTests(unittest.TestCase):
                 qa.main(["status", "--logs", str(root / "outside")])
             args = ["--logs", str(logs), "--tmp", str(root / "tmp"), "--fixture", "abcdef123456", "--qualified"]
             src = dict(head="h", tree="t")
-            scope = dict(**src, fixture="sfsqa-abcdef123456", platform="linux", tags=["v0.3.0", "v0.3.4"])
+            scope = dict(**src, fixture="sfsqa-abcdef123456", platform=sys.platform, tags=["v0.3.0", "v0.3.4"])
             stack.enter_context(mock.patch.object(qa, "preflight", return_value=scope))
             stack.enter_context(mock.patch.object(qa, "source", return_value=src))
             stack.enter_context(mock.patch.object(qa, "backend_identity", return_value={"id": 1}))
@@ -294,7 +354,34 @@ class QualificationTests(unittest.TestCase):
                 final = stage == "final"
                 repeat = 1 if final else int(cmd[cmd.index("--repeat") + 1])
                 self.assertEqual(repeat, 1 if final else (4 if partial else 2))
-                for i in range(1, (2 if partial else repeat) + 1):
+                if partial:
+                    # Interrupt the actual gate around cleanup of the second pair.
+                    clean = e2e_gate.clean_passed_run
+
+                    def interrupt(row, directory):
+                        if row["iteration"] == 2 and cleaned == "blocked":
+                            return
+                        if row["iteration"] == 2 and cleaned == 0:
+                            raise KeyboardInterrupt
+                        clean(row, directory)
+                        if row["iteration"] == 2 and row["step"] == e2e_gate.SCENARIO_STEPS[cleaned - 1]:
+                            raise KeyboardInterrupt
+
+                    def scenario(command):
+                        run = logs / "runs" / command[command.index("--run-id") + 1]
+                        run.mkdir(parents=True)
+                        report = dict(status="passed", scenarios=[dict(name="ok", status="passed")])
+                        (run / "report.json").write_text(json.dumps(report))
+                        return 0
+
+                    with mock.patch.object(sys, "argv", cmd[2:] + ["--skip-build"]), \
+                            mock.patch.object(e2e_gate.shutil, "which", return_value="x"), \
+                            mock.patch.object(e2e_gate.subprocess, "run", return_value=mock.Mock(returncode=0)), \
+                            mock.patch.object(e2e_gate, "git", side_effect=["h", ""]), \
+                            mock.patch.object(e2e_gate, "run", scenario), \
+                            mock.patch.object(e2e_gate, "clean_passed_run", interrupt):
+                        return e2e_gate.main()
+                for i in range(1, repeat + 1):
                     for step in (e2e_gate.STEPS if final else e2e_gate.SCENARIO_STEPS):
                         run = e2e_gate.run_id_for(prefix, step, i, repeat)
                         row = dict(run_id=run, step=step, iteration=i, passed=True, exit_code=0,
@@ -306,16 +393,14 @@ class QualificationTests(unittest.TestCase):
                                 row["runs"] = {f"{run}-{tag}-{b}": dict(passed=n, total_cells=n, failed=0, skipped=0)
                                                for tag in ("030", "034") for b, n in (("postgres", 4), ("valkey", 3))}
                         steps.append(row)
-                data = dict(source_commit="h", source_dirty=False, platform="linux", run_id_prefix=prefix,
+                data = dict(source_commit="h", source_dirty=False, platform=scope["platform"], run_id_prefix=prefix,
                             steps=steps, iterations_run=i, repeat=repeat, passed=True, complete=True)
                 directory = logs / "runs"
                 directory.mkdir(exist_ok=True)
-                path = directory / (prefix + ("-progress.json" if partial else "-summary.json"))
+                path = directory / (prefix + "-summary.json")
                 if final and calls.count(stage) == 1:
                     data["complete"] = False
                 path.write_text(json.dumps(data))
-                if partial:
-                    raise KeyboardInterrupt
                 return 0
 
             stack.enter_context(mock.patch.object(qa, "launch", side_effect=fake))
@@ -333,6 +418,20 @@ class QualificationTests(unittest.TestCase):
             options = argparse.Namespace(logs=logs, fixture="abcdef123456", port=29000)
             interrupted = qa.load(logs)
             progress = next((logs / "runs").glob("*progress.json"))
+            self.assertEqual(json.loads(progress.read_bytes())["iterations_run"], 2)
+            retained = list(progress.parent.glob("*-r2-*"))
+            self.assertEqual(len(retained), 2 if cleaned == "blocked" else 2 - cleaned)
+            if cleaned == "blocked":
+                self.assertIn("cleanup", interrupted["attempts"][-1]["reason"])
+            if retained:
+                with self.assertRaisesRegex(ValueError, "cleanup"):
+                    qa.main(["resume", *args])
+                for run in retained:
+                    (run / "report.json").unlink()
+                    run.rmdir()
+            for key in ("head", "tree", "config"):
+                with mock.patch.dict(scope, {key: "changed"}), self.assertRaises(ValueError):
+                    qa.main(["resume", *args])
             pending = progress.with_suffix(".tmp")
             pending.touch()
             with self.assertRaises(ValueError):
