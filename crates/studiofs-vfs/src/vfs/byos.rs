@@ -110,13 +110,29 @@ impl Nodes {
     }
 }
 
+enum Lifecycle<I> {
+    Live(Arc<Epoch<I>>),
+    Suspended(Arc<()>),
+    Retired,
+}
+impl<I> Lifecycle<I> {
+    fn live(&self) -> VfsResult<&Arc<Epoch<I>>> {
+        match self {
+            Self::Live(epoch) => Ok(epoch),
+            _ => Err(hidden()),
+        }
+    }
+}
+
 struct Epoch<I> {
+    connection: Arc<()>,
     listings: Cache<Inventory>,
     stats: Cache<Object<I>>,
 }
 impl<I> Epoch<I> {
-    fn new() -> Arc<Self> {
+    fn new(connection: Arc<()>) -> Arc<Self> {
         Arc::new(Self {
+            connection,
             listings: Cache::default(),
             stats: Cache::default(),
         })
@@ -132,7 +148,7 @@ struct Projection<'a, P: Provider> {
     provider: P,
     gate: studiofs_cache::byos::Attachment,
     nodes: Mutex<Nodes>,
-    active: Mutex<Option<Arc<Epoch<P::Identity>>>>,
+    active: Mutex<Lifecycle<P::Identity>>,
 }
 
 impl<'a, P: Provider> Projection<'a, P> {
@@ -147,7 +163,7 @@ impl<'a, P: Provider> Projection<'a, P> {
         super::validate_name(name.as_bytes())?;
         let mut nodes = Nodes::default();
         let root = nodes.intern(parent, String::new(), true)?.attr.ino;
-        Ok(Self {
+        let view = Self {
             vfs,
             parent,
             name,
@@ -163,8 +179,10 @@ impl<'a, P: Provider> Projection<'a, P> {
                     .map_err(|_| io(ErrorKind::InvalidInput))?,
             ),
             nodes: Mutex::new(nodes),
-            active: Mutex::new(Some(Epoch::new())),
-        })
+            active: Mutex::new(Lifecycle::Live(Epoch::new(Arc::new(())))),
+        };
+        view.invalidate_slot();
+        Ok(view)
     }
 
     // A local writer may be ahead of the verified cut. Check unfiltered
@@ -245,29 +263,80 @@ impl<'a, P: Provider> Projection<'a, P> {
         Ok(())
     }
 
+    fn invalidate_slot(&self) {
+        let name = self.name.as_bytes();
+        self.vfs.bump_namespace_for_parents([self.parent]);
+        self.vfs.dentry_cache_invalidate(self.parent, name);
+        self.vfs.invalidate_attr_read_cache([self.parent]);
+        self.vfs
+            .invalidate_kernel_entries([(self.parent, name.to_vec())]);
+        self.vfs.invalidate_kernel_inode_attrs([self.parent]);
+    }
+
+    // Keep the namespace reserved while replay verifies the cut. Each resume
+    // starts a different connection even if the descriptor stayed identical.
+    fn suspend(&self) -> Arc<()> {
+        let ticket = Arc::new(());
+        let mut state = self.active.lock();
+        let was_live = matches!(*state, Lifecycle::Live(_));
+        if !matches!(*state, Lifecycle::Retired) {
+            *state = Lifecycle::Suspended(ticket.clone());
+        }
+        drop(state);
+        if was_live {
+            self.invalidate_slot();
+        }
+        ticket
+    }
+
+    // Only the latest catch-up can certify the still-reserved slot.
+    fn resume_verified(&self, ticket: &Arc<()>, id: Identity) -> bool {
+        let mut state = self.active.lock();
+        if self.identity != id
+            || !matches!(&*state, Lifecycle::Suspended(current) if Arc::ptr_eq(current, ticket))
+        {
+            return false;
+        }
+        *state = Lifecycle::Live(Epoch::new(ticket.clone()));
+        drop(state);
+        self.invalidate_slot();
+        true
+    }
+
     fn retired(&self) -> bool {
-        self.active.lock().is_none()
+        matches!(*self.active.lock(), Lifecycle::Retired)
     }
 
     fn epoch(&self) -> VfsResult<Arc<Epoch<P::Identity>>> {
         self.access()?;
-        self.active.lock().clone().ok_or_else(hidden)
+        self.active.lock().live().cloned()
     }
 
     fn refresh(&self) -> VfsResult<()> {
         self.access()?;
-        let mut active = self.active.lock();
-        *active.as_mut().ok_or_else(hidden)? = Epoch::new();
+        let mut state = self.active.lock();
+        *state = Lifecycle::Live(Epoch::new(state.live()?.connection.clone()));
         Ok(())
     }
 
     // Apply an already authorized retirement even if ACLs have since changed.
     fn retire(&self, id: Identity) -> bool {
-        if self.identity != id || self.active.lock().take().is_none() {
+        let mut state = self.active.lock();
+        if self.identity != id || matches!(*state, Lifecycle::Retired) {
             return false;
         }
+        *state = Lifecycle::Retired;
+        drop(state);
         self.gate.retire();
+        self.invalidate_slot();
         true
+    }
+
+    async fn reclaim_batch(
+        &self,
+        cache: &studiofs_cache::byos::RangeCache,
+    ) -> std::io::Result<bool> {
+        cache.reclaim_retired(&self.gate).await
     }
 
     async fn run<T>(
@@ -276,7 +345,9 @@ impl<'a, P: Provider> Projection<'a, P> {
     ) -> VfsResult<T> {
         let epoch = self.epoch()?;
         let result = tokio::time::timeout(super::REMOTE_OBJECT_IO_TIMEOUT, op(&epoch)).await;
-        if !Arc::ptr_eq(&epoch, &self.epoch()?) {
+        self.access()?;
+        let state = self.active.lock();
+        if !Arc::ptr_eq(&epoch, state.live()?) {
             return Err(hidden());
         }
         result.map_err(|_| io(ErrorKind::TimedOut))?
@@ -300,8 +371,8 @@ impl<'a, P: Provider> Projection<'a, P> {
         if self
             .active
             .lock()
-            .as_deref()
-            .is_some_and(|active| std::ptr::eq(active, epoch))
+            .live()
+            .is_ok_and(|active| std::ptr::eq(active.as_ref(), epoch))
         {
             Ok(())
         } else {
@@ -369,15 +440,21 @@ impl<'a, P: Provider> Projection<'a, P> {
         Ok(node.attr)
     }
 
+    async fn file_stat(
+        &self,
+        epoch: &Epoch<P::Identity>,
+        ino: Ino,
+    ) -> VfsResult<Arc<Object<P::Identity>>> {
+        let node = self.resolve(epoch, ino).await?;
+        if node.attr.kind != FileType::RegularFile {
+            return Err(io(ErrorKind::IsADirectory));
+        }
+        self.stat(epoch, &node).await
+    }
+
     async fn read_identity(&self, ino: Ino) -> VfsResult<(Identity, Arc<Object<P::Identity>>)> {
-        self.run(async |epoch| {
-            let node = self.resolve(epoch, ino).await?;
-            if node.attr.kind != FileType::RegularFile {
-                return Err(io(ErrorKind::IsADirectory));
-            }
-            Ok((self.identity, self.stat(epoch, &node).await?))
-        })
-        .await
+        self.run(async |epoch| Ok((self.identity, self.file_stat(epoch, ino).await?)))
+            .await
     }
 
     async fn getattr(&self, ino: Ino) -> VfsResult<InodeAttr> {

@@ -72,13 +72,16 @@ impl Projection<'_, S3> {
         if StudioVfs::write_access_requested(flags, trunc) {
             self.route(policy::Operation::Write(ino))?;
         }
-        let (binding, _) = self.read_identity(ino).await?;
-        Ok(Some(Handle {
-            view: self,
-            cache,
-            ino,
-            binding,
-        }))
+        self.run(async |epoch| {
+            self.file_stat(epoch, ino).await?;
+            Ok(Some(Handle {
+                view: self,
+                cache,
+                ino,
+                binding: self.identity,
+            }))
+        })
+        .await
     }
 }
 
@@ -86,44 +89,64 @@ impl Handle<'_> {
     // The bridge supplies the seek offset. No ordinary file session, writer,
     // prefetch or publication is registered. Closing simply drops this borrow.
     pub(super) async fn read(&self, offset: u64, size: u32) -> Result<Bytes, ReadError> {
+        if self.view.identity != self.binding {
+            return Err(hidden().into());
+        }
+        let mut epoch = self.view.epoch()?;
         let mut failed: Option<Arc<Object<Validator>>> = None;
+        let mut retried = false;
         loop {
-            // A fresh epoch forces path resolution and an exact HEAD. Rebuild
-            // the full range so the cache clips it against the new EOF.
-            let epoch = self.view.epoch()?;
-            let (binding, current) = self.view.read_identity(self.ino).await?;
-            if binding != self.binding || !Arc::ptr_eq(&epoch, &self.view.epoch()?) {
-                return Err(hidden().into());
-            }
-            let result = if failed
-                .as_ref()
-                .is_some_and(|old| old.identity.validators() == current.identity.validators())
-            {
-                // A lagging HEAD must not reopen the rejected warm cache.
-                Err(ReadError::VersionChanged)
-            } else {
-                self.fetch(&epoch, &current, offset, size).await
+            let stat = tokio::time::timeout(
+                super::super::REMOTE_OBJECT_IO_TIMEOUT,
+                self.view.file_stat(&epoch, self.ino),
+            )
+            .await
+            .map_err(|_| io(ErrorKind::TimedOut))?;
+            let mut rejected = None;
+            let result = match stat {
+                Err(error) => Err(error.into()),
+                Ok(current) => {
+                    self.view.access()?;
+                    let result = if !Arc::ptr_eq(self.view.active.lock().live()?, &epoch) {
+                        // No payload access from a stale stat. The completion
+                        // fence below distinguishes refresh from reconnect.
+                        Err(hidden().into())
+                    } else if failed.as_ref().is_some_and(|old| {
+                        old.identity.validators() == current.identity.validators()
+                    }) {
+                        Err(ReadError::VersionChanged)
+                    } else {
+                        self.fetch(&epoch, &current, offset, size).await
+                    };
+                    if matches!(result, Err(ReadError::VersionChanged)) {
+                        rejected = Some(current);
+                    }
+                    result
+                }
             };
 
-            // Keep staged bytes private until access and retirement checks pass.
+            // Only a refresh on the same verified connection may restart a
+            // staged read. Share the single retry with provider replacement.
             let access = self.view.access();
-            let mut active = self.view.active.lock();
-            let live = active
-                .as_mut()
-                .filter(|live| Arc::ptr_eq(live, &epoch))
-                .ok_or_else(hidden)?;
-            if !matches!(result, Err(ReadError::VersionChanged)) {
+            let mut state = self.view.active.lock();
+            let live = state.live()?;
+            if !Arc::ptr_eq(&live.connection, &epoch.connection) {
+                return Err(hidden().into());
+            }
+            if rejected.is_some() {
+                // Even a revoked or exhausted request must invalidate a 412.
+                *state = Lifecycle::Live(Epoch::new(epoch.connection.clone()));
+                failed = rejected;
+            } else if Arc::ptr_eq(live, &epoch) {
                 access?;
                 return result;
             }
-            // Invalidate even on revocation or retry exhaustion. Neither may
-            // leave the rejected stat available to the next read.
-            *live = Epoch::new();
             access?;
-            if failed.is_some() {
+            if retried {
                 return Err(ReadError::VersionChanged);
             }
-            failed = Some(current);
+            retried = true;
+            epoch = state.live()?.clone();
         }
     }
 

@@ -14,6 +14,7 @@ const SIZE: u64 = 10 * CHUNK + 5;
 
 #[derive(Default)]
 struct Server {
+    endpoint: String,
     reads: Mutex<Vec<Range<u64>>>,
     changed: AtomicBool,
     size: Mutex<Option<u64>>,
@@ -28,6 +29,16 @@ struct Server {
 }
 
 impl Server {
+    fn provider(&self) -> S3 {
+        S3::new(
+            &self.endpoint,
+            "test",
+            "bucket",
+            "",
+            S3CredentialHolder::new("fixture".into(), "fixture".into()),
+        )
+        .unwrap()
+    }
     async fn serve(&self, listener: TcpListener) {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -120,14 +131,10 @@ fn fixture(test: impl AsyncFnOnce(&Projection<'_, S3>, &RangeCache, &Server, Ino
     let (rt, vfs, _meta) = make_unstarted_test_vfs(&temp, "byos-read");
     rt.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let provider = S3::new(
-            &format!("http://{}", listener.local_addr().unwrap()),
-            "test",
-            "bucket",
-            "",
-            S3CredentialHolder::new("fixture".into(), "fixture".into()),
-        )
-        .unwrap();
+        let server = Server {
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        };
         let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
         let view = Projection::new(
             &vfs,
@@ -138,10 +145,10 @@ fn fixture(test: impl AsyncFnOnce(&Projection<'_, S3>, &RangeCache, &Server, Ino
                 attachment: [1; 16],
                 generation: 1,
             },
-            provider,
+            server.provider(),
         )
         .unwrap();
-        let server = Server::default();
+
         let run = async {
             let ino = view.lookup(view.root, b"z").await.unwrap().ino;
             test(&view, &cache, &server, ino).await;
@@ -473,5 +480,138 @@ fn revoked_read_still_invalidates_changed_validator() {
             .unwrap();
         server.pause.store(false, Ordering::SeqCst);
         assert_eq!(file.read(0, 1).await.unwrap(), &b"Z"[..]);
+    });
+}
+
+#[test]
+fn refresh_during_range_restarts_with_fresh_stat() {
+    fixture(async |view, cache, server, ino| {
+        let file = view
+            .open(cache, ino, OpenFlags::RDONLY, false)
+            .await
+            .unwrap()
+            .unwrap();
+        server.pause.store(true, Ordering::SeqCst);
+        let (result, ()) = tokio::join!(file.read(0, 1), async {
+            server.started.notified().await;
+            server.changed.store(true, Ordering::SeqCst);
+            view.refresh().unwrap();
+            server.pause.store(false, Ordering::SeqCst);
+            server.resume.notify_one();
+        });
+        assert_eq!(result.unwrap(), &b"Z"[..]);
+        assert_eq!(server.reads.lock().len(), 2);
+    });
+}
+
+#[test]
+fn reconnect_fences_pending_and_warm_reads_until_verified() {
+    fixture(async |view, cache, server, ino| {
+        let file = view
+            .open(cache, ino, OpenFlags::RDONLY, false)
+            .await
+            .unwrap()
+            .unwrap();
+        file.read(0, 1).await.unwrap();
+        server.pause.store(true, Ordering::SeqCst);
+        let (result, ()) = tokio::join!(file.read(CHUNK, 1), async {
+            server.started.notified().await;
+            let ticket = view.suspend();
+            assert!(file.read(0, 1).await.is_err());
+            assert!(
+                view.open(cache, ino, OpenFlags::RDONLY, false)
+                    .await
+                    .is_err()
+            );
+            assert!(view.refresh().is_err());
+            assert!(!view.resume_verified(
+                &ticket,
+                Identity {
+                    attachment: [2; 16],
+                    ..view.identity
+                }
+            ));
+            assert!(view.resume_verified(&ticket, view.identity));
+            server.pause.store(false, Ordering::SeqCst);
+            server.resume.notify_one();
+        });
+        assert!(result.is_err());
+        server.changed.store(true, Ordering::SeqCst);
+        assert_eq!(file.read(0, 1).await.unwrap(), &b"Z"[..]);
+        let ticket = view.suspend();
+        assert!(view.retire(view.identity));
+        assert!(!view.resume_verified(&ticket, view.identity));
+        assert!(file.read(0, 1).await.is_err());
+    });
+}
+
+#[test]
+fn same_slot_reattach_never_redirects_pending_or_old_handle() {
+    fixture(async |view, cache, server, ino| {
+        let old = view
+            .open(cache, ino, OpenFlags::RDONLY, false)
+            .await
+            .unwrap()
+            .unwrap();
+        old.read(0, 1).await.unwrap();
+        server.pause.store(true, Ordering::SeqCst);
+        let (pending, next) = tokio::join!(old.read(CHUNK, 1), async {
+            server.started.notified().await;
+            assert!(view.retire(view.identity));
+            let next = Projection::new(
+                view.vfs,
+                view.parent,
+                view.name,
+                uuid::Uuid::nil(),
+                Identity {
+                    generation: 2,
+                    ..view.identity
+                },
+                server.provider(),
+            )
+            .unwrap();
+            server.pause.store(false, Ordering::SeqCst);
+            server.resume.notify_one();
+            next
+        });
+        assert!(pending.is_err());
+        let fresh = next.lookup(next.root, b"z").await.unwrap().ino;
+        assert_ne!(fresh, ino);
+        assert!(
+            next.open(cache, ino, OpenFlags::RDONLY, false)
+                .await
+                .is_err()
+        );
+        let new = next
+            .open(cache, fresh, OpenFlags::RDONLY, false)
+            .await
+            .unwrap()
+            .unwrap();
+        // Even identical provider validators must miss across generations.
+        assert_eq!(new.read(0, 1).await.unwrap(), &b"a"[..]);
+        for offset in [0, 2 * CHUNK, SIZE] {
+            assert!(old.read(offset, 1).await.is_err());
+        }
+        assert_eq!(server.reads.lock().len(), 3);
+        assert_eq!(cache.usage(), 2 * (CHUNK + 32));
+        assert!(!view.reclaim_batch(cache).await.unwrap());
+        assert_eq!(cache.usage(), CHUNK + 32);
+        new.read(0, 1).await.unwrap();
+        assert_eq!(server.reads.lock().len(), 3);
+    });
+}
+
+#[test]
+fn detach_during_open_stat_denies_handle() {
+    fixture(async |view, cache, server, ino| {
+        view.refresh().unwrap();
+        server.pause_head.store(true, Ordering::SeqCst);
+        let (result, ()) = tokio::join!(view.open(cache, ino, OpenFlags::RDONLY, false), async {
+            server.started.notified().await;
+            assert!(view.retire(view.identity));
+            server.resume.notify_one();
+        });
+        assert!(result.is_err());
+        assert!(server.reads.lock().is_empty());
     });
 }

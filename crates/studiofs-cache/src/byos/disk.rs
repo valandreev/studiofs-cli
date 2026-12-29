@@ -13,6 +13,7 @@ const HEADER: u64 = 32;
 
 pub(super) struct Disk {
     root: PathBuf,
+    by_owner: std::collections::BTreeSet<Key>,
     _lock: File,
     entries: LruCache<Key, u64>,
     limit: usize,
@@ -52,6 +53,7 @@ impl Disk {
         lock.try_lock()?;
         let mut disk = Self {
             root,
+            by_owner: Default::default(),
             _lock: lock,
             entries: LruCache::unbounded(),
             limit,
@@ -82,7 +84,8 @@ impl Disk {
                     fs::remove_file(entry.path())?;
                     continue;
                 }
-                if key.len() != 64
+                // Legacy opaque keys still count toward the LRU budget.
+                if !matches!(key.len(), 64 | 128)
                     || !key.starts_with(prefix)
                     || !key.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
                 {
@@ -104,6 +107,7 @@ impl Disk {
     }
 
     fn track(&mut self, key: Key, len: u64) {
+        self.by_owner.insert(key.clone());
         self.entries.put(key, len);
         self.usage += len;
     }
@@ -114,9 +118,25 @@ impl Disk {
             _ => {}
         }
         if let Some(len) = self.entries.pop(key) {
+            self.by_owner.remove(key);
             self.usage -= len;
         }
         Ok(())
+    }
+
+    pub fn reclaim(&mut self, prefix: &str) -> io::Result<bool> {
+        let keys: Vec<_> = self
+            .by_owner
+            .range(prefix.to_owned()..)
+            .take_while(|key| key.starts_with(prefix))
+            .filter(|key| key.len() == 128)
+            .take(9)
+            .cloned()
+            .collect();
+        for key in keys.iter().take(8) {
+            self.remove(key)?;
+        }
+        Ok(keys.len() > 8)
     }
 
     fn make_room(&mut self, len: u64) -> io::Result<bool> {

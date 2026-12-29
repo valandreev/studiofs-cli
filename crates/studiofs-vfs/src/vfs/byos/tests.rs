@@ -603,3 +603,52 @@ async fn bounded_scan_never_exposes_partial_inventory() {
     }
     assert_eq!(fake.calls.load(Ordering::Relaxed), 257);
 }
+
+#[test]
+fn binding_changes_invalidate_exact_parent_and_entry() {
+    #[derive(Default)]
+    struct Events {
+        entries: Mutex<Vec<(Ino, Vec<u8>)>>,
+        parents: Mutex<Vec<Ino>>,
+    }
+    impl crate::vfs::KernelInvalidator for Events {
+        fn inval_inode(&self, _: Ino) {
+            panic!("unexpected data invalidation")
+        }
+        fn inval_inode_attrs(&self, ino: Ino) {
+            self.parents.lock().push(ino);
+        }
+        fn inval_entry(&self, parent: Ino, name: &[u8]) {
+            self.entries.lock().push((parent, name.to_vec()));
+        }
+    }
+    fixture(async |vfs, parent| {
+        let events = Arc::new(Events::default());
+        vfs.set_kernel_invalidator(events.clone());
+        let before = vfs.directory_generation(parent);
+        let p = view(vfs, parent);
+        assert_eq!(vfs.directory_generation(parent), before + 1);
+        assert!(!p.retire(Identity {
+            generation: 2,
+            ..p.identity
+        }));
+        assert!(p.retire(p.identity));
+        assert!(!p.retire(p.identity));
+        assert_eq!(vfs.directory_generation(parent), before + 2);
+        assert_eq!(*events.parents.lock(), vec![parent; 2]);
+        assert_eq!(*events.entries.lock(), vec![(parent, b"Mount".to_vec()); 2]);
+    });
+}
+
+#[test]
+fn late_reconnect_cannot_resume_a_newer_suspension() {
+    fixture(async |vfs, parent| {
+        let p = view(vfs, parent);
+        let first = p.suspend();
+        let second = p.suspend();
+        assert!(!p.resume_verified(&first, p.identity));
+        assert!(p.getattr(p.root).await.is_err());
+        assert!(p.resume_verified(&second, p.identity));
+        assert!(p.getattr(p.root).await.is_ok());
+    });
+}
