@@ -11,18 +11,17 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-async fn connect(port: u16, prefix: &RedisKeyPrefix) -> backend::RedisSnapshotBackend {
+async fn connect(
+    endpoint: &RedisEndpoint,
+    prefix: &RedisKeyPrefix,
+) -> backend::RedisSnapshotBackend {
     let config = RedisPoolConfig {
         durability_anchor_key: format!("{prefix}:anchor"),
         ..Default::default()
     };
-    let pool = RedisPool::connect(
-        RedisEndpoint::parse(&format!("redis://127.0.0.1:{port}")).unwrap(),
-        config,
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    let pool = RedisPool::connect(endpoint.clone(), config, &CancellationToken::new())
+        .await
+        .unwrap();
     backend::RedisSnapshotBackend::new(
         Arc::new(RedisEventLogAdapter::from_pool(
             Arc::new(pool),
@@ -98,27 +97,55 @@ async fn append_event(
 }
 
 #[tokio::test]
-#[ignore = "requires an isolated disposable Valkey on SFS1188_PORT"]
+#[ignore = "requires STUDIOFS_TEST_REDIS_URL with local Valkey"]
 async fn valkey_snapshot_roots() {
-    let port = std::env::var("SFS1188_PORT")
-        .unwrap()
-        .parse::<u16>()
-        .unwrap();
-    let prefix = RedisKeyPrefix::new(uuid::Uuid::new_v4().simple().to_string()).unwrap();
-    let db = connect(port, &prefix).await;
-    let keys = db.keys().unwrap();
-    let mut conn = redis::Client::open(("127.0.0.1", port))
+    use futures::{FutureExt, TryStreamExt};
+    let url = std::env::var("STUDIOFS_TEST_REDIS_URL").expect("disposable Valkey required");
+    let endpoint = RedisEndpoint::parse(&url).unwrap();
+    assert!(
+        matches!(endpoint.host(), "127.0.0.1" | "::1" | "localhost")
+            && endpoint.password().is_some(),
+        "expected authenticated loopback Valkey"
+    );
+    let mut conn = redis::Client::open(url)
         .unwrap()
         .get_multiplexed_async_connection()
         .await
         .unwrap();
-    redis::cmd("FUNCTION")
-        .arg("LOAD")
-        .arg("REPLACE")
-        .arg(crate::redis_engine::lua_library::STUDIOFS_META_V1_SOURCE)
-        .query_async::<String>(&mut conn)
+    let prefix = RedisKeyPrefix::new(uuid::Uuid::new_v4().simple().to_string()).unwrap();
+    let result =
+        std::panic::AssertUnwindSafe(exercise_snapshot_roots(&endpoint, &prefix, conn.clone()))
+            .catch_unwind()
+            .await;
+    let keys: Vec<String> = conn
+        .scan_match(format!("{prefix}:*"))
+        .await
+        .unwrap()
+        .try_collect()
         .await
         .unwrap();
+    if !keys.is_empty() {
+        conn.del::<_, usize>(keys).await.unwrap();
+    }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+async fn exercise_snapshot_roots(
+    endpoint: &RedisEndpoint,
+    prefix: &RedisKeyPrefix,
+    mut conn: redis::aio::MultiplexedConnection,
+) {
+    let db = connect(endpoint, prefix).await;
+    let keys = db.keys().unwrap();
+    crate::redis_engine::bootstrap::install_layout_and_library(
+        db.transport(),
+        &crate::redis_engine::keyspace::GlobalKeys::new(prefix),
+        &backend::call_context(),
+    )
+    .await
+    .unwrap();
     let cut = tests::start();
     conn.hset_multiple::<_, _, _, ()>(
         &keys.meta,
@@ -173,7 +200,7 @@ async fn valkey_snapshot_roots() {
         read(&db, &id(0)).await,
         SnapshotRootSource::Legacy
     ));
-    let state = crate::redis_engine::byos::state_key(&prefix, 1);
+    let state = crate::redis_engine::byos::state_key(prefix, 1);
     let mut stream = Stream {
         checkpoint: Image::empty(cut),
         head: cut,
@@ -399,7 +426,7 @@ async fn valkey_snapshot_roots() {
     );
     assert_eq!(dump(&mut conn).await, before);
     drop(db);
-    let db = connect(port, &prefix).await;
+    let db = connect(endpoint, prefix).await;
     for n in [0, 8] {
         assert!(matches!(
             db.load_catalog_roots(&id(n)).await.unwrap(),

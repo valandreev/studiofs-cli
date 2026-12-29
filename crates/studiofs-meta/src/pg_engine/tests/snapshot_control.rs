@@ -1133,9 +1133,8 @@ fn error_and_report_redact_sentinel_values() {
     assert!(!rendered.contains("postgres://"));
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires the disposable pg1188sock Unix socket under target"]
+#[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
 async fn pg_snapshot_roots_atomic_capture() {
     use crate::pg_engine::snapshot_control::roots::{catalog, read};
     use crate::shared_metadata::byos::{Image, Protection, tests};
@@ -1143,19 +1142,23 @@ async fn pg_snapshot_roots_atomic_capture() {
     use crate::snapshot::root_manifest::Manifest;
     use crate::snapshot_ports::SnapshotCatalogRoots;
     use crate::snapshot_ports::SnapshotRootSource;
-    let schema = format!("roots_{}", Uuid::new_v4().simple());
-    let mut config = tokio_postgres::Config::new();
-    config
-        .host("/proc/self/cwd/../../target/pg1188sock")
-        .user("postgres")
-        .dbname("postgres")
-        .options(format!("-c search_path={schema}"));
+    let dsn = std::env::var("STUDIOFS_TEST_PG_DSN").expect("disposable PostgreSQL required");
+    let base = dsn
+        .parse::<tokio_postgres::Config>()
+        .expect("invalid test DSN");
+    assert!(
+        matches!(base.get_hosts(), [tokio_postgres::config::Host::Tcp(host)] if host == "127.0.0.1" || host == "::1" || host == "localhost")
+            && base.get_hostaddrs().is_empty()
+            && base.get_password().is_some_and(|p| !p.is_empty()),
+        "expected authenticated loopback PostgreSQL"
+    );
+    let schema = IsolatedPgSchema::new(&dsn);
+    let config = schema
+        .dsn()
+        .parse::<tokio_postgres::Config>()
+        .expect("invalid isolated test DSN");
     let (mut client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
     let task = tokio::spawn(connection);
-    client
-        .batch_execute(&format!("CREATE SCHEMA {schema}"))
-        .await
-        .unwrap();
     client
         .batch_execute(crate::pg_engine::schema::studiofs_pg_schema_sql())
         .await
@@ -1454,10 +1457,6 @@ async fn pg_snapshot_roots_atomic_capture() {
         assert!(catalog(&tx, 1, &active.snapshot_id).await.is_err());
         tx.rollback().await.unwrap();
     }
-    client
-        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-        .await
-        .unwrap();
     drop(client);
     task.await.unwrap().unwrap();
 }
