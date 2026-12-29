@@ -1133,6 +1133,91 @@ fn error_and_report_redact_sentinel_values() {
     assert!(!rendered.contains("postgres://"));
 }
 
+fn snapshot_root_fixture_allowed(
+    base: &tokio_postgres::Config,
+    context: [Option<&str>; 4],
+) -> bool {
+    let [tokio_postgres::config::Host::Tcp(host)] = base.get_hosts() else {
+        return false;
+    };
+    if !base.get_hostaddrs().is_empty()
+        || !matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost")
+    {
+        return false;
+    }
+    if let Some(password) = base.get_password() {
+        return !password.is_empty();
+    }
+    // linux.yml publishes its disposable postgres container on a dynamic loopback port.
+    context == HOSTED_FIXTURE
+        && host == "127.0.0.1"
+        && matches!(base.get_ports(), [1..=u16::MAX])
+        && base.get_user() == Some("postgres")
+        && base.get_dbname() == Some("postgres")
+        && base.get_ssl_mode() == tokio_postgres::config::SslMode::Disable
+}
+
+const HOSTED_FIXTURE: [Option<&str>; 4] = [
+    Some("true"),
+    Some("github-hosted"),
+    Some("Linux CI"),
+    Some("s3-and-postgresql"),
+];
+
+fn hosted_fixture_config() -> tokio_postgres::Config {
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host("127.0.0.1")
+        .port(49152)
+        .user("postgres")
+        .dbname("postgres")
+        .ssl_mode(tokio_postgres::config::SslMode::Disable);
+    config
+}
+
+#[test]
+fn snapshot_root_fixture_accepts_hosted_job() {
+    assert!(snapshot_root_fixture_allowed(
+        &hosted_fixture_config(),
+        HOSTED_FIXTURE
+    ));
+}
+
+#[test]
+fn snapshot_root_fixture_requires_known_context_without_password() {
+    let mut config = hosted_fixture_config();
+    for index in 0..HOSTED_FIXTURE.len() {
+        let mut context = HOSTED_FIXTURE;
+        context[index] = Some("unknown");
+        assert!(!snapshot_root_fixture_allowed(&config, context));
+        context[index] = None;
+        assert!(!snapshot_root_fixture_allowed(&config, context));
+    }
+    config.password(uuid::Uuid::new_v4().as_bytes());
+    assert!(snapshot_root_fixture_allowed(&config, [None; 4]));
+}
+
+#[test]
+fn snapshot_root_fixture_rejects_other_targets() {
+    let mut remote = tokio_postgres::Config::new();
+    remote
+        .host("192.0.2.1")
+        .password(uuid::Uuid::new_v4().as_bytes());
+    assert!(!snapshot_root_fixture_allowed(&remote, HOSTED_FIXTURE));
+    assert!(!snapshot_root_fixture_allowed(
+        hosted_fixture_config().host("localhost"),
+        HOSTED_FIXTURE
+    ));
+    assert!(!snapshot_root_fixture_allowed(
+        hosted_fixture_config().hostaddr([127, 0, 0, 1].into()),
+        HOSTED_FIXTURE
+    ));
+    assert!(!snapshot_root_fixture_allowed(
+        hosted_fixture_config().dbname("other"),
+        HOSTED_FIXTURE
+    ));
+}
+
 #[tokio::test]
 #[ignore = "requires STUDIOFS_TEST_PG_DSN with local postgres"]
 async fn pg_snapshot_roots_atomic_capture() {
@@ -1146,11 +1231,16 @@ async fn pg_snapshot_roots_atomic_capture() {
     let base = dsn
         .parse::<tokio_postgres::Config>()
         .expect("invalid test DSN");
+    let context = [
+        "GITHUB_ACTIONS",
+        "RUNNER_ENVIRONMENT",
+        "GITHUB_WORKFLOW",
+        "GITHUB_JOB",
+    ]
+    .map(|name| std::env::var(name).ok());
     assert!(
-        matches!(base.get_hosts(), [tokio_postgres::config::Host::Tcp(host)] if host == "127.0.0.1" || host == "::1" || host == "localhost")
-            && base.get_hostaddrs().is_empty()
-            && base.get_password().is_some_and(|p| !p.is_empty()),
-        "expected authenticated loopback PostgreSQL"
+        snapshot_root_fixture_allowed(&base, context.each_ref().map(Option::as_deref)),
+        "expected disposable loopback PostgreSQL"
     );
     let schema = IsolatedPgSchema::new(&dsn);
     let config = schema
