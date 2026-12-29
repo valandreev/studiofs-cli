@@ -1227,7 +1227,7 @@ async fn pg_snapshot_roots_atomic_capture() {
     use crate::snapshot::root_manifest::Manifest;
     use crate::snapshot_ports::SnapshotCatalogRoots;
     use crate::snapshot_ports::SnapshotRootSource;
-    let dsn = std::env::var("STUDIOFS_TEST_PG_DSN").expect("disposable PostgreSQL required");
+    let dsn = pg_test_dsn_input().expect("disposable PostgreSQL required");
     let base = dsn
         .parse::<tokio_postgres::Config>()
         .expect("invalid test DSN");
@@ -1242,9 +1242,11 @@ async fn pg_snapshot_roots_atomic_capture() {
         snapshot_root_fixture_allowed(&base, context.each_ref().map(Option::as_deref)),
         "expected disposable loopback PostgreSQL"
     );
-    let schema = IsolatedPgSchema::new(&dsn);
+    let schema = provision_pg_test_dsn(&dsn)
+        .await
+        .unwrap_or_else(|_| panic!("failed to provision disposable PostgreSQL"));
     let config = schema
-        .dsn()
+        .as_str()
         .parse::<tokio_postgres::Config>()
         .expect("invalid isolated test DSN");
     let (mut client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();

@@ -82,20 +82,39 @@ impl AsRef<str> for PgTestDsn {
     }
 }
 
-fn pg_dsn() -> Option<PgTestDsn> {
-    let env_path = workspace_env_path();
-    if env_path.is_file() {
-        dotenvy::from_path(&env_path).expect("failed to load workspace .env");
-    } else {
-        let _ = dotenvy::dotenv();
-    }
-    let raw = std::env::var("STUDIOFS_TEST_PG_DSN")
+// Resolve only the test DSN without connecting or exporting other workspace settings.
+fn pg_test_dsn_input() -> Option<String> {
+    const KEY: &str = "STUDIOFS_TEST_PG_DSN";
+    std::env::var(KEY)
         .ok()
-        .filter(|value| !value.trim().is_empty())?;
-    let base_dsn = run_async(async { ensure_studiofs_database(&raw).await })
-        .unwrap_or_else(|_| panic!("failed to provision STUDIOFS_TEST_PG_DSN database"))
-        .metadata_dsn;
-    Some(PgTestDsn::new(&base_dsn))
+        .or_else(|| {
+            let path = workspace_env_path();
+            let mut entries = if path.is_file() {
+                dotenvy::from_path_iter(path)
+                    .unwrap_or_else(|_| panic!("cannot open workspace .env"))
+            } else {
+                dotenvy::dotenv_iter().ok()?
+            };
+            entries.find_map(|entry| {
+                let (key, value) =
+                    entry.unwrap_or_else(|_| panic!("invalid test environment file"));
+                (key == KEY).then_some(value)
+            })
+        })
+        .filter(|value| !value.trim().is_empty())
+}
+
+async fn provision_pg_test_dsn(raw: &str) -> MetaResult<PgTestDsn> {
+    let database = ensure_studiofs_database(raw).await?;
+    Ok(PgTestDsn::new(&database.metadata_dsn))
+}
+
+fn pg_dsn() -> Option<PgTestDsn> {
+    let raw = pg_test_dsn_input()?;
+    Some(
+        run_async(provision_pg_test_dsn(&raw))
+            .unwrap_or_else(|_| panic!("failed to provision STUDIOFS_TEST_PG_DSN database")),
+    )
 }
 
 fn run_async<T, F>(fut: F) -> MetaResult<T>

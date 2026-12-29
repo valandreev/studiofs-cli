@@ -1951,8 +1951,10 @@ pub(crate) fn validate_snapshot_roots(
         let mut slots = std::collections::BTreeSet::new();
         if group.iter().any(|r| {
             let key = snapshot_slot_key(&r.name);
-            // This ordinary VFS entry has no dentry in the redb artifact.
-            (parent == studiofs_meta::ROOT_INO && key == crate::RUNTIME_STATS_FILE_NAME)
+            // Synthetic and reserved volume-root slots need not have a redb dentry.
+            (parent == studiofs_meta::ROOT_INO
+                && (key == crate::RUNTIME_STATS_FILE_NAME
+                    || crate::vfs::reserved_projection_root(&key)))
                 || !slots.insert(key)
         }) || engine
             .readdir(parent)
@@ -2836,6 +2838,33 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn snapshot_root_worker_reserves_projection_names_only_at_volume_root() {
+        use studiofs_meta::{MetaFsOps, ROOT_INO, RedbMetaEngine};
+        let dir = tempfile::tempdir().unwrap();
+        let path = root_fixture(dir.path());
+        let nested = RedbMetaEngine::open(&path)
+            .unwrap()
+            .create_dir(ROOT_INO, b"ordinary", 0, 0, 0o700)
+            .unwrap()
+            .ino;
+        let name = b".TrAsH-1000";
+        materialize_roots(&path, captured(nested, name), Arc::new(memory_artifacts()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            materialize_roots(
+                &path,
+                captured(ROOT_INO, name),
+                Arc::new(memory_artifacts())
+            )
+            .await,
+            Err(SnapshotWorkerError::Integrity(
+                SnapshotIntegrityError::SourceIdentityMismatch
+            ))
+        ));
     }
 
     #[tokio::test]
