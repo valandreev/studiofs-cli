@@ -46,6 +46,8 @@ zeroize.workspace = true
 winapi-util = "0.1.11"
 
 [dev-dependencies]
+# Exercise the real sealed credential port in disposable PostgreSQL tests.
+studiofs-data.workspace = true
 futures.workspace = true
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full"] }

@@ -1,0 +1,435 @@
+use super::*;
+pub(crate) fn start() -> Cut {
+    Cut {
+        volume: [1; 16],
+        head: 4,
+        revision: 0,
+    }
+}
+pub(crate) fn attach() -> Request {
+    Request {
+        id: [2; 16],
+        expected: start(),
+        slot: Slot {
+            parent: 2,
+            name: b"media".to_vec(),
+        },
+        op: Operation::Attach {
+            config: [3; 16],
+            credential: [4; 16],
+        },
+    }
+}
+#[test]
+fn closed() {
+    assert_eq!(activation(), Err(Error::Unavailable));
+}
+#[test]
+fn retry_and_retire() {
+    let mut s = Image::empty(start());
+    let mut r = attach();
+    let original = s.apply(&r, true).unwrap();
+    assert_eq!(s.apply(&r, false), Ok(original));
+    let initial = r.clone();
+    r.op = Operation::Retire(original);
+    assert_eq!(s.apply(&r, true), Err(Error::Reuse));
+    r.id = [5; 16];
+    assert_eq!(s.apply(&r, true), Err(Error::Conflict));
+    r.expected = s.cut;
+    assert_eq!(s.apply(&r, false), Err(Error::Denied));
+    s.apply(&r, true).unwrap();
+    let mut s = Image::restore(s.cut, &s.export().unwrap()).unwrap();
+    assert_eq!(s.apply(&initial, true), Ok(original));
+    let next = s
+        .apply(
+            &Request {
+                id: [6; 16],
+                expected: s.cut,
+                ..initial
+            },
+            true,
+        )
+        .unwrap();
+    assert_ne!(original.root, next.root);
+    assert_ne!(original.attachment, next.attachment);
+    assert_eq!(next.generation, 2);
+    r.id = [7; 16];
+    r.expected = s.cut;
+    assert_eq!(s.apply(&r, true), Err(Error::Stale));
+}
+#[test]
+fn paired_only() {
+    let s = Image::empty(start());
+    let mut data = s.export().unwrap();
+    assert_eq!(Image::restore(start(), &data), Ok(s));
+    assert_eq!(
+        Image::restore(Cut { head: 5, ..start() }, &data),
+        Err(Error::Corrupt)
+    );
+    data.push(0);
+    assert_eq!(Image::restore(start(), &data), Err(Error::Corrupt));
+}
+#[test]
+fn rejection() {
+    let mut s = Image::empty(start());
+    let mut r = attach();
+    assert_eq!(s.apply(&r, false), Err(Error::Denied));
+    r.slot.name = b"..".to_vec();
+    assert_eq!(s.apply(&r, true), Err(Error::Denied));
+    assert_eq!(s, Image::empty(start()));
+}
+#[test]
+fn local_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local");
+    let db = redb::Database::create(&path).unwrap();
+    let mut s = Image::empty(start());
+    s.install(&db, None).unwrap();
+    let id = s.apply(&attach(), true).unwrap();
+    s.install(&db, Some(start())).unwrap();
+    drop(db);
+    let db = redb::Database::open(path).unwrap();
+    assert_eq!(Image::reopen(&db, s.cut), Ok(s.clone()));
+    let old = s.clone();
+    s.apply(
+        &Request {
+            id: [9; 16],
+            expected: s.cut,
+            op: Operation::Retire(id),
+            ..attach()
+        },
+        true,
+    )
+    .unwrap();
+    s.install(&db, Some(old.cut)).unwrap();
+    assert_eq!(old.install(&db, Some(old.cut)), Err(Error::Conflict));
+    assert_eq!(Image::reopen(&db, s.cut), Ok(s));
+}
+#[test]
+fn replay_gap() {
+    let s = Image::empty(start());
+    assert_eq!(
+        s.replay(
+            Cut {
+                revision: 1,
+                ..start()
+            },
+            &[]
+        ),
+        Err(Error::Corrupt)
+    );
+}
+impl Image {
+    fn apply(&mut self, r: &Request, allowed: bool) -> Result<Identity> {
+        if let Some(id) = self.receipt(r)? {
+            return Ok(id);
+        }
+        if !allowed {
+            return Err(Error::Denied);
+        }
+        let record = self.prepare(r)?;
+        self.advance(&record)?;
+        Ok(record.identity)
+    }
+}
+#[test]
+fn unchanged_head_and_pruned_tail() {
+    let initial = Image::empty(start());
+    let event = initial.prepare(&attach()).unwrap();
+    let bytes = event.wire().unwrap();
+    let first = initial
+        .replay(
+            Cut {
+                revision: 1,
+                ..start()
+            },
+            std::slice::from_ref(&bytes),
+        )
+        .unwrap();
+    let retire = first
+        .prepare(&Request {
+            id: [8; 16],
+            expected: first.cut,
+            op: Operation::Retire(event.identity),
+            ..attach()
+        })
+        .unwrap()
+        .wire()
+        .unwrap();
+    let end = Cut {
+        revision: 2,
+        ..start()
+    };
+    let checkpoint = Image::restore(first.cut, &first.export().unwrap()).unwrap();
+    assert_eq!(
+        checkpoint.replay(end, std::slice::from_ref(&retire)),
+        initial.replay(end, &[bytes.clone(), retire])
+    );
+    assert_eq!(
+        first.replay(end, std::slice::from_ref(&bytes)),
+        Err(Error::Corrupt)
+    );
+    let mut bad = bytes;
+    bad[4] = 99;
+    assert_eq!(initial.replay(first.cut, &[bad]), Err(Error::Corrupt));
+}
+pub(crate) fn context() -> RemoteCallContext {
+    RemoteCallContext::with_timeout(std::time::Duration::from_secs(10), Default::default())
+}
+pub(crate) fn authority(r: &Request) -> Authority {
+    Authority {
+        _protection: Protection::Disposable,
+        cut: r.expected,
+        slot: r.slot.clone(),
+        writable: true,
+        published_tracked_ancestry: true,
+        parent_access: AccessLevel::ReadWrite,
+        pending_or_equivalent_claim: false,
+        nested_or_excluded: false,
+        fence: PublicationFence {
+            expected_format_version: 7,
+            write_requirement: 1,
+            policy_epoch: 1,
+            session_id: uuid::Uuid::from_bytes([2; 16]),
+            session_owner: "fixture".into(),
+            session_fencing_token: 1,
+        },
+    }
+}
+pub(crate) async fn submit(
+    b: &mut dyn Backend,
+    c: &RemoteCallContext,
+    r: &Request,
+    a: &Authority,
+) -> Result<Identity> {
+    match b.execute(c, Command::Apply(r, a)).await? {
+        Reply::Applied(id) => Ok(id),
+        _ => panic!("wrong reply"),
+    }
+}
+pub(crate) async fn read(b: &mut dyn Backend, c: &RemoteCallContext) -> Image {
+    let Reply::Stream(s) = b.execute(c, Command::Read).await.unwrap() else {
+        panic!("wrong reply")
+    };
+    s.current().unwrap()
+}
+// Shared by adapters. Supply two independent clients of one fresh volume.
+pub(crate) async fn contract(first: &mut dyn Backend, peer: &mut dyn Backend) {
+    let ctx = context();
+    let bytes = Image::empty(start()).portable(b"base").unwrap();
+    first
+        .execute(&ctx, Command::Restore(start(), b"base", &bytes))
+        .await
+        .unwrap();
+    assert!(matches!(
+        peer.execute(&ctx, Command::Restore(start(), b"base", &bytes))
+            .await,
+        Err(Error::Conflict)
+    ));
+    let one = attach();
+    let two = Request {
+        id: [8; 16],
+        ..attach()
+    };
+    let a = authority(&one);
+    let mut denied = authority(&one);
+    denied.parent_access = AccessLevel::ReadOnly;
+    assert_eq!(submit(first, &ctx, &one, &denied).await, Err(Error::Denied));
+    let (x, y) = tokio::join!(submit(first, &ctx, &one, &a), submit(peer, &ctx, &two, &a));
+    let (winner, id) = match (x, y) {
+        (Ok(id), Err(Error::Conflict)) => (one, id),
+        (Err(Error::Conflict), Ok(id)) => (two, id),
+        other => panic!("{other:?}"),
+    };
+    let live = read(peer, &ctx).await;
+    assert_eq!(live.active[&winner.slot].identity, id);
+    assert_eq!(live.cut.head, start().head);
+    let occupied = Request {
+        id: [10; 16],
+        expected: live.cut,
+        ..attach()
+    };
+    assert_eq!(
+        submit(peer, &ctx, &occupied, &authority(&occupied)).await,
+        Err(Error::Occupied)
+    );
+    first.execute(&ctx, Command::Checkpoint).await.unwrap();
+    assert_eq!(submit(peer, &ctx, &winner, &denied).await, Ok(id));
+    let retire = Request {
+        id: [9; 16],
+        expected: live.cut,
+        op: Operation::Retire(id),
+        ..attach()
+    };
+    let rival = Request {
+        id: [11; 16],
+        ..retire.clone()
+    };
+    let a = authority(&retire);
+    let (x, y) = tokio::join!(
+        submit(first, &ctx, &retire, &a),
+        submit(peer, &ctx, &rival, &a)
+    );
+    assert!(matches!(
+        (x, y),
+        (Ok(_), Err(Error::Conflict)) | (Err(Error::Conflict), Ok(_))
+    ));
+    let end = read(first, &ctx).await;
+    assert_eq!(end.retired.get(&id.attachment), Some(&id));
+    assert!(end.active.is_empty());
+}
+
+#[test]
+fn portable_cut_binds_baseline_and_descriptor() {
+    let mut image = Image::empty(start());
+    image.apply(&attach(), true).unwrap();
+    let bytes = image.portable(b"baseline").unwrap();
+    assert_eq!(
+        Image::import(image.cut, b"another", &bytes),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        Image::import(image.cut, b"baseline", &bytes),
+        Ok(image.clone())
+    );
+    image.active.get_mut(&attach().slot).unwrap().config = [99; 16];
+    assert_eq!(image.export(), Err(Error::Corrupt));
+}
+
+#[test]
+fn refuses_missing_and_rolled_back_header() {
+    let s = Image::empty(start());
+    assert_eq!(observe(None, None), Ok(None));
+    assert_eq!(observe(Some(start()), None), Err(Error::Corrupt));
+    let stream = Stream {
+        head: start(),
+        checkpoint: s,
+        tail: vec![],
+    };
+    assert_eq!(
+        observe(
+            Some(Cut {
+                revision: 1,
+                ..start()
+            }),
+            Some(&stream)
+        ),
+        Err(Error::Corrupt)
+    );
+}
+
+#[test]
+fn restored_without_credentials_still_retires() {
+    struct Missing;
+    impl CredentialAvailability for Missing {
+        fn available(&self, _volume: Id, _descriptor: &Descriptor) -> bool {
+            false
+        }
+    }
+    let mut source = Image::empty(start());
+    let id = source.apply(&attach(), true).unwrap();
+    let mut loaded = Image::import(
+        source.cut,
+        b"ordinary",
+        &source.portable(b"ordinary").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        loaded.for_read(&attach().slot, id, &Missing),
+        Err(Error::MissingCredential)
+    );
+    loaded
+        .apply(
+            &Request {
+                id: [7; 16],
+                expected: loaded.cut,
+                op: Operation::Retire(id),
+                ..attach()
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        loaded.for_read(&attach().slot, id, &Missing),
+        Err(Error::Stale)
+    );
+}
+
+#[test]
+fn authority_denies_conflicts_and_excluded_ancestry() {
+    let r = attach();
+    let mut a = authority(&r);
+    a.pending_or_equivalent_claim = true;
+    assert_eq!(a.validate(&r), Err(Error::Occupied));
+    a.pending_or_equivalent_claim = false;
+    a.nested_or_excluded = true;
+    assert_eq!(a.validate(&r), Err(Error::Denied));
+    a.nested_or_excluded = false;
+    a.published_tracked_ancestry = false;
+    assert_eq!(a.validate(&r), Err(Error::Denied));
+    a.published_tracked_ancestry = true;
+    a.writable = false;
+    assert_eq!(a.validate(&r), Err(Error::Denied));
+}
+
+#[test]
+fn replay_rejects_reused_root_and_exhaustion() {
+    let mut image = Image::empty(start());
+    let old = image.apply(&attach(), true).unwrap();
+    image
+        .apply(
+            &Request {
+                id: [6; 16],
+                expected: image.cut,
+                op: Operation::Retire(old),
+                ..attach()
+            },
+            true,
+        )
+        .unwrap();
+    let r = Request {
+        id: [8; 16],
+        expected: image.cut,
+        ..attach()
+    };
+    let mut event = image.prepare(&r).unwrap();
+    event.identity.root = old.root;
+    assert_eq!(image.advance(&event), Err(Error::Corrupt));
+    image.generation = u64::MAX;
+    assert_eq!(image.prepare(&r), Err(Error::Exhausted));
+    image.generation = 1;
+    image.cut.revision = u64::MAX;
+    assert_eq!(
+        image.prepare(&Request {
+            expected: image.cut,
+            ..r
+        }),
+        Err(Error::Exhausted)
+    );
+}
+
+use studiofs_data::crypto::{
+    VolumeMasterKey,
+    byos::{Binding, Credentials},
+};
+pub(crate) fn binding(k: credentials::Key) -> Binding {
+    Binding {
+        volume_uuid: uuid::Uuid::from_bytes(k.volume),
+        attachment_id: uuid::Uuid::from_bytes(k.attachment),
+        generation: k.generation.try_into().unwrap(),
+        cred_ref: uuid::Uuid::from_bytes(k.reference),
+    }
+}
+pub(crate) fn seal(k: credentials::Key) -> Result<credentials::Envelope> {
+    let sealed = binding(k)
+        .seal_for_install(
+            &VolumeMasterKey::from_bytes([42; 32]),
+            Credentials::new(&[31; 19], &[93; 37]).unwrap(),
+        )
+        .unwrap();
+    Ok(credentials::Envelope {
+        nonce: sealed.nonce,
+        body: sealed.body,
+        tag: sealed.tag,
+    })
+}

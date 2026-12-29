@@ -2,6 +2,9 @@
 //! [`crate::shared_metadata::admin::SharedMetadataAdminBackend`].
 
 use std::time::Instant;
+#[path = "admin/attachments.rs"]
+mod attachments;
+use crate::shared_metadata::byos::Protection;
 
 use sha2::{Digest, Sha256};
 use tokio_postgres::IsolationLevel;
@@ -690,6 +693,14 @@ async fn export_volume(
     client: &mut tokio_postgres::Client,
     volume_id: i64,
 ) -> Result<SharedVolumeExport, SharedAdminError> {
+    Ok(export_inner(client, volume_id, None).await?.0)
+}
+
+async fn export_inner(
+    client: &mut tokio_postgres::Client,
+    volume_id: i64,
+    permit: Option<&Protection>,
+) -> Result<(SharedVolumeExport, Option<attachments::Pair>), SharedAdminError> {
     // Keep checkpoint, counters, and event rows on one MVCC snapshot.
     let transaction = client
         .build_transaction()
@@ -806,11 +817,7 @@ async fn export_volume(
         publication_state,
         generation: row.try_get(10).map_err(decode_state_row)?,
     };
-    transaction
-        .commit()
-        .await
-        .map_err(|source| operation_failure("commit dump snapshot transaction", &source))?;
-    Ok(SharedVolumeExport {
+    let export = SharedVolumeExport {
         volume,
         state,
         volume_protocol,
@@ -819,7 +826,13 @@ async fn export_volume(
         events,
         snapshot_entries: u64::try_from(snapshot_entries)
             .map_err(|_| MetaError::Storage("snapshot_catalog count is negative".to_owned()))?,
-    })
+    };
+    let extension = attachments::capture(&transaction, &export, permit).await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|source| operation_failure("commit dump snapshot transaction", &source))?;
+    Ok((export, extension))
 }
 
 fn restore_counter_sql(name: &str) -> &'static str {
@@ -835,6 +848,17 @@ async fn restore_volume(
     client: &mut tokio_postgres::Client,
     restore: SharedVolumeRestore<'_>,
 ) -> Result<i64, SharedAdminError> {
+    restore_inner(client, restore, None).await
+}
+
+async fn restore_inner(
+    client: &mut tokio_postgres::Client,
+    restore: SharedVolumeRestore<'_>,
+    extension: Option<(&attachments::Pair, &Protection)>,
+) -> Result<i64, SharedAdminError> {
+    let paired = extension
+        .map(|(pair, _)| pair.verify(restore).map(|bytes| (pair, bytes)))
+        .transpose()?;
     let format = restore.validated_format()?;
     restore.validate_allocators()?;
     // Short schema transaction: DDL table locks must not span the load.
@@ -937,6 +961,11 @@ async fn restore_volume(
         )
         .await
         .map_err(|source| operation_failure("lock load target format", &source))?;
+    if (paired.is_some() && previous_state.is_some())
+        || attachments::present(&tx, target_vol).await?
+    {
+        return Err(attachments::refused());
+    }
     let protocol = restore.volume_protocol;
     if let Some(row) = &previous_state {
         let format = row
@@ -1091,6 +1120,9 @@ async fn restore_volume(
     )
     .await?;
 
+    if let Some((pair, image)) = paired {
+        pair.install(&tx, target_vol, &image).await?;
+    }
     session.finish(&tx, target_vol).await?;
     tx.commit()
         .await
@@ -1227,3 +1259,7 @@ mod tests {
         assert!(TRASH_AUTHORITY_TABLES.contains(&"trash_publication_receipts"));
     }
 }
+
+#[cfg(test)]
+#[path = "admin/byos_tests.rs"]
+mod byos_tests;

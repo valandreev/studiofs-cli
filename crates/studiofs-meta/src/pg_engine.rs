@@ -443,6 +443,7 @@ mod janitor;
 pub(crate) use janitor::PgJanitorSession;
 #[cfg(test)]
 pub(crate) use janitor::pg_janitor_lock_key;
+mod byos;
 mod format_upgrade;
 #[path = "pg_engine/lifecycle.rs"]
 mod lifecycle;

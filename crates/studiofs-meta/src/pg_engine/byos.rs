@@ -1,0 +1,555 @@
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Expansion requires the closed ADR 0024 protection gate"
+    )
+)]
+//! Opt-in expansion only. Nothing here runs in the normal migration chain.
+use crate::pg_engine::migrations::SCHEMA_ADVISORY_LOCK;
+use crate::shared_metadata::byos::*;
+use tokio_postgres::{Client, Transaction};
+mod credentials;
+
+impl From<tokio_postgres::Error> for Error {
+    fn from(_: tokio_postgres::Error) -> Self {
+        Self::Storage
+    }
+}
+
+pub(super) async fn expand(client: &mut Client, _permit: &Protection) -> Result<()> {
+    let tx = client.transaction().await?;
+    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&SCHEMA_ADVISORY_LOCK])
+        .await?;
+    tx.batch_execute(
+        "
+CREATE TABLE IF NOT EXISTS byos_v1_state (
+ vol bigint PRIMARY KEY REFERENCES volumes(vol) ON DELETE CASCADE,
+ schema_version smallint NOT NULL CHECK(schema_version=1),
+ revision bigint NOT NULL CHECK(revision>=0),
+ floor bigint NOT NULL CHECK(floor BETWEEN 0 AND revision),
+ checkpoint_head bigint NOT NULL CHECK(checkpoint_head>=0),
+ image bytea NOT NULL
+);
+CREATE TABLE IF NOT EXISTS byos_v1_credentials (
+ vol bigint NOT NULL REFERENCES byos_v1_state(vol) ON DELETE CASCADE,
+ attachment bytea NOT NULL CHECK(octet_length(attachment)=16),
+ generation bigint NOT NULL CHECK(generation>0),
+ cred_ref bytea NOT NULL CHECK(octet_length(cred_ref)=16),
+ nonce bytea NOT NULL CHECK(octet_length(nonce)=24),
+ body bytea NOT NULL CHECK(octet_length(body) BETWEEN 4 AND 131072),
+ tag bytea NOT NULL CHECK(octet_length(tag)=16),
+ PRIMARY KEY(vol,attachment),
+ UNIQUE(vol,generation)
+);
+CREATE TABLE IF NOT EXISTS byos_v1_stream (
+ vol bigint REFERENCES byos_v1_state(vol) ON DELETE CASCADE,
+ revision bigint NOT NULL CHECK(revision>0),
+ record bytea NOT NULL,
+ PRIMARY KEY(vol,revision)
+);",
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+struct Pg<'a> {
+    client: &'a mut Client,
+    volume: Id,
+    _permit: &'a Protection,
+    seal: &'a mut credentials::Seal<'a>,
+}
+impl Backend for Pg<'_> {
+    fn execute<'a>(&'a mut self, ctx: &'a RemoteCallContext, command: Command<'a>) -> Call<'a> {
+        Box::pin(async move {
+            let remaining = ctx.remaining().ok_or(Error::Unavailable)?;
+            tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => Err(Error::Unavailable),
+                result = tokio::time::timeout(remaining, self.run(command)) => {
+                    result.map_err(|_| Error::Unavailable)?
+                },
+            }
+        })
+    }
+}
+fn sql(n: u64) -> Result<i64> {
+    n.try_into().map_err(|_| Error::Exhausted)
+}
+fn counter(n: i64) -> Result<u64> {
+    n.try_into().map_err(|_| Error::Corrupt)
+}
+
+pub(super) async fn load(
+    tx: &Transaction<'_>,
+    vol: i64,
+    volume: Id,
+    head: u64,
+    lock: bool,
+) -> Result<Stream> {
+    let query = if lock {
+        "SELECT schema_version,revision,floor,checkpoint_head,image FROM byos_v1_state WHERE vol=$1 FOR UPDATE"
+    } else {
+        "SELECT schema_version,revision,floor,checkpoint_head,image FROM byos_v1_state WHERE vol=$1"
+    };
+    let row = tx
+        .query_opt(query, &[&vol])
+        .await?
+        .ok_or(Error::Unavailable)?;
+    if row.try_get::<_, i16>(0)? != 1 {
+        return Err(Error::Unavailable);
+    }
+    let revision = counter(row.try_get(1)?)?;
+    let floor = counter(row.try_get(2)?)?;
+    let cut = Cut {
+        volume,
+        head: counter(row.try_get(3)?)?,
+        revision: floor,
+    };
+    let checkpoint = Image::restore(cut, row.try_get(4)?)?;
+    let mut tail = Vec::new();
+    for row in tx
+        .query(
+            "SELECT revision,record FROM byos_v1_stream WHERE vol=$1 ORDER BY revision",
+            &[&vol],
+        )
+        .await?
+    {
+        if counter(row.try_get(0)?)? != floor + tail.len() as u64 + 1 {
+            return Err(Error::Corrupt);
+        }
+        tail.push(row.try_get(1)?);
+    }
+    Ok(Stream {
+        checkpoint,
+        head: Cut {
+            volume,
+            head,
+            revision,
+        },
+        tail,
+    })
+}
+impl Pg<'_> {
+    async fn run(&mut self, command: Command<'_>) -> Result<Reply> {
+        let tx = self.client.transaction().await?;
+        // Acquire the parent key-share lock before metadata_state on Restore so
+        // the FK insert into byos_v1_state matches admin load/destroy's
+        // volumes -> metadata_state lock order.
+        let select_vol = if matches!(command, Command::Restore(..)) {
+            "SELECT vol FROM volumes WHERE uuid=$1 FOR KEY SHARE"
+        } else {
+            "SELECT vol FROM volumes WHERE uuid=$1"
+        };
+        let vol: i64 = tx
+            .query_one(
+                select_vol,
+                &[&uuid::Uuid::from_bytes(self.volume).to_string()],
+            )
+            .await?
+            .try_get(0)?;
+        // Match ordinary publication's lease -> metadata_state -> extension order.
+        // Even a missing lease may resolve a previously committed receipt.
+        let locked = if let Command::Apply(_, a) = command {
+            tx.query_opt(
+                "SELECT 1 FROM client_sessions WHERE vol=$1 AND session_id=$2 FOR SHARE",
+                &[&vol, &a.fence.session_id.to_string()],
+            )
+            .await?
+            .is_some()
+        } else {
+            false
+        };
+        let row = tx
+            .query_one(
+                "SELECT version, metadata_format_version, write_requirement, publication_epoch
+ FROM metadata_state WHERE vol=$1 FOR UPDATE",
+                &[&vol],
+            )
+            .await?;
+        let head = counter(row.try_get(0)?)?;
+        if let Command::Restore(cut, baseline, data) = command {
+            if cut.volume != self.volume || cut.head != head {
+                return Err(Error::Conflict);
+            }
+            let data = Image::import(cut, baseline, data)?.export()?;
+            let insert = "INSERT INTO byos_v1_state
+                          (vol,schema_version,revision,floor,checkpoint_head,image)
+                          VALUES ($1,1,$2,$2,$3,$4) ON CONFLICT DO NOTHING";
+            let inserted = tx
+                .execute(insert, &[&vol, &sql(cut.revision)?, &sql(head)?, &data])
+                .await?;
+            if inserted != 1 {
+                return Err(Error::Conflict);
+            }
+            tx.commit().await?;
+            return Ok(Reply::Stored);
+        }
+        let stream = load(&tx, vol, self.volume, head, true).await?;
+        let mut image = stream.current()?;
+        let reply = match command {
+            Command::Read => Reply::Stream(stream),
+            Command::Checkpoint => {
+                let update = "UPDATE byos_v1_state SET floor=revision,
+                              checkpoint_head=$2,image=$3 WHERE vol=$1";
+                tx.execute(update, &[&vol, &sql(head)?, &image.export()?])
+                    .await?;
+                tx.execute("DELETE FROM byos_v1_stream WHERE vol=$1", &[&vol])
+                    .await?;
+                Reply::Stored
+            }
+            Command::Apply(r, a) => {
+                if let Some(id) = image.receipt(r)? {
+                    return Ok(Reply::Applied(id));
+                }
+                if !locked {
+                    return Err(Error::Denied);
+                }
+                a.validate(r)?;
+                let event = image.prepare(r)?;
+
+                let f = &a.fence;
+                if i32::from(row.try_get::<_, i16>(1)?) != i32::from(f.expected_format_version)
+                    || i32::from(row.try_get::<_, i16>(2)?) > i32::from(f.write_requirement)
+                    || counter(row.try_get(3)?)? != f.policy_epoch
+                {
+                    return Err(Error::Denied);
+                }
+                credentials::change(&tx, vol, &image, r, event.identity, self.seal).await?;
+                image.advance(&event)?;
+                // Reject growth that would make recovery impossible.
+                image.portable(&[])?;
+                let revision = sql(event.revision)?;
+                tx.execute(
+                    "INSERT INTO byos_v1_stream(vol,revision,record) VALUES ($1,$2,$3)",
+                    &[&vol, &revision, &event.wire()?],
+                )
+                .await?;
+                if tx
+                    .execute(
+                        "UPDATE byos_v1_state SET revision=$2 WHERE vol=$1 AND revision=$3
+AND EXISTS (SELECT 1 FROM client_sessions s WHERE s.vol=$1 AND session_id=$4 AND owner=$5
+ AND fencing_token=$6 AND policy_epoch=$7 AND lease_expires_at>clock_timestamp())
+AND COALESCE((SELECT policy_epoch FROM volume_protocol WHERE vol=$1),0)=$7",
+                        &[
+                            &vol,
+                            &revision,
+                            &sql(r.expected.revision)?,
+                            &f.session_id.to_string(),
+                            &f.session_owner,
+                            &f.session_fencing_token,
+                            &sql(f.policy_epoch)?,
+                        ],
+                    )
+                    .await?
+                    != 1
+                {
+                    return Err(Error::Denied);
+                }
+                Reply::Applied(event.identity)
+            }
+            Command::Restore(..) => return Err(Error::Conflict),
+        };
+        tx.commit().await?;
+        Ok(reply)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::shared_metadata::byos::tests::*;
+    use studiofs_data::crypto::{VolumeMasterKey, byos::Sealed};
+    pub(in crate::pg_engine) async fn fixture_apply(
+        client: &mut Client,
+        vol: i64,
+        r: &Request,
+    ) -> Image {
+        let ctx = context();
+        let a = authority(r);
+        client.execute("INSERT INTO client_sessions(vol,session_id,owner,build,capabilities,policy_epoch,fencing_token,heartbeat_at,lease_expires_at)
+           VALUES ($1,$2,$3,'fixture','{}',1,1,now(),now()+interval '1 hour')", &[&vol,&a.fence.session_id.to_string(),&a.fence.session_owner]).await.unwrap();
+        let mut pg = Pg {
+            client,
+            volume: start().volume,
+            _permit: &Protection::Disposable,
+            seal: &mut seal,
+        };
+        if let Operation::Retire(id) = r.op {
+            assert!(matches!(
+                credentials::fetch(
+                    &mut pg,
+                    &ctx,
+                    r.expected,
+                    &r.slot,
+                    id,
+                    crate::schema::AccessLevel::ReadOnly
+                )
+                .await,
+                Err(Error::MissingCredential)
+            ));
+        }
+        submit(&mut pg, &ctx, r, &a).await.unwrap();
+        read(&mut pg, &ctx).await
+    }
+    #[tokio::test]
+    #[ignore = "requires isolated loopback PG port in SFS1179_PORT"]
+    async fn postgres_contract() {
+        let port = std::env::var("SFS1179_PORT")
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let (mut client, connection) = tokio_postgres::Config::new()
+            .host("127.0.0.1")
+            .port(port)
+            .user("postgres")
+            .connect(tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        let task = tokio::spawn(connection);
+        let schema = format!("fixture_{}", uuid::Uuid::new_v4().simple());
+        client.batch_execute(&format!("CREATE SCHEMA {schema}; SET search_path TO {schema};
+CREATE TABLE volumes(vol bigint primary key,uuid text);
+INSERT INTO volumes VALUES (1,'01010101-0101-0101-0101-010101010101');
+CREATE TABLE metadata_state(vol bigint primary key,version bigint,metadata_format_version smallint,write_requirement smallint,publication_epoch bigint);
+INSERT INTO metadata_state VALUES (1,4,7,1,1);
+CREATE TABLE client_sessions(vol bigint,session_id text,owner text,fencing_token bigint,policy_epoch bigint,lease_expires_at timestamptz);
+INSERT INTO client_sessions VALUES (1,'02020202-0202-0202-0202-020202020202','fixture',1,1,now()+interval '1 hour');
+CREATE TABLE volume_protocol(vol bigint,policy_epoch bigint);
+INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
+        let permit = Protection::Disposable;
+        expand(&mut client, &permit).await.unwrap();
+        expand(&mut client, &permit).await.unwrap();
+        let (mut second, connection) = tokio_postgres::Config::new()
+            .host("127.0.0.1")
+            .port(port)
+            .user("postgres")
+            .connect(tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        let other = tokio::spawn(connection);
+        second
+            .batch_execute(&format!("SET search_path TO {schema}"))
+            .await
+            .unwrap();
+        // Reproduce admin restore's parent lock, then prove the waiting
+        // first insert has not already acquired the metadata row.
+        let pid: i32 = second
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let admin = client.transaction().await.unwrap();
+        admin
+            .query_one("SELECT vol FROM volumes WHERE vol=1 FOR UPDATE", &[])
+            .await
+            .unwrap();
+        let insert = async {
+            let mut db = Pg {
+                client: &mut second,
+                volume: start().volume,
+                _permit: &permit,
+                seal: &mut seal,
+            };
+            let data = Image::empty(start()).portable(b"base").unwrap();
+            db.run(Command::Restore(start(), b"base", &data))
+                .await
+                .unwrap();
+        };
+        let probe = async {
+            loop {
+                let blocked: bool = admin
+                    .query_one(
+                        "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                        &[&pid],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if blocked {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            admin
+                .query_one(
+                    "SELECT vol FROM metadata_state WHERE vol=1 FOR UPDATE NOWAIT",
+                    &[],
+                )
+                .await
+                .expect("extension took metadata before parent");
+            admin.commit().await.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(insert, probe);
+        })
+        .await
+        .unwrap();
+        client
+            .execute("DELETE FROM byos_v1_state", &[])
+            .await
+            .unwrap();
+        let mut first = Pg {
+            client: &mut client,
+            volume: start().volume,
+            _permit: &permit,
+            seal: &mut seal,
+        };
+        let mut peer = Pg {
+            client: &mut second,
+            volume: start().volume,
+            _permit: &permit,
+            seal: &mut seal,
+        };
+        contract(&mut first, &mut peer).await;
+        let ctx = context();
+        let s = read(&mut first, &ctx).await;
+        let r = Request {
+            id: [18; 16],
+            expected: s.cut,
+            ..attach()
+        };
+        peer.client
+            .batch_execute("UPDATE metadata_state SET version=5")
+            .await
+            .unwrap();
+        assert_eq!(
+            submit(&mut first, &ctx, &r, &authority(&r)).await,
+            Err(Error::Conflict)
+        );
+        let r = Request {
+            expected: Cut { head: 5, ..s.cut },
+            ..r
+        };
+        peer.client
+            .batch_execute("UPDATE client_sessions SET fencing_token=2")
+            .await
+            .unwrap();
+        assert_eq!(
+            submit(&mut first, &ctx, &r, &authority(&r)).await,
+            Err(Error::Denied)
+        );
+        assert_eq!(read(&mut peer, &ctx).await.cut, r.expected);
+        peer.client
+            .batch_execute("UPDATE client_sessions SET fencing_token=1")
+            .await
+            .unwrap();
+        let rows: i64 = peer
+            .client
+            .query_one("SELECT count(*) FROM byos_v1_credentials", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(rows, 0);
+        let id = submit(&mut first, &ctx, &r, &authority(&r)).await.unwrap();
+        let active = read(&mut peer, &ctx).await;
+        use crate::schema::AccessLevel;
+        assert!(matches!(
+            credentials::fetch(
+                &mut peer,
+                &ctx,
+                active.cut,
+                &r.slot,
+                id,
+                AccessLevel::NoAccess
+            )
+            .await,
+            Err(Error::Denied)
+        ));
+        let encrypted = credentials::fetch(
+            &mut peer,
+            &ctx,
+            active.cut,
+            &r.slot,
+            id,
+            AccessLevel::ReadOnly,
+        )
+        .await
+        .unwrap();
+        let dump = active.portable(b"base").unwrap();
+        let checkpoint = active.export().unwrap();
+        let Reply::Stream(stream) = peer.execute(&ctx, Command::Read).await.unwrap() else {
+            panic!()
+        };
+        for bytes in stream.tail.iter().chain([&dump, &checkpoint]) {
+            for secret in [
+                &[93; 37][..],
+                &[31; 19][..],
+                &encrypted.body,
+                &encrypted.tag,
+                &encrypted.nonce,
+            ] {
+                assert!(!bytes.windows(secret.len()).any(|b| b == secret));
+            }
+        }
+        let key = binding(credentials::Key {
+            volume: start().volume,
+            attachment: id.attachment,
+            generation: id.generation,
+            reference: active.credential(&r.slot, id).unwrap(),
+        });
+        let opened = key
+            .open_fetched(
+                &VolumeMasterKey::from_bytes([42; 32]),
+                Sealed {
+                    nonce: encrypted.nonce,
+                    body: encrypted.body,
+                    tag: encrypted.tag,
+                },
+            )
+            .unwrap();
+        assert!(opened.parts() == (&[31; 19][..], &[93; 37][..]));
+        let retry = submit(&mut first, &ctx, &r, &authority(&r)).await.unwrap();
+        assert_eq!(retry, id);
+        let retire = Request {
+            id: [19; 16],
+            expected: active.cut,
+            op: Operation::Retire(id),
+            ..r.clone()
+        };
+        let mut denied = authority(&retire);
+        denied.fence.session_fencing_token = 99;
+        assert_eq!(
+            submit(&mut first, &ctx, &retire, &denied).await,
+            Err(Error::Denied)
+        );
+        credentials::fetch(
+            &mut peer,
+            &ctx,
+            active.cut,
+            &r.slot,
+            id,
+            AccessLevel::ReadOnly,
+        )
+        .await
+        .unwrap();
+        submit(&mut first, &ctx, &retire, &authority(&retire))
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.client
+                .query_one("SELECT count(*) FROM byos_v1_credentials", &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            0
+        );
+        peer.client
+            .batch_execute("DELETE FROM byos_v1_stream")
+            .await
+            .unwrap();
+        assert!(matches!(
+            first.execute(&ctx, Command::Read).await,
+            Err(Error::Corrupt)
+        ));
+        drop(second);
+        other.await.unwrap().unwrap();
+        drop(client);
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "redis"))]
+#[path = "../redis_engine/byos/portable.rs"]
+mod portable;

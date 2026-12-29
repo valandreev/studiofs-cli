@@ -30,6 +30,7 @@
 
 /// Backend-neutral administration port for the CLI admin commands.
 pub mod admin;
+pub(crate) mod byos;
 /// Backend-primitive capability descriptor (`SharedBackendProfile`).
 pub mod capabilities;
 /// Backend-neutral checkpoints, bootstrap selection, pruning, and volume policy.

@@ -15,6 +15,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::shared_metadata::byos::{
+    Image, Protection, Stream,
+    archive::{Pair, refused, registration},
+};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
@@ -433,6 +437,71 @@ async fn dynamic_volume_keys(
     Ok(dynamic)
 }
 
+/// Reads and validates a volume's BYOS extension state after fencing, returning
+/// its state key and every active or retired per-attachment credential key.
+/// Returns `Ok(None)` when the extension key is absent and enforces the 80 MiB
+/// cap atomically in Valkey via `EVAL_RO` before transferring any value bytes.
+async fn byos_teardown_keys(
+    transport: &dyn RedisCommandTransport,
+    prefix: &super::keyspace::RedisKeyPrefix,
+    keys: &VolumeKeys,
+    volume_id: i64,
+    volume_uuid: &str,
+    ctx: &RemoteCallContext,
+) -> MetaResult<Option<(String, Vec<String>)>> {
+    let state_key = super::byos::state_key(prefix, volume_id);
+    let present: bool = query_typed(
+        transport,
+        redis::cmd("EXISTS").arg(&state_key),
+        OP_DELETE,
+        ctx,
+    )
+    .await?;
+    if !present {
+        return Ok(None);
+    }
+    let volume = uuid::Uuid::parse_str(volume_uuid)
+        .map(|uuid| *uuid.as_bytes())
+        .map_err(|_| {
+            MetaError::Storage(
+                "volume BYOS extension has invalid volume UUID; refusing to delete".to_owned(),
+            )
+        })?;
+    let mut probe = redis::cmd("EVAL_RO");
+    probe
+        .arg(include_str!("lua/byos_v1.lua"))
+        .arg(4)
+        .arg(&keys.meta)
+        .arg(&keys.proto)
+        .arg(&keys.sess_data)
+        .arg(&state_key)
+        .arg("teardown")
+        .arg(volume_uuid);
+    let (status, head, bytes): (i64, u64, Option<Vec<u8>>) =
+        query_typed(transport, &probe, OP_DELETE, ctx).await?;
+    if status != 0 {
+        return Err(MetaError::Storage(
+            "volume BYOS extension state is corrupt; refusing to delete".to_owned(),
+        ));
+    }
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    let image = super::byos::decode(volume, head, &bytes)
+        .and_then(|stream| stream.current())
+        .map_err(|_| {
+            MetaError::Storage(
+                "volume BYOS extension state is corrupt; refusing to delete".to_owned(),
+            )
+        })?;
+    let credentials = image
+        .attachment_ids()
+        .into_iter()
+        .map(|id| super::byos::credential_key(&state_key, id))
+        .collect();
+    Ok(Some((state_key, credentials)))
+}
+
 async fn unlink_in_batches(
     transport: &dyn RedisCommandTransport,
     keys: &[String],
@@ -489,16 +558,32 @@ async fn unlink_fenced_volume(
         ..
     } = fenced;
 
-    // Enumerated after the fence, so no new checkpoint or proof key can appear.
-    let dynamic = dynamic_volume_keys(transport, &keys, &ctx).await?;
+    // Enumerated after the fence, so no new checkpoint, proof or BYOS key can appear.
+    let mut dynamic = dynamic_volume_keys(transport, &keys, &ctx).await?;
+    let byos_state = byos_teardown_keys(
+        transport,
+        adapter.prefix(),
+        &keys,
+        volume_id,
+        &format.uuid,
+        &ctx,
+    )
+    .await?
+    .map(|(state_key, credentials)| {
+        dynamic.extend(credentials);
+        state_key
+    });
     unlink_in_batches(transport, &dynamic, &ctx).await?;
     let last = [keys.meta.as_str(), keys.format_info.as_str()];
-    let bulk: Vec<String> = keys
+    let mut bulk: Vec<String> = keys
         .all_volume_keys()
         .into_iter()
         .filter(|key| !last.contains(key))
         .map(str::to_owned)
         .collect();
+    if let Some(state_key) = byos_state {
+        bulk.push(state_key);
+    }
     unlink_in_batches(transport, &bulk, &ctx).await?;
     if let Some(owner) = release_owner {
         let release = release_volume_identity_cmd(
@@ -1249,6 +1334,14 @@ async fn export_volume(
     adapter: &RedisEventLogAdapter,
     volume_id: i64,
 ) -> Result<SharedVolumeExport, SharedAdminError> {
+    Ok(export_inner(adapter, volume_id, None).await?.0)
+}
+
+async fn export_inner(
+    adapter: &RedisEventLogAdapter,
+    volume_id: i64,
+    permit: Option<&Protection>,
+) -> Result<(SharedVolumeExport, Option<Pair>), SharedAdminError> {
     let ctx = admin_ctx();
     let transport = adapter.transport();
     let keys = adapter.volume_keys(volume_id).map_err(admin_meta)?;
@@ -1336,6 +1429,40 @@ async fn export_volume(
         .map(|record| (record.component, record.version))
         .collect();
 
+    // Sample the whole extension between ordinary head and allocator reads.
+    // It changes atomically even when the ordinary head does not advance.
+    let state_key = super::byos::state_key(adapter.prefix(), volume_id);
+    let present: bool = query_typed(
+        transport,
+        redis::cmd("EXISTS").arg(&state_key),
+        OP_EXPORT,
+        &ctx,
+    )
+    .await
+    .map_err(admin_meta)?;
+    let encoded = if present {
+        permit.ok_or_else(refused)?;
+        let mut probe = redis::cmd("EVAL_RO");
+        probe
+            .arg(include_str!("lua/byos_v1.lua"))
+            .arg(4)
+            .arg(&keys.meta)
+            .arg(&keys.proto)
+            .arg(&keys.sess_data)
+            .arg(&state_key)
+            .arg("read")
+            .arg(crate::decode_format_info(&descriptor.format_info_bytes)?.uuid);
+        let (status, h, bytes): (i64, i64, Option<Vec<u8>>) =
+            query_typed(transport, &probe, OP_EXPORT, &ctx)
+                .await
+                .map_err(admin_meta)?;
+        if status != 0 || h != target || bytes.is_none() {
+            return Err(refused());
+        }
+        bytes
+    } else {
+        None
+    };
     let after = read_head_state(transport, &keys, &ctx)
         .await
         .map_err(admin_meta)?;
@@ -1371,7 +1498,7 @@ async fn export_volume(
     let format = crate::decode_format_info(&descriptor.format_info_bytes)?;
     let block_size = i32::try_from(format.block_size)
         .map_err(|_| MetaError::Storage("stored block size is out of range".to_owned()))?;
-    Ok(SharedVolumeExport {
+    let export = SharedVolumeExport {
         volume: SharedVolumeRecord {
             volume_id,
             name: format.name,
@@ -1395,7 +1522,17 @@ async fn export_volume(
         counters,
         events,
         snapshot_entries,
-    })
+    };
+    let pair = encoded
+        .map(|bytes| {
+            let (volume, h) = registration(&export.volume.uuid, target)?;
+            let image = super::byos::decode(volume, h, &bytes)
+                .and_then(|stream| stream.current())
+                .map_err(|_| refused())?;
+            Pair::capture(&export, &image)
+        })
+        .transpose()?;
+    Ok((export, pair))
 }
 
 /// Key families of an existing volume that a load cannot reproduce, in the
@@ -1644,6 +1781,27 @@ async fn restore_volume(
     adapter: &Arc<RedisEventLogAdapter>,
     restore: SharedVolumeRestore<'_>,
 ) -> Result<i64, SharedAdminError> {
+    restore_inner(adapter, restore, None).await
+}
+
+async fn restore_inner(
+    adapter: &Arc<RedisEventLogAdapter>,
+    restore: SharedVolumeRestore<'_>,
+    extension: Option<(&Pair, &Protection)>,
+) -> Result<i64, SharedAdminError> {
+    // Reject mismatches and limits before reserving any target identity.
+    let extension = extension
+        .map(|(pair, _)| {
+            let checkpoint =
+                Image::restore(pair.cut, &pair.verify(restore)?).map_err(|_| refused())?;
+            super::byos::encode(&Stream {
+                checkpoint,
+                head: pair.cut,
+                tail: vec![],
+            })
+            .map_err(|_| refused())
+        })
+        .transpose()?;
     let ctx = admin_ctx();
     let transport = adapter.transport();
     let state = restore.state;
@@ -1732,6 +1890,7 @@ async fn restore_volume(
         backend: &backend,
         keys: &keys,
         restore: &restore,
+        extension: extension.as_deref(),
         renew_interval: restore.lease_renew_interval,
     }
     .run(
@@ -1754,6 +1913,7 @@ struct RestoreWrites<'a> {
     backend: &'a RedisVolumeAdminBackend,
     keys: &'a VolumeKeys,
     restore: &'a SharedVolumeRestore<'a>,
+    extension: Option<&'a [u8]>,
     renew_interval: Duration,
 }
 
@@ -1804,6 +1964,31 @@ impl RestoreWrites<'_> {
             decode_restore_reachability_reply(reply).map_err(admin_meta)?;
         }
 
+        // The ordinary restore stays undiscoverable until checkpoint publication.
+        // Stage a credential-free extension under the same pending identity.
+        if let Some(bytes) = self.extension {
+            let key = super::byos::state_key(self.adapter.prefix(), session.volume_id);
+            let mut cmd = redis::cmd("EVAL");
+            cmd.arg(include_str!("lua/byos_v1.lua"))
+                .arg(4)
+                .arg(&self.keys.meta)
+                .arg(&self.keys.proto)
+                .arg(&self.keys.sess_data)
+                .arg(key)
+                .arg("stage")
+                .arg(uuid)
+                .arg(state.head_version)
+                .arg("")
+                .arg(bytes);
+            let reply = execute_durable(transport, &cmd, OP_RESTORE, &admin_ctx())
+                .await
+                .map_err(admin_meta)?;
+            let (status, _, _): (i64, u64, Option<Vec<u8>>) =
+                redis::from_redis_value(reply).map_err(|_| refused())?;
+            if status != 0 {
+                return Err(refused());
+            }
+        }
         // Publishing needs a fresh lease: it fences on the session token.
         self.backend.renew_session(session, &admin_ctx()).await?;
         let seed = SeedCheckpoint {
@@ -2113,6 +2298,30 @@ impl SharedMetadataAdminBackend for RedisMetadataAdminBackend {
             drop(self);
             Ok(())
         })
+    }
+}
+
+#[cfg(all(test, feature = "postgres"))]
+impl RedisMetadataAdminBackend {
+    pub(crate) async fn restore_pair(
+        &self,
+        export: &SharedVolumeExport,
+        pair: &Pair,
+        permit: &Protection,
+    ) -> Result<i64, SharedAdminError> {
+        restore_inner(
+            &self.adapter,
+            crate::shared_metadata::byos::archive::Rows(export).restore(),
+            Some((pair, permit)),
+        )
+        .await
+    }
+    pub(crate) async fn export_pair(
+        &self,
+        id: i64,
+        permit: &Protection,
+    ) -> Result<(SharedVolumeExport, Option<Pair>), SharedAdminError> {
+        export_inner(&self.adapter, id, Some(permit)).await
     }
 }
 
@@ -2816,6 +3025,8 @@ mod tests {
                 Value::Array(vec![bulk("5"), bulk("1:0")]),
                 // snap:cat: one snapshot.
                 Value::Array(vec![bulk("snap-a"), bulk("{}")]),
+                // byos:v1: absent on an ordinary volume.
+                Value::Int(0),
             ],
             vec![
                 Value::Array(vec![bulk("ok")]), // reclaim-mode fence FCALL
@@ -2832,7 +3043,7 @@ mod tests {
 
         assert_eq!(deleted, 1);
         let commands = scripted.commands.lock().unwrap().clone();
-        assert_eq!(commands.len(), 18, "{commands:?}");
+        assert_eq!(commands.len(), 19, "{commands:?}");
         assert!(
             commands[6].starts_with("FCALL sfs_begin_destroy ")
                 && commands[6].contains(" reclaim "),
@@ -2845,15 +3056,15 @@ mod tests {
             keys.checkpoint_blob_key(5, 0),
             keys.snapshot_proofs_key("snap-a"),
         ];
-        assert_eq!(commands[14], format!("UNLINK {}", dynamic.join(" ")));
+        assert_eq!(commands[15], format!("UNLINK {}", dynamic.join(" ")));
         // The bulk unlink keeps meta and format_info so a retry can verify identity.
-        let bulk: Vec<&str> = commands[15].split_whitespace().collect();
+        let bulk: Vec<&str> = commands[16].split_whitespace().collect();
         assert_eq!(bulk[0], "UNLINK");
         assert!(bulk.contains(&keys.settings.as_str()), "{bulk:?}");
         assert!(!bulk.contains(&keys.meta.as_str()) && !bulk.contains(&keys.format_info.as_str()));
         // The identity is released only after the bulk unlink succeeded.
-        assert!(commands[16].starts_with("FCALL sfs_release_volume_identity "));
-        assert_eq!(commands[17], final_unlink(&keys));
+        assert!(commands[17].starts_with("FCALL sfs_release_volume_identity "));
+        assert_eq!(commands[18], final_unlink(&keys));
         assert!(!commands.iter().any(|line| line.contains("{v:2}")));
     }
 
@@ -2874,6 +3085,7 @@ mod tests {
                 Value::Nil,
                 Value::Nil,
                 Value::Nil,
+                Value::Int(0), // EXISTS byos:v1
             ],
             vec![
                 Value::Array(vec![bulk("aborted")]), // atomic abort of the staged token
@@ -2925,6 +3137,7 @@ mod tests {
                 Value::Nil,
                 Value::Array(vec![bulk("5"), bulk("1:0")]),
                 Value::Nil,
+                Value::Int(0), // EXISTS byos:v1
             ],
             vec![
                 Value::Array(vec![bulk("ok")]), // idempotent destroy fence
@@ -3141,7 +3354,13 @@ mod tests {
         let target = target(&format_bytes);
         let mut reads = replaced_name_reads(format_bytes.clone());
         reads.extend(replaced_name_reads(format_bytes));
-        reads.extend([Value::Nil, Value::Nil, Value::Nil, Value::Nil]); // dynamic key hashes
+        reads.extend([
+            Value::Nil,
+            Value::Nil,
+            Value::Nil,
+            Value::Nil,
+            Value::Int(0),
+        ]); // dynamic key hashes + EXISTS byos:v1
         let (mut backend, scripted) = scripted_backend_with_writes(
             reads,
             vec![
@@ -3200,6 +3419,7 @@ mod tests {
                 Value::Nil,
                 Value::Nil,
                 Value::Nil,
+                Value::Int(0), // EXISTS byos:v1
             ],
             vec![
                 Value::Array(vec![bulk("ok")]), // idempotent destroy fence
@@ -3263,6 +3483,7 @@ mod tests {
                 Value::Nil,
                 Value::Nil,
                 Value::Nil,
+                Value::Int(0), // EXISTS byos:v1
             ],
             vec![
                 Value::Array(vec![bulk("aborted")]), // abort removes format_info
@@ -3471,6 +3692,255 @@ mod tests {
                     .format_info
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn delete_volume_unlinks_byos_credentials_before_state_and_identity_release() {
+        use crate::shared_metadata::byos::{
+            Operation, Request,
+            tests::{attach, start},
+        };
+
+        let prefix = RedisKeyPrefix::default_v1();
+        let keys = VolumeKeys::new(&prefix, 1).expect("keys");
+        let volume_uuid = uuid::Uuid::from_bytes(start().volume).to_string();
+        let mut format = sample_format(1, "sk-delete-secret");
+        format.uuid = volume_uuid;
+        let format_bytes = serde_json::to_vec(&format).expect("json");
+
+        // Build a valid BYOS stream with one retired attachment in the checkpoint
+        // and one active attachment replayed from the tail.
+        let mut checkpoint = Image::empty(start());
+        let first = attach();
+        let first_record = checkpoint.prepare(&first).expect("prepare first");
+        let retired_id = first_record.identity;
+        checkpoint.advance(&first_record).expect("advance first");
+        let retire = Request {
+            id: [8; 16],
+            expected: checkpoint.cut,
+            op: Operation::Retire(retired_id),
+            ..first.clone()
+        };
+        let retire_record = checkpoint.prepare(&retire).expect("prepare retire");
+        checkpoint.advance(&retire_record).expect("advance retire");
+        let second = Request {
+            id: [9; 16],
+            expected: checkpoint.cut,
+            ..first
+        };
+        let second_record = checkpoint.prepare(&second).expect("prepare second");
+        let active_id = second_record.identity;
+        let mut head = checkpoint.cut;
+        head.revision = second_record.revision;
+        let stream = Stream {
+            checkpoint,
+            head,
+            tail: vec![second_record.wire().expect("wire")],
+        };
+        let encoded = super::super::byos::encode(&stream).expect("encode");
+        let state_key = super::super::byos::state_key(&prefix, 1);
+        let mut expected_credentials = [
+            super::super::byos::credential_key(&state_key, retired_id.attachment),
+            super::super::byos::credential_key(&state_key, active_id.attachment),
+        ];
+        expected_credentials.sort();
+
+        let (mut backend, scripted) = scripted_backend_with_writes(
+            vec![
+                Value::BulkString(format_bytes),
+                bulk("owner-token"),
+                bulk("1"),
+                bulk("1"),
+                Value::Nil,          // HGET settings init_token
+                Value::Int(1),       // EXISTS meta
+                bulk("owner-token"), // post-fence registry re-read
+                bulk("1"),
+                bulk("1"),
+                Value::Nil,    // chk:index
+                Value::Nil,    // chk:staging
+                Value::Nil,    // chk:reap
+                Value::Nil,    // snap:cat
+                Value::Int(1), // EXISTS byos:v1
+                Value::Array(vec![
+                    Value::Int(0),
+                    Value::Int(4),
+                    Value::BulkString(encoded),
+                ]),
+            ],
+            vec![
+                Value::Array(vec![bulk("ok")]), // reclaim-mode fence FCALL
+                Value::Int(2),                  // dynamic UNLINK (BYOS credentials)
+                Value::Int(1),                  // static UNLINK (includes byos:v1)
+                Value::Array(vec![bulk("ok")]), // release FCALL
+                Value::Int(2),                  // final UNLINK (meta + format_info)
+            ],
+        );
+
+        SharedMetadataAdminBackend::delete_volume(&mut backend, 1)
+            .await
+            .expect("delete");
+
+        let commands = scripted.commands.lock().unwrap().clone();
+        assert!(
+            commands
+                .iter()
+                .any(|line| line.starts_with("EVAL_RO ") && line.contains(&state_key)),
+            "BYOS teardown must read via bounded EVAL_RO: {commands:?}"
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|line| line == &format!("GET {state_key}")),
+            "BYOS teardown must not issue unbounded GET on {state_key}: {commands:?}"
+        );
+        let cred_unlink = format!("UNLINK {}", expected_credentials.join(" "));
+        let cred_pos = commands
+            .iter()
+            .position(|line| line == &cred_unlink)
+            .unwrap_or_else(|| panic!("missing credential unlink {cred_unlink:?} in {commands:?}"));
+        let bulk_pos = commands
+            .iter()
+            .position(|line| {
+                line.starts_with("UNLINK ") && line.contains(&state_key) && line != &cred_unlink
+            })
+            .unwrap_or_else(|| panic!("missing state unlink for {state_key} in {commands:?}"));
+        let release_pos = commands
+            .iter()
+            .position(|line| line.starts_with("FCALL sfs_release_volume_identity "))
+            .expect("release");
+        let final_pos = commands
+            .iter()
+            .position(|line| line == &final_unlink(&keys))
+            .expect("final unlink");
+        assert!(
+            cred_pos < bulk_pos,
+            "credentials must unlink before {state_key}: {commands:?}"
+        );
+        assert!(
+            bulk_pos < release_pos,
+            "{state_key} must unlink before identity release: {commands:?}"
+        );
+        assert!(
+            release_pos < final_pos,
+            "identity release must precede final unlink: {commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_volume_refuses_corrupt_byos_state_before_unlink_or_release() {
+        let mut format = sample_format(1, "sk-delete-secret");
+        format.uuid = "01010101-0101-0101-0101-010101010101".to_owned();
+        let format_bytes = serde_json::to_vec(&format).expect("json");
+        let (mut backend, scripted) = scripted_backend_with_writes(
+            vec![
+                Value::BulkString(format_bytes),
+                bulk("owner-token"),
+                bulk("1"),
+                bulk("1"),
+                Value::Nil,          // HGET settings init_token
+                Value::Int(1),       // EXISTS meta
+                bulk("owner-token"), // post-fence registry re-read
+                bulk("1"),
+                bulk("1"),
+                Value::Nil,                                                   // chk:index
+                Value::Nil,                                                   // chk:staging
+                Value::Nil,                                                   // chk:reap
+                Value::Nil,                                                   // snap:cat
+                Value::Int(1),                                                // EXISTS byos:v1
+                Value::Array(vec![Value::Int(1), Value::Int(0), Value::Nil]), // EVAL_RO corrupt/oversized
+            ],
+            vec![Value::Array(vec![bulk("ok")])],
+        );
+
+        let error = SharedMetadataAdminBackend::delete_volume(&mut backend, 1)
+            .await
+            .expect_err("corrupt BYOS state must refuse delete");
+
+        assert!(error.to_string().contains("corrupt"), "{error}");
+        let commands = scripted.commands.lock().unwrap().clone();
+        assert!(
+            !commands
+                .iter()
+                .any(|line| line.starts_with("UNLINK")
+                    || line.contains("sfs_release_volume_identity")),
+            "corrupt BYOS state must not unlink or release identity: {commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reclaim_abandoned_init_unlinks_staged_byos_extension() {
+        use crate::shared_metadata::byos::tests::start;
+
+        let prefix = RedisKeyPrefix::default_v1();
+        let volume_uuid = uuid::Uuid::from_bytes(start().volume).to_string();
+        let mut format = sample_format(1, "sk-delete-secret");
+        format.uuid = volume_uuid.clone();
+        let format_bytes = serde_json::to_vec(&format).expect("json");
+        let encoded = super::super::byos::encode(&Stream {
+            checkpoint: Image::empty(start()),
+            head: start(),
+            tail: vec![],
+        })
+        .expect("encode");
+        let state_key = super::super::byos::state_key(&prefix, 1);
+
+        let (mut backend, scripted) = scripted_backend_with_writes(
+            vec![
+                bulk("1"), // HGET vol:names v
+                Value::Array(vec![
+                    bulk("name"),
+                    bulk("v"),
+                    bulk("uuid"),
+                    bulk(&volume_uuid),
+                    bulk("state"),
+                    bulk("active"),
+                    bulk("version"),
+                    bulk("4"),
+                ]),
+                Value::BulkString(format_bytes),
+                bulk("owner-token"),
+                bulk("1"),
+                bulk("1"),
+                Value::Nil,          // HGET settings init_token
+                Value::Int(1),       // EXISTS meta
+                bulk("owner-token"), // post-fence registry re-read
+                bulk("1"),
+                bulk("1"),
+                Value::Nil,    // chk:index
+                Value::Nil,    // chk:staging
+                Value::Nil,    // chk:reap
+                Value::Nil,    // snap:cat
+                Value::Int(1), // EXISTS byos:v1
+                Value::Array(vec![
+                    Value::Int(0),
+                    Value::Int(4),
+                    Value::BulkString(encoded),
+                ]),
+            ],
+            vec![
+                Value::Array(vec![bulk("ok")]), // reclaim fence
+                Value::Array(vec![bulk("ok")]), // delete_volume idempotent reclaim fence
+                Value::Int(1),                  // static UNLINK (includes byos:v1)
+                Value::Array(vec![bulk("ok")]), // release FCALL
+                Value::Int(2),                  // final UNLINK
+            ],
+        );
+
+        let reclaimed = SharedMetadataAdminBackend::reclaim_abandoned_init(&mut backend, "v")
+            .await
+            .expect("reclaim");
+
+        assert!(reclaimed);
+        let commands = scripted.commands.lock().unwrap().clone();
+        let bulk_pos = commands
+            .iter()
+            .position(|line| line.starts_with("UNLINK ") && line.contains(&state_key))
+            .unwrap_or_else(|| panic!("reclaim must unlink {state_key}: {commands:?}"));
+        let release_pos = commands
+            .iter()
+            .position(|line| line.starts_with("FCALL sfs_release_volume_identity "))
+            .expect("release");
+        assert!(bulk_pos < release_pos, "{commands:?}");
     }
 
     #[test]

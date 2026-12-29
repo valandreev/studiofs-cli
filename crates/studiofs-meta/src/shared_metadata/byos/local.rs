@@ -1,0 +1,138 @@
+//! Optional projection, written only at a verified ordinary replay cut.
+use super::*;
+use codec::{decode, encode};
+use redb::ReadableDatabase;
+use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
+
+const STATE: TableDefinition<u8, &[u8]> = TableDefinition::new("byos_v1_state");
+const ROOTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("byos_v1_roots");
+const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("byos_v1_records");
+
+#[derive(Serialize, Deserialize)]
+struct State {
+    cut: Cut,
+    generation: u64,
+    receipts: BTreeMap<Id, Receipt>,
+    checksum: [u8; 32],
+}
+#[derive(Serialize, Deserialize)]
+enum Entry {
+    Active(Descriptor),
+    Retired(Identity),
+}
+fn storage<T>(_: T) -> Error {
+    Error::Storage
+}
+
+impl Image {
+    pub(super) fn install(&self, db: &Database, previous: Option<Cut>) -> Result<()> {
+        self.validate()?;
+        let tx = db.begin_write().map_err(storage)?;
+        {
+            let mut state = tx.open_table(STATE).map_err(storage)?;
+            let mut roots = tx.open_table(ROOTS).map_err(storage)?;
+            let mut records = tx.open_table(RECORDS).map_err(storage)?;
+            let old = state
+                .get(0)
+                .map_err(storage)?
+                .map(|v| decode::<State>(v.value()))
+                .transpose()?;
+            if old.as_ref().map(|s| s.cut) != previous {
+                return Err(Error::Conflict);
+            }
+            if let Some(old) = old {
+                if old.cut.volume != self.cut.volume
+                    || old.cut.head > self.cut.head
+                    || old.cut.revision > self.cut.revision
+                    || old
+                        .receipts
+                        .iter()
+                        .any(|(id, r)| self.receipts.get(id) != Some(r))
+                {
+                    return Err(Error::Conflict);
+                }
+            } else if !roots.is_empty().map_err(storage)? || !records.is_empty().map_err(storage)? {
+                return Err(Error::Corrupt);
+            }
+            roots.retain(|_, _| false).map_err(storage)?;
+            records.retain(|_, _| false).map_err(storage)?;
+            for (slot, d) in &self.active {
+                roots
+                    .insert(encode(slot)?.as_slice(), d.identity.attachment.as_slice())
+                    .map_err(storage)?;
+                records
+                    .insert(
+                        d.identity.attachment.as_slice(),
+                        encode(&Entry::Active(d.clone()))?.as_slice(),
+                    )
+                    .map_err(storage)?;
+            }
+            for (key, id) in &self.retired {
+                records
+                    .insert(key.as_slice(), encode(&Entry::Retired(*id))?.as_slice())
+                    .map_err(storage)?;
+            }
+            let header = State {
+                cut: self.cut,
+                generation: self.generation,
+                receipts: self.receipts.clone(),
+                checksum: digest(self)?,
+            };
+            state
+                .insert(0, encode(&header)?.as_slice())
+                .map_err(storage)?;
+        }
+        tx.commit().map_err(storage)
+    }
+
+    pub(super) fn reopen(db: &Database, cut: Cut) -> Result<Self> {
+        let tx = db.begin_read().map_err(storage)?;
+        let state = tx.open_table(STATE).map_err(storage)?;
+        let roots = tx.open_table(ROOTS).map_err(storage)?;
+        let records = tx.open_table(RECORDS).map_err(storage)?;
+        let s: State = decode(
+            state
+                .get(0)
+                .map_err(storage)?
+                .ok_or(Error::Corrupt)?
+                .value(),
+        )?;
+        if s.cut != cut {
+            return Err(Error::Corrupt);
+        }
+        let mut image = Self::empty(cut);
+        image.generation = s.generation;
+        image.receipts = s.receipts;
+        for row in records.iter().map_err(storage)? {
+            let (key, data) = row.map_err(storage)?;
+            match decode(data.value())? {
+                Entry::Active(d) => {
+                    if key.value() != d.identity.attachment
+                        || roots
+                            .get(encode(&d.slot)?.as_slice())
+                            .map_err(storage)?
+                            .ok_or(Error::Corrupt)?
+                            .value()
+                            != key.value()
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    image.active.insert(d.slot.clone(), d);
+                }
+                Entry::Retired(id) => {
+                    if key.value() != id.attachment {
+                        return Err(Error::Corrupt);
+                    }
+                    image.retired.insert(id.attachment, id);
+                }
+            }
+        }
+        if roots.len().map_err(storage)? != image.active.len() as u64
+            || digest(&image)? != s.checksum
+        {
+            return Err(Error::Corrupt);
+        }
+        image.validate()?;
+        Ok(image)
+    }
+}
