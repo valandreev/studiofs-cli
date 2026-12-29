@@ -2349,7 +2349,12 @@ impl SessionState {
                 attr
             }
             // Directory fstat carries no file handle; keep a displaced open directory observable.
-            Err(libc::ENOENT) => self.open_directories.displaced(ino).ok_or(libc::ENOENT)?,
+            Err(libc::ENOENT) => {
+                self.vfs
+                    .reject_snapshot_root(ino)
+                    .map_err(|error| vfs_err_to_errno(&error))?;
+                self.open_directories.displaced(ino).ok_or(libc::ENOENT)?
+            }
             Err(errno) => return Err(errno),
         };
         Ok(self.attr_to_stat(&attr))
@@ -3261,6 +3266,9 @@ impl SessionState {
     /// The handle's `..` parent is captured at open, matching macFUSE; the root reports itself.
     fn open_dir(&self, attr: &InodeAttr) -> Result<NonNull<DirectoryHandle>, i32> {
         let ino = attr.ino;
+        self.vfs
+            .check_snapshot_directory(ino)
+            .map_err(|error| vfs_err_to_errno(&error))?;
         let liveness = self.inode_liveness.open_handle(ino);
         let raw = Box::into_raw(Box::new(DirectoryHandle {
             parent_ino: if attr.parent == 0 { ino } else { attr.parent },
@@ -3307,6 +3315,9 @@ impl SessionState {
         mut plus: Option<&mut Vec<(u64, FuseLookupReservation)>>,
     ) -> Result<(), i32> {
         let mut idx = usize::try_from(offset).map_err(|_| libc::EINVAL)?;
+        self.vfs
+            .check_snapshot_directory(ino)
+            .map_err(|error| vfs_err_to_errno(&error))?;
         let dir_attr = minimal_dir_stat(ino);
         // SAFETY: `handle` comes from `opendir` and remains owned by the
         // matching directory handle until `releasedir`.
@@ -3469,6 +3480,9 @@ impl SessionState {
 
     fn get_xattr(&self, ino: u64, name: &[u8]) -> Result<Option<Vec<u8>>, i32> {
         if is_posix_acl_xattr(name) {
+            self.vfs
+                .reject_snapshot_root(ino)
+                .map_err(|error| vfs_err_to_errno(&error))?;
             return Err(libc::EOPNOTSUPP);
         }
         self.vfs
@@ -3478,6 +3492,9 @@ impl SessionState {
 
     fn get_xattr_size(&self, ino: u64, name: &[u8]) -> Result<Option<usize>, i32> {
         if is_posix_acl_xattr(name) {
+            self.vfs
+                .reject_snapshot_root(ino)
+                .map_err(|error| vfs_err_to_errno(&error))?;
             return Err(libc::EOPNOTSUPP);
         }
         self.vfs
@@ -3487,9 +3504,15 @@ impl SessionState {
 
     fn set_xattr(&self, ino: u64, name: &[u8], value: &[u8], flags: u32) -> Result<(), i32> {
         if self.read_only {
+            self.vfs
+                .reject_snapshot_root(ino)
+                .map_err(|error| vfs_err_to_errno(&error))?;
             return Err(libc::EROFS);
         }
         if is_posix_acl_xattr(name) {
+            self.vfs
+                .reject_snapshot_root(ino)
+                .map_err(|error| vfs_err_to_errno(&error))?;
             return Err(libc::EOPNOTSUPP);
         }
         self.vfs
@@ -3499,6 +3522,9 @@ impl SessionState {
 
     fn remove_xattr(&self, ino: u64, name: &[u8]) -> Result<(), i32> {
         if self.read_only {
+            self.vfs
+                .reject_snapshot_root(ino)
+                .map_err(|error| vfs_err_to_errno(&error))?;
             return Err(libc::EROFS);
         }
         // An ACL value stored by an older build or a macFUSE peer stays removable;
@@ -5058,6 +5084,219 @@ mod tests {
             ]
         );
         drop(handle);
+    }
+
+    // Avoid libc's buffered readdir so lease expiry occurs between kernel requests.
+    fn snapshot_directory_page(dir: &std::fs::File) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let mut page = [0u8; 128];
+        // SAFETY: dir stays open and page is writable for the supplied length.
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                dir.as_raw_fd(),
+                page.as_mut_ptr(),
+                page.len(),
+            )
+        };
+        usize::try_from(n).map_err(|_| std::io::Error::last_os_error())
+    }
+
+    #[test]
+    #[ignore = "requires /dev/fuse and fusermount3 on a Linux host"]
+    fn mounted_snapshot_placeholder() {
+        let fixture =
+            studiofs_vfs::contract_harness::ContractVfsFixture::new("linux-snapshot").unwrap();
+        let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let vfs = fixture
+            .verified_snapshot_for_bridge(expired.clone())
+            .unwrap();
+        let expected = vfs.lookup(1, b"offline").unwrap();
+        let ordinary = vfs.lookup(1, b"ordinary").unwrap();
+        let mount = studiofs_test_support::workspace_target_tempdir("snapshot-fuse-");
+        let path = mount.path().to_owned();
+        let state = super::SessionState::new(
+            vfs,
+            fixture.runtime().handle().clone(),
+            true,
+            default_connection_config(),
+        );
+        let mut session = super::Session::mount(state, &path, "snapshot-test").unwrap();
+        let worker = thread::spawn(move || {
+            let guard = UnmountGuard::new(path.clone());
+            let offline = path.join("offline");
+            let attr = std::fs::metadata(&offline).unwrap();
+            assert!(attr.is_dir());
+            assert_eq!(attr.ino(), expected.ino);
+            assert_eq!(attr.mode() & 0o777, 0o555);
+            assert_eq!(
+                std::fs::metadata(path.join("ordinary")).unwrap().ino(),
+                ordinary.ino
+            );
+            assert!(std::fs::read(path.join("ordinary")).unwrap().is_empty());
+            assert_eq!(
+                std::fs::File::create(path.join("new"))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EROFS)
+            );
+            for error in [
+                std::fs::read_dir(&offline).unwrap_err(),
+                std::fs::read(&offline).unwrap_err(),
+                std::fs::metadata(offline.join("child")).unwrap_err(),
+                std::fs::read(offline.join("child")).unwrap_err(),
+                get_xattr(&offline, b"user.test").unwrap_err(),
+                list_xattrs(&offline).unwrap_err(),
+            ] {
+                assert_eq!(error.raw_os_error(), Some(libc::EHOSTUNREACH), "{error}");
+            }
+            {
+                use std::os::unix::fs::DirEntryExt;
+                let entries = std::fs::read_dir(&path)
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect::<Vec<_>>();
+                let mut roots = entries.iter().filter(|e| e.file_name() == "offline");
+                assert_eq!(roots.next().unwrap().ino(), expected.ino);
+                assert!(roots.next().is_none());
+                let mut pages = entries
+                    .iter()
+                    .map(|e| e.file_name())
+                    .filter(|n| n.as_bytes().starts_with(b"page-"))
+                    .collect::<Vec<_>>();
+                pages.sort();
+                assert_eq!(
+                    pages,
+                    (0..128)
+                        .map(|i| std::ffi::OsString::from(format!("page-{i:03}")))
+                        .collect::<Vec<_>>()
+                );
+            }
+            let mut dir = std::fs::File::open(&path).unwrap();
+            assert!(snapshot_directory_page(&dir).unwrap() > 0);
+            assert!(snapshot_directory_page(&dir).unwrap() > 0);
+            expired.store(true, Ordering::Release);
+            assert_eq!(
+                snapshot_directory_page(&dir).unwrap_err().raw_os_error(),
+                Some(libc::EACCES)
+            );
+            dir.rewind().unwrap();
+            assert_eq!(
+                snapshot_directory_page(&dir).unwrap_err().raw_os_error(),
+                Some(libc::EACCES)
+            );
+            drop(dir);
+            assert!(
+                Command::new("fusermount3")
+                    .arg("-u")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            guard.disarm();
+        });
+        let result = session.run();
+        worker.join().unwrap();
+        result.unwrap();
+        drop(session);
+        mount.close().unwrap();
+    }
+
+    #[test]
+    fn snapshot_placeholder_directory_open_and_xattrs() {
+        let fixture =
+            studiofs_vfs::contract_harness::ContractVfsFixture::new("linux-snapshot-open").unwrap();
+        let vfs = fixture.snapshot_for_bridge(Default::default()).unwrap();
+        let attr = vfs.lookup(1, b"offline").unwrap();
+        let state = super::SessionState::new(
+            vfs,
+            fixture.runtime().handle().clone(),
+            true,
+            default_connection_config(),
+        );
+        assert_eq!(state.getattr(attr.ino).unwrap().st_ino, attr.ino);
+        assert_eq!(state.open_dir(&attr), Err(libc::EHOSTUNREACH));
+        assert_eq!(
+            state.get_xattr(attr.ino, b"security.capability"),
+            Err(libc::EHOSTUNREACH)
+        );
+        assert_eq!(
+            state.get_xattr_size(attr.ino, b"system.posix_acl_access"),
+            Err(libc::EHOSTUNREACH)
+        );
+        assert_eq!(state.list_xattrs(attr.ino), Err(libc::EHOSTUNREACH));
+        assert_eq!(
+            state.set_xattr(attr.ino, b"user.test", b"x", 0),
+            Err(libc::EHOSTUNREACH)
+        );
+        assert_eq!(
+            state.remove_xattr(attr.ino, b"user.test"),
+            Err(libc::EHOSTUNREACH)
+        );
+    }
+
+    #[test]
+    fn snapshot_placeholder_hidden_parent_skips_displaced_attrs() {
+        let fixture =
+            studiofs_vfs::contract_harness::ContractVfsFixture::new("linux-snapshot-hidden")
+                .unwrap();
+        let metadata = fixture.meta();
+        studiofs_meta::MetaAcl::set_acl_rule(
+            metadata.as_ref(),
+            1,
+            "*",
+            studiofs_meta::AccessLevel::NoAccess,
+        )
+        .unwrap();
+        let vfs = fixture.snapshot_for_bridge(Default::default()).unwrap();
+        let state = super::SessionState::new(
+            vfs,
+            fixture.runtime().handle().clone(),
+            true,
+            default_connection_config(),
+        );
+        let attr = studiofs_meta::schema::InodeAttr::new_dir(15_u64 << 60, 1, 0, 0, 0o555);
+        let _stale = state.open_directories.open(&attr);
+        assert_eq!(state.getattr_attr(attr.ino).err(), Some(libc::ENOENT));
+        assert_eq!(state.getattr(attr.ino).err(), Some(libc::ENOENT));
+    }
+
+    #[test]
+    fn snapshot_placeholder_fences_cached_pages() {
+        let fixture =
+            studiofs_vfs::contract_harness::ContractVfsFixture::new("linux-snapshot-page").unwrap();
+        let expired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let vfs = fixture.snapshot_for_bridge(expired.clone()).unwrap();
+        let state = super::SessionState::new(
+            vfs,
+            fixture.runtime().handle().clone(),
+            true,
+            default_connection_config(),
+        );
+        let handle = state.open_dir(&state.getattr_attr(1).unwrap()).unwrap();
+        // SAFETY: this test owns the handle until the final read returns.
+        let owner = unsafe { Box::from_raw(handle.as_ptr()) };
+        let handle = std::ptr::NonNull::from(owner.as_ref());
+        let mut buffer = state.directory_buffers.take(4096);
+        state
+            .readdir(std::ptr::null_mut(), 1, handle, 0, &mut buffer)
+            .unwrap();
+        expired.store(true, std::sync::atomic::Ordering::Release);
+        for offset in [2, 0] {
+            let mut buffer = state.directory_buffers.take(4096);
+            assert_eq!(
+                state.readdir(std::ptr::null_mut(), 1, handle, offset, &mut buffer),
+                Err(libc::EACCES)
+            );
+            assert!(buffer.as_slice().is_empty());
+            assert_eq!(
+                state
+                    .readdirplus(std::ptr::null_mut(), 1, handle, offset, &mut buffer)
+                    .err(),
+                Some(libc::EACCES)
+            );
+        }
     }
 
     #[test]

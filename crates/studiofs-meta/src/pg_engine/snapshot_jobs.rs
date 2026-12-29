@@ -838,6 +838,34 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotJobStore for T {
         })
     }
 
+    fn load_catalog_roots<'a>(
+        &'a self,
+        snapshot_id: &'a SnapshotId,
+    ) -> SnapshotPortFuture<'a, crate::snapshot_ports::SnapshotCatalogRoots> {
+        let pool = self.snapshot_command_pool();
+        let timeout = self.snapshot_command_timeout();
+        let vol = self.snapshot_volume_id();
+        let id = snapshot_id.clone();
+        Box::pin(async move {
+            let pool = pool.map_err(|_| {
+                SnapshotPortError::permanent("unsupported_backend", "snapshot catalog unavailable")
+            })?;
+            PgMetaEngine::with_postgres_client_timeout(
+                pool,
+                timeout,
+                "read snapshot catalog roots",
+                move |client| {
+                    let id = id.clone();
+                    Box::pin(async move {
+                        super::snapshot_control::roots::catalog(client, vol, &id).await
+                    })
+                },
+            )
+            .await
+            .map_err(|error| map_error("read snapshot catalog roots", error))
+        })
+    }
+
     fn list_catalog<'a>(&'a self) -> SnapshotPortFuture<'a, Vec<SnapshotCatalogEntry>> {
         let pool = self.snapshot_command_pool();
         let timeout = self.snapshot_command_timeout();

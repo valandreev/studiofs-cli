@@ -29,7 +29,6 @@ use crate::snapshot_ports::{
 
 use super::keyspace::VolumeKeys;
 use super::lua_library::{ArgList, exact, fcall, malformed};
-use super::settings::execute_fcall;
 use super::snapshot_leases::{
     int_field, lease_reply, lease_ttl_ms, port_error, read_lease, refused, text_field,
     utc_from_millis, write_lease,
@@ -59,8 +58,8 @@ const DAILY_AT_FORMAT: &str = "%H:%M:%S";
 
 // The installed library is checksum-pinned by 0.2.8. Reuse its validators
 // and capture plan in an EVAL chunk without installing any new functions.
-// Only set and actual slot admission pay this cost, never the idle poll.
-fn policy_script(keys: &[&str]) -> Cmd {
+// Only set and snapshot admission pay this cost, never the idle poll.
+pub(super) fn policy_script(keys: &[&str]) -> Cmd {
     static SCRIPT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         // Select complete definitions from the frozen v1 source. Lua 5.1
         // caps local variables per chunk, so omit unrelated operations.
@@ -75,7 +74,7 @@ fn policy_script(keys: &[&str]) -> Cmd {
             ("local function snap_id(", "local function snap_queue_drop("),
             (
                 "local function snap_capture_plan(",
-                "local function snap_capture_validate(",
+                "local function snap_claim_validate(",
             ),
             (
                 "local function snap_policy_set_validate(",
@@ -86,6 +85,19 @@ fn policy_script(keys: &[&str]) -> Cmd {
                 "redis.register_function{",
             ),
         ] {
+            if start == "local function snap_capture_plan(" {
+                // Reuse just the bounded read branch. No mutation or credential
+                // operations from the private stream script enter this chunk.
+                script.push_str("local function read_stream(KEYS, ARGV)\n");
+                script.push_str(
+                    include_str!("lua/byos_v1.lua")
+                        .split_once("if #ARGV < 5")
+                        .expect("v1 read branch")
+                        .0,
+                );
+                script.push_str("end\n");
+                script.push_str(include_str!("lua/snapshot_roots.lua"));
+            }
             let source = super::lua_library::STUDIOFS_META_V1_SOURCE;
             let section = &source[source.find(start).expect("v1 policy dependency")..];
             script.push_str(section.split_once(end).expect("v1 policy section end").0);
@@ -186,10 +198,14 @@ pub struct EvaluateRequest<'a> {
     pub retention_secs: u64,
 }
 
-/// Builds a fenced policy evaluation (11 keys).
+/// Builds a fenced policy evaluation. Due slots also declare the stream key.
 #[must_use]
 pub fn evaluate_cmd(keys: [&str; 11], request: &EvaluateRequest<'_>) -> Cmd {
-    let mut cmd = policy_script(&keys);
+    let mut cmd = if request.kind == "due" {
+        super::snapshots::roots::script(&keys)
+    } else {
+        policy_script(&keys)
+    };
     cmd.arg(request.owner)
         .arg(request.token)
         .arg(request.generation)
@@ -378,9 +394,16 @@ async fn evaluate_once(
     request: &EvaluateRequest<'_>,
 ) -> Result<SnapOutcome<EvaluateReply>, SnapshotPortError> {
     let cmd = evaluate_cmd(keys.snapshot_policy_evaluate_keys(), request);
-    let value = execute_fcall(backend.transport(), &cmd, OP_EVALUATE, ctx)
-        .await
-        .map_err(|e| port_error(OP_EVALUATE, e))?;
+    let value = super::snapshots::roots::execute(
+        backend.transport(),
+        keys,
+        request.candidate,
+        cmd,
+        OP_EVALUATE,
+        ctx,
+    )
+    .await
+    .map_err(|e| port_error(OP_EVALUATE, e))?;
     decode_evaluate(value).map_err(|e| port_error(OP_EVALUATE, e))
 }
 

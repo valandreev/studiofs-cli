@@ -662,6 +662,18 @@ impl SnapshotJobStore for RedisSnapshotBackend {
         })
     }
 
+    fn load_catalog_roots<'a>(
+        &'a self,
+        snapshot_id: &'a SnapshotId,
+    ) -> SnapshotPortFuture<'a, crate::snapshot_ports::SnapshotCatalogRoots> {
+        Box::pin(async move {
+            let keys = self.keys().map_err(|e| port_error(OP_READ, e))?;
+            super::roots::catalog(self.transport(), &keys, snapshot_id, &call_context())
+                .await
+                .map_err(|e| port_error(OP_READ, e))
+        })
+    }
+
     fn list_catalog<'a>(&'a self) -> SnapshotPortFuture<'a, Vec<SnapshotCatalogEntry>> {
         Box::pin(async move {
             let keys = self.keys().map_err(|e| port_error(OP_READ, e))?;
@@ -705,6 +717,18 @@ impl SnapshotSourceReader for RedisSnapshotBackend {
         Box::pin(async move {
             let (source, _) = self.load_source(snapshot_id).await?;
             descriptor_from_source(snapshot_id, &source)
+        })
+    }
+
+    fn load_root_source<'a>(
+        &'a self,
+        descriptor: &'a SnapshotSourceDescriptor,
+    ) -> SnapshotPortFuture<'a, crate::snapshot_ports::SnapshotRootSource> {
+        Box::pin(async move {
+            let keys = self.keys().map_err(|e| port_error(OP_SOURCE, e))?;
+            super::roots::read(self.transport(), &keys, descriptor, &call_context())
+                .await
+                .map_err(|e| port_error(OP_SOURCE, e))
         })
     }
 
@@ -802,9 +826,16 @@ impl SnapshotSourceReader for RedisSnapshotBackend {
                 SnapshotPortError::permanent("invalid_source", "format info is invalid")
             })?;
 
-            let rows = self
-                .replay_range(&keys, source_version, cut.cut_version(), &ctx)
-                .await?;
+            let rows = Self::replay_range(
+                self.transport(),
+                self.volume_id,
+                self.adapter.diagnostics().as_ref(),
+                &keys,
+                source_version,
+                cut.cut_version(),
+                &ctx,
+            )
+            .await?;
             let destination = destination.to_path_buf();
             let target = cut.cut_version();
             tokio::task::spawn_blocking(move || {
@@ -856,8 +887,10 @@ impl RedisSnapshotBackend {
     }
 
     /// Reads every event batch in `(after, target]` in bounded pages, verifying progress.
-    async fn replay_range(
-        &self,
+    pub(super) async fn replay_range(
+        transport: &dyn crate::redis_engine::transport::RedisCommandTransport,
+        volume_id: i64,
+        diagnostics: &crate::redis_engine::diagnostics::RedisDiagnosticsRecorder,
         keys: &VolumeKeys,
         after: i64,
         target: i64,
@@ -870,21 +903,15 @@ impl RedisSnapshotBackend {
         let mut cursor = after;
         loop {
             let request = ReplayPageRequest {
-                volume_id: self.volume_id,
+                volume_id,
                 after_version: cursor,
                 target_version: target,
                 max_batches: REPLAY_PAGE_BATCHES,
                 max_response_bytes: REPLAY_PAGE_BYTES,
             };
-            let page = read_event_page(
-                self.transport(),
-                keys,
-                &request,
-                self.adapter.diagnostics().as_ref(),
-                ctx,
-            )
-            .await
-            .map_err(|e| port_error(OP_SOURCE, e))?;
+            let page = read_event_page(transport, keys, &request, diagnostics, ctx)
+                .await
+                .map_err(|e| port_error(OP_SOURCE, e))?;
             let Some(last) = page.last_batch_version else {
                 if page.has_more {
                     return Err(SnapshotPortError::retryable(
@@ -958,6 +985,19 @@ fn materialize(
     local.set_format_info(format_info).map_err(|_| {
         SnapshotPortError::permanent("invalid_source", "snapshot format info is invalid")
     })?;
+    replay_namespace(&local, checkpoint, rows, checkpoint_version, target)?;
+    Ok(SnapshotReconstruction {
+        path: destination.to_path_buf(),
+    })
+}
+
+pub(super) fn replay_namespace(
+    local: &RedbMetaEngine,
+    checkpoint: &ServingCheckpoint,
+    rows: Vec<ReplayedEventRow>,
+    checkpoint_version: i64,
+    target: i64,
+) -> Result<(), SnapshotPortError> {
     local.import_serving_checkpoint(checkpoint).map_err(|_| {
         SnapshotPortError::permanent("invalid_source", "snapshot checkpoint cannot be imported")
     })?;
@@ -966,7 +1006,7 @@ fn materialize(
         .map_err(|_| {
             SnapshotPortError::retryable(OP_SOURCE, "local snapshot counter is unavailable")
         })?;
-    let outcome = RemoteApplyCoordinator::new(&local)
+    let outcome = RemoteApplyCoordinator::new(local)
         .apply_replayed_rows(
             rows,
             None,
@@ -988,9 +1028,7 @@ fn materialize(
             "snapshot replay did not reach the captured cut",
         ));
     }
-    Ok(SnapshotReconstruction {
-        path: destination.to_path_buf(),
-    })
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

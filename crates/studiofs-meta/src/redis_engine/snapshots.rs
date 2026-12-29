@@ -2,7 +2,8 @@
 //!
 //! This module is the wire layer: it builds the `studiofs_meta_v1` snapshot
 //! `FCALL`s, decodes their replies strictly, and runs them through the shared
-//! transport. Every write is one Lua function that validates before it writes,
+//! transport. Snapshot capture uses the same validators in an EVAL script.
+//! Each commit validates before it writes,
 //! with `WAITAOF` confirmation through `execute_fcall`. The job lease is the
 //! generic fenced lease (`fenced_lease_grant` / `fenced_lease_is_held`) applied
 //! to a JSON job record, so no second lease algorithm exists.
@@ -12,6 +13,10 @@
 //! in `snapshot_leases`, and automatic policies are in `snapshot_policy`.
 
 pub mod backend;
+pub(super) mod roots;
+
+#[cfg(test)]
+mod root_tests;
 
 #[cfg(test)]
 mod tests;
@@ -620,13 +625,9 @@ pub async fn capture_snapshot(
     retention_secs: u64,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<SnapOutcome<CaptureOutcome>> {
-    let cmd = capture_cmd(
-        keys.snapshot_capture_keys(),
-        snapshot_id,
-        origin,
-        retention_secs,
-    );
-    decode_capture_reply(execute_fcall(transport, &cmd, OP_CAPTURE, ctx).await?)
+    let mut cmd = roots::script(&keys.snapshot_capture_keys());
+    cmd.arg(snapshot_id).arg(origin).arg(retention_secs);
+    decode_capture_reply(roots::execute(transport, keys, snapshot_id, cmd, OP_CAPTURE, ctx).await?)
 }
 
 /// Claims the named job or the next claimable one under a fenced lease.

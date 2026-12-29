@@ -140,6 +140,8 @@ impl StudioVfs {
                 let next = ino.checked_add(1)?;
                 if next == super::byos::FIRST {
                     Some(super::byos::END)
+                } else if next == super::SNAPSHOT_ROOT_START {
+                    Some(super::SNAPSHOT_ROOT_END)
                 } else {
                     (next <= super::runtime_stats_surface::RUNTIME_STATS_FILE_INO).then_some(next)
                 }
@@ -151,6 +153,7 @@ impl StudioVfs {
     pub fn is_synthesized_ignored_ino(&self, ino: Ino) -> bool {
         ino >= super::FIRST_IGNORED_INO
             && !super::byos::contains(ino)
+            && !(super::SNAPSHOT_ROOT_START..super::SNAPSHOT_ROOT_END).contains(&ino)
             && !self.is_runtime_stats_file_ino(ino)
     }
 

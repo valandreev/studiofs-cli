@@ -46,6 +46,7 @@ fn direct_foreground_read_len(prepared_read_len: usize, caller_buffer_len: usize
 impl StudioVfs {
     /// Read file data at the given offset.
     pub async fn read(&self, ino: Ino, offset: u64, size: u32) -> VfsResult<Bytes> {
+        self.reject_snapshot_root(ino)?;
         self.reject_private_store_ino(ino)?;
         self.wait_for_deferred_release_inflight(ino).await;
         let session = self
@@ -116,6 +117,7 @@ impl StudioVfs {
     /// On success, every byte up to the returned length is overwritten, including zero-filled holes.
     /// On error, the buffer may be partially modified; its contents must not be used as a read result.
     pub async fn read_into(&self, ino: Ino, offset: u64, buffer: &mut [u8]) -> VfsResult<u32> {
+        self.reject_snapshot_root(ino)?;
         self.reject_private_store_ino(ino)?;
         self.wait_for_deferred_release_inflight(ino).await;
         let session = self

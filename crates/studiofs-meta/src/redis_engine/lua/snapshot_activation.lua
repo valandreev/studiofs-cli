@@ -28,6 +28,12 @@ local function confirmed_evaluate(keys, args)
   return snap_policy_evaluate_validate(keys, args)
 end
 
+if #KEYS == 10 or #KEYS == 12 then
+  return guarded(function(keys, args)
+    if #keys == 10 then return capture_with_roots(keys, args, snap_capture_validate, 3) end
+    return capture_with_roots(keys, args, confirmed_evaluate, 8)
+  end)(KEYS, ARGV)
+end
 if #KEYS == 2 then
   return guarded(confirmed_set)(KEYS, ARGV)
 end

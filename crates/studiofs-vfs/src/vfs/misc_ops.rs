@@ -85,7 +85,10 @@ impl StudioVfs {
     /// Return a local metadata stamp for a negative capability lookup.
     /// Synthetic entries have no durable metadata identity.
     pub fn write_capability_observation(&self, ino: Ino) -> Option<u64> {
-        if self.is_synthesized_ignored_ino(ino) || self.is_runtime_stats_file_ino(ino) {
+        if self.is_snapshot_root(ino)
+            || self.is_synthesized_ignored_ino(ino)
+            || self.is_runtime_stats_file_ino(ino)
+        {
             return None;
         }
         self.sync_meta().local_commit_generation()
@@ -93,6 +96,7 @@ impl StudioVfs {
 
     /// Get an extended attribute value.
     pub fn get_xattr(&self, ino: Ino, name: &[u8]) -> VfsResult<Option<Vec<u8>>> {
+        self.reject_snapshot_root(ino)?;
         if let Err(err) = self.enforce_access(ino, AccessLevel::ReadOnly) {
             if matches!(err, VfsError::Meta(MetaError::InodeNotFound(_))) {
                 return Ok(None);
@@ -113,6 +117,7 @@ impl StudioVfs {
 
     /// Get an extended attribute value size without returning the value bytes.
     pub fn get_xattr_size(&self, ino: Ino, name: &[u8]) -> VfsResult<Option<usize>> {
+        self.reject_snapshot_root(ino)?;
         if name.starts_with(RESERVED_XATTR_PREFIX) {
             return Ok(self.get_xattr(ino, name)?.map(|value| value.len()));
         }
@@ -136,6 +141,7 @@ impl StudioVfs {
 
     /// Set an extended attribute.
     pub fn set_xattr(&self, ino: Ino, name: &[u8], value: &[u8], flags: u32) -> VfsResult<()> {
+        self.reject_snapshot_root(ino)?;
         if name.starts_with(RESERVED_XATTR_PREFIX) {
             return Err(VfsError::ReservedXattr);
         }
@@ -167,6 +173,7 @@ impl StudioVfs {
 
     /// Remove an extended attribute.
     pub fn remove_xattr(&self, ino: Ino, name: &[u8]) -> VfsResult<()> {
+        self.reject_snapshot_root(ino)?;
         if name.starts_with(RESERVED_XATTR_PREFIX) {
             return Err(VfsError::ReservedXattr);
         }
@@ -245,6 +252,7 @@ impl StudioVfs {
 
     /// List all extended attribute names for an inode.
     pub fn list_xattrs(&self, ino: Ino) -> VfsResult<Vec<Vec<u8>>> {
+        self.reject_snapshot_root(ino)?;
         if let Err(err) = self.enforce_access(ino, AccessLevel::ReadOnly) {
             if matches!(err, VfsError::Meta(MetaError::InodeNotFound(_))) {
                 return Ok(Vec::new());

@@ -1,4 +1,5 @@
 use super::*;
+use crate::snapshot::root_manifest::ArtifactRoots;
 
 pub(super) const LAST_PAYLOAD_ROOT: &str = "last_payload_root";
 pub(super) const LOCAL_UPGRADE_STAGE: &str = "local_redb_upgrade_stage";
@@ -49,6 +50,27 @@ impl RedbMetaEngine {
     /// Compare a read-only snapshot with a reconstruction of the catalog cut.
     /// Connection settings and local index markers are not part of the cut.
     pub fn matches_snapshot_reconstruction(&self, rebuilt: &Self) -> MetaResult<bool> {
+        self.compare_snapshot_reconstruction(rebuilt, None)
+    }
+
+    /// Compare two artifacts against the same independently pinned source.
+    ///
+    /// # Errors
+    /// Rejects either image if its projection violates the source requirement,
+    /// even when both images are missing the same required data.
+    pub fn matches_snapshot_reconstruction_for_source(
+        &self,
+        rebuilt: &Self,
+        expected: ArtifactRoots<'_>,
+    ) -> MetaResult<bool> {
+        self.compare_snapshot_reconstruction(rebuilt, Some(expected))
+    }
+
+    fn compare_snapshot_reconstruction(
+        &self,
+        rebuilt: &Self,
+        expected: Option<ArtifactRoots<'_>>,
+    ) -> MetaResult<bool> {
         verify_shared_header(&self.get_format_info()?, &rebuilt.get_format_info()?)?;
         let rows = |engine: &Self| -> MetaResult<RedbSnapshot> {
             let mut snapshot = engine.export_snapshot()?;
@@ -61,7 +83,10 @@ impl RedbMetaEngine {
             });
             Ok(snapshot)
         };
-        Ok(rows(self)? == rows(rebuilt)?)
+        Ok(
+            self.snapshot_artifact_roots(expected)? == rebuilt.snapshot_artifact_roots(expected)?
+                && rows(self)? == rows(rebuilt)?,
+        )
     }
 
     /// Read the last writable mount's local association under the stopped-cache lock.

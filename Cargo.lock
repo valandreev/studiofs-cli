@@ -5142,6 +5142,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
+ "unicode-normalization",
  "url",
  "uuid",
  "webpki-roots",

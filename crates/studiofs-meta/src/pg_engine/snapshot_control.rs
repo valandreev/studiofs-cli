@@ -1,3 +1,4 @@
+pub(super) mod roots;
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use tokio_postgres::GenericClient;
@@ -26,6 +27,8 @@ pub(super) const MISSING_SNAPSHOT_CHECKPOINT: &str =
 /// Inputs captured by one PostgreSQL Snapshot v2 registration transaction.
 #[derive(Debug, Clone)]
 pub(crate) struct SnapshotCaptureRequest {
+    /// Optional stable identity for a projection-required registration.
+    pub(crate) root_request: Option<[u8; 16]>,
     /// Verified PostgreSQL volume identifier.
     pub(crate) volume_id: VolumeId,
     /// Explicit manual or automatic origin.
@@ -247,6 +250,7 @@ impl PgSnapshotBackend {
     ) -> MetaResult<SnapshotCatalogEntry> {
         let postgres_url = self.snapshot_postgres_url()?.to_string();
         let request = SnapshotCaptureRequest {
+            root_request: None,
             volume_id: self.snapshot_volume_id(),
             origin,
             retention,
@@ -470,37 +474,54 @@ impl PgSnapshotBackend {
         local
             .set_format_info(&loaded.format_info)
             .map_err(SnapshotSourceError::local)?;
-        local
-            .import_serving_checkpoint(&checkpoint)
-            .map_err(SnapshotSourceError::local)?;
-        let replayed_rows = super::metadata_io::pg_rows_to_replayed_rows(loaded.event_rows)
-            .map_err(SnapshotSourceError::local)?;
-        let outcome = RemoteApplyCoordinator::new(&local)
-            .apply_replayed_rows(
-                replayed_rows,
-                None,
-                "\0studiofs-snapshot-replay",
-                RemoteReplayApplyContext {
-                    last_seq: loaded.descriptor.checkpoint_version,
-                    current_namespace_version: loaded.descriptor.checkpoint_version,
-                    flushed_event_seq: 0,
-                    next_event_seq: local
-                        .get_counter(crate::schema::counters::NEXT_EVENT_SEQ)
-                        .map_err(SnapshotSourceError::local)?,
-                    initial_overlay: OverlayConflictSets::default(),
-                },
-            )
-            .map_err(SnapshotSourceError::local)?;
-        if outcome.max_version != loaded.cut.cut_version() {
-            return Err(SnapshotSourceError::permanent(snapshot_control_error(
-                "snapshot replay did not reach captured cut",
-            )));
-        }
-
+        replay_namespace(
+            &local,
+            &checkpoint,
+            loaded.descriptor.checkpoint_version,
+            loaded.cut.cut_version(),
+            loaded.event_rows,
+        )?;
         Ok(SnapshotReconstruction {
             path: destination.to_path_buf(),
         })
     }
+}
+
+fn replay_namespace(
+    local: &RedbMetaEngine,
+    checkpoint: &ServingCheckpoint,
+    checkpoint_version: i64,
+    head: i64,
+    event_rows: Vec<tokio_postgres::Row>,
+) -> Result<(), SnapshotSourceError> {
+    local
+        .import_serving_checkpoint(checkpoint)
+        .map_err(SnapshotSourceError::local)?;
+    let replayed_rows = super::metadata_io::pg_rows_to_replayed_rows(event_rows)
+        .map_err(SnapshotSourceError::local)?;
+    let outcome = RemoteApplyCoordinator::new(local)
+        .apply_replayed_rows(
+            replayed_rows,
+            None,
+            "\0studiofs-snapshot-replay",
+            RemoteReplayApplyContext {
+                last_seq: checkpoint_version,
+                current_namespace_version: checkpoint_version,
+                flushed_event_seq: 0,
+                next_event_seq: local
+                    .get_counter(crate::schema::counters::NEXT_EVENT_SEQ)
+                    .map_err(SnapshotSourceError::local)?,
+                initial_overlay: OverlayConflictSets::default(),
+            },
+        )
+        .map_err(SnapshotSourceError::local)?;
+    if outcome.max_version != head {
+        return Err(SnapshotSourceError::permanent(snapshot_control_error(
+            "snapshot replay did not reach captured cut",
+        )));
+    }
+
+    Ok(())
 }
 
 impl PgMetaEngine {
@@ -738,6 +759,30 @@ impl<T: SnapshotBackendAccess + Send + Sync> SnapshotSourceReader for T {
         })
     }
 
+    fn load_root_source<'a>(
+        &'a self,
+        descriptor: &'a SnapshotSourceDescriptor,
+    ) -> SnapshotPortFuture<'a, crate::snapshot_ports::SnapshotRootSource> {
+        Box::pin(async move {
+            let url = self
+                .snapshot_postgres_url()
+                .map_err(|_| unsupported_snapshot_backend())?
+                .to_string();
+            let vol = self.snapshot_volume_id();
+            PgMetaEngine::with_postgres_client_timeout_once(
+                url,
+                PgMetaEngine::default_connect_timeout(),
+                self.snapshot_command_timeout(),
+                "read snapshot roots",
+                move |client| async move {
+                    roots::read(&client, vol, &descriptor.checkpoint_id).await
+                },
+            )
+            .await
+            .map_err(|error| SnapshotSourceError::local(error).into_port_error())
+        })
+    }
+
     fn reconstruct<'a>(
         &'a self,
         cut: &'a SnapshotCut,
@@ -827,13 +872,10 @@ where
 /// Returns a redacted metadata error for PostgreSQL failures or invalid volume,
 /// retention, identity, or checkpoint data. The caller's transaction remains
 /// responsible for rollback.
-pub(crate) async fn capture_snapshot_in_transaction<C>(
-    client: &C,
+pub(crate) async fn capture_snapshot_in_transaction(
+    client: &tokio_postgres::Transaction<'_>,
     request: &SnapshotCaptureRequest,
-) -> MetaResult<SnapshotCatalogEntry>
-where
-    C: GenericClient + Sync,
-{
+) -> MetaResult<SnapshotCatalogEntry> {
     request
         .retention
         .validate_for_origin(request.origin)
@@ -851,6 +893,23 @@ where
     let volume_uuid: String = volume_row.get(1);
     let volume = SnapshotVolumeContext::new(request.volume_id, volume_name, volume_uuid)
         .map_err(|_| snapshot_control_error("snapshot volume identity is invalid"))?;
+
+    if let Some(key) = request.root_request
+        && let Some(row) = client
+            .query_opt(
+                "SELECT id FROM snapshot_catalog WHERE vol=$1 AND root_request=$2",
+                &[&request.volume_id, &&key[..]],
+            )
+            .await
+            .map_err(|_| snapshot_control_error("read snapshot request"))?
+    {
+        let entry =
+            super::snapshot_jobs::load_catalog(client, request.volume_id, row.get(0)).await?;
+        if entry.origin != request.origin || entry.retention != request.retention {
+            return Err(snapshot_control_error("snapshot request mismatch"));
+        }
+        return Ok(entry);
+    }
 
     let checkpoint_row = client
         .query_opt(
@@ -871,7 +930,7 @@ where
             "published checkpoint version is invalid",
         ));
     }
-    ServingCheckpoint::decode(&checkpoint_bytes)
+    let checkpoint = ServingCheckpoint::decode(&checkpoint_bytes)
         .map_err(|_| snapshot_control_error("published checkpoint payload is invalid"))?;
     let event_bounds = client
             .query_one(
@@ -908,42 +967,70 @@ where
     let origin = request.origin.as_str().to_string();
     let lifecycle = SnapshotLifecycle::Creating.as_str().to_string();
     let creation_state = SnapshotCreationState::Queued.as_str().to_string();
+    let pin = roots::capture(
+        client,
+        &volume,
+        &snapshot_id,
+        cut_version,
+        checkpoint_version,
+        checkpoint,
+    )
+    .await?;
+    if request.root_request.is_some() && pin.is_none() {
+        return Err(snapshot_control_error("snapshot projection missing"));
+    }
+    let checkpoint_sha256 = Sha256::digest(&checkpoint_bytes).to_vec();
+    let mut catalog = String::from(
+        "INSERT INTO snapshot_catalog (vol, id, origin, cut_version, captured_at, lifecycle, retention_seconds",
+    );
+    let mut source = String::from(
+        "INSERT INTO snapshot_source_checkpoints (vol, snapshot_id, cut_version, checkpoint_version, checkpoint_format_version, checkpoint_schema_version, checkpoint_bytes, checkpoint_sha256, event_start_seq, event_end_seq, event_start_version, event_end_version, event_row_count",
+    );
+    let captured = cut.captured_at();
+    let mut catalog_args: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+        &request.volume_id,
+        &snapshot_id_text,
+        &origin,
+        &cut_version,
+        &captured,
+        &lifecycle,
+        &retention_seconds,
+    ];
+    let mut source_args: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+        &request.volume_id,
+        &snapshot_id_text,
+        &cut_version,
+        &checkpoint_version,
+        &ServingCheckpoint::BASELINE_FORMAT_VERSION,
+        &ServingCheckpoint::BASELINE_SCHEMA_VERSION,
+        &checkpoint_bytes,
+        &checkpoint_sha256,
+        &event_start_seq,
+        &event_end_seq,
+        &event_start_version,
+        &event_end_version,
+        &event_row_count,
+    ];
+    let key = request.root_request.as_ref().map(|k| k.as_slice());
+    let uuid;
+    let digest;
+    if let Some(pin) = &pin {
+        uuid = pin.volume.as_slice();
+        digest = pin.proof.as_slice();
+        catalog.push_str(", root_volume, root_revision, root_proof, root_request) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)");
+        catalog_args.extend_from_slice(&[&uuid, &pin.revision, &digest, &key]);
+        source.push_str(", root_manifest) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)");
+        source_args.push(&pin.bytes);
+    } else {
+        catalog.push_str(") VALUES ($1,$2,$3,$4,$5,$6,$7)");
+        source.push_str(") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)");
+    }
     client
-        .execute(
-            "INSERT INTO snapshot_catalog (vol, id, origin, cut_version, captured_at, lifecycle, retention_seconds) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            &[
-                &request.volume_id,
-                &snapshot_id_text,
-                &origin,
-                &cut.cut_version(),
-                &cut.captured_at(),
-                &lifecycle,
-                &retention_seconds,
-            ],
-        )
+        .execute(&catalog, &catalog_args)
         .await
         .map_err(|_| snapshot_control_error("insert snapshot catalog row"))?;
-
-    let checkpoint_sha256 = Sha256::digest(&checkpoint_bytes).to_vec();
     client
-        .execute(
-            "INSERT INTO snapshot_source_checkpoints (vol, snapshot_id, cut_version, checkpoint_version, checkpoint_format_version, checkpoint_schema_version, checkpoint_bytes, checkpoint_sha256, event_start_seq, event_end_seq, event_start_version, event_end_version, event_row_count) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
-            &[
-                &request.volume_id,
-                &snapshot_id_text,
-                &cut.cut_version(),
-                &checkpoint_version,
-                &ServingCheckpoint::BASELINE_FORMAT_VERSION,
-                &ServingCheckpoint::BASELINE_SCHEMA_VERSION,
-                &checkpoint_bytes,
-                &checkpoint_sha256,
-                &event_start_seq,
-                &event_end_seq,
-                &event_start_version,
-                &event_end_version,
-                &event_row_count,
-            ],
-        )
+        .execute(&source, &source_args)
         .await
         .map_err(|_| snapshot_control_error("retain snapshot checkpoint"))?;
 

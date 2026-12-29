@@ -150,6 +150,70 @@ impl ContractVfsFixture {
         Ok(fixture)
     }
 
+    /// Open a local read-only test projection with one unavailable directory.
+    #[cfg(feature = "test-utils")]
+    pub fn snapshot_for_bridge(
+        &self,
+        expired: Arc<std::sync::atomic::AtomicBool>,
+    ) -> ContractVfsResult<Arc<StudioVfs>> {
+        self.bridge_projection(
+            expired,
+            self.core.meta(),
+            crate::snapshot_mount::roots::RootIndex::synthetic(),
+        )
+    }
+
+    /// Open a verified read-only artifact with an unavailable root and ordinary siblings.
+    #[cfg(feature = "test-utils")]
+    pub fn verified_snapshot_for_bridge(
+        &self,
+        expired: Arc<std::sync::atomic::AtomicBool>,
+    ) -> ContractVfsResult<Arc<StudioVfs>> {
+        let (db, roots) = crate::snapshot_mount::roots::bridge_artifact(
+            &self.core.root_path().join("bridge.redb"),
+        )?;
+        self.bridge_projection(expired, db, roots)
+    }
+
+    #[cfg(feature = "test-utils")]
+    fn bridge_projection(
+        &self,
+        expired: Arc<std::sync::atomic::AtomicBool>,
+        db: Arc<RedbMetaEngine>,
+        roots: crate::snapshot_mount::roots::RootIndex,
+    ) -> ContractVfsResult<Arc<StudioVfs>> {
+        use studiofs_meta::AccessLevel;
+        let _guard = self.runtime().enter();
+        let mut vfs = StudioVfs::new_read_only_with_snapshot_mount_fence(
+            db,
+            &self.data_config,
+            &self
+                .core
+                .root_path()
+                .join("snapshot-cache")
+                .to_string_lossy(),
+            self.cache_size,
+            self.memory_cache_budget_bytes,
+            self.config.clone(),
+            Arc::new(move |ino| {
+                if expired.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(MetaError::AccessDenied {
+                        ino,
+                        principal: "snapshot-mount-lease".into(),
+                        required: AccessLevel::ReadOnly,
+                        actual: AccessLevel::NoAccess,
+                    }
+                    .into());
+                }
+                Ok(())
+            }),
+        )?;
+        Arc::get_mut(&mut vfs)
+            .expect("fresh test projection")
+            .snapshot_roots = Some(Arc::new(roots));
+        Ok(vfs)
+    }
+
     /// Set the graceful shutdown drain timeout used by reopen and drop cleanup.
     pub fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = timeout;

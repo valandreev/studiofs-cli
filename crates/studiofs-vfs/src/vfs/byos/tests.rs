@@ -128,6 +128,14 @@ fn ignored_allocator_skips_projection() {
         };
         assert_eq!(alloc(b"before"), FIRST - 1);
         assert_eq!(alloc(b"after"), END);
+        let start = 15_u64 << 60;
+        vfs.state
+            .metrics
+            .next_ignored_ino
+            .store(start - 1, Ordering::Relaxed);
+        assert_eq!(alloc(b"before-snapshot"), start - 1);
+        assert_eq!(alloc(b"after-snapshot"), start + (1 << 32));
+        assert!(!vfs.is_synthesized_ignored_ino(start));
         assert!(!vfs.is_synthesized_ignored_ino(FIRST));
         let sentinel = super::super::runtime_stats_surface::RUNTIME_STATS_FILE_INO;
         vfs.state

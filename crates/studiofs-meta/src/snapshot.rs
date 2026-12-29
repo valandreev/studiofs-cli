@@ -1,5 +1,7 @@
 //! Snapshot v2 domain contracts.
 
+/// Immutable BYOS root identities for a snapshot cut.
+pub mod root_manifest;
 use jiff::{
     Timestamp,
     civil::{Date, DateTime, Time},

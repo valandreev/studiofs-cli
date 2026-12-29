@@ -37,6 +37,7 @@ url = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 uuid.workspace = true
+unicode-normalization.workspace = true
 bitflags = { version = "2.4", features = ["serde"] }
 tempfile.workspace = true
 rand.workspace = true

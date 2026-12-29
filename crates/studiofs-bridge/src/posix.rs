@@ -155,6 +155,12 @@ mod tests {
     use super::{BridgeFileType, posix_flags_to_open_flags, to_bridge_attr, vfs_err_to_errno};
 
     #[test]
+    fn snapshot_placeholder_not_connected_is_remote_unavailable() {
+        let error = VfsError::Io(std::io::ErrorKind::NotConnected.into());
+        assert_eq!(vfs_err_to_errno(&error), libc::EHOSTUNREACH);
+    }
+
+    #[test]
     fn vfs_error_maps_to_expected_errno_codes() {
         let invalid = VfsError::InvalidName("bad".into());
         assert_eq!(vfs_err_to_errno(&invalid), libc::EINVAL);
