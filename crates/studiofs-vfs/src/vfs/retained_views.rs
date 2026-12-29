@@ -738,6 +738,10 @@ impl StudioVfs {
         target_parent: Ino,
         target_name: &[u8],
     ) -> VfsResult<()> {
+        if let Some(projections) = self.projections() {
+            let _guard = self.byos.rename_commit.lock();
+            projections.check_rename(self, parent, name, target_parent, target_name)?;
+        }
         let store_dir = self.ensure_root_directory(PRIVATE_STORE_NAME, 0o700)?;
         let profile = self.native_trash_profile();
         let trash_root = self.ensure_root_directory(&profile.root_name(), profile.root_mode())?;
@@ -746,6 +750,13 @@ impl StudioVfs {
             .active_trash_root_ino
             .store(trash_root, Ordering::Release);
         let meta = self.sync_meta();
+        let rename_guard = if let Some(projections) = self.projections() {
+            let guard = self.byos.rename_commit.lock();
+            projections.check_rename(self, parent, name, target_parent, target_name)?;
+            Some(guard)
+        } else {
+            None
+        };
         let source_ino = meta.lookup(parent, name)?.ino;
         let receipt = meta.next_inode()?;
         let store = meta
@@ -753,6 +764,7 @@ impl StudioVfs {
             .ok_or(VfsError::OperationNotSupported)?;
         store.retain_namespace_entry(parent, name, store_dir, receipt)?;
         namespace_mutations.record_removal(parent, name, [source_ino]);
+        drop(rename_guard);
         self.cleanup_posix_draft_trashinfo(target_parent, target_name);
         self.bump_acl_namespace_epoch();
         self.bump_trash_view_generations(receipt);

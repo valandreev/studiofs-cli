@@ -1431,3 +1431,509 @@ fn rename_after_destination_move(destination: &[u8], excluded: bool) {
         assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
     });
 }
+
+async fn install_byos_ignore_rules(vfs: &StudioVfs, rules_bytes: &[u8]) {
+    vfs.wait_for_ignore_rules_bootstrap().await;
+    let rules = vfs.create(ROOT_INO, b"rules.stage", 0, 0, 0o644).unwrap();
+    let fh = vfs
+        .open_file(rules.ino, super::super::OpenFlags::RDWR, true)
+        .unwrap();
+    vfs.write_fh(fh, rules.ino, 0, rules_bytes).await.unwrap();
+    vfs.fsync(rules.ino, false).await.unwrap();
+    vfs.release_fh(fh).await.unwrap();
+    let mut changes = vfs.subscribe_ignore_rules_changes();
+    vfs.rename(ROOT_INO, b"rules.stage", ROOT_INO, b".studiofsignore", true)
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn shared_namespace_trash_retain_rechecks_moved_destination() {
+    use studiofs_meta::trash::MetaVolumeSettings;
+    use studiofs_meta::{MetaInodes, MetaNamespace};
+
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-trash-retain-dst-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&temp, "byos-trash-retain-dst");
+    let _guard = rt.enter();
+    rt.block_on(async {
+        meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+        let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
+        let base = vfs.mkdir(ROOT_INO, b"base", 0, 0, 0o755).unwrap().ino;
+        let first = view(&vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+
+        let draining = &vfs.state.namespace.deferred.draining;
+        draining.store(true, Ordering::Release);
+        let pending = vfs
+            .mkdir_with_deferred_metadata_admission(base, b"pending", 0, 0, 0o755, rt.handle())
+            .unwrap()
+            .ino;
+        assert!(matches!(
+            meta.get_attr(pending),
+            Err(studiofs_meta::MetaError::InodeNotFound(_))
+        ));
+        let mut rename =
+            std::pin::pin!(vfs.rename_inner(ROOT_INO, b"parent", pending, b"moved", false));
+        assert!(futures::poll!(rename.as_mut()).is_pending());
+        vfs.rename(ROOT_INO, b"base", ROOT_INO, b".Trash", false)
+            .unwrap();
+        draining.store(false, Ordering::Release);
+        vfs.schedule_deferred_namespace_metadata_drain(rt.handle());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rename)
+            .await
+            .unwrap();
+        protected(result);
+        assert_eq!(meta.lookup(ROOT_INO, b"parent").unwrap().ino, parent);
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+    });
+}
+
+#[test]
+fn shared_namespace_trash_retain_rechecks_source_gaining_projection() {
+    use studiofs_meta::MetaNamespace;
+    use studiofs_meta::trash::MetaVolumeSettings;
+
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-trash-retain-src-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&temp, "byos-trash-retain-src");
+    let _guard = rt.enter();
+    rt.block_on(async {
+        meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+        let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
+        let base = vfs.mkdir(ROOT_INO, b"base", 0, 0, 0o755).unwrap().ino;
+        let trash = vfs.mkdir(ROOT_INO, b".Trash", 0, 0, 0o755).unwrap().ino;
+        let first = view(&vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+
+        let draining = &vfs.state.namespace.deferred.draining;
+        draining.store(true, Ordering::Release);
+        let _pending_child = vfs
+            .mkdir_with_deferred_metadata_admission(base, b"child", 0, 0, 0o755, rt.handle())
+            .unwrap()
+            .ino;
+        let mut rename = std::pin::pin!(vfs.rename_inner(ROOT_INO, b"base", trash, b"base", false));
+        assert!(futures::poll!(rename.as_mut()).is_pending());
+        vfs.rename(ROOT_INO, b"parent", base, b"parent", false)
+            .unwrap();
+        draining.store(false, Ordering::Release);
+        vfs.schedule_deferred_namespace_metadata_drain(rt.handle());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rename)
+            .await
+            .unwrap();
+        protected(result);
+        assert_eq!(meta.lookup(ROOT_INO, b"base").unwrap().ino, base);
+        assert_eq!(meta.lookup(base, b"parent").unwrap().ino, parent);
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+    });
+}
+
+#[test]
+fn shared_namespace_trash_delete_rechecks_moved_destination_without_deleting_children() {
+    use studiofs_meta::MetaNamespace;
+
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-trash-del-dst-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&temp, "byos-trash-del-dst");
+    let _guard = rt.enter();
+    rt.block_on(async {
+        let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
+        let keep = vfs.create(parent, b"keep", 0, 0, 0o644).unwrap().ino;
+        let base = vfs.mkdir(ROOT_INO, b"base", 0, 0, 0o755).unwrap().ino;
+        let first = view(&vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+
+        let draining = &vfs.state.namespace.deferred.draining;
+        draining.store(true, Ordering::Release);
+        let pending = vfs
+            .mkdir_with_deferred_metadata_admission(base, b"pending", 0, 0, 0o755, rt.handle())
+            .unwrap()
+            .ino;
+        let mut rename =
+            std::pin::pin!(vfs.rename_inner(ROOT_INO, b"parent", pending, b"moved", false));
+        assert!(futures::poll!(rename.as_mut()).is_pending());
+        vfs.rename(ROOT_INO, b"base", ROOT_INO, b".Trash", false)
+            .unwrap();
+        draining.store(false, Ordering::Release);
+        vfs.schedule_deferred_namespace_metadata_drain(rt.handle());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rename)
+            .await
+            .unwrap();
+        protected(result);
+        assert_eq!(meta.lookup(ROOT_INO, b"parent").unwrap().ino, parent);
+        assert_eq!(meta.lookup(parent, b"keep").unwrap().ino, keep);
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+    });
+}
+
+#[test]
+fn shared_namespace_trash_delete_rechecks_source_gaining_projection() {
+    use studiofs_meta::MetaNamespace;
+
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-trash-del-src-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&temp, "byos-trash-del-src");
+    let _guard = rt.enter();
+    rt.block_on(async {
+        let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
+        let keep = vfs.create(parent, b"keep", 0, 0, 0o644).unwrap().ino;
+        let base = vfs.mkdir(ROOT_INO, b"base", 0, 0, 0o755).unwrap().ino;
+        let trash = vfs.mkdir(ROOT_INO, b".Trash", 0, 0, 0o755).unwrap().ino;
+        let first = view(&vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+
+        let draining = &vfs.state.namespace.deferred.draining;
+        draining.store(true, Ordering::Release);
+        let _pending_child = vfs
+            .mkdir_with_deferred_metadata_admission(base, b"child", 0, 0, 0o755, rt.handle())
+            .unwrap()
+            .ino;
+        let mut rename = std::pin::pin!(vfs.rename_inner(ROOT_INO, b"base", trash, b"base", false));
+        assert!(futures::poll!(rename.as_mut()).is_pending());
+        vfs.rename(ROOT_INO, b"parent", base, b"parent", false)
+            .unwrap();
+        draining.store(false, Ordering::Release);
+        vfs.schedule_deferred_namespace_metadata_drain(rt.handle());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rename)
+            .await
+            .unwrap();
+        protected(result);
+        assert_eq!(meta.lookup(ROOT_INO, b"base").unwrap().ino, base);
+        assert_eq!(meta.lookup(base, b"parent").unwrap().ino, parent);
+        assert_eq!(meta.lookup(parent, b"keep").unwrap().ino, keep);
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+    });
+}
+
+#[test]
+fn shared_namespace_trash_restore_protects_projection_slot() {
+    use super::super::FileSessionOperation;
+    use studiofs_meta::MetaNamespace;
+    use studiofs_meta::trash::MetaVolumeSettings;
+
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-trash-restore-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&temp, "byos-trash-restore");
+    let _guard = rt.enter();
+    rt.block_on(async {
+        meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+        let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
+        let trash = vfs.mkdir(ROOT_INO, b".Trash", 0, 0, 0o755).unwrap().ino;
+        let file = vfs.create(ROOT_INO, b"gone", 0, 0, 0o644).unwrap().ino;
+        vfs.rename(ROOT_INO, b"gone", trash, b"gone", false)
+            .unwrap();
+        let receipt = vfs
+            .visible_trash_receipts()
+            .unwrap()
+            .into_iter()
+            .find(|&receipt| {
+                meta.retained_entry(receipt)
+                    .unwrap()
+                    .is_some_and(|entry| entry.inode == file)
+            })
+            .unwrap();
+        let first = view(&vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+
+        protected(
+            vfs.restore_retained_entry(meta.as_ref(), receipt, parent, b"Mount")
+                .await,
+        );
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+        // Restoring into an unrelated ordinary slot still works.
+        vfs.restore_retained_entry(meta.as_ref(), receipt, parent, b"restored")
+            .await
+            .unwrap();
+        assert_eq!(meta.lookup(parent, b"restored").unwrap().ino, file);
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+    });
+
+    // Excluded parent becomes live after initial check while restore waits on source gates.
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-trash-restore-race-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&temp, "byos-trash-restore-race");
+    let _guard = rt.enter();
+    rt.block_on(async {
+        meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+        let holder = vfs.mkdir(ROOT_INO, b".trash", 0, 0, 0o755).unwrap().ino;
+        let parent = vfs.mkdir(holder, b"parent", 0, 0, 0o755).unwrap().ino;
+        let trash = vfs.mkdir(ROOT_INO, b".Trashes", 0, 0, 0o755).unwrap().ino;
+        let file = vfs.create(ROOT_INO, b"gone", 0, 0, 0o644).unwrap().ino;
+        vfs.rename(ROOT_INO, b"gone", trash, b"gone", false)
+            .unwrap();
+        let receipt = vfs
+            .visible_trash_receipts()
+            .unwrap()
+            .into_iter()
+            .find(|&receipt| {
+                meta.retained_entry(receipt)
+                    .unwrap()
+                    .is_some_and(|entry| entry.inode == file)
+            })
+            .unwrap();
+        let first = view(&vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+
+        let source_permit = vfs
+            .state
+            .file_session
+            .enter_op(file, FileSessionOperation::Write)
+            .await;
+        let mut restore =
+            std::pin::pin!(vfs.restore_retained_entry(meta.as_ref(), receipt, parent, b"Mount"));
+        assert!(futures::poll!(restore.as_mut()).is_pending());
+        vfs.rename(ROOT_INO, b".trash", ROOT_INO, b"active", false)
+            .unwrap();
+        drop(source_permit);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), restore)
+            .await
+            .unwrap();
+        protected(result);
+        assert!(meta.lookup(parent, b"Mount").is_err());
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+    });
+}
+
+#[test]
+fn shared_namespace_scratch_demote_rechecks_source_gaining_projection() {
+    use studiofs_meta::MetaNamespace;
+
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-scratch-demote-src-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&temp, "byos-scratch-demote-src");
+    let _guard = rt.enter();
+    vfs.start().unwrap();
+    rt.block_on(async {
+        install_byos_ignore_rules(&vfs, b"build/\n").await;
+        let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
+        let base = vfs.mkdir(ROOT_INO, b"base", 0, 0, 0o755).unwrap().ino;
+        let scratch = vfs.mkdir(ROOT_INO, b"build", 0, 0, 0o755).unwrap().ino;
+        assert!(vfs.is_scratch_inode(scratch).unwrap());
+        let first = view(&vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+
+        let draining = &vfs.state.namespace.deferred.draining;
+        draining.store(true, Ordering::Release);
+        let _pending_child = vfs
+            .mkdir_with_deferred_metadata_admission(base, b"child", 0, 0, 0o755, rt.handle())
+            .unwrap()
+            .ino;
+        let mut rename =
+            std::pin::pin!(vfs.rename_inner(ROOT_INO, b"base", scratch, b"base", false));
+        assert!(futures::poll!(rename.as_mut()).is_pending());
+        vfs.rename(ROOT_INO, b"parent", base, b"parent", false)
+            .unwrap();
+        draining.store(false, Ordering::Release);
+        vfs.schedule_deferred_namespace_metadata_drain(rt.handle());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rename)
+            .await
+            .unwrap();
+        protected(result);
+        assert!(!vfs.is_scratch_inode(parent).unwrap());
+        assert_eq!(meta.lookup(ROOT_INO, b"base").unwrap().ino, base);
+        assert_eq!(meta.lookup(base, b"parent").unwrap().ino, parent);
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+        vfs.shutdown(std::time::Duration::from_secs(3))
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn shared_namespace_scratch_demote_rechecks_destination_demoted_to_scratch() {
+    use studiofs_meta::MetaNamespace;
+
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-scratch-demote-dst-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&temp, "byos-scratch-demote-dst");
+    let _guard = rt.enter();
+    vfs.start().unwrap();
+    rt.block_on(async {
+        install_byos_ignore_rules(&vfs, b"build/\n").await;
+        let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
+        let base = vfs.mkdir(ROOT_INO, b"base", 0, 0, 0o755).unwrap().ino;
+        let dest = vfs.mkdir(base, b"dest", 0, 0, 0o755).unwrap().ino;
+        let scratch = vfs.mkdir(ROOT_INO, b"build", 0, 0, 0o755).unwrap().ino;
+        assert!(vfs.is_scratch_inode(scratch).unwrap());
+        let first = view(&vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+
+        let draining = &vfs.state.namespace.deferred.draining;
+        draining.store(true, Ordering::Release);
+        let pending_moved = vfs
+            .mkdir_with_deferred_metadata_admission(dest, b"moved", 0, 0, 0o755, rt.handle())
+            .unwrap()
+            .ino;
+        let mut rename =
+            std::pin::pin!(vfs.rename_inner(ROOT_INO, b"parent", dest, b"moved", true));
+        assert!(futures::poll!(rename.as_mut()).is_pending());
+        draining.store(false, Ordering::Release);
+        vfs.schedule_deferred_namespace_metadata_drain(rt.handle());
+        vfs.wait_for_deferred_namespace_create(pending_moved)
+            .await
+            .unwrap();
+        vfs.rename(ROOT_INO, b"base", scratch, b"base", false)
+            .unwrap();
+        assert!(vfs.is_scratch_inode(dest).unwrap());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rename)
+            .await
+            .unwrap();
+        protected(result);
+        assert!(!vfs.is_scratch_inode(parent).unwrap());
+        assert_eq!(meta.lookup(ROOT_INO, b"parent").unwrap().ino, parent);
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+        vfs.shutdown(std::time::Duration::from_secs(3))
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn shared_namespace_scratch_promote_rechecks_replaced_projection_ancestor() {
+    use studiofs_meta::MetaNamespace;
+
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-scratch-promote-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&temp, "byos-scratch-promote");
+    let _guard = rt.enter();
+    vfs.start().unwrap();
+    rt.block_on(async {
+        install_byos_ignore_rules(&vfs, b"build/\n").await;
+        let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
+        let target = vfs.mkdir(ROOT_INO, b"target", 0, 0, 0o755).unwrap().ino;
+        let scratch = vfs.mkdir(ROOT_INO, b"build", 0, 0, 0o755).unwrap().ino;
+        let src = vfs.mkdir(scratch, b"src", 0, 0, 0o755).unwrap().ino;
+        assert!(vfs.is_scratch_inode(src).unwrap());
+        let first = view(&vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+
+        let gate = vfs.retained_restore_gate.lock().await;
+        let mut rename =
+            std::pin::pin!(vfs.rename_inner(scratch, b"src", ROOT_INO, b"target", true));
+        assert!(futures::poll!(rename.as_mut()).is_pending());
+        vfs.rename(ROOT_INO, b"target", ROOT_INO, b"old", false)
+            .unwrap();
+        assert_eq!(meta.lookup(ROOT_INO, b"old").unwrap().ino, target);
+        vfs.rename(ROOT_INO, b"parent", ROOT_INO, b"target", false)
+            .unwrap();
+        drop(gate);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rename)
+            .await
+            .unwrap();
+        protected(result);
+        assert_eq!(meta.lookup(ROOT_INO, b"target").unwrap().ino, parent);
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+        vfs.shutdown(std::time::Duration::from_secs(3))
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn shared_namespace_rmdir_rechecks_unexcluded_projection_ancestor() {
+    use super::super::FileSessionOperation;
+    use studiofs_meta::MetaNamespace;
+
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-rmdir-unexclude-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&temp, "byos-rmdir-unexclude");
+    let _guard = rt.enter();
+    rt.block_on(async {
+        let holder = vfs.mkdir(ROOT_INO, b".trash", 0, 0, 0o755).unwrap().ino;
+        let parent = vfs.mkdir(holder, b"parent", 0, 0, 0o755).unwrap().ino;
+        let first = view(&vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+
+        let permit = vfs
+            .state
+            .file_session
+            .enter_op(holder, FileSessionOperation::Delete)
+            .await;
+        let mut rmdir = std::pin::pin!(vfs.rmdir_inner(holder, b"parent"));
+        assert!(futures::poll!(rmdir.as_mut()).is_pending());
+        vfs.rename(ROOT_INO, b".trash", ROOT_INO, b"active", false)
+            .unwrap();
+        drop(permit);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rmdir)
+            .await
+            .unwrap();
+        protected(result);
+        assert_eq!(meta.lookup(holder, b"parent").unwrap().ino, parent);
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+    });
+}
+
+#[test]
+fn shared_namespace_unrelated_trash_and_scratch_moves_still_succeed() {
+    use studiofs_meta::MetaNamespace;
+    use studiofs_meta::trash::MetaVolumeSettings;
+
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-safe-trash-scratch-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&temp, "byos-safe-trash-scratch");
+    let _guard = rt.enter();
+    vfs.start().unwrap();
+    rt.block_on(async {
+        install_byos_ignore_rules(&vfs, b"build/\n").await;
+        meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+        let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
+        let trash = vfs.mkdir(ROOT_INO, b".Trash", 0, 0, 0o755).unwrap().ino;
+        let scratch = vfs.mkdir(ROOT_INO, b"build", 0, 0, 0o755).unwrap().ino;
+        let first = view(&vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+
+        let other = vfs.mkdir(ROOT_INO, b"other", 0, 0, 0o755).unwrap().ino;
+        vfs.rename(ROOT_INO, b"other", scratch, b"other", false)
+            .unwrap();
+        assert!(vfs.is_scratch_inode(other).unwrap());
+        vfs.rename(scratch, b"other", ROOT_INO, b"promoted", false)
+            .unwrap();
+        assert!(!vfs.is_scratch_inode(other).unwrap());
+        assert_eq!(meta.lookup(ROOT_INO, b"promoted").unwrap().ino, other);
+
+        vfs.rename(ROOT_INO, b"promoted", trash, b"promoted", false)
+            .unwrap();
+        assert!(meta.lookup(ROOT_INO, b"promoted").is_err());
+
+        meta.compare_and_set_trash_days(1, 0).unwrap().unwrap();
+        let temp_dir = vfs.mkdir(ROOT_INO, b"temp_dir", 0, 0, 0o755).unwrap().ino;
+        let _child = vfs.create(temp_dir, b"child", 0, 0, 0o644).unwrap().ino;
+        vfs.rename(ROOT_INO, b"temp_dir", trash, b"temp_dir", false)
+            .unwrap();
+        assert!(meta.lookup(ROOT_INO, b"temp_dir").is_err());
+
+        let empty = vfs.mkdir(ROOT_INO, b"empty", 0, 0, 0o755).unwrap().ino;
+        assert_eq!(meta.lookup(ROOT_INO, b"empty").unwrap().ino, empty);
+        vfs.rmdir(ROOT_INO, b"empty").unwrap();
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+
+        vfs.shutdown(std::time::Duration::from_secs(3))
+            .await
+            .unwrap();
+    });
+}

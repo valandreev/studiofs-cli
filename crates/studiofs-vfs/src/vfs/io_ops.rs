@@ -696,6 +696,7 @@ impl StudioVfs {
                 .restore_retained_entry(receipt, parent, name, b"stage", &[])?
                 .entry);
         }
+        self.check_projected_destination(parent, name)?;
         self.wait_for_deferred_namespace_entry(receipt, b"data")
             .await?;
         self.wait_for_deferred_namespace_entry(parent, name).await?;
@@ -768,6 +769,13 @@ impl StudioVfs {
                 .sync_data()
                 .map_err(std::io::Error::other)?;
             let mutations = self.namespace_mutations();
+            let rename_guard = if let Some(projections) = self.projections() {
+                let guard = self.byos.rename_commit.lock();
+                projections.check_destination(self, parent, name)?;
+                Some(guard)
+            } else {
+                None
+            };
             let restored = store.restore_retained_entry(
                 receipt,
                 parent,
@@ -816,6 +824,7 @@ impl StudioVfs {
                 );
             }
             mutations.record_rename(receipt, b"data", parent, name, root.ino);
+            drop(rename_guard);
             for &ino in &staged.visited_inos {
                 if let Ok(attr) = self.sync_meta().get_attr(ino) {
                     self.refresh_inode_incarnation_state_from_attr(ino, &attr);
