@@ -1,4 +1,7 @@
 use super::*;
+use crate::contract_harness::{ContractCoreFixture, ContractCoreOp, contract_format_info};
+use crate::shared_metadata::replication::local_state::LOCAL_PG_VERSION_COUNTER;
+use crate::{MetaInodes, MetaNamespace};
 pub(crate) fn start() -> Cut {
     Cut {
         volume: [1; 16],
@@ -213,6 +216,81 @@ pub(crate) async fn read(b: &mut dyn Backend, c: &RemoteCallContext) -> Image {
     };
     s.current().unwrap()
 }
+fn peer_fixture() -> ContractCoreFixture {
+    let mut format = contract_format_info("peer");
+    format.uuid = uuid::Uuid::from_bytes(start().volume).to_string();
+    let fixture = ContractCoreFixture::new_with_format_info("peer", format).unwrap();
+    fixture
+        .meta()
+        .set_counter(LOCAL_PG_VERSION_COUNTER, start().head)
+        .unwrap();
+    fixture
+}
+
+#[test]
+fn byos_peer_reopens_retirement_before_accepting_a_new_generation() {
+    let mut fixture = peer_fixture();
+    let mut image = Image::empty(start());
+    let first = image.apply(&attach(), true).unwrap();
+    let active = Stream {
+        checkpoint: image.clone(),
+        head: image.cut,
+        tail: vec![],
+    };
+    assert_eq!(
+        fixture.meta().project_attachments(&active),
+        Ok(image.clone())
+    );
+    image
+        .apply(
+            &Request {
+                id: [6; 16],
+                expected: image.cut,
+                op: Operation::Retire(first),
+                ..attach()
+            },
+            true,
+        )
+        .unwrap();
+    let retired = Stream {
+        checkpoint: image.clone(),
+        head: image.cut,
+        tail: vec![],
+    };
+    assert_eq!(
+        fixture.reopen_meta().unwrap().project_attachments(&retired),
+        Ok(image.clone())
+    );
+    let local = fixture.reopen_meta().unwrap();
+    assert_eq!(local.project_attachments(&active), Err(Error::Corrupt));
+    image.cut.head += 1;
+    let next = image
+        .prepare(&Request {
+            id: [7; 16],
+            expected: image.cut,
+            ..attach()
+        })
+        .unwrap();
+    image.advance(&next).unwrap();
+    let replacement = Stream {
+        head: image.cut,
+        tail: vec![next.wire().unwrap()],
+        ..retired.clone()
+    };
+    assert_eq!(local.project_attachments(&replacement), Err(Error::Stale));
+    assert_eq!(local.project_attachments(&retired), Ok(retired.checkpoint));
+    local
+        .set_counter(LOCAL_PG_VERSION_COUNTER, image.cut.head)
+        .unwrap();
+    let projected = local.project_attachments(&replacement).unwrap();
+    assert_eq!(projected.retired.get(&first.attachment), Some(&first));
+    assert_eq!(
+        projected.identity(&attach().slot).unwrap().generation,
+        first.generation + 1
+    );
+    assert_eq!(projected, image);
+}
+
 // Shared by adapters. Supply two independent clients of one fresh volume.
 pub(crate) async fn contract(first: &mut dyn Backend, peer: &mut dyn Backend) {
     let ctx = context();
@@ -244,6 +322,20 @@ pub(crate) async fn contract(first: &mut dyn Backend, peer: &mut dyn Backend) {
     let live = read(peer, &ctx).await;
     assert_eq!(live.active[&winner.slot].identity, id);
     assert_eq!(live.cut.head, start().head);
+    let mut fixture = peer_fixture();
+    let ordinary = fixture
+        .apply_op(ContractCoreOp::CreateFile {
+            parent: 1,
+            name: b"ordinary".to_vec(),
+            mode: 0o600,
+        })
+        .unwrap()
+        .created_attr()
+        .unwrap();
+    assert_eq!(
+        replay_peer(peer, &ctx, &fixture.meta()).await.unwrap(),
+        live
+    );
     let occupied = Request {
         id: [10; 16],
         expected: live.cut,
@@ -277,6 +369,15 @@ pub(crate) async fn contract(first: &mut dyn Backend, peer: &mut dyn Backend) {
     let end = read(first, &ctx).await;
     assert_eq!(end.retired.get(&id.attachment), Some(&id));
     assert!(end.active.is_empty());
+    let reopened = fixture.reopen_meta().unwrap();
+    let retired = replay_peer(peer, &ctx, &reopened).await.unwrap();
+    assert_eq!(retired, end);
+    assert_eq!(retired.generation, id.generation);
+    assert_eq!(reopened.lookup(1, b"ordinary").unwrap().ino, ordinary.ino);
+    assert_eq!(
+        reopened.get_counter(LOCAL_PG_VERSION_COUNTER).unwrap(),
+        start().head
+    );
 }
 
 #[test]
@@ -432,4 +533,164 @@ pub(crate) fn seal(k: credentials::Key) -> Result<credentials::Envelope> {
         body: sealed.body,
         tag: sealed.tag,
     })
+}
+
+mod scheduling {
+    use super::*;
+
+    struct Reader {
+        image: Image,
+        calls: usize,
+        failure: Option<Error>,
+        cancel: bool,
+    }
+
+    impl Reader {
+        fn new() -> Self {
+            Self {
+                image: Image::empty(start()),
+                calls: 0,
+                failure: None,
+                cancel: false,
+            }
+        }
+    }
+
+    impl Backend for Reader {
+        fn execute<'a>(&'a mut self, ctx: &'a RemoteCallContext, command: Command<'a>) -> Call<'a> {
+            assert!(matches!(command, Command::Read));
+            self.calls += 1;
+            Box::pin(async move {
+                if self.cancel {
+                    ctx.cancel.cancel();
+                }
+                if let Some(error) = self.failure.take() {
+                    return Err(error);
+                }
+                Ok(Reply::Stream(Stream {
+                    head: self.image.cut,
+                    checkpoint: self.image.clone(),
+                    tail: vec![],
+                }))
+            })
+        }
+    }
+
+    const ACTIVE: Option<&Protection> = Some(&Protection::Disposable);
+
+    #[tokio::test]
+    async fn inactive_skips_reader_and_catchup() {
+        let fixture = peer_fixture();
+        let mut reader = Reader::new();
+        let result =
+            refresh_peer(None, &mut reader, &context(), &fixture.meta(), || panic!()).await;
+        assert_eq!(reader.calls, 0);
+        assert_eq!(result, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_poll_and_reconnect_sample_unchanged_head() {
+        let mut fixture = peer_fixture();
+        let mut reader = Reader::new();
+        let mut syncs = 0;
+        let mut unchanged = || {
+            syncs += 1;
+            Ok(false)
+        };
+        let ctx = context();
+        for i in 0..3 {
+            if i == 1 {
+                reader.image.apply(&attach(), true).unwrap();
+            }
+            let local = if i == 2 {
+                fixture.reopen_meta().unwrap()
+            } else {
+                fixture.meta()
+            };
+            let result = refresh_peer(ACTIVE, &mut reader, &ctx, &local, &mut unchanged).await;
+            assert_eq!(result, Ok(Some(reader.image.clone())));
+        }
+        assert_eq!((syncs, reader.calls), (3, 3));
+    }
+
+    #[tokio::test]
+    async fn stale_resamples_once_after_ordinary_catchup() {
+        let fixture = peer_fixture();
+        let local = fixture.meta();
+        let mut reader = Reader::new();
+        reader.image.cut.head += 1;
+        let ctx = context();
+        assert_eq!(
+            refresh_peer(ACTIVE, &mut reader, &ctx, &local, || Ok(false)).await,
+            Err(Error::Stale)
+        );
+        assert_eq!(reader.calls, 2);
+        let mut syncs = 0;
+        let result = refresh_peer(ACTIVE, &mut reader, &ctx, &local, || {
+            syncs += 1;
+            if syncs == 2 {
+                local.set_counter(LOCAL_PG_VERSION_COUNTER, 5)?;
+            }
+            Ok(syncs == 2)
+        })
+        .await;
+        assert_eq!(result, Ok(Some(reader.image)));
+        assert_eq!((syncs, reader.calls), (2, 4));
+    }
+
+    #[tokio::test]
+    async fn failed_read_preserves_projection_and_fails_closed() {
+        let fixture = peer_fixture();
+        let local = fixture.meta();
+        let mut reader = Reader::new();
+        let ctx = context();
+        let initial = reader.image.clone();
+        refresh_peer(ACTIVE, &mut reader, &ctx, &local, || Ok(false))
+            .await
+            .unwrap();
+        reader.image.apply(&attach(), true).unwrap();
+        reader.failure = Some(Error::Storage);
+        assert_eq!(
+            refresh_peer(ACTIVE, &mut reader, &ctx, &local, || Ok(false)).await,
+            Err(Error::Storage)
+        );
+        assert_eq!(
+            refresh_peer(ACTIVE, &mut reader, &ctx, &local, || Err(
+                crate::MetaError::CatchUpCancelled
+            ))
+            .await,
+            Err(Error::Unavailable)
+        );
+        assert_eq!(reader.calls, 2);
+        reader.image = initial.clone();
+        assert_eq!(
+            refresh_peer(ACTIVE, &mut reader, &ctx, &local, || Ok(false)).await,
+            Ok(Some(initial))
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_reply_cannot_install_or_retry() {
+        let fixture = peer_fixture();
+        let local = fixture.meta();
+        let mut reader = Reader::new();
+        reader.image.apply(&attach(), true).unwrap();
+        reader.cancel = true;
+        let ctx = context();
+        assert_eq!(
+            refresh_peer(ACTIVE, &mut reader, &ctx, &local, || Ok(false)).await,
+            Err(Error::Unavailable)
+        );
+        assert_eq!(
+            refresh_peer(ACTIVE, &mut reader, &ctx, &local, || panic!()).await,
+            Err(Error::Unavailable)
+        );
+        assert_eq!(reader.calls, 1);
+        let mut fresh = Reader::new();
+        assert!(
+            refresh_peer(ACTIVE, &mut fresh, &context(), &local, || Ok(false))
+                .await
+                .is_ok()
+        );
+    }
 }

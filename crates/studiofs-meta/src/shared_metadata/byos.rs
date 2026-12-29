@@ -294,6 +294,60 @@ pub(crate) trait Backend: Send {
     fn execute<'a>(&'a mut self, ctx: &'a RemoteCallContext, command: Command<'a>) -> Call<'a>;
 }
 
+/// Sample the extension even when ordinary replay reports no new batches.
+/// A failed or missing read never authorizes serving the persisted projection.
+pub(crate) async fn replay_peer(
+    backend: &mut dyn Backend,
+    ctx: &RemoteCallContext,
+    local: &crate::RedbMetaEngine,
+) -> Result<Image> {
+    if ctx.is_cancelled() {
+        return Err(Error::Unavailable);
+    }
+    let remaining = ctx.remaining().ok_or(Error::Unavailable)?;
+    let reply = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return Err(Error::Unavailable),
+        result = tokio::time::timeout(remaining, backend.execute(ctx, Command::Read)) => {
+            result.map_err(|_| Error::Unavailable)??
+        }
+    };
+    ctx.check("attachment replay")
+        .map_err(|_| Error::Unavailable)?;
+    let Reply::Stream(stream) = reply else {
+        return Err(Error::Corrupt);
+    };
+    local.project_attachments(&stream)
+}
+
+/// One internal bootstrap, polling or reconnect wake. Never use the ordinary
+/// changed bit as a proxy for the independent attachment revision. A moving
+/// cut gets one fresh catchup and sample, then waits for the next wake.
+pub(crate) async fn refresh_peer(
+    permit: Option<&Protection>,
+    backend: &mut dyn Backend,
+    ctx: &RemoteCallContext,
+    local: &crate::RedbMetaEngine,
+    mut catch_up: impl FnMut() -> crate::MetaResult<bool>,
+) -> Result<Option<Image>> {
+    if permit.is_none() {
+        return Ok(None);
+    }
+    let mut sync = || {
+        ctx.check("attachment catchup")
+            .map_err(|_| Error::Unavailable)?;
+        catch_up().map_err(|_| Error::Unavailable)
+    };
+    sync()?;
+    match replay_peer(backend, ctx, local).await {
+        Err(Error::Stale) => {
+            sync()?;
+            replay_peer(backend, ctx, local).await.map(Some)
+        }
+        result => result.map(Some),
+    }
+}
+
 fn observe(previous: Option<Cut>, stream: Option<&Stream>) -> Result<Option<Image>> {
     if let Some(old) = previous {
         let current = stream.ok_or(Error::Corrupt)?.head;

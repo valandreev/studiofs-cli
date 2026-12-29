@@ -126,9 +126,21 @@ impl Server {
 }
 
 fn fixture(test: impl AsyncFnOnce(&Projection<'_, S3>, &RangeCache, &Server, Ino)) {
+    with_server(false, async |_, view, cache, server, ino| {
+        test(&view, &cache, server, ino).await
+    });
+}
+
+fn with_server(
+    snapshot: bool,
+    test: impl AsyncFnOnce(&Arc<StudioVfs>, Projection<'_, S3>, RangeCache, &Server, Ino),
+) {
     let temp = studiofs_test_support::workspace_target_tempdir("byos-read-");
     let cache = RangeCache::open(temp.path(), 24 << 20, 16).unwrap();
-    let (rt, vfs, _meta) = make_unstarted_test_vfs(&temp, "byos-read");
+    let (rt, mut vfs, _meta) = make_unstarted_test_vfs(&temp, "byos-read");
+    if snapshot {
+        Arc::get_mut(&mut vfs).unwrap().snapshot_roots = Some(Arc::default());
+    }
     rt.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = Server {
@@ -151,7 +163,7 @@ fn fixture(test: impl AsyncFnOnce(&Projection<'_, S3>, &RangeCache, &Server, Ino
 
         let run = async {
             let ino = view.lookup(view.root, b"z").await.unwrap().ino;
-            test(&view, &cache, &server, ino).await;
+            test(&vfs, view, cache, &server, ino).await;
         };
         tokio::select! {
             () = run => {},
@@ -570,7 +582,7 @@ fn same_slot_reattach_never_redirects_pending_or_old_handle() {
             let next = Projection::new(
                 view.vfs,
                 view.parent,
-                view.name,
+                &view.name,
                 uuid::Uuid::nil(),
                 Identity {
                     generation: 2,
@@ -621,6 +633,310 @@ fn detach_during_open_stat_denies_handle() {
             server.resume.notify_one();
         });
         assert!(result.is_err());
+        assert!(server.reads.lock().is_empty());
+    });
+}
+
+fn shared(test: impl AsyncFnOnce(&Arc<StudioVfs>, &Projection<'_, S3>, &Server, Ino)) {
+    with_server(false, async |vfs, view, cache, server, ino| {
+        let registry = registry::Registry::new(vec![view]).unwrap();
+        let view = registry.owner(ino).unwrap();
+        assert!(
+            vfs.byos
+                .files
+                .set(namespace::Files {
+                    index: parking_lot::RwLock::new(registry.index),
+                    cache
+                })
+                .is_ok()
+        );
+        assert_eq!(vfs.lookup(view.root, b"z").unwrap().ino, ino);
+        test(vfs, &view, server, ino).await;
+    });
+}
+
+#[test]
+fn shared_projected_ranges_and_copy() {
+    shared(async |vfs, view, server, ino| {
+        let fh = vfs.open_file(ino, OpenFlags::RDONLY, false).unwrap();
+        assert_eq!(vfs.open_count(ino), 1);
+        assert_eq!(
+            vfs.file_data_cache_participation(ino),
+            crate::vfs::OsCacheParticipation::Disabled
+        );
+        let mut buf = [0; 3];
+        assert_eq!(vfs.read_into_fh(fh, ino, 1, &mut buf).await.unwrap(), 3);
+        assert_eq!(&buf, b"bcd");
+        assert_eq!(vfs.read(ino, 1, 3).await.unwrap(), &buf[..]);
+        assert_eq!(vfs.read_into(ino, 1, &mut buf).await.unwrap(), 3);
+        assert_eq!(server.reads.lock().len(), 1);
+        let mut large = vec![0; CHUNK as usize + 7];
+        assert_eq!(
+            vfs.read_into_fh(fh, ino, CHUNK - 2, &mut large)
+                .await
+                .unwrap() as usize,
+            large.len()
+        );
+        assert!(
+            large
+                .iter()
+                .enumerate()
+                .all(|(i, b)| *b == b'a' + ((CHUNK - 2 + i as u64) % 26) as u8)
+        );
+        assert_eq!(
+            vfs.read_into_fh(fh, ino, SIZE - 1, &mut buf).await.unwrap(),
+            1
+        );
+        assert_eq!(vfs.read_into_fh(fh, ino, SIZE, &mut buf).await.unwrap(), 0);
+        vfs.flush_fh(fh).await.unwrap();
+        vfs.fsync_fh(fh).await.unwrap();
+        let local = vfs.create(view.parent, b"copy", 0, 0, 0o644).unwrap().ino;
+        let dst = vfs.open_file(local, OpenFlags::RDWR, false).unwrap();
+        assert!(vfs.read_into_fh(dst, ino, 0, &mut buf).await.is_err());
+        assert!(vfs.read_into_fh(fh, local, 0, &mut buf).await.is_err());
+        vfs.read_into_fh(fh, ino, 1, &mut buf).await.unwrap();
+        vfs.write_fh(dst, local, 0, &buf).await.unwrap();
+        vfs.release_fh(dst).await.unwrap();
+        assert_eq!(vfs.read(local, 0, 3).await.unwrap(), &b"bcd"[..]);
+        vfs.release_fh(fh).await.unwrap();
+        assert!(vfs.read_into_fh(fh, ino, 0, &mut buf).await.is_err());
+        assert_eq!(vfs.open_count(ino), 0);
+        assert!(vfs.sync_meta().get_attr(ino).is_err());
+        assert!(!vfs.inode_has_pending_local_state(ino));
+        assert!(vfs.pending_uploads_for_inode(ino).is_empty());
+    });
+}
+
+#[test]
+fn shared_projected_open_errors() {
+    shared(async |vfs, view, server, ino| {
+        for (flags, trunc) in [
+            (OpenFlags::RDWR, false),
+            (OpenFlags::APPEND, false),
+            (OpenFlags::RDONLY, true),
+        ] {
+            assert!(
+                matches!(vfs.open_file(ino,flags,trunc),Err(VfsError::Io(e)) if e.kind()==ErrorKind::ReadOnlyFilesystem)
+            );
+        }
+        assert!(
+            matches!(vfs.open_file(view.root,OpenFlags::RDONLY,false),Err(VfsError::Io(e)) if e.kind()==ErrorKind::IsADirectory)
+        );
+        let fh = vfs
+            .open_file_with_known_attr(&vfs.getattr(ino).unwrap(), OpenFlags::RDONLY, false)
+            .unwrap();
+        let mut buf = [42; 8];
+        *server.fail.lock() = Some("403 Forbidden");
+        assert!(
+            matches!(vfs.read_into_fh(fh,ino,0,&mut buf).await,Err(VfsError::Io(e)) if e.kind()==ErrorKind::PermissionDenied)
+        );
+        assert_eq!(buf, [42; 8]);
+        *server.fail.lock() = Some("206 Partial Content");
+        assert!(vfs.read_into_fh(fh, ino, 0, &mut buf).await.is_err());
+        assert_eq!(buf, [42; 8]);
+        vfs.release_fh_with_deferred_last_handle_barrier(fh, &tokio::runtime::Handle::current());
+        assert_eq!(vfs.open_count(ino), 0);
+    });
+}
+
+#[test]
+fn shared_projected_retire_and_replace() {
+    shared(async |vfs, view, server, ino| {
+        let fh = vfs.open_file(ino, OpenFlags::RDONLY, false).unwrap();
+        let mut buf = [0; 1];
+        vfs.read_into_fh(fh, ino, 0, &mut buf).await.unwrap();
+        server.pause.store(true, Ordering::SeqCst);
+        let (result, ()) = tokio::join!(vfs.read_into_fh(fh, ino, CHUNK, &mut buf), async {
+            server.started.notified().await;
+            assert!(view.retire(view.identity));
+            server.pause.store(false, Ordering::SeqCst);
+            server.resume.notify_one();
+        });
+        assert!(result.is_err());
+        assert!(vfs.read_into_fh(fh, ino, 0, &mut buf).await.is_err());
+        let next = Projection::new(
+            vfs,
+            view.parent,
+            &view.name,
+            uuid::Uuid::nil(),
+            Identity {
+                attachment: [2; 16],
+                generation: 2,
+            },
+            server.provider(),
+        )
+        .unwrap();
+        let fresh = next.lookup(next.root, b"z").await.unwrap().ino;
+        *vfs.byos.files.get().unwrap().index.write() =
+            registry::Registry::new(vec![next]).unwrap().index;
+        assert!(vfs.open_file(ino, OpenFlags::RDONLY, false).is_err());
+        assert!(vfs.read_into_fh(fh, ino, 0, &mut buf).await.is_err());
+        assert!(vfs.read_into_fh(fh, fresh, 0, &mut buf).await.is_err());
+        let new = vfs.open_file(fresh, OpenFlags::RDONLY, false).unwrap();
+        assert_eq!(vfs.read_into_fh(new, fresh, 0, &mut buf).await.unwrap(), 1);
+        assert_eq!(server.reads.lock().len(), 3);
+        vfs.release_fh(fh).await.unwrap();
+        vfs.release_fh(new).await.unwrap();
+    });
+}
+
+#[test]
+fn shared_projected_cancel_close_and_restart() {
+    shared(async |vfs, _, server, ino| {
+        let fh = vfs.open_file(ino, OpenFlags::RDONLY, false).unwrap();
+        let other = vfs.open_file(ino, OpenFlags::RDONLY, false).unwrap();
+        let mut buf = [42; 2];
+        server.pause.store(true, Ordering::SeqCst);
+        tokio::select! {
+            _ = server.started.notified() => {}
+            _ = vfs.read_into_fh(fh,ino,0,&mut buf) => panic!("read did not pause"),
+        }
+        assert_eq!(buf, [42; 2]);
+        server.resume.notify_one();
+        let (pending, ()) = tokio::join!(vfs.read_into_fh(fh, ino, 0, &mut buf), async {
+            server.started.notified().await;
+            vfs.release_fh(fh).await.unwrap();
+            server.pause.store(false, Ordering::SeqCst);
+            server.resume.notify_one();
+        });
+        assert!(pending.is_err());
+        assert_eq!(buf, [42; 2]);
+        assert_eq!(vfs.open_count(ino), 1);
+        server.changed.store(true, Ordering::SeqCst);
+        assert_eq!(
+            vfs.read_into_fh(other, ino, CHUNK, &mut buf).await.unwrap(),
+            2
+        );
+        assert_eq!(&buf, b"ZZ");
+        assert_eq!(vfs.read_into_fh(other, ino, 0, &mut buf).await.unwrap(), 2);
+        assert_eq!(&buf, b"ZZ");
+        vfs.release_fh(other).await.unwrap();
+    });
+}
+
+#[test]
+fn shared_projected_sync_open_and_warm_permissions() {
+    use crate::vfs::{OsCacheParticipation, OsCacheReason};
+    shared(async |vfs, view, server, ino| {
+        let open = || {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| vfs.open_file(ino, OpenFlags::RDONLY, false))
+                    .join()
+                    .unwrap()
+            })
+        };
+        let fh = open().unwrap();
+        assert_eq!(
+            vfs.prepare_os_cache_open(fh, OsCacheParticipation::Enabled)
+                .reason(),
+            OsCacheReason::Disabled
+        );
+        let mut buf = [0; 1];
+        vfs.read_into_fh(fh, ino, 0, &mut buf).await.unwrap();
+        vfs.set_acl_rule(view.parent, "*", AccessLevel::NoAccess)
+            .unwrap();
+        assert!(open().is_err());
+        assert!(vfs.read_into_fh(fh, ino, 0, &mut buf).await.is_err());
+        vfs.set_acl_rule(view.parent, "*", AccessLevel::ReadOnly)
+            .unwrap();
+        assert_eq!(vfs.read_into_fh(fh, ino, 0, &mut buf).await.unwrap(), 1);
+        assert_eq!(server.reads.lock().len(), 1);
+        view.refresh().unwrap();
+        assert!(matches!(open(), Err(VfsError::WouldBlock)));
+        assert!(matches!(
+            vfs.lookup(view.root, b"z"),
+            Err(VfsError::WouldBlock)
+        ));
+        assert_eq!(vfs.open_count(ino), 1);
+        vfs.release_fh(fh).await.unwrap();
+    });
+}
+
+#[test]
+fn shared_projected_policy_strict_sync() {
+    shared(async |vfs, view, server, ino| {
+        let fh = vfs.open_file(ino, OpenFlags::RDONLY, false).unwrap();
+        let heads = server.heads.load(Ordering::SeqCst);
+        vfs.set_acl_rule(view.parent, "*", AccessLevel::NoAccess)
+            .unwrap();
+        vfs.flush_fh(fh).await.unwrap();
+        assert!(matches!(
+            vfs.fsync_fh(fh).await,
+            Err(VfsError::Meta(studiofs_meta::MetaError::InodeNotFound(parent))) if parent == view.parent
+        ));
+        vfs.set_acl_rule(view.parent, "*", AccessLevel::ReadOnly)
+            .unwrap();
+        assert!(
+            !vfs.fsync_fh_with_outcome(fh)
+                .await
+                .unwrap()
+                .flushed_local_dirty_state
+        );
+        let ticket = view.suspend();
+        assert!(
+            matches!(vfs.fsync_fh(fh).await, Err(VfsError::Io(e)) if e.kind() == ErrorKind::NotFound)
+        );
+        assert!(view.resume_verified(&ticket, view.identity));
+        vfs.fsync_fh(fh).await.unwrap();
+        assert!(view.retire(view.identity));
+        assert!(
+            matches!(vfs.fsync_fh(fh).await, Err(VfsError::Io(e)) if e.kind() == ErrorKind::NotFound)
+        );
+        vfs.flush_fh(fh).await.unwrap();
+        vfs.release_fh(fh).await.unwrap();
+        assert_eq!(vfs.open_count(ino), 0);
+        assert_eq!(server.heads.load(Ordering::SeqCst), heads);
+        assert!(server.reads.lock().is_empty());
+    });
+}
+
+#[test]
+fn shared_projected_policy_inode_sync() {
+    shared(async |vfs, view, _, ino| {
+        vfs.fsync(ino, false).await.unwrap();
+        vfs.fsync(ino, true).await.unwrap();
+        assert!(view.retire(view.identity));
+        assert!(
+            matches!(vfs.fsync(ino, false).await, Err(VfsError::Io(e)) if e.kind() == ErrorKind::NotFound)
+        );
+    });
+}
+
+#[test]
+fn shared_projected_policy_snapshot_excludes_file_index() {
+    with_server(true, async |vfs, view, cache, server, ino| {
+        let parent = view.parent;
+        let registry = registry::Registry::new(vec![view]).unwrap();
+        assert!(
+            vfs.byos
+                .files
+                .set(namespace::Files {
+                    index: parking_lot::RwLock::new(registry.index),
+                    cache
+                })
+                .is_ok()
+        );
+        assert!(vfs.projections().is_none());
+        let local = vfs.create(parent, b"ordinary", 0, 0, 0o644).unwrap().ino;
+        let fh = vfs.open_file(local, OpenFlags::RDONLY, false).unwrap();
+        let mut buf = [42; 1];
+        assert_eq!(vfs.read_into_fh(fh, local, 0, &mut buf).await.unwrap(), 0);
+        vfs.fsync_fh(fh).await.unwrap();
+        vfs.release_fh(fh).await.unwrap();
+        assert!(matches!(
+            vfs.open_file(ino, OpenFlags::RDONLY, false),
+            Err(VfsError::OperationNotSupported)
+        ));
+        assert!(matches!(
+            vfs.read(ino, 0, 1).await,
+            Err(VfsError::OperationNotSupported)
+        ));
+        assert!(matches!(
+            vfs.read_into(ino, 0, &mut buf).await,
+            Err(VfsError::OperationNotSupported)
+        ));
+        assert_eq!(buf, [42; 1]);
         assert!(server.reads.lock().is_empty());
     });
 }

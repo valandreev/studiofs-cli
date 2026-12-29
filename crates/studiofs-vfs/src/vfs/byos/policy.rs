@@ -33,7 +33,8 @@ fn readonly() -> VfsError {
 }
 
 pub(super) fn excluded(name: &[u8]) -> bool {
-    crate::vfs::reserved_projection_root(&key(name))
+    let folded = key(name);
+    folded == crate::vfs::RUNTIME_STATS_FILE_NAME || crate::vfs::reserved_projection_root(&folded)
 }
 
 impl<P: Provider> Projection<'_, P> {
@@ -50,7 +51,7 @@ impl<P: Provider> Projection<'_, P> {
         Ok(())
     }
 
-    fn check_slot(&self, Slot(parent, name): Slot<'_>) -> VfsResult<()> {
+    pub(super) fn check_slot(&self, Slot(parent, name): Slot<'_>) -> VfsResult<()> {
         self.check_inode(parent)?;
         if self.slot(parent, name) && !self.retired() {
             self.check_parent()?;

@@ -14551,3 +14551,64 @@ fn deferred_orphan_sweep_batch_wraps_and_respects_concurrent_open_handle_recheck
     assert!(remaining.contains(&open_high.ino));
     pg.note_open_handle(open_high.ino, false);
 }
+
+#[tokio::test]
+async fn byos_peer_worker_stop_drops_pending_read() {
+    use crate::shared_metadata::byos::{
+        Backend, Call, Command, Error, Protection, RemoteCallContext,
+    };
+
+    struct Pending(usize);
+    impl Backend for Pending {
+        fn execute<'a>(&'a mut self, _: &'a RemoteCallContext, command: Command<'a>) -> Call<'a> {
+            assert!(matches!(command, Command::Read));
+            self.0 += 1;
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let (_dir, mut engine) = temp_pg_engine_for_unit();
+    engine.command_timeout = Duration::from_secs(30);
+    let mut reader = Pending(0);
+    assert_eq!(
+        engine
+            .refresh_attachment_peer(MetadataSyncSource::FallbackPoll, None, &mut reader)
+            .await,
+        Ok(None)
+    );
+    assert_eq!(reader.0, 0);
+
+    // Already at a frozen startup target. No connection or event fetch is needed.
+    engine
+        .remote_format_validated
+        .store(true, Ordering::Release);
+    engine.metadata_startup_target_version.store(
+        engine.local_version.load(Ordering::Acquire),
+        Ordering::Release,
+    );
+    engine.transition_pg_sync_lifecycle(PgSyncLifecycle::CatchingUp);
+    let permit = Some(&Protection::Disposable);
+    {
+        let refresh =
+            engine.refresh_attachment_peer(MetadataSyncSource::Notify, permit, &mut reader);
+        tokio::pin!(refresh);
+        tokio::select! {
+            biased;
+            result = &mut refresh => panic!("unexpected completion {result:?}"),
+            () = std::future::ready(()) => engine.background_workers.signal_stop(),
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), refresh)
+                .await
+                .unwrap(),
+            Err(Error::Unavailable)
+        );
+    }
+    assert_eq!(
+        engine
+            .refresh_attachment_peer(MetadataSyncSource::FallbackPoll, permit, &mut reader)
+            .await,
+        Err(Error::Unavailable)
+    );
+    assert_eq!(reader.0, 1);
+}

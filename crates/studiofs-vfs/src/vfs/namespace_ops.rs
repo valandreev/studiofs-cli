@@ -156,11 +156,18 @@ impl StudioVfs {
         })
     }
 
-    fn reject_runtime_stats_entry_creation(&self, parent: Ino, name: &[u8]) -> VfsResult<()> {
+    fn check_projected_destination(&self, parent: Ino, name: &[u8]) -> VfsResult<()> {
+        if let Some(projections) = self.projections() {
+            projections.check_destination(self, parent, name)?;
+        }
+        Ok(())
+    }
+
+    fn reject_reserved_entry_creation(&self, parent: Ino, name: &[u8]) -> VfsResult<()> {
         if self.is_runtime_stats_file_name(parent, name) {
             return Err(Self::runtime_stats_entry_exists_error(parent, name));
         }
-        Ok(())
+        self.check_projected_destination(parent, name)
     }
 
     pub(super) fn reject_runtime_stats_entry_mutation(
@@ -2717,6 +2724,15 @@ impl StudioVfs {
     }
 
     pub(super) fn lookup_component_impl(&self, parent: Ino, name: &[u8]) -> VfsResult<InodeAttr> {
+        if let Some(registry) = self.projections()
+            && let Some(result) = registry.lookup(self, parent, name)
+        {
+            return result;
+        }
+        self.lookup_local_component(parent, name)
+    }
+
+    pub(super) fn lookup_local_component(&self, parent: Ino, name: &[u8]) -> VfsResult<InodeAttr> {
         self.reject_snapshot_root(parent)?;
         self.enforce_access(parent, AccessLevel::ReadOnly)?;
         super::validate_component(name)?;
@@ -3112,6 +3128,9 @@ impl StudioVfs {
         }
 
         self.append_snapshot_roots(ino, &mut entries, &mut attrs_by_ino)?;
+        if let Some(registry) = self.projections() {
+            registry.append(self, ino, &mut entries, &mut attrs_by_ino);
+        }
         Ok((entries, attrs_by_ino))
     }
 
@@ -3167,6 +3186,11 @@ impl StudioVfs {
     /// blocked entries when necessary, and hydrates the attribute cache.
     pub fn readdir(&self, ino: Ino) -> VfsResult<Vec<DirEntry>> {
         self.reject_snapshot_root(ino)?;
+        if super::byos::contains(ino)
+            && let Some(registry) = self.projections()
+        {
+            return registry.list(self, ino, false).map(|(entries, _)| entries);
+        }
         self.reject_private_store_dir(ino)?;
         if let Some(listing) = self.trash_container_listing(ino)? {
             return Ok(listing
@@ -3197,6 +3221,18 @@ impl StudioVfs {
     /// Read directory entries and child attributes from the same metadata batch.
     pub fn readdir_with_attrs(&self, ino: Ino) -> VfsResult<Vec<super::DirEntryWithAttr>> {
         self.reject_snapshot_root(ino)?;
+        if super::byos::contains(ino)
+            && let Some(registry) = self.projections()
+        {
+            let (entries, mut attrs) = registry.list(self, ino, true)?;
+            return Ok(entries
+                .into_iter()
+                .map(|entry| super::DirEntryWithAttr {
+                    attr: attrs.remove(&entry.ino),
+                    entry,
+                })
+                .collect());
+        }
         self.reject_private_store_dir(ino)?;
         if let Some(listing) = self.trash_container_listing(ino)? {
             return Ok(listing
@@ -3404,7 +3440,7 @@ impl StudioVfs {
         self.enforce_access(ino, AccessLevel::ReadOnly)?;
         self.enforce_access(new_parent, AccessLevel::ReadWrite)?;
         validate_name(new_name)?;
-        self.reject_runtime_stats_entry_creation(new_parent, new_name)?;
+        self.reject_reserved_entry_creation(new_parent, new_name)?;
         if self.is_retained_view_ino(ino)
             || self.is_retained_view_ino(new_parent)
             || self.is_trash_container_ino(ino)?
@@ -3591,7 +3627,7 @@ impl StudioVfs {
         let namespace_mutations = self.namespace_mutations();
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
         validate_name(name)?;
-        self.reject_runtime_stats_entry_creation(parent, name)?;
+        self.reject_reserved_entry_creation(parent, name)?;
         if self.is_retained_view_ino(parent) {
             return Err(VfsError::OperationNotSupported);
         }
@@ -3720,7 +3756,7 @@ impl StudioVfs {
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
         self.ensure_no_deferred_namespace_error(parent)?;
         validate_name(name)?;
-        self.reject_runtime_stats_entry_creation(parent, name)?;
+        self.reject_reserved_entry_creation(parent, name)?;
         if self.is_retained_view_ino(parent) {
             return Err(VfsError::OperationNotSupported);
         }
@@ -3840,7 +3876,7 @@ impl StudioVfs {
         let namespace_mutations = self.namespace_mutations();
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
         validate_name(name)?;
-        self.reject_runtime_stats_entry_creation(parent, name)?;
+        self.reject_reserved_entry_creation(parent, name)?;
         if self.is_retained_view_ino(parent) {
             return Err(VfsError::OperationNotSupported);
         }
@@ -3913,7 +3949,7 @@ impl StudioVfs {
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
         self.ensure_no_deferred_namespace_error(parent)?;
         validate_name(name)?;
-        self.reject_runtime_stats_entry_creation(parent, name)?;
+        self.reject_reserved_entry_creation(parent, name)?;
         if self.is_retained_view_ino(parent) {
             return Err(VfsError::OperationNotSupported);
         }
@@ -4024,7 +4060,7 @@ impl StudioVfs {
         // Fail fast on caller errors instead of waiting for the parent first.
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
         validate_name(name)?;
-        self.reject_runtime_stats_entry_creation(parent, name)?;
+        self.reject_reserved_entry_creation(parent, name)?;
         if self.is_retained_view_ino(parent) || self.is_trash_container_ino(parent)? {
             return Err(VfsError::OperationNotSupported);
         }
@@ -4043,7 +4079,7 @@ impl StudioVfs {
         let namespace_mutations = self.namespace_mutations();
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
         validate_name(name)?;
-        self.reject_runtime_stats_entry_creation(parent, name)?;
+        self.reject_reserved_entry_creation(parent, name)?;
         if self.is_retained_view_ino(parent) || self.is_trash_container_ino(parent)? {
             return Err(VfsError::OperationNotSupported);
         }
@@ -4694,6 +4730,7 @@ impl StudioVfs {
         validate_name(new_name)?;
         self.reject_runtime_stats_entry_mutation(parent, name)?;
         self.reject_runtime_stats_entry_mutation(new_parent, new_name)?;
+        self.check_projected_destination(new_parent, new_name)?;
         let source_ignored = self.lookup_public_ignored_entry(parent, name);
         let local_sidecar_rename = parent == new_parent
             && self.is_trash_sidecar_draft(parent, name)

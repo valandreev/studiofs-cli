@@ -26,6 +26,8 @@ use unicode_normalization::UnicodeNormalization;
 
 mod cache;
 mod inventory;
+mod namespace;
+pub(super) use namespace::Namespace;
 mod policy;
 mod read;
 mod registry;
@@ -149,9 +151,22 @@ impl<I> Epoch<I> {
 
 struct Projection<'a, P: Provider> {
     vfs: &'a StudioVfs,
+    binding: Arc<Binding<P>>,
+    immediate: bool,
+}
+
+impl<P: Provider> std::ops::Deref for Projection<'_, P> {
+    type Target = Binding<P>;
+    fn deref(&self) -> &Self::Target {
+        &self.binding
+    }
+}
+
+// A VFS owns bindings. Only an operation borrows the VFS for local authority.
+struct Binding<P: Provider> {
     volume: uuid::Uuid,
     parent: Ino,
-    name: &'a str,
+    name: String,
     identity: Identity,
     root: Ino,
     provider: P,
@@ -164,7 +179,7 @@ impl<'a, P: Provider> Projection<'a, P> {
     fn new(
         vfs: &'a StudioVfs,
         parent: Ino,
-        name: &'a str,
+        name: &str,
         volume: uuid::Uuid,
         identity: Identity,
         provider: P,
@@ -172,11 +187,10 @@ impl<'a, P: Provider> Projection<'a, P> {
         super::validate_name(name.as_bytes())?;
         let mut nodes = Nodes::default();
         let root = nodes.intern(parent, String::new(), true)?.attr.ino;
-        let view = Self {
-            vfs,
+        let binding = Binding {
             volume,
             parent,
-            name,
+            name: name.into(),
             identity,
             root,
             provider,
@@ -190,6 +204,11 @@ impl<'a, P: Provider> Projection<'a, P> {
             ),
             nodes: Mutex::new(nodes),
             active: Mutex::new(Lifecycle::Live(Epoch::new(Arc::new(())))),
+        };
+        let view = Self {
+            vfs,
+            binding: Arc::new(binding),
+            immediate: false,
         };
         view.invalidate_slot();
         Ok(view)
@@ -251,14 +270,14 @@ impl<'a, P: Provider> Projection<'a, P> {
             .into_iter()
             .find(|entry| entry.name == name)
             .ok_or_else(hidden)?;
-        let attr = self.vfs.lookup(self.parent, name)?;
+        let attr = self.vfs.lookup_local_component(self.parent, name)?;
         if attr.ino != entry.ino {
             return Err(hidden());
         }
         Ok(attr)
     }
 
-    fn check_parent(&self) -> VfsResult<()> {
+    fn parent_excluded(&self) -> VfsResult<bool> {
         self.vfs
             .enforce_public_access(self.parent, AccessLevel::ReadOnly)?;
         let path = self
@@ -270,7 +289,11 @@ impl<'a, P: Provider> Projection<'a, P> {
         } else {
             path.split(|&b| b == b'/').next().unwrap_or_default()
         };
-        if policy::excluded(top) {
+        Ok(policy::excluded(top))
+    }
+
+    fn check_parent(&self) -> VfsResult<()> {
+        if self.parent_excluded()? {
             return Err(hidden());
         }
         Ok(())
@@ -365,13 +388,20 @@ impl<'a, P: Provider> Projection<'a, P> {
         op: impl AsyncFnOnce(&Epoch<P::Identity>) -> VfsResult<T>,
     ) -> VfsResult<T> {
         let epoch = self.epoch()?;
-        let result = tokio::time::timeout(super::REMOTE_OBJECT_IO_TIMEOUT, op(&epoch)).await;
+        let result = if self.immediate {
+            // The synchronous caller polls once and never needs a Tokio timer.
+            op(&epoch).await
+        } else {
+            tokio::time::timeout(super::REMOTE_OBJECT_IO_TIMEOUT, op(&epoch))
+                .await
+                .unwrap_or_else(|_| Err(io(ErrorKind::TimedOut)))
+        };
         self.access()?;
         let state = self.active.lock();
         if !Arc::ptr_eq(&epoch, state.live()?) {
             return Err(hidden());
         }
-        result.map_err(|_| io(ErrorKind::TimedOut))?
+        result
     }
 
     fn node(&self, ino: Ino) -> VfsResult<Node> {
@@ -404,6 +434,9 @@ impl<'a, P: Provider> Projection<'a, P> {
     async fn list(&self, epoch: &Epoch<P::Identity>, dir: &Node) -> VfsResult<Arc<Inventory>> {
         if dir.attr.kind != FileType::Directory {
             return Err(io(ErrorKind::NotADirectory));
+        }
+        if self.immediate && self.vfs.byos.files.get().is_some() {
+            return epoch.listings.ready(dir.attr.ino);
         }
         epoch
             .listings
@@ -443,6 +476,9 @@ impl<'a, P: Provider> Projection<'a, P> {
         epoch: &Epoch<P::Identity>,
         node: &Node,
     ) -> VfsResult<Arc<Object<P::Identity>>> {
+        if self.immediate && self.vfs.byos.files.get().is_some() {
+            return epoch.stats.ready(node.attr.ino);
+        }
         epoch
             .stats
             .get(node.attr.ino, async {
@@ -491,10 +527,9 @@ impl<'a, P: Provider> Projection<'a, P> {
 
     async fn lookup(&self, parent: Ino, name: &[u8]) -> VfsResult<InodeAttr> {
         if self.slot(parent, name) {
-            if self.retired() {
-                return self.vfs.lookup(parent, name);
+            if self.retired() || self.parent_excluded()? {
+                return self.vfs.lookup_local_component(parent, name);
             }
-            self.check_parent()?;
             if self.occupied()? {
                 return self.local_collision(name);
             }
@@ -504,7 +539,7 @@ impl<'a, P: Provider> Projection<'a, P> {
             return self.getattr(self.root).await;
         }
         if !contains(parent) {
-            return self.vfs.lookup(parent, name);
+            return self.vfs.lookup_local_component(parent, name);
         }
         self.run(async |epoch| {
             let dir = self.resolve(epoch, parent).await?;

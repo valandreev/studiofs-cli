@@ -136,3 +136,30 @@ impl Image {
         Ok(image)
     }
 }
+
+impl Stream {
+    // The caller holds the engine writer lock across this snapshot and install.
+    pub(crate) fn reconcile(&self, db: &Database, tx: &redb::ReadTransaction) -> Result<Image> {
+        let previous = match tx.open_table(STATE) {
+            Ok(table) => {
+                let state: State = decode(
+                    table
+                        .get(0)
+                        .map_err(storage)?
+                        .ok_or(Error::Corrupt)?
+                        .value(),
+                )?;
+                Some(Image::reopen(db, state.cut)?)
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(_) => return Err(Error::Storage),
+        };
+        let cut = previous.as_ref().map(|image| image.cut);
+        let next = observe(cut, Some(self))?.ok_or(Error::Corrupt)?;
+        if cut == Some(next.cut) {
+            return previous.filter(|old| old == &next).ok_or(Error::Conflict);
+        }
+        next.install(db, cut)?;
+        Ok(next)
+    }
+}

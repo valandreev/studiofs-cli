@@ -1,4 +1,4 @@
-//! Positioned reads for verified bindings only. There is no mounted dispatcher.
+//! Positioned reads for verified bindings only. Only tests install a file index.
 use super::*;
 use crate::vfs::OpenFlags;
 use bytes::Bytes;
@@ -89,6 +89,16 @@ impl Handle<'_> {
     // The bridge supplies the seek offset. No ordinary file session, writer,
     // prefetch or publication is registered. Closing simply drops this borrow.
     pub(super) async fn read(&self, offset: u64, size: u32) -> Result<Bytes, ReadError> {
+        self.read_with(offset, size, Ok).await
+    }
+
+    // Complete delivery while the current epoch is still protected against retirement.
+    async fn read_with<T>(
+        &self,
+        offset: u64,
+        size: u32,
+        deliver: impl FnOnce(Bytes) -> Result<T, ReadError>,
+    ) -> Result<T, ReadError> {
         if self.view.identity != self.binding {
             return Err(hidden().into());
         }
@@ -139,7 +149,7 @@ impl Handle<'_> {
                 failed = rejected;
             } else if Arc::ptr_eq(live, &epoch) {
                 access?;
-                return result;
+                return result.and_then(deliver);
             }
             access?;
             if retried {
@@ -176,6 +186,117 @@ impl Handle<'_> {
             ranges::Error::Provider(Error::VersionChanged) => ReadError::VersionChanged,
             other => ReadError::Cache(other),
         })
+    }
+}
+
+impl From<ReadError> for VfsError {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Vfs(error) => error,
+            ReadError::VersionChanged => Self::WouldBlock,
+            ReadError::Cache(error) => match error {
+                ranges::Error::Retired => hidden(),
+                ranges::Error::InvalidRange => Self::OperationNotSupported,
+                ranges::Error::InvalidResponse => io(ErrorKind::InvalidData),
+                ranges::Error::Provider(error) => io(provider_error(error)),
+                ranges::Error::Interrupted => io(ErrorKind::Interrupted),
+                ranges::Error::Local => io(ErrorKind::Other),
+            },
+        }
+    }
+}
+
+impl StudioVfs {
+    fn projected_file(&self, ino: Ino) -> VfsResult<(Projection<'_, S3>, &RangeCache)> {
+        // A snapshot never resolves live attachments, even by a known inode.
+        if self.snapshot_roots.is_some() {
+            return Err(VfsError::OperationNotSupported);
+        }
+        let files = self
+            .byos
+            .files
+            .get()
+            .ok_or(VfsError::OperationNotSupported)?;
+        let index = files.index.read().clone();
+        let view = registry::Registry { vfs: self, index }.owner(ino)?;
+        Ok((view, &files.cache))
+    }
+
+    pub(in crate::vfs) fn fsync_projected(&self, ino: Ino) -> VfsResult<()> {
+        let (view, _) = self.projected_file(ino)?;
+        view.route(policy::Operation::Fsync(ino))?;
+        Ok(())
+    }
+
+    pub(in crate::vfs) fn open_projected(
+        &self,
+        ino: Ino,
+        flags: OpenFlags,
+        trunc: bool,
+        existing: bool,
+    ) -> VfsResult<u64> {
+        let (view, cache) = self.projected_file(ino)?;
+        if !existing {
+            view.route(policy::Operation::Write(ino))?;
+            return Err(VfsError::OperationNotSupported);
+        }
+        view.ready(async |view| {
+            view.open(cache, ino, flags, trunc)
+                .await?
+                .ok_or_else(hidden)?;
+            // Inodes are never reused. Their registry owner pins the generation.
+            // Register only the descriptor, without prefetch or writer state.
+            Ok(self.handle_table.open(ino, flags, None, false).fh)
+        })
+    }
+
+    pub(in crate::vfs) async fn read_projected(
+        &self,
+        ino: Ino,
+        offset: u64,
+        size: u32,
+    ) -> VfsResult<Bytes> {
+        let (view, cache) = self.projected_file(ino)?;
+        let handle = Handle {
+            view: &view,
+            cache,
+            ino,
+            binding: view.identity,
+        };
+        Ok(handle.read(offset, size).await?)
+    }
+
+    pub(in crate::vfs) async fn read_projected_into(
+        &self,
+        fh: Option<u64>,
+        ino: Ino,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> VfsResult<u32> {
+        let validate = || {
+            if let Some(fh) = fh
+                && self.get_open_file(fh).is_none_or(|file| file.ino != ino)
+            {
+                return Err(hidden());
+            }
+            Ok(())
+        };
+        validate()?;
+        let size = u32::try_from(buffer.len()).map_err(|_| VfsError::OperationNotSupported)?;
+        let (view, cache) = self.projected_file(ino)?;
+        let handle = Handle {
+            view: &view,
+            cache,
+            ino,
+            binding: view.identity,
+        };
+        Ok(handle
+            .read_with(offset, size, |bytes| {
+                validate()?;
+                buffer[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len() as u32)
+            })
+            .await?)
     }
 }
 

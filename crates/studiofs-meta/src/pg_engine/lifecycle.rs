@@ -1,5 +1,6 @@
 use super::{MetadataSyncSource, PgMetaEngine};
 use crate::engine::{MetaError, MetaResult, PgSyncLifecycle};
+use crate::shared_metadata::byos;
 pub(super) use crate::shared_metadata::replication::coordinator::retained_lifecycle_due;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -228,5 +229,40 @@ impl PgMetaEngine {
             .map_err(|error| {
                 MetaError::Storage(format!("failed to spawn pg-meta-poll thread: {error}"))
             })
+    }
+}
+
+// Called only from an internal worker with a separately protected reader.
+// No production worker can supply this scope while ADR 0024 is closed.
+impl PgMetaEngine {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "ADR 0024 blocks public activation")
+    )]
+    pub(crate) async fn refresh_attachment_peer(
+        &self,
+        source: MetadataSyncSource,
+        permit: Option<&byos::Protection>,
+        backend: &mut dyn byos::Backend,
+    ) -> byos::Result<Option<byos::Image>> {
+        let ctx = byos::RemoteCallContext::for_worker(
+            self.command_timeout,
+            self.background_workers.metadata_notify_cancel(),
+        );
+        byos::refresh_peer(permit, backend, &ctx, &self.local, || {
+            let _scope = super::runtime::WorkerRemoteCancellationScope::enter();
+            if matches!(
+                self.current_pg_sync_lifecycle(),
+                PgSyncLifecycle::CatchingUp | PgSyncLifecycle::Degraded
+            ) {
+                self.run_startup_catch_up_session(
+                    source,
+                    self.background_workers.poll_shutdown_ref(),
+                )
+            } else {
+                self.sync_metadata_with_source(source)
+            }
+        })
+        .await
     }
 }

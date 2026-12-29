@@ -2581,6 +2581,11 @@ impl StudioVfs {
         if let Some(attr) = self.snapshot_root_attr(ino)? {
             return Ok(attr.clone());
         }
+        if super::byos::contains(ino)
+            && let Some(registry) = self.projections()
+        {
+            return registry.getattr(self, ino);
+        }
         if self.is_synthesized_ignored_ino(ino) {
             let ignored = self.visible_ignored_entry_snapshot(ino)?;
             self.enforce_access(ino, AccessLevel::ReadOnly)?;

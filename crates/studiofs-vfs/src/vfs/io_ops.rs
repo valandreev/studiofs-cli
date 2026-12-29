@@ -48,6 +48,9 @@ impl StudioVfs {
     pub async fn read(&self, ino: Ino, offset: u64, size: u32) -> VfsResult<Bytes> {
         self.reject_snapshot_root(ino)?;
         self.reject_private_store_ino(ino)?;
+        if super::byos::contains(ino) {
+            return self.read_projected(ino, offset, size).await;
+        }
         self.wait_for_deferred_release_inflight(ino).await;
         let session = self
             .state
@@ -119,6 +122,9 @@ impl StudioVfs {
     pub async fn read_into(&self, ino: Ino, offset: u64, buffer: &mut [u8]) -> VfsResult<u32> {
         self.reject_snapshot_root(ino)?;
         self.reject_private_store_ino(ino)?;
+        if super::byos::contains(ino) {
+            return self.read_projected_into(None, ino, offset, buffer).await;
+        }
         self.wait_for_deferred_release_inflight(ino).await;
         let session = self
             .state
