@@ -1,42 +1,62 @@
 # Read-only BYOS attachments and mixed-client safety
 
-Proposed for [SFS-1178](https://linear.app/valandreev/issue/SFS-1178), 0.3.6.
-**Activation blocked on both backends.** This is a design and test contract.
-[ADR 0018](0018-version-identities-and-capability-model.md) and the
-[client support window](../persisted-format-compatibility.md#scope-and-binding-decisions)
-apply throughout attach, use, detach and remount.
+The per-volume compatibility exception for [SFS-1178](https://linear.app/valandreev/issue/SFS-1178)
+was approved on 2026-12-29. **Public activation and connect remain blocked
+on both backends.** The rest of this attachment design is proposed.
 
-## Why the gate is closed
+## Explicit, irreversible volume activation
 
-A disconnected 0.3.0 or 0.3.5 writer with an empty slot sees identical local
-state whether another peer just attached there or did nothing.
-[`mkdir`](../../crates/studiofs-vfs/src/vfs/namespace_ops.rs) calls
-`create_dir_with_ino` locally after access and classification checks. It can
-report success in both cases. No new server rule can make that old syscall
-fail. A visible stub is unsafe and a parent ACL change denies unrelated writes.
-Even if protection is evaluated only at **shared publication**, two gaps remain.
+The [support window](../persisted-format-compatibility.md#scope-and-binding-decisions)
+continues unchanged for ordinary volumes, including other volumes on the same
+server. Only a volume explicitly selected for BYOS may require BYOS-capable
+0.3.6+ clients for all operations. No automatic activation on upgrade, mount,
+discovery, first attachment or session expiry. The current build does not
+advertise these capabilities. Only unit-test actors can perform the cutover.
 
-* PostgreSQL [version bump](../../crates/studiofs-meta/src/pg_engine/sql.rs)
-  checks format, write requirement and epoch. A transaction guard could decode
-  ordinary events and check a protected namespace index under the same row
-  lock. Aborting a mixed batch also rejects unrelated work. The existing
-  [journal](../../crates/studiofs-meta/src/shared_metadata/replication/journal.rs)
-  has no BYOS conflict disposition. Never acknowledge discarded work or leave
-  a permanently failing prefix ahead of ordinary writes.
-* Valkey [`publish_validate`](../../crates/studiofs-meta/src/redis_engine/lua/studiofs_meta_v1.lua)
-  takes opaque event payloads and has no binding lookup. The library blob is
-  identical at v0.3.0, v0.3.5 and base 519839a5. Replacing it as suggested in
-  SFS-1180 breaks [layout checksum validation](../../crates/studiofs-meta/src/redis_engine/keyspace.rs).
-  A separate script can guard its own callers only. Legacy FCALL bypasses it.
+An offline 0.3.0 or 0.3.5 writer can report local success creating a name
+that another peer has attached. Even an empty read-only directory is unsafe.
+Removal and replacement can be authorized by the parent. There is no legacy
+projection. Stop incompatible mounts before cutover. An unreachable old mount
+can continue local IO, but its writes must never reach the shared namespace.
 
-Therefore refuse connect with a typed feature-unavailable result **before
-persisting anything**. Keep ordinary service unchanged. Neither a session
-census, version string, raised volume write floor, post-commit repair nor an
-opt-in like tag 23 satisfies this contract. Reopen only with evidence that
-every supported writer can isolate the conflicting operation, preserve local
-work and continue unrelated publication. Changing what an old client may
-claim locally or which writers are supported requires a separate owner decision.
-The interfaces below are necessary conditions, not a working legacy fence.
+Use [ADR 0018](0018-version-identities-and-capability-model.md) and the
+[existing policy](../../crates/studiofs-meta/src/volume_protocol.rs).
+
+1. Expand and migrate `byos.namespace.v1` and `byos.history.v1` separately.
+   These inert declarations confer no binding authority. Do not create a root
+   or store attachment data during preparation.
+2. Require explicit acceptance of offline fencing even with no sessions.
+   Retain the normal blockers for incompatible live sessions, local pending
+   work, lag, maintenance and missing checkpoints. A future operator command
+   must pin the selected UUID and expected epoch, verify stopped cache and
+   payload readiness, and display the irreversible boundary before commit.
+3. Activate both capabilities together for read, write and maintenance.
+   Advance one epoch and set floor 2 with the requirements and audit record
+   in the [PostgreSQL transaction](../../crates/studiofs-meta/src/pg_engine/volume_protocol.rs)
+   or [Valkey compare-and-set](../../crates/studiofs-meta/src/redis_engine/cutover.rs).
+   Re-read after ambiguous replies. A stale epoch or a level-1 publisher
+   fails the atomic version advance even after obtaining a new lease.
+   Reject missing read authority at admission and replay, and missing
+   maintenance authority before destructive work.
+4. Keep both requirements forever, even after the last detach. Namespace
+   protection and retirement history each require writer support.
+   The published 0.3.0 and 0.3.5 single-feature Deactivate can remove a
+   lone unknown capability. With this pair either removal leaves a required
+   non-baseline writer, so their check_update refuses floor 1 and their
+   maximum excludes floor 2. This protects normal client operations, not
+   direct administrative rewrites of the database.
+5. On refusal preserve redb, journals, staged bytes, upload state and
+   acknowledgements. Stop the old client. A capable recovery client must
+   validate both histories and reconcile pending work against active and
+   retired identities before publishing. Quarantine conflicts for explicit
+   recovery. Never clear a cache, acknowledge discarded work, or replay a
+   stale name claim blindly. Block publication until this recovery exists.
+
+The internal proof exercises policy and backend fences only. Before public
+use, independently resolve the foundation review, implement capable session
+and writer stamps, require the activated policy inside every binding mutation
+and restore, prove pending-work recovery, and pass native isolation gates.
+No provider access or user-facing connect is authorized by the policy proof.
 
 ## Binding and authority
 
@@ -93,7 +113,7 @@ Do not install a speculative local binding.
 
 ## Encoding, replay and recovery
 
-* Keep format 7, policy, wire-1 tags, checkpoint 4 and Valkey registry/library
+* Keep format 7, the policy encoding, wire-1 tags, checkpoint 4 and Valkey registry/library
   unchanged. [Unknown event tags fail decode](../../crates/studiofs-meta/src/events.rs).
   Use a separate volume-scoped v1 stream of length-delimited attach and
   retire records with explicit kind, H, R and descriptor or retired identity.
@@ -163,8 +183,9 @@ controls. These are future gates. No runtime behavior is claimed here.
 
 1. Run published 0.3.0 and 0.3.5 peers on PostgreSQL and Valkey before,
    during and after attach, including remount, stale offline create, rename
-   over target, ancestor deletion and mixed pending batches. Prove invisibility,
-   protected ownership and continued unrelated read/write/delete and replay.
+   over target, ancestor deletion and mixed pending batches. Prove ordinary
+   volumes stay read/write. On selected volumes prove admission, publication,
+   maintenance and rollback refusal, retained work and safe capable recovery.
 2. Share backend tests for both race orders, ACL revocation, authority loss,
    reserved paths, duplicate/lost replies, interrupted commits, unchanged H,
    checkpoint pruning, old checkpoint writers, redb reopen, non-BYOS rollback,

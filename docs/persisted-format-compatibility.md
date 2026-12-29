@@ -305,6 +305,14 @@ index.
 - The baseline is 0.2.5. This policy guarantees behavior between releases in
   the window below. Pre-0.2.5 clients have no interoperability with 0.2.5.
   Volumes from 0.2.0–0.2.4 are adopted only through `studiofs mupdate`.
+- **Explicit BYOS exception (0.3.6).** Only a volume explicitly activated
+  for BYOS may exclude otherwise supported clients under the following
+  rules. Require BYOS-capable 0.3.6+ peers for mount, replay, publication
+  and maintenance. Both namespace and history capabilities stay required
+  after retirement. Preserve unpublished work for capable recovery before
+  replaying any local claims. Ordinary volumes retain full interoperability.
+  [ADR 0024](adr/0024-byos-attachment-contract.md) specifies the internal
+  proof and outstanding gates. Public activation remains unavailable.
 - Client support window: a metadata schema change must not break older clients
   immediately; operators get one minor line to upgrade. When minor line 0.N
   changes the schema or volume state, clients of the previous minor line
@@ -1214,7 +1222,8 @@ the compiled test successor
 ([successor build](https://linear.app/valandreev/issue/SFS-1131)) or 0.2.7.
 The fenced rows exercise the refusal behavior for clients outside the support
 window or synthetic test-successor changes. A production activation that would
-remove mount, read, write or delete from clients within the window must wait.
+remove mount, read, write or delete from clients within the window must wait
+except for the explicit BYOS exception above.
 
 Outcome names map onto the capability evaluator
 (`crates/studiofs-meta/src/compat.rs`): `MaintenanceForbidden` is a refused
@@ -1316,8 +1325,9 @@ successor marker `STUDIOFS-TEST-SUCCESSOR-BUILD`.
 Local writer state can be newer than shared state. A compatibility refusal
 never deletes, resets or rewrites the local journal, the redb metadata, or
 dirty payload index entries. Refused publication leaves the work unpublished
-and reports `UpgradeRequired`; the operator upgrades the binary and the
-journal publishes. `studiofs mupdate` refuses to run while a mount holds the
+and reports `UpgradeRequired`. Upgrade the binary and reconcile the journal
+before publication. BYOS conflicts require explicit recovery.
+`studiofs mupdate` refuses to run while a mount holds the
 cache (`crates/studiofs/src/cli/mupdate.rs:16`) and owns the redb lock across
 both commits. A successor's Activate must not invalidate pending 0.2.5 work
 that it can still apply; if it cannot, the operator documentation must say so

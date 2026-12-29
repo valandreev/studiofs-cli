@@ -1726,3 +1726,74 @@ fn contract_ddl_step_refused_while_any_volume_needs_feature_and_allowed_once_ret
     })
     .unwrap();
 }
+
+#[test]
+#[ignore = "requires disposable STUDIOFS_TEST_PG_DSN"]
+fn byos_policy_postgres() {
+    use crate::volume_protocol::{CutoverLocalState, byos_policy};
+    let schema = IsolatedPgSchema::new(&pg_dsn().expect("disposable PostgreSQL required"));
+    let selected = PgTestVolume::new(schema.dsn(), "byos-selected");
+    let ordinary = PgTestVolume::new(schema.dsn(), "byos-ordinary");
+    run_async(async {
+        let (mut client, connection) = tokio_postgres::connect(schema.dsn(), tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        let connection = tokio::spawn(connection);
+        let vol = selected.volume_id;
+        let (actor, steps) = byos_policy::fixture(crate::schema::MetadataBackend::Postgres);
+        let mut epoch = 1;
+        for step in steps {
+            let report = crate::pg_engine::execute_feature_cutover(
+                &mut client,
+                vol,
+                Some(epoch),
+                &step,
+                &actor,
+                "policy-proof",
+                &CutoverLocalState::default(),
+            )
+            .await?;
+            epoch = report.next_epoch;
+        }
+        assert_eq!(
+            read_volume_protocol(&client, ordinary.volume_id).await?,
+            VolumeProtocol::baseline()
+        );
+        let policy = read_volume_protocol(&client, vol).await?;
+        assert_eq!((policy.epoch, policy.write_requirement), (6, 2));
+        assert_eq!(scalar(&client, HISTORY, vol).await, 6);
+        assert!(matches!(
+            crate::pg_engine::volume_protocol::check_volume_read_policy(&client, vol, None).await,
+            Err(MetaError::UpgradeRequired { .. })
+        ));
+        assert!(matches!(
+            crate::pg_engine::volume_protocol::check_maintenance_policy(&client, vol).await,
+            Err(MetaError::VolumeProtocolRejected(
+                ProtocolRejection::MaintenanceForbidden { .. }
+            ))
+        ));
+        for (stamp, level, allowed) in
+            [("5", 2_i16, false), ("6", 1_i16, false), ("6", 2_i16, true)]
+        {
+            let tx = client.transaction().await.unwrap();
+            tx.execute(
+                "SELECT set_config('studiofs.policy_epoch', $1, true)",
+                &[&stamp],
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                tx.query_opt(sql::BUMP_METADATA_VERSION, &[&vol, &7_i16, &0_i64, &level])
+                    .await
+                    .unwrap()
+                    .is_some(),
+                allowed
+            );
+            tx.rollback().await.unwrap();
+        }
+        drop(client);
+        connection.await.unwrap().unwrap();
+        Ok(())
+    })
+    .unwrap();
+}
