@@ -224,5 +224,35 @@ async fn valkey_round_trip(export: &SharedVolumeExport, pair: &attachments::Pair
     );
     tx.commit().await.unwrap();
     Box::new(pg).close().await.unwrap();
+    let target = backend
+        .read_volume_destroy_target(id, &translated.volume.uuid)
+        .await
+        .unwrap()
+        .unwrap();
+    backend.begin_volume_destroy(id, &target).await.unwrap();
+    let cred_key = format!(
+        "{state_key}:credential:{}",
+        uuid::Uuid::from_bytes(identity.attachment)
+    );
+    conn.set::<_, _, ()>(&cred_key, b"sealed-fixture")
+        .await
+        .unwrap();
+    let saved: Vec<u8> = conn.get(&state_key).await.unwrap();
+    conn.set::<_, _, ()>(&state_key, b"broken").await.unwrap();
+    assert!(
+        backend.delete_volume(id).await.is_err(),
+        "corrupt extension released identity"
+    );
+    assert!(
+        backend
+            .volume_name_exists(&translated.volume.name)
+            .await
+            .unwrap()
+    );
+    assert!(conn.exists::<_, bool>(&cred_key).await.unwrap());
+    conn.set::<_, _, ()>(&state_key, saved).await.unwrap();
+    backend.delete_volume(id).await.unwrap();
+    assert!(!conn.exists::<_, bool>(&state_key).await.unwrap());
+    assert!(!conn.exists::<_, bool>(&cred_key).await.unwrap());
     Box::new(backend).close().await.unwrap();
 }

@@ -1,7 +1,6 @@
 use super::*;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
 
 const MAGIC: &[u8; 4] = b"BYO1";
 const ATTACH: u8 = 1;
@@ -88,67 +87,36 @@ impl Image {
         {
             return Err(Error::Corrupt);
         }
-        let mut ids = BTreeSet::new();
-        let mut active: BTreeMap<Id, (Identity, Id, &Receipt)> = BTreeMap::new();
-        let mut retired = BTreeMap::new();
         let mut receipts: Vec<_> = self.receipts.iter().collect();
         receipts.sort_by_key(|(_, r)| r.revision);
-        let mut generation = 0;
-        let mut head = 0;
+        let mut replayed = Image::empty(Cut {
+            volume: self.cut.volume,
+            head: 0,
+            revision: 0,
+        });
         for (i, (request_id, r)) in receipts.into_iter().enumerate() {
-            let id = r.identity;
-            if r.revision != i as u64 + 1 || r.head < head || r.head > self.cut.head {
+            if r.revision != i as u64 + 1 || r.head < replayed.cut.head || r.head > self.cut.head {
                 return Err(Error::Corrupt);
             }
-            head = r.head;
-            if r.retired {
-                if active.remove(&id.attachment).map(|entry| entry.0) != Some(id) {
-                    return Err(Error::Corrupt);
-                }
-                retired.insert(id.attachment, id);
-            } else {
-                generation += 1;
-                if generation != id.generation
-                    || !ids.insert(id.attachment)
-                    || !ids.insert(id.root)
-                    || ids.contains(&[0; 16])
-                {
-                    return Err(Error::Corrupt);
-                }
-                active.insert(id.attachment, (id, *request_id, r));
-            }
-        }
-        if generation != self.generation || retired != self.retired {
-            return Err(Error::Corrupt);
-        }
-        for (slot, d) in &self.active {
-            let (identity, id, receipt) = active
-                .remove(&d.identity.attachment)
-                .ok_or(Error::Corrupt)?;
+            replayed.cut.head = r.head;
             let request = Request {
-                id,
-                slot: slot.clone(),
-                expected: Cut {
-                    volume: self.cut.volume,
-                    head: receipt.head,
-                    revision: receipt.revision - 1,
-                },
-                op: Operation::Attach {
-                    config: d.config,
-                    credential: d.credential,
-                },
+                id: *request_id,
+                expected: replayed.cut,
+                slot: r.slot.clone(),
+                op: r.op.clone(),
             };
-            if digest(&request)? != receipt.digest
-                || slot != &d.slot
-                || !slot.valid()
-                || d.config == [0; 16]
-                || d.credential == [0; 16]
-                || identity != d.identity
-            {
+            if digest(&request)? != r.digest {
                 return Err(Error::Corrupt);
             }
+            let record = Record {
+                request,
+                identity: r.identity,
+                revision: r.revision,
+            };
+            replayed.advance(&record).map_err(|_| Error::Corrupt)?;
         }
-        if !active.is_empty() {
+        replayed.cut.head = self.cut.head;
+        if &replayed != self {
             return Err(Error::Corrupt);
         }
         Ok(())
@@ -200,4 +168,52 @@ impl Image {
         image.validate()?;
         Ok(image)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn detached_receipts_bind_original_requests() {
+    use super::tests::{attach, start};
+    let mut image = Image::empty(start());
+    let first = attach();
+    let record = image.prepare(&first).unwrap();
+    let id = record.identity;
+    image.advance(&record).unwrap();
+    let retire = Request {
+        id: [8; 16],
+        expected: image.cut,
+        op: Operation::Retire(id),
+        ..first.clone()
+    };
+    image.advance(&image.prepare(&retire).unwrap()).unwrap();
+    let baseline = b"ordinary";
+    let restored = Image::import(image.cut, baseline, &image.portable(baseline).unwrap()).unwrap();
+    for request in [&first, &retire] {
+        assert_eq!(restored.receipt(request), Ok(Some(id)));
+        let mut changed = request.clone();
+        changed.slot.name.push(b'x');
+        assert_eq!(restored.receipt(&changed), Err(Error::Reuse));
+        let mut bad = image.clone();
+        bad.receipts.get_mut(&request.id).unwrap().digest = digest(&changed).unwrap();
+        let hash: [u8; 32] = Sha256::digest(baseline).into();
+        let bytes = frame(PORTABLE, &(hash, bad)).unwrap();
+        assert_eq!(
+            Image::import(image.cut, baseline, &bytes).err(),
+            Some(Error::Corrupt)
+        );
+    }
+    // Tampering both slot and digest on a retired receipt still fails replay
+    // against the slot where the identity was actually attached.
+    let mut forged = image.clone();
+    let mut changed = retire.clone();
+    changed.slot.name.push(b'x');
+    let entry = forged.receipts.get_mut(&retire.id).unwrap();
+    entry.slot = changed.slot.clone();
+    entry.digest = digest(&changed).unwrap();
+    let hash: [u8; 32] = Sha256::digest(baseline).into();
+    let bytes = frame(PORTABLE, &(hash, forged)).unwrap();
+    assert_eq!(
+        Image::import(image.cut, baseline, &bytes).err(),
+        Some(Error::Corrupt)
+    );
 }

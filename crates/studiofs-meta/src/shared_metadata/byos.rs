@@ -81,7 +81,8 @@ pub(crate) struct Descriptor {
 pub(crate) struct Receipt {
     digest: [u8; 32],
     pub(crate) identity: Identity,
-    retired: bool,
+    slot: Slot,
+    op: Operation,
     pub(crate) head: u64,
     pub(crate) revision: u64,
 }
@@ -171,7 +172,8 @@ impl Image {
         let receipt = Receipt {
             digest: digest(r)?,
             identity: id,
-            retired: matches!(r.op, Operation::Retire(_)),
+            slot: r.slot.clone(),
+            op: r.op.clone(),
             head: self.cut.head,
             revision: event.revision,
         };
@@ -313,6 +315,16 @@ impl Image {
     #[cfg(test)]
     pub(crate) fn identity(&self, slot: &Slot) -> Option<Identity> {
         self.active.get(slot).map(|d| d.identity)
+    }
+    #[cfg(feature = "redis")]
+    pub(crate) fn attachment_ids(&self) -> Vec<Id> {
+        self.active
+            .values()
+            .map(|d| d.identity.attachment)
+            .chain(self.retired.keys().copied())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
     pub(crate) fn credential(&self, slot: &Slot, id: Identity) -> Result<Id> {
         self.active

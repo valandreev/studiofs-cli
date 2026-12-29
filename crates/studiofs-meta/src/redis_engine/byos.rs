@@ -27,6 +27,14 @@ impl Backend for Valkey {
         })
     }
 }
+pub(super) fn state_key(prefix: &RedisKeyPrefix, id: i64) -> String {
+    format!("{prefix}:{{v:{id}}}:byos:v1")
+}
+
+pub(super) fn credential_key(state: &str, attachment: Id) -> String {
+    format!("{state}:credential:{}", uuid::Uuid::from_bytes(attachment))
+}
+
 impl Valkey {
     fn new(
         conn: MultiplexedConnection,
@@ -41,7 +49,7 @@ impl Valkey {
             conn,
             keys,
             volume: uuid::Uuid::from_bytes(volume),
-            state: format!("{prefix}:{{v:{id}}}:byos:v1"),
+            state: state_key(prefix, id),
             _permit: permit,
             seal,
         })
@@ -69,6 +77,9 @@ pub(super) fn encode(stream: &Stream) -> Result<Vec<u8>> {
 }
 
 pub(super) fn decode(volume: Id, head: u64, bytes: &[u8]) -> Result<Stream> {
+    if bytes.len() > 80 * 1024 * 1024 {
+        return Err(Error::Corrupt);
+    }
     let (header, body) = bytes.split_at_checked(20).ok_or(Error::Corrupt)?;
     let revision = std::str::from_utf8(header)
         .ok()
@@ -113,11 +124,7 @@ impl Valkey {
             .arg(&self.keys.sess_data)
             .arg(&self.state);
         if let Some(id) = id {
-            cmd.arg(format!(
-                "{}:credential:{}",
-                self.state,
-                uuid::Uuid::from_bytes(id.attachment)
-            ));
+            cmd.arg(credential_key(&self.state, id.attachment));
         }
         cmd.arg(op).arg(self.volume.to_string());
         cmd

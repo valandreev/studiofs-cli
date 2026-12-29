@@ -134,9 +134,17 @@ pub(super) async fn load(
 impl Pg<'_> {
     async fn run(&mut self, command: Command<'_>) -> Result<Reply> {
         let tx = self.client.transaction().await?;
+        // Acquire the parent key-share lock before metadata_state on Restore so
+        // the FK insert into byos_v1_state matches admin load/destroy's
+        // volumes -> metadata_state lock order.
+        let select_vol = if matches!(command, Command::Restore(..)) {
+            "SELECT vol FROM volumes WHERE uuid=$1 FOR KEY SHARE"
+        } else {
+            "SELECT vol FROM volumes WHERE uuid=$1"
+        };
         let vol: i64 = tx
             .query_one(
-                "SELECT vol FROM volumes WHERE uuid=$1",
+                select_vol,
                 &[&uuid::Uuid::from_bytes(self.volume).to_string()],
             )
             .await?
@@ -323,6 +331,63 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
         let other = tokio::spawn(connection);
         second
             .batch_execute(&format!("SET search_path TO {schema}"))
+            .await
+            .unwrap();
+        // Reproduce admin restore's parent lock, then prove the waiting
+        // first insert has not already acquired the metadata row.
+        let pid: i32 = second
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let admin = client.transaction().await.unwrap();
+        admin
+            .query_one("SELECT vol FROM volumes WHERE vol=1 FOR UPDATE", &[])
+            .await
+            .unwrap();
+        let insert = async {
+            let mut db = Pg {
+                client: &mut second,
+                volume: start().volume,
+                _permit: &permit,
+                seal: &mut seal,
+            };
+            let data = Image::empty(start()).portable(b"base").unwrap();
+            db.run(Command::Restore(start(), b"base", &data))
+                .await
+                .unwrap();
+        };
+        let probe = async {
+            loop {
+                let blocked: bool = admin
+                    .query_one(
+                        "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                        &[&pid],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if blocked {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            admin
+                .query_one(
+                    "SELECT vol FROM metadata_state WHERE vol=1 FOR UPDATE NOWAIT",
+                    &[],
+                )
+                .await
+                .expect("extension took metadata before parent");
+            admin.commit().await.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(insert, probe);
+        })
+        .await
+        .unwrap();
+        client
+            .execute("DELETE FROM byos_v1_state", &[])
             .await
             .unwrap();
         let mut first = Pg {
