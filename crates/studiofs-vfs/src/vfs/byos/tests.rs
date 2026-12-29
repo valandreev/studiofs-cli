@@ -1374,3 +1374,60 @@ fn shared_namespace_excluded_ancestor_allows_ordinary_creation() {
         assert_eq!(vfs.lookup(parent, b"mOUNT").unwrap().ino, source.ino);
     });
 }
+
+#[test]
+fn shared_namespace_rename_rechecks_moved_destination_after_pending_create() {
+    rename_after_destination_move(b".trash", true);
+}
+
+#[test]
+fn shared_namespace_rename_allows_safe_destination_move_during_pending_create() {
+    rename_after_destination_move(b"safe", false);
+}
+
+fn rename_after_destination_move(destination: &[u8], excluded: bool) {
+    use studiofs_meta::{MetaInodes, MetaNamespace};
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-rename-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&temp, "byos-rename");
+    let _guard = rt.enter();
+    rt.block_on(async {
+        let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
+        let base = vfs.mkdir(ROOT_INO, b"base", 0, 0, 0o755).unwrap().ino;
+        let first = view(&vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+
+        let draining = &vfs.state.namespace.deferred.draining;
+        draining.store(true, Ordering::Release);
+        let pending = vfs
+            .mkdir_with_deferred_metadata_admission(base, b"pending", 0, 0, 0o755, rt.handle())
+            .unwrap()
+            .ino;
+        assert!(matches!(
+            meta.get_attr(pending),
+            Err(studiofs_meta::MetaError::InodeNotFound(_))
+        ));
+        let mut rename =
+            std::pin::pin!(vfs.rename_inner(ROOT_INO, b"parent", pending, b"moved", false));
+        assert!(futures::poll!(rename.as_mut()).is_pending());
+        vfs.rename(ROOT_INO, b"base", ROOT_INO, destination, false)
+            .unwrap();
+        assert_eq!(meta.lookup(ROOT_INO, destination).unwrap().ino, base);
+        draining.store(false, Ordering::Release);
+        vfs.schedule_deferred_namespace_metadata_drain(rt.handle());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rename)
+            .await
+            .unwrap();
+        assert_eq!(meta.lookup(base, b"pending").unwrap().ino, pending);
+        if excluded {
+            protected(result);
+            assert_eq!(meta.lookup(ROOT_INO, b"parent").unwrap().ino, parent);
+        } else {
+            result.unwrap();
+            assert_eq!(meta.lookup(pending, b"moved").unwrap().ino, parent);
+        }
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+    });
+}

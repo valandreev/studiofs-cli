@@ -8,6 +8,7 @@ type Listing = (Vec<DirEntry>, HashMap<Ino, InodeAttr>);
 
 #[derive(Default)]
 pub(in crate::vfs) struct Namespace {
+    pub(in crate::vfs) rename_commit: parking_lot::Mutex<()>,
     metadata: std::sync::OnceLock<Arc<dyn Dispatch>>,
     pub(in crate::vfs) files: std::sync::OnceLock<Files>,
 }

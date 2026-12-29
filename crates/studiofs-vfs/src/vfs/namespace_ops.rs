@@ -5163,6 +5163,17 @@ impl StudioVfs {
         } else {
             None
         };
+        // Deferred creates can settle after a competing rename moved an ancestor.
+        // With projections, serialize the final check through local commit and
+        // path-cache invalidation. Even an unrelated directory can become an
+        // ancestor, so both competing tracked renames must participate.
+        let rename_guard = if let Some(projections) = self.projections() {
+            let guard = self.byos.rename_commit.lock();
+            projections.check_rename(self, parent, name, new_parent, new_name)?;
+            Some(guard)
+        } else {
+            None
+        };
         let rename_result =
             meta.rename_atomic(parent, name, new_parent, new_name, replace_if_exists, true)?;
         if !rename_result.namespace_changed {
@@ -5186,6 +5197,7 @@ impl StudioVfs {
             new_name,
             rename_result.moved_ino,
         );
+        drop(rename_guard);
         drop(rule_payloads);
         self.bump_acl_namespace_epoch();
 
