@@ -1796,6 +1796,10 @@ pub trait MetaEngineCore: Send + Sync + MetaInodes {
     fn tier_policy_store(&self) -> Option<&dyn crate::tier::TierPolicyStore> {
         None
     }
+    /// Online external attachment control. Absent on local-only and snapshot engines.
+    fn attachment_store(&self) -> Option<&dyn crate::attachments::AttachmentStore> {
+        None
+    }
     /// Create a local scratch inode and its directory entry atomically.
     fn create_scratch_entry(
         &self,

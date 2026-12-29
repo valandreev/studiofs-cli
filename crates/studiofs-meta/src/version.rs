@@ -122,7 +122,8 @@ pub(crate) const POSTGRES_EVENT_PUBLICATION_FENCE_SCHEMA: VersionIdentity = Vers
 /// touching the read gate.
 pub const SHARED_WRITE_REQUIREMENT: VersionIdentity = VersionIdentity {
     name: "shared write requirement",
-    current: 1,
+    // ADR 0024: only the test-only activation build may publish at floor 2.
+    current: if cfg!(feature = "test-byos") { 2 } else { 1 },
     min_supported: 1,
 };
 
@@ -203,6 +204,12 @@ pub fn identity_report() -> serde_json::Value {
         let mut report = report;
         report["successor_build"] = crate::test_successor::BUILD_MARKER.into();
         report["successor_changes"] = serde_json::json!(crate::test_successor::CHANGES);
+        report
+    };
+    #[cfg(feature = "test-byos")]
+    let report = {
+        let mut report = report;
+        report["byos_build"] = crate::attachments::TEST_BUILD_MARKER.into();
         report
     };
     report

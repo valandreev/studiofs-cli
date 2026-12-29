@@ -14552,63 +14552,25 @@ fn deferred_orphan_sweep_batch_wraps_and_respects_concurrent_open_handle_recheck
     pg.note_open_handle(open_high.ino, false);
 }
 
-#[tokio::test]
-async fn byos_peer_worker_stop_drops_pending_read() {
-    use crate::shared_metadata::byos::{
-        Backend, Call, Command, Error, Protection, RemoteCallContext,
-    };
+#[test]
+fn attachment_refresh_is_inert_until_activation_and_stops_with_its_workers() {
+    use crate::attachments::{AttachmentError, AttachmentStore};
+    let (_dir, engine) = temp_pg_engine_for_unit();
+    let mut format = engine.local.get_format_info().unwrap();
+    format.uuid = uuid::Uuid::new_v4().to_string();
+    engine.local.set_format_info(&format).unwrap();
+    assert!(!engine.activated());
+    // No activated policy: no connection, no catch-up, no local table.
+    assert_eq!(engine.refresh(), Ok(None));
+    assert!(!engine.local.attachments_observed().unwrap());
 
-    struct Pending(usize);
-    impl Backend for Pending {
-        fn execute<'a>(&'a mut self, _: &'a RemoteCallContext, command: Command<'a>) -> Call<'a> {
-            assert!(matches!(command, Command::Read));
-            self.0 += 1;
-            Box::pin(std::future::pending())
-        }
-    }
-
-    let (_dir, mut engine) = temp_pg_engine_for_unit();
-    engine.command_timeout = Duration::from_secs(30);
-    let mut reader = Pending(0);
-    assert_eq!(
-        engine
-            .refresh_attachment_peer(MetadataSyncSource::FallbackPoll, None, &mut reader)
-            .await,
-        Ok(None)
-    );
-    assert_eq!(reader.0, 0);
-
-    // Already at a frozen startup target. No connection or event fetch is needed.
+    engine.attachments.observe(Some(6));
+    assert!(engine.activated());
     engine
         .remote_format_validated
         .store(true, Ordering::Release);
-    engine.metadata_startup_target_version.store(
-        engine.local_version.load(Ordering::Acquire),
-        Ordering::Release,
-    );
-    engine.transition_pg_sync_lifecycle(PgSyncLifecycle::CatchingUp);
-    let permit = Some(&Protection::Disposable);
-    {
-        let refresh =
-            engine.refresh_attachment_peer(MetadataSyncSource::Notify, permit, &mut reader);
-        tokio::pin!(refresh);
-        tokio::select! {
-            biased;
-            result = &mut refresh => panic!("unexpected completion {result:?}"),
-            () = std::future::ready(()) => engine.background_workers.signal_stop(),
-        }
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), refresh)
-                .await
-                .unwrap(),
-            Err(Error::Unavailable)
-        );
-    }
-    assert_eq!(
-        engine
-            .refresh_attachment_peer(MetadataSyncSource::FallbackPoll, permit, &mut reader)
-            .await,
-        Err(Error::Unavailable)
-    );
-    assert_eq!(reader.0, 1);
+    engine.background_workers.signal_stop();
+    assert_eq!(engine.refresh(), Err(AttachmentError::Unavailable));
+    engine.attachments.observe(None);
+    assert_eq!(engine.refresh(), Ok(None));
 }

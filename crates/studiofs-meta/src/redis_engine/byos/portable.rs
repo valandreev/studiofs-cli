@@ -27,12 +27,10 @@ CREATE TABLE client_sessions(vol bigint,session_id text,owner text,fencing_token
 INSERT INTO client_sessions VALUES (1,'02020202-0202-0202-0202-020202020202','fixture',1,1,now()+interval '1 hour');
 CREATE TABLE volume_protocol(vol bigint,policy_epoch bigint);
 INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
-    let permit = Protection::Disposable;
-    expand(&mut client, &permit).await.unwrap();
+    expand(&mut client).await.unwrap();
     let mut pg = Pg {
         client: &mut client,
         volume: start().volume,
-        _permit: &permit,
         seal: &mut seal,
     };
     crate::redis_engine::byos::tests::round_trip(&mut pg).await;

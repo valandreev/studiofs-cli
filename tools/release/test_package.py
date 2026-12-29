@@ -210,6 +210,12 @@ class ReleasePackageTests(unittest.TestCase):
             self.package()
         self.assertFalse(self.output.exists())
 
+    def test_test_byos_binary_blocks_packaging(self) -> None:
+        self.binary.write_bytes(b"prefix " + package.TEST_BYOS_MARKER + b" suffix")
+        with self.assertRaisesRegex(ValueError, "test-byos feature"):
+            self.package()
+        self.assertFalse(self.output.exists())
+
     def test_unresolved_inventory_evidence_blocks_packaging(self) -> None:
         inventory_path = self.notices / "rust-dependency-inventory.json"
         inventory = json.loads(inventory_path.read_text(encoding="utf-8"))

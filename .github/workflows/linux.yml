@@ -71,6 +71,11 @@ jobs:
             exit 1
           fi
           grep -F 'the test-successor feature is test-only' target/test-successor-release-check.log
+          if cargo check -p studiofs --release --features test-byos > target/test-byos-release-check.log 2>&1; then
+            echo 'release profile accepted the test-byos feature' >&2
+            exit 1
+          fi
+          grep -F 'the test-byos feature is test-only' target/test-byos-release-check.log
       - name: cargo doc
         run: cargo doc --workspace --no-deps
         env:

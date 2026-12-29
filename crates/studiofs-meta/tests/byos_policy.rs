@@ -1,4 +1,5 @@
 //! Integration tests link the shipping library without cfg(test).
+#![cfg(not(feature = "test-byos"))]
 use studiofs_meta::compat::ClientCapabilities;
 use studiofs_meta::volume_protocol::{
     CapabilityRole, CutoverLocalState, CutoverPhase, CutoverRequest, CutoverSharedState,

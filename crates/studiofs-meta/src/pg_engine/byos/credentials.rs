@@ -2,7 +2,7 @@
 use super::*;
 use crate::schema::AccessLevel;
 
-pub(super) use crate::shared_metadata::byos::credentials::*;
+pub(in crate::pg_engine) use crate::shared_metadata::byos::credentials::*;
 pub(super) async fn change(
     tx: &Transaction<'_>,
     vol: i64,
@@ -13,9 +13,9 @@ pub(super) async fn change(
 ) -> Result<()> {
     let generation = sql(id.generation)?;
     let attachment = id.attachment.as_slice();
-    match r.op {
+    match &r.op {
         Operation::Attach { credential, .. } => {
-            let sealed = seal(Key::new(before.cut.volume, id, credential))?;
+            let sealed = seal(Key::new(before.cut.volume, id, *credential))?;
             let insert = "INSERT INTO byos_v1_credentials
                           (vol,attachment,generation,cred_ref,nonce,body,tag)
                           VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING";
@@ -56,7 +56,7 @@ pub(super) async fn change(
 
 // A caller must obtain a fresh ACL decision at this exact namespace cut.
 // No slot enumeration, discovery, bootstrap, or checkpoint reads credentials.
-pub(super) async fn fetch(
+pub(in crate::pg_engine) async fn fetch(
     pg: &mut Pg<'_>,
     ctx: &RemoteCallContext,
     cut: Cut,
