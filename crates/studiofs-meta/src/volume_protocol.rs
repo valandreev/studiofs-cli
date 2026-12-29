@@ -835,6 +835,22 @@ pub fn missing_capabilities_for_session(
     proposed: &VolumeProtocol,
 ) -> Vec<String> {
     let mut missing = Vec::new();
+    // A proposal retains the current epoch until commit. A live BYOS peer
+    // must have validated that epoch, even if it advertises every role.
+    if byos_required(&proposed.requirements) {
+        if session.active
+            && (session.policy_epoch <= 0
+                || u64::try_from(session.policy_epoch).ok() != Some(proposed.epoch))
+        {
+            missing.push(format!("policy_epoch={}", proposed.epoch));
+        }
+        if session.capabilities.volume_format_min > crate::compat::BASELINE_VOLUME_FORMAT {
+            missing.push(format!(
+                "volume_format<={}",
+                crate::compat::BASELINE_VOLUME_FORMAT
+            ));
+        }
+    }
     if session.capabilities.volume_format_max < crate::compat::BASELINE_VOLUME_FORMAT {
         missing.push(format!(
             "volume_format>={}",
@@ -1473,7 +1489,7 @@ mod tests {
         assert!(decision.allows(Operation::Bootstrap));
     }
 
-    fn make_session(
+    pub(super) fn make_session(
         active: bool,
         has_future: bool,
         write_requirement_max: u16,
@@ -1865,6 +1881,85 @@ pub(crate) mod byos_policy {
     }
 
     #[test]
+    fn byos_session_evidence_requires_current_epoch_and_compatible_bounds() {
+        use crate::shared_metadata::replication::sessions::current_session_capabilities;
+
+        for backend in [MetadataBackend::Postgres, MetadataBackend::RedisCompatible] {
+            let (actor, mut steps) = fixture(backend);
+            let activation = steps.pop().unwrap();
+            let mut policy = VolumeProtocol::baseline_for(backend);
+            let mut peer = tests::make_session(true, false, 1);
+            peer.capabilities = current_session_capabilities(backend);
+            peer.build = "0.3.6".into();
+            let inspect = |current: &VolumeProtocol, request: &CutoverRequest, session| {
+                evaluate_cutover_readiness(
+                    current,
+                    request,
+                    &actor,
+                    &[session],
+                    &CutoverLocalState::default(),
+                    &tests::ready_shared_state(),
+                )
+            };
+            for step in steps {
+                let report = inspect(&policy, &step, peer.clone());
+                assert!(report.is_ready());
+                assert_eq!(report.sessions.eligible_active.len(), 1);
+                policy = report.proposed.unwrap();
+                policy.epoch = report.next_epoch;
+            }
+            peer.policy_epoch = i64::try_from(policy.epoch).unwrap();
+            let check = |session| inspect(&policy, &activation, session);
+            assert!(!check(peer.clone()).is_ready());
+            peer.capabilities.write_requirement_max = BYOS_FLOOR;
+            for name in BYOS {
+                peer.capabilities.read.push(name.into());
+                peer.capabilities.write.push(name.into());
+                peer.capabilities.maintain.push(name.into());
+            }
+            let ready = check(peer.clone());
+            assert!(ready.is_ready(), "{:?}", ready.blockers);
+            assert_eq!(ready.sessions.eligible_active, [peer.clone()]);
+            let mut enabled = ready.proposed.unwrap();
+            enabled.epoch = ready.next_epoch;
+            assert!(!missing_capabilities_for_session(&peer, &enabled).is_empty());
+            let mut refreshed = peer.clone();
+            refreshed.policy_epoch = i64::try_from(enabled.epoch).unwrap();
+            assert!(missing_capabilities_for_session(&refreshed, &enabled).is_empty());
+            let refuse = |session| {
+                let report = check(session);
+                assert!(
+                    !report.is_ready(),
+                    "unexpected eligible session: {:?}",
+                    report.sessions
+                );
+                assert!(report.sessions.eligible_active.is_empty());
+                assert_eq!(report.sessions.blocking_active.len(), 1);
+            };
+            for epoch in [peer.policy_epoch - 1, -1, 0, peer.policy_epoch + 1] {
+                refuse(crate::client_sessions::ClientSession {
+                    policy_epoch: epoch,
+                    ..peer.clone()
+                });
+            }
+            let mut future = peer.clone();
+            future.capabilities.volume_format_min = crate::compat::BASELINE_VOLUME_FORMAT + 1;
+            future.capabilities.volume_format_max = future.capabilities.volume_format_min;
+            refuse(future);
+            let mut partial = peer.clone();
+            partial.capabilities.maintain.pop();
+            refuse(partial);
+            peer.capabilities.write_requirement_max = 1;
+            refuse(peer.clone());
+            peer.active = false;
+            let expired = check(peer);
+            assert!(expired.is_ready());
+            assert!(expired.sessions.eligible_active.is_empty());
+            assert_eq!(expired.sessions.expired_unsupported.len(), 1);
+        }
+    }
+
+    #[test]
     fn explicit_activation_only_and_no_rollback() {
         for backend in [MetadataBackend::Postgres, MetadataBackend::RedisCompatible] {
             let legacy = ClientCapabilities::for_backend(backend);
@@ -1901,6 +1996,7 @@ pub(crate) mod byos_policy {
                 let report = inspect(&step, &actor);
                 assert!(report.is_ready(), "{:?}", report.blockers);
                 if step.phase == CutoverPhase::Activate {
+                    assert!(report.sessions.eligible_active.is_empty());
                     assert!(!report.reversible);
                     assert!(!inspect(&step, &legacy).is_ready());
                     let mut partial = step.clone();
