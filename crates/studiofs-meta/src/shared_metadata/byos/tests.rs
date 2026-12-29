@@ -534,3 +534,163 @@ pub(crate) fn seal(k: credentials::Key) -> Result<credentials::Envelope> {
         tag: sealed.tag,
     })
 }
+
+mod scheduling {
+    use super::*;
+
+    struct Reader {
+        image: Image,
+        calls: usize,
+        failure: Option<Error>,
+        cancel: bool,
+    }
+
+    impl Reader {
+        fn new() -> Self {
+            Self {
+                image: Image::empty(start()),
+                calls: 0,
+                failure: None,
+                cancel: false,
+            }
+        }
+    }
+
+    impl Backend for Reader {
+        fn execute<'a>(&'a mut self, ctx: &'a RemoteCallContext, command: Command<'a>) -> Call<'a> {
+            assert!(matches!(command, Command::Read));
+            self.calls += 1;
+            Box::pin(async move {
+                if self.cancel {
+                    ctx.cancel.cancel();
+                }
+                if let Some(error) = self.failure.take() {
+                    return Err(error);
+                }
+                Ok(Reply::Stream(Stream {
+                    head: self.image.cut,
+                    checkpoint: self.image.clone(),
+                    tail: vec![],
+                }))
+            })
+        }
+    }
+
+    const ACTIVE: Option<&Protection> = Some(&Protection::Disposable);
+
+    #[tokio::test]
+    async fn inactive_skips_reader_and_catchup() {
+        let fixture = peer_fixture();
+        let mut reader = Reader::new();
+        let result =
+            refresh_peer(None, &mut reader, &context(), &fixture.meta(), || panic!()).await;
+        assert_eq!(reader.calls, 0);
+        assert_eq!(result, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_poll_and_reconnect_sample_unchanged_head() {
+        let mut fixture = peer_fixture();
+        let mut reader = Reader::new();
+        let mut syncs = 0;
+        let mut unchanged = || {
+            syncs += 1;
+            Ok(false)
+        };
+        let ctx = context();
+        for i in 0..3 {
+            if i == 1 {
+                reader.image.apply(&attach(), true).unwrap();
+            }
+            let local = if i == 2 {
+                fixture.reopen_meta().unwrap()
+            } else {
+                fixture.meta()
+            };
+            let result = refresh_peer(ACTIVE, &mut reader, &ctx, &local, &mut unchanged).await;
+            assert_eq!(result, Ok(Some(reader.image.clone())));
+        }
+        assert_eq!((syncs, reader.calls), (3, 3));
+    }
+
+    #[tokio::test]
+    async fn stale_resamples_once_after_ordinary_catchup() {
+        let fixture = peer_fixture();
+        let local = fixture.meta();
+        let mut reader = Reader::new();
+        reader.image.cut.head += 1;
+        let ctx = context();
+        assert_eq!(
+            refresh_peer(ACTIVE, &mut reader, &ctx, &local, || Ok(false)).await,
+            Err(Error::Stale)
+        );
+        assert_eq!(reader.calls, 2);
+        let mut syncs = 0;
+        let result = refresh_peer(ACTIVE, &mut reader, &ctx, &local, || {
+            syncs += 1;
+            if syncs == 2 {
+                local.set_counter(LOCAL_PG_VERSION_COUNTER, 5)?;
+            }
+            Ok(syncs == 2)
+        })
+        .await;
+        assert_eq!(result, Ok(Some(reader.image)));
+        assert_eq!((syncs, reader.calls), (2, 4));
+    }
+
+    #[tokio::test]
+    async fn failed_read_preserves_projection_and_fails_closed() {
+        let fixture = peer_fixture();
+        let local = fixture.meta();
+        let mut reader = Reader::new();
+        let ctx = context();
+        let initial = reader.image.clone();
+        refresh_peer(ACTIVE, &mut reader, &ctx, &local, || Ok(false))
+            .await
+            .unwrap();
+        reader.image.apply(&attach(), true).unwrap();
+        reader.failure = Some(Error::Storage);
+        assert_eq!(
+            refresh_peer(ACTIVE, &mut reader, &ctx, &local, || Ok(false)).await,
+            Err(Error::Storage)
+        );
+        assert_eq!(
+            refresh_peer(ACTIVE, &mut reader, &ctx, &local, || Err(
+                crate::MetaError::CatchUpCancelled
+            ))
+            .await,
+            Err(Error::Unavailable)
+        );
+        assert_eq!(reader.calls, 2);
+        reader.image = initial.clone();
+        assert_eq!(
+            refresh_peer(ACTIVE, &mut reader, &ctx, &local, || Ok(false)).await,
+            Ok(Some(initial))
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_reply_cannot_install_or_retry() {
+        let fixture = peer_fixture();
+        let local = fixture.meta();
+        let mut reader = Reader::new();
+        reader.image.apply(&attach(), true).unwrap();
+        reader.cancel = true;
+        let ctx = context();
+        assert_eq!(
+            refresh_peer(ACTIVE, &mut reader, &ctx, &local, || Ok(false)).await,
+            Err(Error::Unavailable)
+        );
+        assert_eq!(
+            refresh_peer(ACTIVE, &mut reader, &ctx, &local, || panic!()).await,
+            Err(Error::Unavailable)
+        );
+        assert_eq!(reader.calls, 1);
+        let mut fresh = Reader::new();
+        assert!(
+            refresh_peer(ACTIVE, &mut fresh, &context(), &local, || Ok(false))
+                .await
+                .is_ok()
+        );
+    }
+}

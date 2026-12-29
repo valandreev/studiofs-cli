@@ -43,3 +43,40 @@ The final offline byos filter passed 20 tests with eight ignored. The two adapte
 For the two ignored tests use SFS1179_PORT and SFS1180_PORT respectively, each mapped only to a fresh loopback fixture. The caller remains responsible for ordinary replay to the matching version. No runtime scheduling, mount qualification or public activation is included.
 
 Updated 2026-12-29 after the red and green runs to record the observed pairing failures and the verified scope.
+
+## Internal scheduling follow-up (2026-12-29)
+
+- [x] Verified decea2fb and traced the shared engine poll, startup replay,
+  notification reconnect and registry cancellation paths.
+- [x] Characterize missing scheduling with disposable redb peers and a scripted reader.
+- [x] Bind one bounded refresh to the existing ordinary replay paths and verify.
+
+ADR 0024 provides no production read permit. Keep the scheduled entry internal,
+require separate protection and leave live workers unconfigured. At each wake
+run ordinary catchup before sampling, including unchanged heads. On a pairing
+miss allow one further catchup and fresh sample within the same deadline.
+Use the existing worker cancellation token and own no task. Run the byos
+filter above offline plus focused lifecycle controls, formatting and lint.
+
+The five byos::tests::scheduling cases first ran against a pass-through to
+replay_peer. All five failed, including a read without a permit and acceptance
+of a cancelled reply. All five then passed after adding refresh_peer. The
+PgMetaEngine entry uses the worker registry token and selects bounded startup
+replay for CatchingUp or Degraded, otherwise the existing source-specific sync.
+The ordinary sync keeps its own page and operation limits. A shared deadline
+bounds attachment samples and prevents starting another step after expiry.
+No live caller can construct Protection. A future verified activation path
+must supply a volume-bound reader at each wake on a worker that can run
+synchronous ordinary replay. No public scheduler registration is included.
+
+Offline follow-up results were 26 passed and eight ignored for byos, including
+the pending read shutdown test, plus three lifecycle controls passed. No
+external service, credentials or mount was needed. All checks below passed.
+
+    cargo test --offline -p studiofs-meta --features redis --lib byos::tests::scheduling
+    cargo test --offline -p studiofs-meta --features redis --lib byos
+    cargo test --offline -p studiofs-meta --features redis --lib -- startup_catch_up_session_honors_shutdown_signal prepare_for_close_cancels_poll_metadata_sync replay_cancellation_includes_worker_and_caller_shutdown
+    cargo check --offline -p studiofs-meta --features redis
+    cargo clippy --offline -p studiofs-meta --features redis --all-targets -- -D warnings
+    cargo fmt -p studiofs-meta -- --check
+    git diff --check
