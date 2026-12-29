@@ -6,7 +6,7 @@ pub(super) struct Slot<'a>(pub(super) Ino, pub(super) &'a [u8]);
 
 // All mutating operations are classified by their complete set of operands.
 // Both names and resolved inode identities must be checked before dispatch.
-#[cfg_attr(test, derive(Clone, Copy))]
+#[derive(Clone, Copy)]
 pub(super) enum Operation<'a> {
     Write(Ino),
     Setattr(Ino),
@@ -51,27 +51,29 @@ impl<P: Provider> Projection<'_, P> {
         Ok(())
     }
 
-    pub(super) fn check_slot(&self, Slot(parent, name): Slot<'_>) -> VfsResult<()> {
-        self.check_inode(parent)?;
-        if self.slot(parent, name) && !self.retired() {
-            self.check_parent()?;
+    pub(super) fn check_slot(&self, slot: Slot<'_>) -> VfsResult<()> {
+        if self.visible_slot(slot)? {
             return Err(readonly());
         }
         Ok(())
     }
 
+    // Match ordinary lookup for hidden roots, without swallowing ACL errors.
+    fn visible_slot(&self, Slot(parent, name): Slot<'_>) -> VfsResult<bool> {
+        self.check_inode(parent)?;
+        Ok(self.slot(parent, name) && !self.retired() && !self.parent_excluded()?)
+    }
+
     // A newer local entry can be removed or moved away. Keep the active
     // slot reserved against creation and replacement even during a conflict.
     fn check_source(&self, slot: Slot<'_>) -> VfsResult<()> {
-        let Slot(parent, name) = slot;
-        if self.slot(parent, name) && !self.retired() {
-            self.check_parent()?;
-            if self.occupied()? {
-                self.local_collision(name)?;
-                return Ok(());
+        if self.visible_slot(slot)? {
+            if !self.occupied()? {
+                return Err(readonly());
             }
+            self.local_collision(slot.1)?;
         }
-        self.check_slot(slot)
+        Ok(())
     }
 
     // Compare the current tracked ancestry, including equivalent spellings
@@ -86,16 +88,19 @@ impl<P: Provider> Projection<'_, P> {
             if current == ROOT_INO {
                 return Ok(false);
             }
-            let attr = meta.get_attr(current)?;
+            let attr = match meta.get_attr(current) {
+                // An excluded directory may already have been removed locally.
+                Err(studiofs_meta::MetaError::InodeNotFound(ino)) if ino == self.parent => {
+                    return Ok(false);
+                }
+                result => result?,
+            };
             if attr.parent == parent {
                 let protected = meta
                     .readdir(parent)?
                     .iter()
                     .any(|entry| entry.ino == current && key(&entry.name) == key(name));
-                if protected {
-                    self.check_parent()?;
-                }
-                return Ok(protected);
+                return Ok(protected && !self.parent_excluded()?);
             }
             current = attr.parent;
         }
@@ -148,8 +153,10 @@ impl<P: Provider> Projection<'_, P> {
             }
             Rename(from, to) => {
                 self.check_source(from)?;
-                self.check_slot(to)?;
-                if self.ancestor(to)? || (self.ancestor(from)? && !self.safe_destination(to)?) {
+                if self.visible_slot(to)?
+                    || self.ancestor(to)?
+                    || (self.ancestor(from)? && !self.safe_destination(to)?)
+                {
                     return Err(readonly());
                 }
             }

@@ -321,3 +321,37 @@ fn byos_status_exposes_only_attachment_metadata() {
     }
     assert!(!text.contains("fixture-marker"));
 }
+
+#[test]
+fn ordinary_live_mount_omits_byos_from_snapshots_and_status() {
+    use crate::diagnostics::{
+        DiagnosticsDataSource, LiveMountDiagnosticsSource, LiveMountRuntimeFingerprint,
+    };
+    use studiofs_vfs::contract_harness::ContractVfsFixture;
+
+    let fixture = ContractVfsFixture::new("byos-absent").unwrap();
+    let source = LiveMountDiagnosticsSource::new(
+        fixture.core().format_info(),
+        "/ordinary",
+        fixture.cache_dir(),
+        std::process::id(),
+        false,
+        LiveMountRuntimeFingerprint {
+            bridge: "test".into(),
+            cache_size: None,
+            endpoint_override: None,
+            snapshot_id: None,
+            vfs_config: serde_json::Value::Null,
+        },
+        fixture.vfs(),
+    );
+
+    let wire = serde_json::to_value(source.health_snapshot()).unwrap();
+    assert!(wire.get("byos").is_none());
+    let runtime = serde_json::to_value(source.runtime_snapshot()).unwrap();
+    assert!(runtime.get("byos").is_none());
+
+    let health: DiagnosticsHealthSnapshot = serde_json::from_value(wire).unwrap();
+    let sample = classify(Some(&health), None, health.generated_unix_ms);
+    assert!(!render(&sample, Some(&health), None).contains("BYOS"));
+}

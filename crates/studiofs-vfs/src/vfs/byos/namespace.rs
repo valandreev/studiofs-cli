@@ -1,12 +1,14 @@
 //! Shared namespace dispatch. Only the in-memory test fixture installs an index.
 use super::*;
 use futures::FutureExt;
+use policy::{Operation, Slot};
 use registry::{Index, Registry};
 
 type Listing = (Vec<DirEntry>, HashMap<Ino, InodeAttr>);
 
 #[derive(Default)]
 pub(in crate::vfs) struct Namespace {
+    pub(in crate::vfs) rename_commit: parking_lot::Mutex<()>,
     metadata: std::sync::OnceLock<Arc<dyn Dispatch>>,
     pub(in crate::vfs) files: std::sync::OnceLock<Files>,
 }
@@ -17,6 +19,16 @@ pub(in crate::vfs) struct Files {
 }
 
 pub(in crate::vfs) trait Dispatch: Send + Sync {
+    fn check_unlink(self: Arc<Self>, vfs: &StudioVfs, parent: Ino, name: &[u8]) -> VfsResult<()>;
+    fn check_rmdir(self: Arc<Self>, vfs: &StudioVfs, parent: Ino, name: &[u8]) -> VfsResult<()>;
+    fn check_rename(
+        self: Arc<Self>,
+        vfs: &StudioVfs,
+        parent: Ino,
+        name: &[u8],
+        new_parent: Ino,
+        new_name: &[u8],
+    ) -> VfsResult<()>;
     fn check_destination(
         self: Arc<Self>,
         vfs: &StudioVfs,
@@ -50,6 +62,20 @@ impl StudioVfs {
         }
         self.byos.metadata.get().cloned()
     }
+
+    /// Run the final policy check at a namespace commit boundary. Hold the guard
+    /// through the local commit and its cache updates, and never across `.await`.
+    pub(in crate::vfs) fn projection_commit_guard(
+        &self,
+        check: impl FnOnce(Arc<dyn Dispatch>) -> VfsResult<()>,
+    ) -> VfsResult<Option<parking_lot::MutexGuard<'_, ()>>> {
+        let Some(projections) = self.projections() else {
+            return Ok(None);
+        };
+        let guard = self.byos.rename_commit.lock();
+        check(projections)?;
+        Ok(Some(guard))
+    }
 }
 
 #[cfg(test)]
@@ -71,6 +97,31 @@ impl<P: Provider> Projection<'_, P> {
 }
 
 impl<P: Provider> Dispatch for Index<P> {
+    fn check_unlink(self: Arc<Self>, vfs: &StudioVfs, parent: Ino, name: &[u8]) -> VfsResult<()> {
+        Registry { vfs, index: self }.route(Operation::Unlink(Slot(parent, name)))?;
+        Ok(())
+    }
+
+    fn check_rmdir(self: Arc<Self>, vfs: &StudioVfs, parent: Ino, name: &[u8]) -> VfsResult<()> {
+        Registry { vfs, index: self }.route(Operation::Rmdir(Slot(parent, name)))?;
+        Ok(())
+    }
+
+    fn check_rename(
+        self: Arc<Self>,
+        vfs: &StudioVfs,
+        parent: Ino,
+        name: &[u8],
+        new_parent: Ino,
+        new_name: &[u8],
+    ) -> VfsResult<()> {
+        Registry { vfs, index: self }.route(Operation::Rename(
+            Slot(parent, name),
+            Slot(new_parent, new_name),
+        ))?;
+        Ok(())
+    }
+
     fn check_destination(
         self: Arc<Self>,
         vfs: &StudioVfs,

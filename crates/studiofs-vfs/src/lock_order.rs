@@ -136,6 +136,16 @@
 //! reads or unpinning. Queue/backend code must not re-enter byte accounting.
 //! These locks are also outside `LockTier` and `LockOrderGuard`.
 //!
+//! `byos.rename_commit` serializes final projection policy revalidation with
+//! local metadata commits and namespace cache updates across tracked renames,
+//! trash retain/delete/restore, scratch demote/promote/rename, and `rmdir` when
+//! projections are installed. It is taken only after async gates
+//! (`retained_restore_gate`, `FileSessionOperation` permits) and before
+//! `deferred.inner`, `LockTier` locks, and `redb` transactions, and is never
+//! held across an `.await`. It is outside `LockTier` and `LockOrderGuard`.
+//! It orders namespace callbacks of one mount only. Foreign metadata apply does
+//! not take it, so a peer rename can still move a projection ancestor.
+//!
 //! # Usage
 //!
 //! Within VFS, prefer [`OrderedMutex`](crate::OrderedMutex): it registers the

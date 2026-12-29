@@ -156,7 +156,7 @@ impl StudioVfs {
         })
     }
 
-    fn check_projected_destination(&self, parent: Ino, name: &[u8]) -> VfsResult<()> {
+    pub(super) fn check_projected_destination(&self, parent: Ino, name: &[u8]) -> VfsResult<()> {
         if let Some(projections) = self.projections() {
             projections.check_destination(self, parent, name)?;
         }
@@ -4184,6 +4184,9 @@ impl StudioVfs {
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
         super::validate_component(name)?;
         self.reject_runtime_stats_entry_mutation(parent, name)?;
+        if let Some(projections) = self.projections() {
+            projections.check_unlink(self, parent, name)?;
+        }
         if parent >= super::FIRST_IGNORED_INO && self.trash_subtree_unlink(parent, name).await? {
             namespace_mutations.record_removal(parent, name, std::iter::empty());
             return Ok(None);
@@ -4376,6 +4379,9 @@ impl StudioVfs {
             return Err(VfsError::OperationNotSupported);
         }
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
+        if let Some(projections) = self.projections() {
+            projections.check_rmdir(self, parent, name)?;
+        }
         if parent >= super::FIRST_IGNORED_INO && self.trash_subtree_rmdir(parent, name).await? {
             namespace_mutations.record_removal(parent, name, std::iter::empty());
             return Ok(None);
@@ -4454,6 +4460,11 @@ impl StudioVfs {
                     .enter_op(target_ino, FileSessionOperation::Read)
                     .await;
                 let _target_namespace_read = target_cleanup.with_permit(target_namespace_read);
+                // Revalidate projection ancestry at the commit boundary in case a
+                // competing rename moved an excluded parent back into the live tree.
+                let _rename_guard = self.projection_commit_guard(|projections| {
+                    projections.check_rmdir(self, parent, name)
+                })?;
                 // Check the binding in the transaction: rename and foreign apply
                 // do not take the parent Delete gate.
                 meta.rmdir_returning_removed(parent, name, Some(target_ino))
@@ -4625,14 +4636,21 @@ impl StudioVfs {
 
             stack.push((
                 current_parent,
-                current_name,
+                current_name.clone(),
                 current_ino,
                 current_kind,
                 true,
             ));
             // Committed readdir cannot list a child whose create is still queued.
             self.wait_for_deferred_namespace_children(current_ino).await;
-            for entry in self.sync_meta().readdir(current_ino)? {
+            // Check before deleting children; the final rmdir check is too late for them.
+            let children = {
+                let _rename_guard = self.projection_commit_guard(|projections| {
+                    projections.check_rmdir(self, current_parent, &current_name)
+                })?;
+                self.sync_meta().readdir(current_ino)?
+            };
+            for entry in children {
                 stack.push((current_ino, entry.name, entry.ino, entry.kind, false));
             }
         }
@@ -4730,7 +4748,9 @@ impl StudioVfs {
         validate_name(new_name)?;
         self.reject_runtime_stats_entry_mutation(parent, name)?;
         self.reject_runtime_stats_entry_mutation(new_parent, new_name)?;
-        self.check_projected_destination(new_parent, new_name)?;
+        if let Some(projections) = self.projections() {
+            projections.check_rename(self, parent, name, new_parent, new_name)?;
+        }
         let source_ignored = self.lookup_public_ignored_entry(parent, name);
         let local_sidecar_rename = parent == new_parent
             && self.is_trash_sidecar_draft(parent, name)
@@ -4837,6 +4857,9 @@ impl StudioVfs {
             };
             let keep_displaced_open = displaced_scratch_dst
                 .is_some_and(|dst_ino| self.handle_table.open_count(dst_ino) > 0);
+            let rename_guard = self.projection_commit_guard(|projections| {
+                projections.check_rename(self, parent, name, new_parent, new_name)
+            })?;
             let rename_result = meta.rename_scratch_entry(
                 parent,
                 name,
@@ -4853,6 +4876,9 @@ impl StudioVfs {
                     new_name,
                     rename_result.moved_ino,
                 );
+            }
+            drop(rename_guard);
+            if rename_result.namespace_changed {
                 self.bump_acl_namespace_epoch();
                 if let Some(displaced) = &rename_result.displaced {
                     self.finish_scratch_displacement(
@@ -5056,6 +5082,9 @@ impl StudioVfs {
                     return Err(MetaError::TargetChanged.into());
                 }
             }
+            drop(self.projection_commit_guard(|projections| {
+                projections.check_rename(self, parent, name, new_parent, new_name)
+            })?);
             // A projected name can still exist after retention is disabled. Check
             // the visible namespace before either retaining or deleting the source.
             if !replace_if_exists {
@@ -5155,6 +5184,13 @@ impl StudioVfs {
         } else {
             None
         };
+        // Deferred creates can settle after a competing rename moved an ancestor.
+        // With projections, serialize the final check through local commit and
+        // path-cache invalidation. Even an unrelated directory can become an
+        // ancestor, so both competing tracked renames must participate.
+        let rename_guard = self.projection_commit_guard(|projections| {
+            projections.check_rename(self, parent, name, new_parent, new_name)
+        })?;
         let rename_result =
             meta.rename_atomic(parent, name, new_parent, new_name, replace_if_exists, true)?;
         if !rename_result.namespace_changed {
@@ -5178,6 +5214,7 @@ impl StudioVfs {
             new_name,
             rename_result.moved_ino,
         );
+        drop(rename_guard);
         drop(rule_payloads);
         self.bump_acl_namespace_epoch();
 
@@ -5262,6 +5299,10 @@ impl StudioVfs {
             }
             .into());
         }
+        // Refuse before staging payload copies; the commit checks again.
+        drop(self.projection_commit_guard(|projections| {
+            projections.check_rename(self, source.0, source.1, target.0, target.1)
+        })?);
         let mut plan = studiofs_meta::engine::ScratchDemotion {
             source: source_attr.ino,
             displaced: existing.map(|ino| (ino, self.handle_table.open_count(ino) > 0)),
@@ -5372,6 +5413,9 @@ impl StudioVfs {
         }
         .await;
         let result = staged.and_then(|()| {
+            let rename_guard = self.projection_commit_guard(|projections| {
+                projections.check_rename(self, source.0, source.1, target.0, target.1)
+            })?;
             let deferred = self.state.namespace.deferred.inner.lock();
             if plan.frozen.iter().any(|ino| {
                 deferred.parent_updates.contains_key(ino)
@@ -5379,8 +5423,13 @@ impl StudioVfs {
             }) {
                 return Err(MetaError::TargetChanged.into());
             }
-            meta.demote_scratch_entry(source, target, &plan)
-                .map_err(VfsError::from)
+            let result = meta
+                .demote_scratch_entry(source, target, &plan)
+                .map_err(VfsError::from)?;
+            drop(deferred);
+            namespace_mutations.record_rename(source.0, source.1, target.0, target.1, plan.source);
+            drop(rename_guard);
+            Ok(result)
         });
         let result = match result {
             Ok(result) => result,
@@ -5405,7 +5454,6 @@ impl StudioVfs {
             self.clear_inode_incarnation(ino);
         }
         self.invalidate_attr_read_cache(plan.frozen);
-        namespace_mutations.record_rename(source.0, source.1, target.0, target.1, plan.source);
         self.bump_acl_namespace_epoch();
         drop(sessions);
         drop(restore_gate);
@@ -5498,9 +5546,13 @@ impl StudioVfs {
         // records the rename across old/new parent dentry caches, and settles any
         // displaced tracked target.
         let namespace_mutations = self.namespace_mutations();
+        let rename_guard = self.projection_commit_guard(|projections| {
+            projections.check_rename(self, source.0, source.1, target.0, target.1)
+        })?;
         let (result, attrs) =
             meta.promote_scratch_entry(source, target, source_ino, &frozen.frozen, replace)?;
         namespace_mutations.record_rename(source.0, source.1, target.0, target.1, source_ino);
+        drop(rename_guard);
         self.bump_acl_namespace_epoch();
         // Unlike automatic promotion, explicit rename leaves open-handle attrs
         // alone and drops cached attrs right before the payload hand-off.

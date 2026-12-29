@@ -746,6 +746,14 @@ impl StudioVfs {
             .active_trash_root_ino
             .store(trash_root, Ordering::Release);
         let meta = self.sync_meta();
+        let rename_guard = self.projection_commit_guard(|projections| {
+            projections
+                .clone()
+                .check_rename(self, parent, name, target_parent, target_name)?;
+            // Retention removes the source even if a competing rename has just made
+            // the trash parent an ordinary directory, which is safe for a rename.
+            projections.check_rmdir(self, parent, name)
+        })?;
         let source_ino = meta.lookup(parent, name)?.ino;
         let receipt = meta.next_inode()?;
         let store = meta
@@ -753,6 +761,7 @@ impl StudioVfs {
             .ok_or(VfsError::OperationNotSupported)?;
         store.retain_namespace_entry(parent, name, store_dir, receipt)?;
         namespace_mutations.record_removal(parent, name, [source_ino]);
+        drop(rename_guard);
         self.cleanup_posix_draft_trashinfo(target_parent, target_name);
         self.bump_acl_namespace_epoch();
         self.bump_trash_view_generations(receipt);
