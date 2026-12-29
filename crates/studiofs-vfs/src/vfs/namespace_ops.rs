@@ -2717,6 +2717,15 @@ impl StudioVfs {
     }
 
     pub(super) fn lookup_component_impl(&self, parent: Ino, name: &[u8]) -> VfsResult<InodeAttr> {
+        if let Some(registry) = self.projections()
+            && let Some(result) = registry.lookup(self, parent, name)
+        {
+            return result;
+        }
+        self.lookup_local_component(parent, name)
+    }
+
+    pub(super) fn lookup_local_component(&self, parent: Ino, name: &[u8]) -> VfsResult<InodeAttr> {
         self.reject_snapshot_root(parent)?;
         self.enforce_access(parent, AccessLevel::ReadOnly)?;
         super::validate_component(name)?;
@@ -3112,6 +3121,9 @@ impl StudioVfs {
         }
 
         self.append_snapshot_roots(ino, &mut entries, &mut attrs_by_ino)?;
+        if let Some(registry) = self.projections() {
+            registry.append(self, ino, &mut entries, &mut attrs_by_ino);
+        }
         Ok((entries, attrs_by_ino))
     }
 
@@ -3167,6 +3179,11 @@ impl StudioVfs {
     /// blocked entries when necessary, and hydrates the attribute cache.
     pub fn readdir(&self, ino: Ino) -> VfsResult<Vec<DirEntry>> {
         self.reject_snapshot_root(ino)?;
+        if super::byos::contains(ino)
+            && let Some(registry) = self.projections()
+        {
+            return registry.list(self, ino, false).map(|(entries, _)| entries);
+        }
         self.reject_private_store_dir(ino)?;
         if let Some(listing) = self.trash_container_listing(ino)? {
             return Ok(listing
@@ -3197,6 +3214,18 @@ impl StudioVfs {
     /// Read directory entries and child attributes from the same metadata batch.
     pub fn readdir_with_attrs(&self, ino: Ino) -> VfsResult<Vec<super::DirEntryWithAttr>> {
         self.reject_snapshot_root(ino)?;
+        if super::byos::contains(ino)
+            && let Some(registry) = self.projections()
+        {
+            let (entries, mut attrs) = registry.list(self, ino, true)?;
+            return Ok(entries
+                .into_iter()
+                .map(|entry| super::DirEntryWithAttr {
+                    attr: attrs.remove(&entry.ino),
+                    entry,
+                })
+                .collect());
+        }
         self.reject_private_store_dir(ino)?;
         if let Some(listing) = self.trash_container_listing(ino)? {
             return Ok(listing

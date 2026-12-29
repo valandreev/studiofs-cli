@@ -4271,6 +4271,7 @@ pub struct WritePathSample {
 /// On a current-thread runtime, use the same blocking-pool dispatch.
 /// Calling directly on its scheduler returns `VfsError::OperationNotSupported`.
 pub struct StudioVfs {
+    byos: byos::Namespace,
     barriers: path_status::BarrierRegistry,
     ignore_rules: ignore_rules::IgnoreRules,
     /// Preferred metadata execution boundary for hot-path call sites.

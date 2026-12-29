@@ -33,7 +33,8 @@ fn readonly() -> VfsError {
 }
 
 pub(super) fn excluded(name: &[u8]) -> bool {
-    crate::vfs::reserved_projection_root(&key(name))
+    let folded = key(name);
+    folded == crate::vfs::RUNTIME_STATS_FILE_NAME || crate::vfs::reserved_projection_root(&folded)
 }
 
 impl<P: Provider> Projection<'_, P> {

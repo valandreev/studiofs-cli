@@ -570,7 +570,7 @@ fn same_slot_reattach_never_redirects_pending_or_old_handle() {
             let next = Projection::new(
                 view.vfs,
                 view.parent,
-                view.name,
+                &view.name,
                 uuid::Uuid::nil(),
                 Identity {
                     generation: 2,

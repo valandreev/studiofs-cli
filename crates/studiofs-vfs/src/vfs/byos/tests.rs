@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use studiofs_data::store::byos::{Entry, Error, Object, Page};
 
 #[derive(Default)]
-struct Fake {
+pub(super) struct Fake {
     calls: AtomicUsize,
     stats: AtomicUsize,
     hold: std::sync::atomic::AtomicBool,
@@ -975,5 +975,155 @@ fn registry_merged_routes_check_both_operands_and_owners() {
         assert_eq!(route(Flush(right)).unwrap(), Action::Done);
         assert_eq!(route(Mkdir(alias)).unwrap(), Action::Local);
         protected(route(Rmdir(Slot(ROOT_INO, b"parent"))));
+    });
+}
+
+#[test]
+fn shared_namespace_routes_distinct_roots_and_retires_only_one() {
+    fixture(async |vfs, parent| {
+        let local = vfs.mkdir(parent, b"local", 0, 0, 0o755).unwrap().ino;
+        assert!(vfs.lookup(parent, b"Mount").is_err());
+        let first = view(vfs, parent);
+        let second = binding(vfs, parent, "Other", 2, 2);
+        let roots = [first.root, second.root];
+        let registry = registry::Registry::new(vec![first, second]).unwrap();
+        registry.install_fixture();
+        let entries = vfs.readdir(parent).unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.ino).collect::<Vec<_>>(),
+            [roots[0], roots[1], local]
+        );
+        let mut files = Vec::new();
+        for entry in entries {
+            let attr = vfs.lookup(parent, &entry.name).unwrap();
+            assert_eq!(attr.ino, entry.ino);
+            if attr.ino == local {
+                continue;
+            }
+            assert_eq!(vfs.getattr(attr.ino).unwrap().mode, 0o555);
+            let children = vfs.readdir_with_attrs(attr.ino).unwrap();
+            assert_eq!(children.len(), 2);
+            let file = vfs.lookup(attr.ino, b"z").unwrap();
+            assert_eq!(children[1].attr.as_ref().unwrap().ino, file.ino);
+            assert_eq!(children[1].attr.as_ref().unwrap().size, 5);
+            assert_eq!(vfs.getattr(file.ino).unwrap().mode, 0o444);
+            let dir = vfs.lookup(attr.ino, b"dir").unwrap();
+            assert_eq!(
+                vfs.readdir(dir.ino).unwrap()[0].ino,
+                vfs.lookup(dir.ino, b"x").unwrap().ino
+            );
+            protected(registry.route(Write(file.ino)));
+            files.push(file.ino);
+        }
+        assert_ne!(files[0], files[1]);
+        let first = registry.owner(roots[0]).unwrap();
+        assert!(first.retire(first.identity));
+        assert!(vfs.lookup(parent, b"Mount").is_err());
+        assert!(vfs.getattr(files[0]).is_err());
+        assert!(vfs.readdir(roots[0]).is_err());
+        assert_eq!(vfs.getattr(files[1]).unwrap().ino, files[1]);
+        let entries = vfs.readdir_with_attrs(parent).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].attr.as_ref().unwrap().ino, roots[1]);
+    });
+}
+
+#[test]
+fn shared_namespace_checks_warm_access_and_ordinary_collisions() {
+    fixture(async |vfs, parent| {
+        let first = view(vfs, parent);
+        let root = first.root;
+        let trash = binding(vfs, ROOT_INO, ".Trash-123", 2, 2);
+        let blocked = trash.root;
+        registry::Registry::new(vec![first, trash])
+            .unwrap()
+            .install_fixture();
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+        assert!(vfs.lookup(parent, b"MOUNT").is_err());
+        assert!(vfs.lookup(ROOT_INO, b".Trash-123").is_err());
+        assert!(
+            !vfs.readdir(ROOT_INO)
+                .unwrap()
+                .iter()
+                .any(|e| e.ino == blocked)
+        );
+        vfs.set_acl_rule(parent, "*", AccessLevel::ReadOnly)
+            .unwrap();
+        let file = vfs.lookup(root, b"z").unwrap().ino;
+        vfs.set_acl_rule(parent, "*", AccessLevel::NoAccess)
+            .unwrap();
+        assert!(vfs.getattr(file).is_err());
+        assert!(vfs.lookup(root, b"z").is_err());
+        assert!(vfs.readdir(root).is_err());
+        assert!(vfs.readdir(parent).unwrap().is_empty());
+        vfs.set_acl_rule(parent, "*", AccessLevel::ReadWrite)
+            .unwrap();
+        let local = vfs.mkdir(parent, b"MOUNT", 0, 0, 0o755).unwrap().ino;
+        assert_eq!(vfs.lookup(parent, b"MOUNT").unwrap().ino, local);
+        assert!(vfs.lookup(parent, b"Mount").is_err());
+        assert!(vfs.getattr(file).is_err());
+        assert_eq!(vfs.readdir(parent).unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn shared_namespace_preserves_scratch_and_does_not_wait_for_listing() {
+    fixture(async |vfs, parent| {
+        let first = view(vfs, parent);
+        let root = first.root;
+        let second = binding(vfs, parent, "Other", 2, 2);
+        let registry = registry::Registry::new(vec![first, second]).unwrap();
+        registry.install_fixture();
+        let owner = registry.owner(root).unwrap();
+        owner.provider.hold.store(true, Ordering::Relaxed);
+        assert!(matches!(vfs.readdir(root), Err(VfsError::WouldBlock)));
+        assert!(vfs.lookup(parent, b"Other").is_ok());
+        owner.provider.hold.store(false, Ordering::Relaxed);
+        assert_eq!(vfs.readdir(root).unwrap().len(), 2);
+        vfs.sync_meta()
+            .create_scratch_entry(
+                parent,
+                b"MOUNT",
+                &InodeAttr::new_file(100, parent, 0, 0, 0o644),
+            )
+            .unwrap();
+        assert!(vfs.getattr(root).is_err());
+        assert!(vfs.lookup(parent, b"Mount").is_err());
+        assert_eq!(vfs.lookup(parent, b"MOUNT").unwrap().ino, 100);
+        assert!(
+            !vfs.readdir_with_attrs(parent)
+                .unwrap()
+                .iter()
+                .any(|e| e.entry.ino == root)
+        );
+    });
+}
+
+#[test]
+fn shared_namespace_cannot_redirect_an_indexed_binding() {
+    fixture(async |vfs, parent| {
+        let registry = registry::Registry::new(vec![view(vfs, parent)]).unwrap();
+        registry.install_fixture();
+        let owner = registry.slot(parent, b"Mount").unwrap();
+        assert!(registry::Registry::new(vec![owner]).is_err());
+    });
+}
+
+#[test]
+fn shared_namespace_runtime_stats_has_no_projected_alias() {
+    fixture(async |vfs, _| {
+        let stats = binding(vfs, ROOT_INO, ".STUDIOFS-RUNTIME-STATS", 1, 1);
+        let root = stats.root;
+        registry::Registry::new(vec![stats])
+            .unwrap()
+            .install_fixture();
+        assert_eq!(
+            vfs.lookup(ROOT_INO, crate::vfs::RUNTIME_STATS_FILE_NAME)
+                .unwrap()
+                .ino,
+            crate::vfs::RUNTIME_STATS_FILE_INO
+        );
+        assert!(vfs.getattr(root).is_err());
+        assert!(vfs.readdir(root).is_err());
     });
 }

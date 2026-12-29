@@ -26,6 +26,8 @@ use unicode_normalization::UnicodeNormalization;
 
 mod cache;
 mod inventory;
+mod namespace;
+pub(super) use namespace::Namespace;
 mod policy;
 mod read;
 mod registry;
@@ -149,9 +151,21 @@ impl<I> Epoch<I> {
 
 struct Projection<'a, P: Provider> {
     vfs: &'a StudioVfs,
+    binding: Arc<Binding<P>>,
+}
+
+impl<P: Provider> std::ops::Deref for Projection<'_, P> {
+    type Target = Binding<P>;
+    fn deref(&self) -> &Self::Target {
+        &self.binding
+    }
+}
+
+// A VFS owns bindings. Only an operation borrows the VFS for local authority.
+struct Binding<P: Provider> {
     volume: uuid::Uuid,
     parent: Ino,
-    name: &'a str,
+    name: String,
     identity: Identity,
     root: Ino,
     provider: P,
@@ -164,7 +178,7 @@ impl<'a, P: Provider> Projection<'a, P> {
     fn new(
         vfs: &'a StudioVfs,
         parent: Ino,
-        name: &'a str,
+        name: &str,
         volume: uuid::Uuid,
         identity: Identity,
         provider: P,
@@ -172,11 +186,10 @@ impl<'a, P: Provider> Projection<'a, P> {
         super::validate_name(name.as_bytes())?;
         let mut nodes = Nodes::default();
         let root = nodes.intern(parent, String::new(), true)?.attr.ino;
-        let view = Self {
-            vfs,
+        let binding = Binding {
             volume,
             parent,
-            name,
+            name: name.into(),
             identity,
             root,
             provider,
@@ -190,6 +203,10 @@ impl<'a, P: Provider> Projection<'a, P> {
             ),
             nodes: Mutex::new(nodes),
             active: Mutex::new(Lifecycle::Live(Epoch::new(Arc::new(())))),
+        };
+        let view = Self {
+            vfs,
+            binding: Arc::new(binding),
         };
         view.invalidate_slot();
         Ok(view)
@@ -251,7 +268,7 @@ impl<'a, P: Provider> Projection<'a, P> {
             .into_iter()
             .find(|entry| entry.name == name)
             .ok_or_else(hidden)?;
-        let attr = self.vfs.lookup(self.parent, name)?;
+        let attr = self.vfs.lookup_local_component(self.parent, name)?;
         if attr.ino != entry.ino {
             return Err(hidden());
         }
@@ -492,7 +509,7 @@ impl<'a, P: Provider> Projection<'a, P> {
     async fn lookup(&self, parent: Ino, name: &[u8]) -> VfsResult<InodeAttr> {
         if self.slot(parent, name) {
             if self.retired() {
-                return self.vfs.lookup(parent, name);
+                return self.vfs.lookup_local_component(parent, name);
             }
             self.check_parent()?;
             if self.occupied()? {
@@ -504,7 +521,7 @@ impl<'a, P: Provider> Projection<'a, P> {
             return self.getattr(self.root).await;
         }
         if !contains(parent) {
-            return self.vfs.lookup(parent, name);
+            return self.vfs.lookup_local_component(parent, name);
         }
         self.run(async |epoch| {
             let dir = self.resolve(epoch, parent).await?;
