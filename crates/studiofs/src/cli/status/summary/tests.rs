@@ -291,3 +291,33 @@ fn tier_presentation_health_round_trip() {
         }
     }
 }
+
+#[test]
+fn byos_status_exposes_only_attachment_metadata() {
+    let mut value = serde_json::to_value(DiagnosticsHealthSnapshot::default()).unwrap();
+    assert!(value.get("byos").is_none());
+    let row = serde_json::json!({
+        "path":"renders", "attachment_id":"00000000-0000-0000-0000-000000000001",
+        "generation":42,"bucket":"fixture-bucket","prefix":"frames/",
+        "credential_state":"missing","health":"unavailable","skipped_incompatible_names":13
+    });
+    value["byos"] = serde_json::json!([row]);
+    value["byos"][0]["private"] = serde_json::json!("fixture-marker");
+    let health: DiagnosticsHealthSnapshot = serde_json::from_value(value).unwrap();
+    assert_eq!(serde_json::to_value(&health).unwrap()["byos"][0], row);
+    let text = render(&classify(Some(&health), None, 0), Some(&health), None);
+    for part in [
+        "BYOS",
+        "renders",
+        "00000000-0000-0000-0000-000000000001",
+        "42",
+        "fixture-bucket",
+        "frames/",
+        "missing",
+        "unavailable",
+        "13",
+    ] {
+        assert!(text.contains(part), "{part}");
+    }
+    assert!(!text.contains("fixture-marker"));
+}

@@ -102,6 +102,7 @@ pub fn vfs_err_to_errno(error: &VfsError) -> i32 {
         BridgeVfsErrorKind::RepairRequired => libc::ENOTRECOVERABLE,
         BridgeVfsErrorKind::RemoteUnavailable => libc::EHOSTUNREACH,
         BridgeVfsErrorKind::InsufficientResources => libc::ENOMEM,
+        BridgeVfsErrorKind::ReadOnlyFilesystem => libc::EROFS,
         BridgeVfsErrorKind::StorageFull => libc::ENOSPC,
         BridgeVfsErrorKind::DataCorruption
         | BridgeVfsErrorKind::CriticalRuntimeFailure
@@ -184,6 +185,12 @@ mod tests {
             vfs_err_to_errno(&VfsError::Meta(MetaError::InodeNotFound(2))),
             libc::ENOENT
         );
+    }
+
+    #[test]
+    fn read_only_filesystem_maps_to_native_error() {
+        let err = VfsError::Io(std::io::ErrorKind::ReadOnlyFilesystem.into());
+        assert_eq!(vfs_err_to_errno(&err), libc::EROFS);
     }
 
     #[test]

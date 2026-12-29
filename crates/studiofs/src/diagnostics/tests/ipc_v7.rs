@@ -12,7 +12,8 @@ fn negotiates_highest_common_version() {
         (Some(5), 5),
         (Some(6), 6),
         (Some(7), 7),
-        (Some(8), 7),
+        (Some(8), 8),
+        (Some(9), 8),
     ] {
         let reply = execute_request(
             DiagnosticsRequest::SessionInfo {
@@ -616,3 +617,100 @@ fn released_binary_status_and_wait_against_v7() {
 }
 
 mod tier;
+
+#[test]
+fn byos_gate_authenticates_and_never_echoes_input() {
+    let fixture = ContractVfsFixture::new("byos-gate").unwrap();
+    serve(&fixture, async |d| {
+        for operation in ["connect", "disconnect"] {
+            let request = json!({"type":"byos","operation":operation,"path":"fixture-slot"});
+            for (version, field, expected) in [
+                (7, None, "unsupported"),
+                (8, Some("auth_token"), "unauthorized"),
+                (8, Some("credentials"), "invalid_request"),
+                (8, None, "feature_unavailable"),
+            ] {
+                let mut peer = connect(&d, Some(version)).await;
+                let mut frame = request.clone();
+                if let Some(field) = field {
+                    frame[field] = json!("fixture-marker");
+                }
+                write(&mut peer, &d, frame).await;
+                let response = reply(&mut peer).await;
+                assert_eq!(response["code"], expected);
+                assert!(!response.to_string().contains("fixture"));
+            }
+        }
+        let error = LocalDiagnosticsClient::new(d.clone())
+            .byos(ByosOperation::Disconnect, "slot".into())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<DiagnosticsClientError>(),
+            Some(&byos_unavailable())
+        );
+        LocalDiagnosticsClient::new(d).health().await.unwrap();
+    });
+}
+
+#[tokio::test]
+async fn byos_client_only_sends_path_and_operation_after_negotiation() {
+    let dir = mounts_dir_temp();
+    for version in [5, 6, 7, 8] {
+        let mut session = static_source().session_info();
+        session.protocol_version = version;
+        session.pid = std::process::id();
+        let d = discovery_from_source(
+            session.clone(),
+            endpoint_for(dir.path(), &Uuid::new_v4().to_string(), session.pid),
+        );
+        let LocalDiagnosticsEndpoint::UnixSocket { path } = &d.endpoint;
+        let listener = UnixListener::bind(path).unwrap();
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut peer = BufReader::new(stream);
+            let offer = reply(&mut peer).await;
+            assert_eq!(offer["type"], "session_info");
+            assert_eq!(offer["max_protocol_version"], 8);
+            write(
+                &mut peer,
+                &d,
+                json!({"type":"session_info","session": session}),
+            )
+            .await;
+            if version < 8 {
+                assert!(peer.fill_buf().await.unwrap().is_empty());
+            } else {
+                let mut request = reply(&mut peer).await;
+                let auth = request
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("auth_token")
+                    .unwrap();
+                assert!(auth == d.auth_token);
+                assert_eq!(
+                    request,
+                    json!({"type":"byos","operation":"connect","path":"slot"})
+                );
+                write(
+                    &mut peer,
+                    &d,
+                    json!({"type":"error","code":"feature_unavailable","message":"fixture-marker"}),
+                )
+                .await;
+            }
+        };
+        let client = LocalDiagnosticsClient::new(d.clone());
+        let (_, result) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(server, client.byos(ByosOperation::Connect, "slot".into()))
+        })
+        .await
+        .unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<DiagnosticsClientError>(),
+            Some(&byos_unavailable())
+        );
+        fs::remove_file(path).unwrap();
+    }
+}

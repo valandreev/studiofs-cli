@@ -4,6 +4,7 @@ use bytes::Bytes;
 use disk::Disk;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashMap, fmt::Write, io, num::NonZeroU64, ops::Range, path::Path, sync::Arc,
 };
@@ -20,7 +21,8 @@ pub struct Attachment {
     volume: Uuid,
     id: Uuid,
     generation: NonZeroU64,
-    retired: Mutex<bool>,
+    retired: Arc<AtomicBool>,
+    delivery: Mutex<()>,
 }
 
 impl Attachment {
@@ -29,11 +31,27 @@ impl Attachment {
             volume,
             id,
             generation,
-            retired: Mutex::new(false),
+            retired: Arc::default(),
+            delivery: Mutex::new(()),
         }
     }
     pub fn retire(&self) {
-        *self.retired.lock() = true;
+        let _delivery = self.delivery.lock();
+        self.retired.store(true, Ordering::Release);
+    }
+
+    fn prefix(&self) -> String {
+        let digest = Sha256::new()
+            .chain_update(b"studiofs/byos/owner/v1")
+            .chain_update(self.volume.as_bytes())
+            .chain_update(self.id.as_bytes())
+            .chain_update(self.generation.get().to_be_bytes())
+            .finalize();
+        let mut prefix = String::with_capacity(64);
+        for byte in digest {
+            write!(prefix, "{byte:02x}").unwrap();
+        }
+        prefix
     }
 }
 
@@ -117,6 +135,18 @@ pub struct RangeCache {
     readers: Semaphore,
 }
 impl RangeCache {
+    /// Remove at most eight chunks per call. The replay owner should await
+    /// another batch while true. Cancellation leaves the rest in the LRU.
+    pub async fn reclaim_retired(&self, a: &Attachment) -> io::Result<bool> {
+        if !a.retired.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let prefix = a.prefix();
+        let disk = self.disk.clone();
+        tokio::task::spawn_blocking(move || disk.lock().reclaim(&prefix))
+            .await
+            .map_err(io::Error::other)?
+    }
     /// Open off the async executor. Budget counts content and checksum bytes.
     pub fn open(root: &Path, budget: u64, entries: usize) -> io::Result<Self> {
         Ok(Self {
@@ -136,6 +166,7 @@ impl RangeCache {
 
     fn claim(&self, a: &Attachment, obj: &Object<'_>, r: &Range<u64>) -> Vec<Chunk<'_>> {
         let digest = obj.digest(a);
+        let prefix = a.prefix();
         // Claim the entire batch atomically. Followers only depend on earlier
         // batches, so two overlapping reads can never wait on each other.
         let mut flights = self.flights.lock();
@@ -143,7 +174,7 @@ impl RangeCache {
             .map(|index| {
                 let start = index * CHUNK;
 
-                let mut key = String::with_capacity(64);
+                let mut key = prefix.clone();
                 for byte in digest.clone().chain_update(index.to_be_bytes()).finalize() {
                     write!(key, "{byte:02x}").unwrap();
                 }
@@ -182,7 +213,7 @@ impl RangeCache {
             .acquire()
             .await
             .map_err(|_| Error::Interrupted)?;
-        if *a.retired.lock() {
+        if a.retired.load(Ordering::Acquire) {
             return Err(Error::Retired);
         }
         let obj = source.object();
@@ -205,8 +236,8 @@ impl RangeCache {
                 output.extend_from_slice(&bytes[start..end]);
             }
         }
-        let retired = a.retired.lock();
-        if *retired {
+        let _delivery = a.delivery.lock();
+        if a.retired.load(Ordering::Acquire) {
             return Err(Error::Retired);
         }
         Ok(deliver(&output))
@@ -263,7 +294,7 @@ impl RangeCache {
                 j += 1
             }
             let end = chunks[j - 1].range.end;
-            if *a.retired.lock() {
+            if a.retired.load(Ordering::Acquire) {
                 return Err(Error::Retired);
             }
             let mut data = source
@@ -281,13 +312,18 @@ impl RangeCache {
             i = j;
         }
         // No disk admission or sharing until every conditioned response passed.
-        if *a.retired.lock() {
+        if a.retired.load(Ordering::Acquire) {
             return Err(Error::Retired);
         }
         if !writes.is_empty() {
+            let retired = a.retired.clone();
             let disk = self.disk.clone();
             tokio::task::spawn_blocking(move || {
                 let mut disk = disk.lock();
+                // Serialized with reclaim, including after caller cancellation.
+                if retired.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 writes
                     .into_iter()
                     .try_for_each(|(key, bytes)| disk.put(key, &bytes))

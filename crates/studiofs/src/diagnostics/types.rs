@@ -200,6 +200,8 @@ impl<'de> Deserialize<'de> for DiagnosticsWritePath {
 pub(crate) struct DiagnosticsHealthSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<crate::tier_status::Tier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub byos: Vec<ByosAttachmentStatus>,
     pub generated_unix_ms: u64,
     pub ingress: VfsIngressStats,
     pub upload: DiagnosticsUpload,
@@ -237,6 +239,8 @@ pub(crate) struct DiagnosticsProcessSnapshot {
 pub(crate) struct DiagnosticsRuntimeSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<crate::tier_status::Tier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub byos: Vec<ByosAttachmentStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_scrub: Option<studiofs_vfs::VfsCacheScrubSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,6 +281,7 @@ impl DiagnosticsRuntimeSnapshot {
             logical_quota: None,
             schema_version: DIAGNOSTICS_RUNTIME_SNAPSHOT_SCHEMA_VERSION,
             tier: health.tier,
+            byos: health.byos,
             generated_unix_ms: health.generated_unix_ms,
             sync_safety: health.sync_safety,
             process: DiagnosticsProcessSnapshot::default(),
@@ -712,4 +717,65 @@ pub(super) struct SafeActionAuditBody {
     pub(super) artifact: Option<ProfileArtifactRecord>,
     pub(super) error: Option<String>,
     pub(super) audit_error: Option<String>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ByosOperation {
+    Connect,
+    Disconnect,
+}
+
+pub(crate) fn byos_unavailable() -> DiagnosticsClientError {
+    DiagnosticsClientError {
+        code: "feature_unavailable".into(),
+        message: "BYOS is disabled until all supported writers can protect attachment paths (ADR 0024). Wait for a compatible release. Do not supply credentials.".into(),
+    }
+}
+
+/// Only public attachment metadata. Never include provider errors or credential references.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ByosAttachmentStatus {
+    pub path: String,
+    pub attachment_id: Uuid,
+    pub generation: u64,
+    pub bucket: String,
+    pub prefix: String,
+    pub credential_state: ByosCredentialState,
+    pub health: ByosHealth,
+    pub skipped_incompatible_names: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ByosCredentialState {
+    Present,
+    Missing,
+    Revoked,
+}
+
+impl ByosCredentialState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Missing => "missing",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ByosHealth {
+    Healthy,
+    Unavailable,
+}
+
+impl ByosHealth {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Unavailable => "unavailable",
+        }
+    }
 }

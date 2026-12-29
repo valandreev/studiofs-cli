@@ -542,3 +542,163 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires disposable STUDIOFS_TEST_REDIS_URL"]
+async fn byos_policy_valkey() {
+    use crate::redis_engine::{
+        keyspace::RedisKeyPrefix,
+        lua_library::{
+            LuaPruneRequest, LuaRegisterSession, decode_prune_reply, decode_register_session_reply,
+            decode_validate_reply, prune_event_log_cmd, register_session_cmd,
+            validate_publication_session_cmd,
+        },
+        metadata_admin::RedisMetadataAdminBackend,
+    };
+    use crate::shared_metadata::{
+        admin::SharedMetadataAdminBackend,
+        error::{MaintenanceFenceReason, PublicationFenceReason},
+        types::PublicationFence,
+    };
+    use uuid::Uuid;
+    let url = std::env::var("STUDIOFS_TEST_REDIS_URL").expect("disposable Valkey required");
+    let prefix = format!("sfs:test:{}", Uuid::new_v4());
+    let mut admin = RedisMetadataAdminBackend::connect(&url, &prefix)
+        .await
+        .unwrap();
+    admin.provision_schema().await.unwrap();
+    let mut conn = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let keys = VolumeKeys::new(&RedisKeyPrefix::new(&prefix).unwrap(), 1).unwrap();
+    let uuid = Uuid::new_v4().to_string();
+    // Minimal 0.2.7 head before the first policy materialization.
+    redis::cmd("HSET")
+        .arg(&keys.meta)
+        .arg(&[
+            "uuid",
+            &uuid,
+            "state",
+            "active",
+            "metadata_format_version",
+            "7",
+            "write_requirement",
+            "1",
+            "publication_epoch",
+            "0",
+            "checkpoint_publication_state",
+            "published",
+            "version",
+            "0",
+            "checkpoint_version",
+            "0",
+            "event_log_prune_floor",
+            "0",
+            "total_event_payload_bytes",
+            "0",
+            "checkpoint_total_event_bytes",
+            "0",
+        ])
+        .query_async::<()>(&mut conn)
+        .await
+        .unwrap();
+    let (actor, steps) =
+        crate::volume_protocol::byos_policy::fixture(MetadataBackend::RedisCompatible);
+    let mut epoch = 0;
+    for step in steps {
+        let report = admin
+            .execute_feature_cutover(
+                1,
+                &uuid,
+                Some(epoch),
+                &step,
+                &actor,
+                "policy-proof",
+                &CutoverLocalState::default(),
+            )
+            .await
+            .unwrap();
+        epoch = report.next_epoch;
+    }
+    assert_eq!(epoch, 5);
+    let gates: (u64, u16, u64) = redis::cmd("HMGET")
+        .arg(&keys.meta)
+        .arg(&["publication_epoch", "write_requirement", "version"])
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(gates, (5, 2, 0));
+    let session_id = Uuid::new_v4();
+    let registered = register_session_cmd(keys.session_keys(), &LuaRegisterSession {
+        session_id: session_id.to_string(), owner: "proof".into(), build: "proof".into(),
+        capabilities_json: serde_json::json!({"volume_format_min":7,"volume_format_max":7,"write_requirement_max":2,"read":actor.read,"write":actor.write,"maintain":actor.maintain}).to_string(),
+        ttl_ms: 60000, expected_policy_epoch: epoch,
+    }).query_async(&mut conn).await.unwrap();
+    let lease = decode_register_session_reply(registered).unwrap();
+    let capable = PublicationFence {
+        expected_format_version: 7,
+        policy_epoch: epoch,
+        write_requirement: 2,
+        session_id,
+        session_owner: "proof".into(),
+        session_fencing_token: lease.fencing_token,
+    };
+    let admitted = validate_publication_session_cmd(keys.validate_session_keys(), &capable)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    decode_validate_reply(admitted).unwrap();
+    for (policy_epoch, write_requirement, reason) in [
+        (
+            4,
+            2,
+            PublicationFenceReason::PolicyEpochStale {
+                expected: 4,
+                found: 5,
+            },
+        ),
+        (
+            5,
+            1,
+            PublicationFenceReason::WriteRequirementNewer {
+                found: 2,
+                supported: 1,
+            },
+        ),
+    ] {
+        let value = validate_publication_session_cmd(
+            keys.validate_session_keys(),
+            &PublicationFence {
+                policy_epoch,
+                write_requirement,
+                ..capable.clone()
+            },
+        )
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+        assert!(
+            matches!(decode_validate_reply(value), Err(SharedMetadataError::PublicationFenced(found)) if found == reason)
+        );
+    }
+    let value = prune_event_log_cmd(
+        keys.prune_event_log_keys(),
+        &LuaPruneRequest {
+            maintenance_epoch: 5,
+            max_batches: 1,
+            maintain_capabilities: vec!["maintenance.payload_gc.v2".into()],
+        },
+    )
+    .query_async(&mut conn)
+    .await
+    .unwrap();
+    assert!(matches!(
+        decode_prune_reply(value),
+        Err(SharedMetadataError::MaintenanceFenced(
+            MaintenanceFenceReason::CapabilityMissing { .. }
+        ))
+    ));
+}

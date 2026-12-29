@@ -2684,7 +2684,7 @@ impl SessionState {
     fn prepare_file_open(&self, attr: &InodeAttr, flags: c_int, fh: u64) -> LinuxFusePreparedOpen {
         let ino = attr.ino;
         let force_uncached =
-            self.vfs.is_runtime_stats_file_ino(ino) || self.vfs.is_generated_trash_record_ino(ino);
+            self.vfs.file_data_cache_participation(ino) == OsCacheParticipation::Disabled;
         let participation = if self.cache_policy == LinuxFuseCachePolicy::Direct || force_uncached {
             OsCacheParticipation::Disabled
         } else {
@@ -7584,6 +7584,38 @@ mod tests {
             .runtime()
             .block_on(fixture.vfs().release_fh(reader.fh))
             .expect("release reader");
+    }
+
+    #[test]
+    fn byos_file_data_bypasses_even_forced_kernel_cache() {
+        let fixture = studiofs_vfs::contract_harness::ContractVfsFixture::new("linux-byos-cache")
+            .expect("create VFS fixture");
+        let vfs = fixture.vfs();
+        let mut state = super::SessionState::new(
+            vfs.clone(),
+            fixture.runtime().handle().clone(),
+            false,
+            default_connection_config(),
+        );
+        state.cache_policy = super::LinuxFuseCachePolicy::Kernel;
+        let attr = vfs.create(1, b"ordinary", 1000, 1000, 0o644).unwrap();
+        // Supply a synthetic projected reply identity without mounting a projection.
+        for ino in [6 << 61, attr.ino] {
+            let fh = vfs
+                .open_file(attr.ino, studiofs_vfs::OpenFlags::RDONLY, false)
+                .unwrap();
+            let mut reply = attr.clone();
+            reply.ino = ino;
+            let prepared = state.prepare_file_open(&reply, libc::O_RDONLY, fh);
+            if ino == attr.ino {
+                assert!(!prepared.cache.direct_io);
+            } else {
+                assert!(prepared.cache.direct_io);
+                assert!(!prepared.cache.keep_cache);
+                assert_eq!(prepared.reason, studiofs_vfs::vfs::OsCacheReason::Disabled);
+            }
+            state.release(fh).unwrap();
+        }
     }
 
     #[test]
