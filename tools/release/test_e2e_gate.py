@@ -393,7 +393,7 @@ class QualificationTests(unittest.TestCase):
                                 row["runs"] = {f"{run}-{tag}-{b}": dict(passed=n, total_cells=n, failed=0, skipped=0)
                                                for tag in ("030", "034") for b, n in (("postgres", 4), ("valkey", 3))}
                         steps.append(row)
-                data = dict(source_commit="h", source_dirty=False, platform="linux", run_id_prefix=prefix,
+                data = dict(source_commit="h", source_dirty=False, platform=scope["platform"], run_id_prefix=prefix,
                             steps=steps, iterations_run=i, repeat=repeat, passed=True, complete=True)
                 directory = logs / "runs"
                 directory.mkdir(exist_ok=True)

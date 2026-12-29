@@ -154,6 +154,7 @@ StudioFS workspace
   ├── studiofs              CLI and runtime assembly
   ├── studiofs-meta         local metadata + PostgreSQL or Valkey replication
   ├── studiofs-data         S3 object I/O + object format
+  ├── studiofs-backup-ntfs  NTFS operations for headless backup on Windows
   ├── studiofs-cache        local payload backend + upload queue
   ├── studiofs-vfs          filesystem core
   ├── studiofs-bridge       shared platform-neutral bridge helpers
