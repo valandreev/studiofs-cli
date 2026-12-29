@@ -4361,3 +4361,155 @@ mod tests {
             .expect("symlink should wait for its deferred parent");
     }
 }
+
+#[cfg(test)]
+mod mounted_snapshot {
+    use std::fs;
+    use std::os::unix::fs::{DirEntryExt, MetadataExt};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    #[test]
+    #[ignore = "requires a native macFUSE mount"]
+    fn mounted_snapshot_placeholder() {
+        assert_eq!(
+            std::env::var("STUDIOFS_RUN_PLATFORM_BRIDGE_MOUNT_TESTS").as_deref(),
+            Ok("1")
+        );
+        let fixture =
+            studiofs_vfs::contract_harness::ContractVfsFixture::new("mac-snapshot").unwrap();
+        let expired = Arc::new(AtomicBool::new(false));
+        let vfs = fixture
+            .verified_snapshot_for_bridge(expired.clone())
+            .unwrap();
+        let expected = vfs.lookup(1, b"offline").unwrap();
+        let ordinary = vfs.lookup(1, b"ordinary").unwrap();
+        let mount = studiofs_test_support::workspace_target_tempdir("mac-snapshot-");
+        let path = mount.path();
+        let original = fs::metadata(path).unwrap();
+        let signal = super::MacFuseUnmountSignal::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let request = super::MacFuseMountRequest::new(
+            vfs,
+            fixture.runtime().handle().clone(),
+            path,
+            "Snapshot Test",
+        )
+        .with_read_only(true)
+        .with_run_in_foreground(true)
+        .with_signal_handling(super::SignalHandling::Disabled)
+        .with_unmount_signal(signal.clone())
+        .with_mount_ready_callback(move || {
+            let _ = tx.send(());
+        });
+        let worker = std::thread::spawn(move || super::mount_with_request(request));
+        let result = std::panic::catch_unwind(|| {
+            rx.recv_timeout(Duration::from_secs(15))
+                .expect("native mount readiness");
+            // The ready callback precedes session.run and kernel visibility.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while let Err(error) = fs::metadata(path.join("ordinary")) {
+                assert!(
+                    error.kind() == std::io::ErrorKind::NotFound
+                        && std::time::Instant::now() < deadline,
+                    "ordinary sentinel: {error}"
+                );
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+            let offline = path.join("offline");
+            let attr = fs::metadata(&offline).unwrap();
+            eprintln!(
+                "mounted offline inode={} mode={:o}",
+                attr.ino(),
+                attr.mode()
+            );
+            assert!(attr.is_dir());
+            assert_eq!(attr.ino(), expected.ino);
+            assert_eq!(attr.mode() & 0o777, 0o555);
+            assert_eq!(
+                fs::metadata(path.join("ordinary")).unwrap().ino(),
+                ordinary.ino
+            );
+            assert!(fs::read(path.join("ordinary")).unwrap().is_empty());
+            assert_eq!(
+                fs::File::create(path.join("new"))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EROFS)
+            );
+            let name = std::ffi::CString::new(offline.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: Both strings are terminated and null buffers request sizes only.
+            let get = unsafe {
+                libc::getxattr(
+                    name.as_ptr(),
+                    c"user.test".as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(get, -1);
+            let get_error = std::io::Error::last_os_error();
+            // SAFETY: The path remains live and a zero size requests only the length.
+            let list = unsafe { libc::listxattr(name.as_ptr(), std::ptr::null_mut(), 0, 0) };
+            assert_eq!(list, -1);
+            let list_error = std::io::Error::last_os_error();
+            let errors = [
+                ("opendir", fs::read_dir(&offline).err()),
+                ("read", fs::read(&offline).err()),
+                ("lookup", fs::metadata(offline.join("child")).err()),
+                ("child read", fs::read(offline.join("child")).err()),
+                ("getxattr", Some(get_error)),
+                ("listxattr", Some(list_error)),
+            ];
+            eprintln!("placeholder errors: {errors:?}");
+            let entries = fs::read_dir(path)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let mut roots = entries.iter().filter(|e| e.file_name() == "offline");
+            assert_eq!(roots.next().unwrap().ino(), expected.ino);
+            assert!(roots.next().is_none());
+            let mut pages = entries
+                .iter()
+                .map(|e| e.file_name())
+                .filter(|n| n.as_encoded_bytes().starts_with(b"page-"))
+                .collect::<Vec<_>>();
+            pages.sort();
+            assert_eq!(
+                pages,
+                (0..128)
+                    .map(|i| std::ffi::OsString::from(format!("page-{i:03}")))
+                    .collect::<Vec<_>>()
+            );
+            expired.store(true, Ordering::Release);
+            let denied = fs::metadata(path.join("uncached-after-expiry")).unwrap_err();
+            eprintln!("expired lookup: {denied}");
+            assert_eq!(denied.raw_os_error(), Some(libc::EACCES));
+            for (op, error) in errors {
+                assert_eq!(
+                    error.and_then(|e| e.raw_os_error()),
+                    Some(libc::EHOSTUNREACH),
+                    "{op}"
+                );
+            }
+        });
+        signal.request_unmount();
+        worker.join().unwrap().expect("native session");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !fs::metadata(path)
+            .is_ok_and(|m| (m.dev(), m.ino()) == (original.dev(), original.ino()))
+        {
+            assert!(std::time::Instant::now() < deadline, "mount still attached");
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        mount.close().unwrap();
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
