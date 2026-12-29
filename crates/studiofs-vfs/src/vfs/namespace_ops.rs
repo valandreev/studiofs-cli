@@ -4354,7 +4354,11 @@ impl StudioVfs {
         let mut last_target_ino = None;
         let (removed_ino, removed_attr) = loop {
             self.wait_for_deferred_namespace_entry(parent, name).await?;
-            let target_ino = meta.lookup(parent, name)?.ino;
+            let target = meta.lookup(parent, name)?;
+            let target_ino = target.ino;
+            if target.kind == FileType::Directory {
+                self.enforce_access(target_ino, AccessLevel::ReadWrite)?;
+            }
             if last_target_ino != Some(target_ino) {
                 retry_attempts = 0;
                 settle_attempts = 0;
@@ -4871,6 +4875,9 @@ impl StudioVfs {
                 "VFS rename target is ignored; unlinking source"
             );
             let source_attr = meta.get_attr(source_entry.ino)?;
+            if source_attr.kind == FileType::Directory {
+                self.enforce_access(source_entry.ino, AccessLevel::ReadWrite)?;
+            }
             self.enforce_no_known_foreign_hard_lock(source_entry.ino)?;
             if target_is_ignored_trash {
                 return self
@@ -4936,6 +4943,9 @@ impl StudioVfs {
         );
         self.enforce_no_known_foreign_hard_lock(source_entry.ino)?;
         let source_attr = meta.get_attr(source_entry.ino)?;
+        if source_attr.kind == FileType::Directory {
+            self.enforce_access(source_entry.ino, AccessLevel::ReadWrite)?;
+        }
         if self.is_scratch_inode(new_parent)? {
             return self
                 .demote_tracked_rename(
@@ -5015,10 +5025,19 @@ impl StudioVfs {
                 )
                 .await;
         }
-        if replace_if_exists
-            && let Ok(target_entry) = meta.lookup(new_parent, new_name)
-            && target_entry.ino != source_entry.ino
-        {
+        let displaced = if replace_if_exists {
+            match meta.lookup(new_parent, new_name) {
+                Ok(entry) if entry.ino != source_entry.ino => Some(entry),
+                Ok(_) | Err(MetaError::EntryNotFound { .. }) => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+        if let Some(target_entry) = displaced {
+            if target_entry.kind == FileType::Directory {
+                self.enforce_access(target_entry.ino, AccessLevel::ReadWrite)?;
+            }
             debug!(
                 parent,
                 name = %name_display,

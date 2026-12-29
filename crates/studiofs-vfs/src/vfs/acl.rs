@@ -472,6 +472,114 @@ mod tests {
         );
     }
 
+    fn assert_directory_denied(operation: impl FnOnce(&StudioVfs, Ino) -> VfsResult<()>) {
+        let tmp = studiofs_test_support::workspace_target_tempdir("acl-directory-");
+        let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "directory", VfsConfig::default());
+        let _guard = rt.enter();
+        let mkdir = |name: &[u8]| {
+            meta.create_dir(ROOT_INO, name, 1000, 1000, 0o755)
+                .unwrap()
+                .ino
+        };
+        let protected = mkdir(b"protected");
+        let writable = mkdir(b"writable");
+        let other = mkdir(b"other");
+        vfs.set_acl_rule(protected, "*", AccessLevel::ReadOnly)
+            .unwrap();
+
+        let result = operation(&vfs, other);
+        let bindings = (
+            vfs.lookup(ROOT_INO, b"protected"),
+            vfs.lookup(ROOT_INO, b"writable"),
+            vfs.lookup(ROOT_INO, b"renamed"),
+            vfs.lookup(other, b"moved"),
+        );
+        rt.block_on(vfs.shutdown(std::time::Duration::from_secs(2)))
+            .unwrap();
+        assert!(
+            matches!(result, Err(VfsError::Meta(MetaError::AccessDenied {
+            ino, required: AccessLevel::ReadWrite, actual: AccessLevel::ReadOnly, ..
+        })) if ino == protected),
+            "{result:?}"
+        );
+        assert_eq!(bindings.0.unwrap().ino, protected);
+        assert_eq!(bindings.1.unwrap().ino, writable);
+        for absent in [bindings.2, bindings.3] {
+            assert!(matches!(
+                absent,
+                Err(VfsError::Meta(MetaError::EntryNotFound { .. }))
+            ));
+        }
+    }
+
+    #[test]
+    fn directory_namespace_rejects_read_only_removal() {
+        assert_directory_denied(|vfs, _| vfs.rmdir(ROOT_INO, b"protected"));
+    }
+
+    #[test]
+    fn directory_namespace_rejects_read_only_rename() {
+        assert_directory_denied(|vfs, _| {
+            vfs.rename(ROOT_INO, b"protected", ROOT_INO, b"renamed", false)
+        });
+    }
+
+    #[test]
+    fn directory_namespace_rejects_read_only_move() {
+        assert_directory_denied(|vfs, other| {
+            vfs.rename(ROOT_INO, b"protected", other, b"moved", true)
+        });
+    }
+
+    #[test]
+    fn directory_namespace_rejects_read_only_replacement() {
+        assert_directory_denied(|vfs, _| {
+            vfs.rename(ROOT_INO, b"writable", ROOT_INO, b"protected", true)
+        });
+    }
+
+    #[test]
+    fn directory_namespace_preserves_inherited_and_parent_rights() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("acl-directory-rights-");
+        let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "rights", VfsConfig::default());
+        let _guard = rt.enter();
+        let parent = meta
+            .create_dir(ROOT_INO, b"parent", 1000, 1000, 0o755)
+            .unwrap()
+            .ino;
+        let child = meta
+            .create_dir(parent, b"child", 1000, 1000, 0o755)
+            .unwrap()
+            .ino;
+        meta.create_dir(ROOT_INO, b"destination", 1000, 1000, 0o755)
+            .unwrap();
+        vfs.set_acl_rule(parent, "*", AccessLevel::ReadOnly)
+            .unwrap();
+        assert_eq!(
+            vfs.effective_access_level(child).unwrap(),
+            AccessLevel::ReadOnly
+        );
+        vfs.set_acl_rule(child, "*", AccessLevel::ReadWrite)
+            .unwrap();
+        assert!(
+            matches!(vfs.rmdir(parent, b"child"), Err(VfsError::Meta(MetaError::AccessDenied { ino, .. })) if ino == parent)
+        );
+        assert!(
+            matches!(vfs.rename(ROOT_INO, b"destination", parent, b"child", true), Err(VfsError::Meta(MetaError::AccessDenied { ino, .. })) if ino == parent)
+        );
+        vfs.remove_acl_rule(child, "*").unwrap();
+        vfs.set_acl_rule(parent, "*", AccessLevel::ReadWrite)
+            .unwrap();
+        vfs.rename(parent, b"child", parent, b"renamed", false)
+            .unwrap();
+        vfs.rename(parent, b"renamed", ROOT_INO, b"destination", true)
+            .unwrap();
+        assert_eq!(vfs.lookup(ROOT_INO, b"destination").unwrap().ino, child);
+        vfs.rmdir(ROOT_INO, b"destination").unwrap();
+        rt.block_on(vfs.shutdown(std::time::Duration::from_secs(2)))
+            .unwrap();
+    }
+
     #[test]
     fn shared_file_access_follows_principal_across_creator_ids() {
         use super::super::OpenFlags;
