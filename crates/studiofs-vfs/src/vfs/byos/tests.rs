@@ -1346,3 +1346,31 @@ fn shared_namespace_review_excluded_ancestor_preserves_local_child() {
         vfs.rmdir(ROOT_INO, b"other").unwrap();
     });
 }
+
+#[test]
+fn shared_namespace_excluded_ancestor_allows_ordinary_creation() {
+    fixture(async |vfs, parent| {
+        let first = view(vfs, parent);
+        let source = vfs.create(parent, b"source", 0, 0, 0o644).unwrap();
+        vfs.rename(ROOT_INO, b"parent", ROOT_INO, b".trash", false)
+            .unwrap();
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+
+        let file = vfs.create(parent, b"Mount", 0, 0, 0o644).unwrap();
+        assert!(matches!(
+            vfs.mkdir(parent, b"mount", 0, 0, 0o755),
+            Err(VfsError::Meta(studiofs_meta::MetaError::EntryExists { .. }))
+        ));
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, file.ino);
+        vfs.unlink(parent, b"Mount").unwrap();
+
+        vfs.mkdir(parent, b"mount", 0, 0, 0o755).unwrap();
+        vfs.rmdir(parent, b"mount").unwrap();
+        vfs.symlink(parent, b"MOUNT", b"source", 0, 0).unwrap();
+        vfs.unlink(parent, b"MOUNT").unwrap();
+        vfs.link(source.ino, parent, b"mOUNT").unwrap();
+        assert_eq!(vfs.lookup(parent, b"mOUNT").unwrap().ino, source.ino);
+    });
+}
