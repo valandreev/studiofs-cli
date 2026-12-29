@@ -209,7 +209,7 @@ fn ancestor_cannot_be_removed() {
     });
 }
 
-fn protected(result: VfsResult<Action>) {
+fn protected(result: VfsResult<impl std::fmt::Debug>) {
     assert!(
         matches!(result,Err(VfsError::Io(ref e)) if e.kind()==ErrorKind::ReadOnlyFilesystem),
         "{result:?}"
@@ -1058,12 +1058,78 @@ fn shared_namespace_checks_warm_access_and_ordinary_collisions() {
         assert!(vfs.readdir(parent).unwrap().is_empty());
         vfs.set_acl_rule(parent, "*", AccessLevel::ReadWrite)
             .unwrap();
+        protected(vfs.mkdir(parent, b"MOUNT", 0, 0, 0o755));
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+        assert_eq!(vfs.getattr(file).unwrap().ino, file);
+        assert_eq!(vfs.readdir(parent).unwrap()[0].ino, root);
+    });
+}
+
+#[test]
+fn shared_namespace_preserves_preexisting_ordinary_collision() {
+    fixture(async |vfs, parent| {
         let local = vfs.mkdir(parent, b"MOUNT", 0, 0, 0o755).unwrap().ino;
+        let first = view(vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
         assert_eq!(vfs.lookup(parent, b"MOUNT").unwrap().ino, local);
         assert!(vfs.lookup(parent, b"Mount").is_err());
-        assert!(vfs.getattr(file).is_err());
+        assert!(vfs.getattr(root).is_err());
         assert_eq!(vfs.readdir(parent).unwrap().len(), 1);
     });
+}
+
+#[test]
+fn shared_namespace_rejects_ordinary_root_claims() {
+    fixture(async |vfs, parent| {
+        let first = view(vfs, parent);
+        let root = first.root;
+        let registry = registry::Registry::new(vec![first]).unwrap();
+        registry.install_fixture();
+        let source = vfs.create(parent, b"source", 0, 0, 0o644).unwrap();
+        protected(vfs.create(parent, b"Mount", 0, 0, 0o644));
+        protected(vfs.link(source.ino, parent, b"mount"));
+        protected(vfs.symlink(parent, b"MOUNT", b"source", 0, 0));
+        protected(vfs.rename(parent, b"source", parent, b"Mount", true));
+        assert_eq!(vfs.lookup(parent, b"source").unwrap().ino, source.ino);
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+        let first = registry.owner(root).unwrap();
+        assert!(first.retire(first.identity));
+        vfs.rename(parent, b"source", parent, b"Mount", true)
+            .unwrap();
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, source.ino);
+    });
+}
+
+#[test]
+fn shared_namespace_rejects_deferred_root_claims() {
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-");
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&temp, "byos");
+    let _guard = rt.enter();
+    let first = view(&vfs, ROOT_INO);
+    let root = first.root;
+    registry::Registry::new(vec![first])
+        .unwrap()
+        .install_fixture();
+    protected(vfs.create_with_deferred_metadata_admission(
+        ROOT_INO,
+        b"mount",
+        0,
+        0,
+        0o644,
+        rt.handle(),
+    ));
+    protected(vfs.mkdir_with_deferred_metadata_admission(
+        ROOT_INO,
+        b"Mount",
+        0,
+        0,
+        0o755,
+        rt.handle(),
+    ));
+    assert_eq!(vfs.lookup(ROOT_INO, b"Mount").unwrap().ino, root);
 }
 
 #[test]

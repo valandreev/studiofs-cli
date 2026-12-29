@@ -51,7 +51,7 @@ impl<P: Provider> Projection<'_, P> {
         Ok(())
     }
 
-    fn check_slot(&self, Slot(parent, name): Slot<'_>) -> VfsResult<()> {
+    pub(super) fn check_slot(&self, Slot(parent, name): Slot<'_>) -> VfsResult<()> {
         self.check_inode(parent)?;
         if self.slot(parent, name) && !self.retired() {
             self.check_parent()?;

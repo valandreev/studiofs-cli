@@ -17,6 +17,12 @@ pub(in crate::vfs) struct Files {
 }
 
 pub(in crate::vfs) trait Dispatch: Send + Sync {
+    fn check_destination(
+        self: Arc<Self>,
+        vfs: &StudioVfs,
+        parent: Ino,
+        name: &[u8],
+    ) -> VfsResult<()>;
     fn lookup(
         self: Arc<Self>,
         vfs: &StudioVfs,
@@ -65,6 +71,22 @@ impl<P: Provider> Projection<'_, P> {
 }
 
 impl<P: Provider> Dispatch for Index<P> {
+    fn check_destination(
+        self: Arc<Self>,
+        vfs: &StudioVfs,
+        parent: Ino,
+        name: &[u8],
+    ) -> VfsResult<()> {
+        if parent == ROOT_INO && policy::excluded(name) {
+            return Ok(());
+        }
+        let registry = Registry { vfs, index: self };
+        if let Some(view) = registry.slot(parent, name) {
+            view.check_slot(policy::Slot(parent, name))?;
+        }
+        Ok(())
+    }
+
     fn lookup(
         self: Arc<Self>,
         vfs: &StudioVfs,

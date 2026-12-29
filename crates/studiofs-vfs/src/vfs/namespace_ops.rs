@@ -156,11 +156,18 @@ impl StudioVfs {
         })
     }
 
-    fn reject_runtime_stats_entry_creation(&self, parent: Ino, name: &[u8]) -> VfsResult<()> {
+    fn check_projected_destination(&self, parent: Ino, name: &[u8]) -> VfsResult<()> {
+        if let Some(projections) = self.projections() {
+            projections.check_destination(self, parent, name)?;
+        }
+        Ok(())
+    }
+
+    fn reject_reserved_entry_creation(&self, parent: Ino, name: &[u8]) -> VfsResult<()> {
         if self.is_runtime_stats_file_name(parent, name) {
             return Err(Self::runtime_stats_entry_exists_error(parent, name));
         }
-        Ok(())
+        self.check_projected_destination(parent, name)
     }
 
     pub(super) fn reject_runtime_stats_entry_mutation(
@@ -3433,7 +3440,7 @@ impl StudioVfs {
         self.enforce_access(ino, AccessLevel::ReadOnly)?;
         self.enforce_access(new_parent, AccessLevel::ReadWrite)?;
         validate_name(new_name)?;
-        self.reject_runtime_stats_entry_creation(new_parent, new_name)?;
+        self.reject_reserved_entry_creation(new_parent, new_name)?;
         if self.is_retained_view_ino(ino)
             || self.is_retained_view_ino(new_parent)
             || self.is_trash_container_ino(ino)?
@@ -3620,7 +3627,7 @@ impl StudioVfs {
         let namespace_mutations = self.namespace_mutations();
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
         validate_name(name)?;
-        self.reject_runtime_stats_entry_creation(parent, name)?;
+        self.reject_reserved_entry_creation(parent, name)?;
         if self.is_retained_view_ino(parent) {
             return Err(VfsError::OperationNotSupported);
         }
@@ -3749,7 +3756,7 @@ impl StudioVfs {
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
         self.ensure_no_deferred_namespace_error(parent)?;
         validate_name(name)?;
-        self.reject_runtime_stats_entry_creation(parent, name)?;
+        self.reject_reserved_entry_creation(parent, name)?;
         if self.is_retained_view_ino(parent) {
             return Err(VfsError::OperationNotSupported);
         }
@@ -3869,7 +3876,7 @@ impl StudioVfs {
         let namespace_mutations = self.namespace_mutations();
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
         validate_name(name)?;
-        self.reject_runtime_stats_entry_creation(parent, name)?;
+        self.reject_reserved_entry_creation(parent, name)?;
         if self.is_retained_view_ino(parent) {
             return Err(VfsError::OperationNotSupported);
         }
@@ -3942,7 +3949,7 @@ impl StudioVfs {
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
         self.ensure_no_deferred_namespace_error(parent)?;
         validate_name(name)?;
-        self.reject_runtime_stats_entry_creation(parent, name)?;
+        self.reject_reserved_entry_creation(parent, name)?;
         if self.is_retained_view_ino(parent) {
             return Err(VfsError::OperationNotSupported);
         }
@@ -4053,7 +4060,7 @@ impl StudioVfs {
         // Fail fast on caller errors instead of waiting for the parent first.
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
         validate_name(name)?;
-        self.reject_runtime_stats_entry_creation(parent, name)?;
+        self.reject_reserved_entry_creation(parent, name)?;
         if self.is_retained_view_ino(parent) || self.is_trash_container_ino(parent)? {
             return Err(VfsError::OperationNotSupported);
         }
@@ -4072,7 +4079,7 @@ impl StudioVfs {
         let namespace_mutations = self.namespace_mutations();
         self.enforce_access(parent, AccessLevel::ReadWrite)?;
         validate_name(name)?;
-        self.reject_runtime_stats_entry_creation(parent, name)?;
+        self.reject_reserved_entry_creation(parent, name)?;
         if self.is_retained_view_ino(parent) || self.is_trash_container_ino(parent)? {
             return Err(VfsError::OperationNotSupported);
         }
@@ -4723,6 +4730,7 @@ impl StudioVfs {
         validate_name(new_name)?;
         self.reject_runtime_stats_entry_mutation(parent, name)?;
         self.reject_runtime_stats_entry_mutation(new_parent, new_name)?;
+        self.check_projected_destination(new_parent, new_name)?;
         let source_ignored = self.lookup_public_ignored_entry(parent, name);
         let local_sidecar_rename = parent == new_parent
             && self.is_trash_sidecar_draft(parent, name)
