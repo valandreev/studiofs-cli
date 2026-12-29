@@ -738,10 +738,6 @@ impl StudioVfs {
         target_parent: Ino,
         target_name: &[u8],
     ) -> VfsResult<()> {
-        if let Some(projections) = self.projections() {
-            let _guard = self.byos.rename_commit.lock();
-            projections.check_rename(self, parent, name, target_parent, target_name)?;
-        }
         let store_dir = self.ensure_root_directory(PRIVATE_STORE_NAME, 0o700)?;
         let profile = self.native_trash_profile();
         let trash_root = self.ensure_root_directory(&profile.root_name(), profile.root_mode())?;
@@ -750,13 +746,14 @@ impl StudioVfs {
             .active_trash_root_ino
             .store(trash_root, Ordering::Release);
         let meta = self.sync_meta();
-        let rename_guard = if let Some(projections) = self.projections() {
-            let guard = self.byos.rename_commit.lock();
-            projections.check_rename(self, parent, name, target_parent, target_name)?;
-            Some(guard)
-        } else {
-            None
-        };
+        let rename_guard = self.projection_commit_guard(|projections| {
+            projections
+                .clone()
+                .check_rename(self, parent, name, target_parent, target_name)?;
+            // Retention removes the source even if a competing rename has just made
+            // the trash parent an ordinary directory, which is safe for a rename.
+            projections.check_rmdir(self, parent, name)
+        })?;
         let source_ino = meta.lookup(parent, name)?.ino;
         let receipt = meta.next_inode()?;
         let store = meta

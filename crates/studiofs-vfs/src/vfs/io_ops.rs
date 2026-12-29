@@ -769,13 +769,9 @@ impl StudioVfs {
                 .sync_data()
                 .map_err(std::io::Error::other)?;
             let mutations = self.namespace_mutations();
-            let rename_guard = if let Some(projections) = self.projections() {
-                let guard = self.byos.rename_commit.lock();
-                projections.check_destination(self, parent, name)?;
-                Some(guard)
-            } else {
-                None
-            };
+            let rename_guard = self.projection_commit_guard(|projections| {
+                projections.check_destination(self, parent, name)
+            })?;
             let restored = store.restore_retained_entry(
                 receipt,
                 parent,

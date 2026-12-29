@@ -1536,6 +1536,62 @@ fn shared_namespace_trash_retain_rechecks_source_gaining_projection() {
 }
 
 #[test]
+fn shared_namespace_trash_retain_rechecks_source_after_destination_leaves_trash() {
+    trash_after_source_and_destination_move(true);
+}
+
+#[test]
+fn shared_namespace_trash_delete_rechecks_source_after_destination_leaves_trash() {
+    trash_after_source_and_destination_move(false);
+}
+
+// The operation still removes its source after the trash parent became an ordinary
+// directory, so a destination that is safe for a rename must not admit it.
+fn trash_after_source_and_destination_move(retain: bool) {
+    use studiofs_meta::MetaNamespace;
+    use studiofs_meta::trash::MetaVolumeSettings;
+
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-trash-both-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&temp, "byos-trash-both");
+    let _guard = rt.enter();
+    rt.block_on(async {
+        if retain {
+            meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+        }
+        let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
+        let keep = vfs.create(parent, b"keep", 0, 0, 0o644).unwrap().ino;
+        let base = vfs.mkdir(ROOT_INO, b"base", 0, 0, 0o755).unwrap().ino;
+        let trash = vfs.mkdir(ROOT_INO, b".Trash", 0, 0, 0o755).unwrap().ino;
+        let first = view(&vfs, parent);
+        let root = first.root;
+        registry::Registry::new(vec![first])
+            .unwrap()
+            .install_fixture();
+
+        let draining = &vfs.state.namespace.deferred.draining;
+        draining.store(true, Ordering::Release);
+        vfs.mkdir_with_deferred_metadata_admission(base, b"child", 0, 0, 0o755, rt.handle())
+            .unwrap();
+        let mut rename = std::pin::pin!(vfs.rename_inner(ROOT_INO, b"base", trash, b"base", false));
+        assert!(futures::poll!(rename.as_mut()).is_pending());
+        vfs.rename(ROOT_INO, b"parent", base, b"parent", false)
+            .unwrap();
+        vfs.rename(ROOT_INO, b".Trash", ROOT_INO, b"active", false)
+            .unwrap();
+        draining.store(false, Ordering::Release);
+        vfs.schedule_deferred_namespace_metadata_drain(rt.handle());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rename)
+            .await
+            .unwrap();
+        protected(result);
+        assert_eq!(meta.lookup(ROOT_INO, b"base").unwrap().ino, base);
+        assert_eq!(meta.lookup(base, b"parent").unwrap().ino, parent);
+        assert_eq!(meta.lookup(parent, b"keep").unwrap().ino, keep);
+        assert_eq!(vfs.lookup(parent, b"Mount").unwrap().ino, root);
+    });
+}
+
+#[test]
 fn shared_namespace_trash_delete_rechecks_moved_destination_without_deleting_children() {
     use studiofs_meta::MetaNamespace;
 

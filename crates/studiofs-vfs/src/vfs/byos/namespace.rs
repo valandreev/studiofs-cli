@@ -62,6 +62,20 @@ impl StudioVfs {
         }
         self.byos.metadata.get().cloned()
     }
+
+    /// Run the final policy check at a namespace commit boundary. Hold the guard
+    /// through the local commit and its cache updates, and never across `.await`.
+    pub(in crate::vfs) fn projection_commit_guard(
+        &self,
+        check: impl FnOnce(Arc<dyn Dispatch>) -> VfsResult<()>,
+    ) -> VfsResult<Option<parking_lot::MutexGuard<'_, ()>>> {
+        let Some(projections) = self.projections() else {
+            return Ok(None);
+        };
+        let guard = self.byos.rename_commit.lock();
+        check(projections)?;
+        Ok(Some(guard))
+    }
 }
 
 #[cfg(test)]
