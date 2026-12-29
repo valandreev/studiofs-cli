@@ -1,0 +1,86 @@
+# External attachments (BYOS)
+
+An external attachment shows an S3-compatible bucket or prefix as a read-only
+directory inside a shared volume. The objects stay where they are. StudioFS
+lists and reads them on demand and never writes, copies or deletes them.
+
+**This is unreleased.** Published builds cannot enable attachments on a volume,
+so `byos-connect` ends with `feature_unavailable` there.
+[ADR 0024](adr/0024-byos-attachment-contract.md) lists the evidence required
+before that changes.
+
+## Connect and disconnect
+
+Both commands act on a live, writable mount on the same machine. The path is an
+absolute path inside that mount.
+
+```bash
+studiofs byos-connect <mounted-path> --endpoint <origin> --bucket <name> \
+  [--prefix <prefix>] [--region <region>] [--credentials-file <file>|-]
+studiofs byos-disconnect <mounted-path>
+```
+
+Connect needs read-write access to the parent directory and a free name. It
+checks the source with the given keys before it changes shared metadata. A
+failure leaves no attachment and no stored keys. It never replaces an existing
+entry. Other mounts of the volume show the directory without a remount, usually
+within seconds.
+
+Disconnect removes the shared directory and its stored keys. It does not contact
+the source, so it also works when the source is gone or the keys are revoked.
+External objects are not changed. Revoke the provider key yourself.
+
+If the reply is lost, the command says that the outcome is unknown. Check
+`studiofs status` before you repeat it.
+
+## Credentials
+
+Create a separate key pair with list and read access to the prefix only. Supply
+it in one of three ways:
+
+- `--credentials-file <file>`: the access key on the first line, the secret key
+  on the second. `-` reads the two lines from standard input.
+- `STUDIOFS_BYOS_ACCESS_KEY` and `STUDIOFS_BYOS_SECRET_KEY`.
+- `--access-key` and `--secret-key`, as for `studiofs init`.
+
+> **Warning.** Command-line arguments are visible to other local users in the
+> process list and usually stay in the shell history. Use a private file or
+> standard input on shared machines.
+
+The keys travel to the mount over the existing authenticated local socket and
+are stored encrypted in shared metadata. Status, logs and errors never contain
+them.
+
+## Status
+
+`studiofs status <volume>` adds one line for each active attachment with its
+path, ID, generation, bucket and prefix, and these fields:
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `credentials` | `present` | The keys were read and the provider has not refused them. |
+| | `pending` | The keys have not been read yet. |
+| | `missing` | No stored keys, for example after a restore. Disconnect and connect again. |
+| | `rejected` | The provider refused the keys, or they could not be decrypted. |
+| `health` | `healthy` | The last request succeeded. |
+| | `unverified` | No request was needed since the mount started. |
+| | `unavailable` | The last request failed. |
+| | `conflict` | An ordinary entry has the same name. The entry stays visible, not the attachment. |
+| | `suspended` | The attachment could not be checked against shared metadata recently. |
+
+`skipped incompatible names` counts objects that cannot be shown as files, for
+example ambiguous or invalid names, in the directories listed so far.
+
+## Limits
+
+- Everything inside an attachment is read-only. Changes fail with a read-only
+  file system or permission error.
+- The first listing of a directory waits up to six seconds for the source. A
+  mount runs four such waits at once and returns "try again" for more.
+- After a disconnect Linux may still list the name for up to a second. Opening
+  anything inside it already fails.
+- Attached file ranges use a separate local cache of 5% of the cache size,
+  at least 64 MiB and at most 1 GiB.
+- A file or directory created at the same path at the same moment can still
+  collide with an attachment. Nothing is overwritten and status shows
+  `conflict`.

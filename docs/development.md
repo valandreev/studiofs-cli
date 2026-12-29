@@ -225,6 +225,14 @@ studiofs scratch promote <path> [--volume <volume-name>]
 studiofs scratch restore <orphan> [--to <path>] [--volume <volume-name>]
 ```
 
+External attachments are managed through a live mount. They are unreleased, see
+[External attachments](byos.md):
+
+```bash
+studiofs byos-connect <mounted-path> --endpoint <origin> --bucket <name>
+studiofs byos-disconnect <mounted-path>
+```
+
 The CLI claimant uses the shared Snapshot v2 materializer and leaves the
 durable job available for takeover by a mounted client if the process exits.
 

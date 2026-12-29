@@ -323,6 +323,10 @@ jobs:
           }
 
           run_ignored_tests "studiofs-meta pg_engine" checkpoint_scalability false -p studiofs-meta pg_engine::tests:: --lib
+          # Debug-only activation on this disposable server.
+          export ATTACHMENTS_PG_URL="postgres://postgres@127.0.0.1:${postgres_port}/postgres"
+          run_ignored_tests "studiofs-meta external attachments" "" true -p studiofs-meta --features test-byos,redis --test attachments_live attachments_converge_on_postgresql
+          run_ignored_tests "studiofs-vfs external attachment peers" "" true -p studiofs-vfs --features test-byos --lib vfs::byos::live::tests::replicated_peers_converge_on_postgresql
           run_ignored_tests "studiofs-data S3 put/get object" "" true -p studiofs-data --test integration_test put_and_get_object
           run_ignored_tests "studiofs-data S3 put/get by key" "" true -p studiofs-data --test integration_test put_and_get_by_key
           run_ignored_tests "studiofs-data S3 object lifecycle" "" true -p studiofs-data --test integration_test object_exists_lifecycle

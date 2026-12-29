@@ -142,7 +142,8 @@ External originals would stay outside the hot quota and backup mirror.
 Only volumes with BYOS enabled would require StudioFS 0.3.6 or later on
 every client. Ordinary volumes retain the [rolling compatibility
 window](persisted-format-compatibility.md). Provider and platform support
-remain subject to verification.
+remain subject to verification. See
+[External attachments](byos.md) for the planned commands.
 
 ### 0.3.7 — Performance & Resource Efficiency
 
