@@ -750,7 +750,8 @@ impl LocalDiagnosticsClient {
             // session. Never send an unrecognized tag to that server.
             let offer = DiagnosticsRequest::SessionInfo {
                 auth_token: d.auth_token.clone(),
-                max_protocol_version: Some(DIAGNOSTICS_PROTOCOL_VERSION),
+                // Preserve the deployed offer for path, find and tier clients.
+                max_protocol_version: Some(min.max(FIND_PROTOCOL_VERSION)),
             };
             let reply = tokio::time::timeout(collector::DEADLINE, send_request(&mut stream, offer))
                 .await??;
@@ -763,7 +764,10 @@ impl LocalDiagnosticsClient {
                     {
                         return Err(paths::PathError::MountGone.client_error().into());
                     }
-                    if !(min..=DIAGNOSTICS_PROTOCOL_VERSION).contains(&session.protocol_version) {
+                    if !(min..=min.max(FIND_PROTOCOL_VERSION)).contains(&session.protocol_version) {
+                        if min == BYOS_PROTOCOL_VERSION {
+                            return Err(byos_unavailable().into());
+                        }
                         return Err(DiagnosticsClientError {
                             code: "unsupported".into(),
                             message: format!(
@@ -785,6 +789,36 @@ impl LocalDiagnosticsClient {
             }
         }
         Ok(stream)
+    }
+
+    pub(crate) async fn byos(&self, operation: ByosOperation, path: String) -> Result<()> {
+        let request = DiagnosticsRequest::Byos(ByosRequest {
+            auth_token: self.discovery.auth_token.clone(),
+            operation,
+            path,
+        });
+        if serde_json::to_vec(&request)?.len() >= MAX_DIAGNOSTICS_REQUEST_FRAME_BYTES {
+            anyhow::bail!("BYOS request exceeds frame limit");
+        }
+        // Do not forward arbitrary peer messages or deserialize errors to stderr.
+        let result = tokio::time::timeout(collector::DEADLINE, async {
+            let stream = self.connect(Some(BYOS_PROTOCOL_VERSION)).await?;
+            send_request(stream, request).await
+        })
+        .await;
+        match result {
+            Ok(Ok(DiagnosticsResponse::Error { code, .. })) if code == "feature_unavailable" => {
+                Err(byos_unavailable().into())
+            }
+            Ok(Err(error))
+                if error
+                    .downcast_ref::<DiagnosticsClientError>()
+                    .is_some_and(|e| e.code == "feature_unavailable") =>
+            {
+                Err(byos_unavailable().into())
+            }
+            _ => anyhow::bail!("BYOS control unavailable. Check the live mount and local access."),
+        }
     }
 
     pub(crate) async fn tier(

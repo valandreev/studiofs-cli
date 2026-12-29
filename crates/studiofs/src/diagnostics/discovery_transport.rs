@@ -1,5 +1,14 @@
 use super::*;
 
+/// Same discovery as scratch, without creating a mounts directory or lock file.
+pub(crate) fn discover_local_sessions_read_only() -> Result<Vec<LocalDiagnosticsDiscovery>> {
+    let dir = utils::mounts_dir_in_client_root(&utils::get_client_root()?);
+    discover_sessions_in(&dir, |mount| {
+        let record = utils::mount_record_path_in_mounts_dir(&dir, mount, "json");
+        Ok(collector::records::lock_held(&record) == Some(true))
+    })
+}
+
 pub(crate) fn discover_local_sessions() -> Result<Vec<LocalDiagnosticsDiscovery>> {
     discover_sessions_in(&utils::get_mounts_dir()?, utils::mount_is_active)
 }
@@ -434,6 +443,21 @@ where
             return find::write_reply(&mut writer, paths::PathError::InvalidRequest.response())
                 .await;
         };
+        if let DiagnosticsRequest::Byos(request) = request {
+            let response = if request.auth_token != auth_token {
+                session_service::unauthorized_response()
+            } else if negotiated != Some(BYOS_PROTOCOL_VERSION) {
+                DiagnosticsResponse::Error {
+                    code: "unsupported".into(),
+                    message: "BYOS requires diagnostics protocol v8".into(),
+                }
+            } else {
+                // ADR 0024. No path lookup, credentials, provider or binding access.
+                let DiagnosticsClientError { code, message } = byos_unavailable();
+                DiagnosticsResponse::Error { code, message }
+            };
+            return find::write_reply(&mut writer, response).await;
+        }
         if let DiagnosticsRequest::Tier {
             auth_token: provided,
             query,
@@ -445,7 +469,7 @@ where
             }
             let Some(paths) = source
                 .path_diagnostics()
-                .filter(|_| negotiated == Some(FIND_PROTOCOL_VERSION))
+                .filter(|_| negotiated >= Some(FIND_PROTOCOL_VERSION))
             else {
                 return find::write_reply(&mut writer, tier::unsupported()).await;
             };
@@ -458,7 +482,7 @@ where
             }
             let Some(paths) = source
                 .path_diagnostics()
-                .filter(|_| negotiated == Some(FIND_PROTOCOL_VERSION))
+                .filter(|_| negotiated >= Some(FIND_PROTOCOL_VERSION))
             else {
                 return find::write_reply(&mut writer, find::unsupported()).await;
             };

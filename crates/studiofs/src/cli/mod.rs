@@ -8,6 +8,7 @@ pub(crate) const WRITE_PATH_OBSERVABILITY_FILE: &str = "write_path_observability
 mod backup;
 pub mod bench;
 pub(crate) mod benchmark_engine;
+mod byos;
 pub mod cache_layout;
 pub mod compatibility;
 pub mod compression;
@@ -162,6 +163,12 @@ pub(crate) fn argument_error_exit() -> Option<i32> {
     while let Some(arg) = args.next() {
         if arg == "--log-level" {
             args.next();
+        } else if arg == "byos-connect" || arg == "byos-disconnect" {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Expected a mounted path only. BYOS is unavailable. Do not supply credentials."
+            );
+            return Some(2);
         } else if arg == "backup" {
             let _ = writeln!(
                 std::io::stderr(),
@@ -200,6 +207,12 @@ pub(crate) fn argument_error_exit() -> Option<i32> {
 impl Cli {
     pub(crate) fn read_only_exit(&self) -> anyhow::Result<Option<i32>> {
         match &self.command {
+            Commands::ByosConnect(args) => args
+                .execute(crate::diagnostics::ByosOperation::Connect)
+                .map(Some),
+            Commands::ByosDisconnect(args) => args
+                .execute(crate::diagnostics::ByosOperation::Disconnect)
+                .map(Some),
             Commands::Tier(args) => args.execute().map(Some),
             Commands::Find(args) => args.execute().map(Some),
             Commands::Status(args) => args.execute().map(Some),
@@ -276,6 +289,10 @@ enum Commands {
     Umount(umount::UmountArgs),
     Perf(perf::PerfArgs),
     Scratch(scratch::ScratchArgs),
+    /// Connect external storage (unavailable, do not supply credentials)
+    ByosConnect(byos::ByosArgs),
+    /// Disconnect external storage (currently unavailable)
+    ByosDisconnect(byos::ByosArgs),
     Dashboard(dashboard::DashboardArgs),
     /// Diagnose a volume without mounting or repairing it
     Doctor(doctor::DoctorArgs),
@@ -319,6 +336,9 @@ impl Commands {
             Self::Doctor(_) => anyhow::bail!("doctor requires read-only startup"),
             Self::Tier(_) => anyhow::bail!("tier requires diagnostics startup"),
             Self::Find(_) => anyhow::bail!("find requires read-only startup"),
+            Self::ByosConnect(_) | Self::ByosDisconnect(_) => {
+                anyhow::bail!("BYOS requires diagnostics startup")
+            }
             Self::Status(_) | Self::WaitSynced(_) => {
                 anyhow::bail!("status and wait-synced require read-only startup")
             }
@@ -361,6 +381,16 @@ fn assert_no_direct_io_in_command(cmd: &clap::Command) {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn byos_accepts_only_a_mounted_path() {
+        for command in ["byos-connect", "byos-disconnect"] {
+            assert!(parse_for_test(&[command, "/mount/slot"]).is_ok());
+            assert!(parse_for_test(&[command]).is_err());
+            assert!(parse_for_test(&[command, "/mount/slot", "--key", "fixture"]).is_err());
+            assert!(parse_for_test(&[command, "/mount/slot", "fixture"]).is_err());
+        }
+    }
 
     #[test]
     fn log_level_propagates_to_mount() {
