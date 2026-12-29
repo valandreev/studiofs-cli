@@ -86,6 +86,7 @@ fn view(vfs: &StudioVfs, parent: Ino) -> Projection<'_, Fake> {
         vfs,
         parent,
         "Mount",
+        uuid::Uuid::nil(),
         Identity {
             attachment: [1; 16],
             generation: 1,
@@ -301,7 +302,15 @@ fn warm_access_and_retirement_are_bound_to_parent_and_generation() {
         }));
         assert!(view.retire(id));
         assert!(view.read_identity(file).await.is_err());
-        let next = Projection::new(vfs, parent, "Mount", replacement, Fake::default()).unwrap();
+        let next = Projection::new(
+            vfs,
+            parent,
+            "Mount",
+            uuid::Uuid::nil(),
+            replacement,
+            Fake::default(),
+        )
+        .unwrap();
         assert_ne!(view.root, next.root);
         assert_ne!(file, next.lookup(next.root, b"z").await.unwrap().ino);
         assert!(next.getattr(file).await.is_err());

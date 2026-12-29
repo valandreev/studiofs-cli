@@ -27,6 +27,7 @@ use unicode_normalization::UnicodeNormalization;
 mod cache;
 mod inventory;
 mod policy;
+mod read;
 #[cfg(test)]
 mod tests;
 
@@ -129,6 +130,7 @@ struct Projection<'a, P: Provider> {
     identity: Identity,
     root: Ino,
     provider: P,
+    gate: studiofs_cache::byos::Attachment,
     nodes: Mutex<Nodes>,
     active: Mutex<Option<Arc<Epoch<P::Identity>>>>,
 }
@@ -138,6 +140,7 @@ impl<'a, P: Provider> Projection<'a, P> {
         vfs: &'a StudioVfs,
         parent: Ino,
         name: &'a str,
+        volume: uuid::Uuid,
         identity: Identity,
         provider: P,
     ) -> VfsResult<Self> {
@@ -151,6 +154,14 @@ impl<'a, P: Provider> Projection<'a, P> {
             identity,
             root,
             provider,
+            gate: studiofs_cache::byos::Attachment::new(
+                volume,
+                uuid::Uuid::from_bytes(identity.attachment),
+                identity
+                    .generation
+                    .try_into()
+                    .map_err(|_| io(ErrorKind::InvalidInput))?,
+            ),
             nodes: Mutex::new(nodes),
             active: Mutex::new(Some(Epoch::new())),
         })
@@ -252,7 +263,11 @@ impl<'a, P: Provider> Projection<'a, P> {
 
     // Apply an already authorized retirement even if ACLs have since changed.
     fn retire(&self, id: Identity) -> bool {
-        self.identity == id && self.active.lock().take().is_some()
+        if self.identity != id || self.active.lock().take().is_none() {
+            return false;
+        }
+        self.gate.retire();
+        true
     }
 
     async fn run<T>(

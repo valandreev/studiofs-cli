@@ -92,6 +92,14 @@ pub struct Identity {
     version: Option<String>,
 }
 
+impl Identity {
+    /// Exact strong tag and optional version for an attachment-scoped range cache.
+    /// The opaque identity is still required to issue a conditioned request.
+    pub fn validators(&self) -> (&str, Option<&str>) {
+        (&self.etag, self.version.as_deref())
+    }
+}
+
 /// Retains one name per observed child and one token per page for cycle and
 /// duplicate detection. Clone before a request if it may need a manual retry.
 #[derive(Clone)]
