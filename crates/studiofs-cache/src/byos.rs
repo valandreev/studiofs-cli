@@ -75,6 +75,11 @@ pub trait Source: Sync {
     fn revalidation(&self) -> Option<Uuid> {
         None
     }
+    /// Check local authorization just before each GET. A stale owner
+    /// cannot speak for the provider or for another reader's epoch.
+    fn is_current(&self) -> bool {
+        true
+    }
     fn read_if_match(
         &self,
         range: Range<u64>,
@@ -88,6 +93,7 @@ pub enum Error<E> {
     InvalidResponse,
     Provider(E),
     Interrupted,
+    Stale,
     Local,
 }
 
@@ -357,6 +363,9 @@ impl RangeCache {
             let end = chunks[j - 1].range.end;
             if a.retired.load(Ordering::Acquire) {
                 return Err(Error::Retired);
+            }
+            if !source.is_current() {
+                return Err(Error::Stale);
             }
             let mut data = source
                 .read_if_match(start..end)

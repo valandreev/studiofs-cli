@@ -208,21 +208,23 @@ fn mounted_replacement(metadata: &str) {
     eventually("refresh beyond the old EOF", || {
         file.read_at(&mut [0], CHUNK as u64).unwrap() == 1
     });
-    for (status, errno, credentials) in [
-        (401, libc::EACCES, "rejected"),
-        (403, libc::EACCES, "rejected"),
-        (500, libc::EHOSTUNREACH, "present"),
-        (404, libc::ENOENT, "present"),
+    for (status, errno, health) in [
+        (401, libc::EACCES, "healthy"),
+        (403, libc::EACCES, "healthy"),
+        (404, libc::ENOENT, "healthy"),
+        (429, libc::EIO, "unavailable"),
+        (503, libc::EIO, "unavailable"),
+        (500, libc::EHOSTUNREACH, "unavailable"),
     ] {
         object.lock().unwrap().failure = Some(status);
         let err = file.read_at(&mut [0], 0).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(errno), "HTTP {status}");
         let status = a.status();
         assert!(
-            status.contains(&format!("credentials={credentials}"))
-                && status.contains("health=unavailable")
+            status.contains("credentials=present") && status.contains(&format!("health={health}"))
         );
     }
+    object.lock().unwrap().failure = Some(404);
     assert_eq!(
         file.read_at(&mut [0], CHUNK as u64)
             .unwrap_err()

@@ -20,6 +20,8 @@ struct Server {
     size: Mutex<Option<u64>>,
     requests: AtomicU64,
     heads: AtomicU64,
+    lists: AtomicU64,
+    healthy_heads: AtomicU64,
     fail: Mutex<Option<&'static str>>,
     pause_head: AtomicBool,
     same_tag: AtomicBool,
@@ -42,7 +44,7 @@ impl Server {
         )
         .unwrap()
     }
-    async fn serve(&self, listener: TcpListener) {
+    async fn serve(&self, listener: &TcpListener) {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut lines = BufReader::new(&mut stream).lines();
@@ -82,8 +84,20 @@ impl Server {
             let reply = if request.starts_with("GET /bucket?")
                 || request.starts_with("GET /bucket/?")
             {
-                body = format!("<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>z</Key><Size>{SIZE}</Size></Contents></ListBucketResult>").into_bytes();
+                self.lists.fetch_add(1, Ordering::SeqCst);
+                body = format!("<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>healthy</Key><Size>1</Size></Contents><Contents><Key>z</Key><Size>{SIZE}</Size></Contents></ListBucketResult>").into_bytes();
                 format!("200 OK\r\nContent-Length: {}", body.len())
+            } else if request == "HEAD /bucket/healthy HTTP/1.1" {
+                self.healthy_heads.fetch_add(1, Ordering::SeqCst);
+                format!("200 OK\r\nContent-Length: 1\r\n{headers}")
+            } else if request == "GET /bucket/healthy HTTP/1.1" {
+                assert!(condition.is_some());
+                self.started.notify_one();
+                self.resume.notified().await;
+                body.push(b'H');
+                format!(
+                    "206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/1\r\n{headers}"
+                )
             } else if request == "HEAD /bucket/z HTTP/1.1" {
                 self.heads.fetch_add(1, Ordering::SeqCst);
                 if self.pause_head.load(Ordering::SeqCst) {
@@ -184,7 +198,9 @@ fn with_server(
         };
         tokio::select! {
             () = run => {},
-            () = server.serve(listener) => unreachable!(),
+            // A refreshed follower can issue LIST and HEAD while a GET is paused.
+            () = server.serve(&listener) => unreachable!(),
+            () = server.serve(&listener) => unreachable!(),
             () = tokio::time::sleep(Duration::from_secs(20)) => panic!("loopback timed out"),
         }
     });
@@ -422,7 +438,7 @@ fn replacement_missing_invalidates_warm_bytes_and_allows_reupload() {
             );
             assert_eq!(buf, [b'a']);
         }
-        assert_eq!(view.report.contact(), Contact::Missing);
+        assert_eq!(view.report.contact(), Contact::Ready);
         *server.head_failure.lock() = None;
         *server.fail.lock() = None;
         server.changed.store(true, Ordering::SeqCst);
@@ -1281,4 +1297,188 @@ fn shared_projected_maintenance_counts_only_ordinary_copy() {
         assert_eq!(server.requests.load(Ordering::SeqCst), requests);
         vfs.release_fh(fh).await.unwrap();
     });
+}
+
+#[test]
+fn isolated_rejections_preserve_healthy_stat_listing_and_reads() {
+    for status in [
+        "403 Forbidden",
+        "401 Unauthorized",
+        "412 Precondition Failed",
+        "404 Missing",
+    ] {
+        shared(async |vfs, view, server, ino| {
+            let healthy = view.lookup(view.root, b"healthy").await.unwrap().ino;
+            let heads = server.heads.load(Ordering::SeqCst);
+            let lists = server.lists.load(Ordering::SeqCst);
+            *server.fail.lock() = Some(status);
+            // Hold an already-started read across all ten rejections.
+            let mut read = Box::pin(vfs.read(healthy, 0, 1));
+            tokio::select! {
+                _ = server.started.notified() => {}
+                result = &mut read => panic!("healthy GET did not pause: {result:?}"),
+            }
+            for _ in 0..10 {
+                assert!(vfs.read(ino, 0, 1).await.is_err());
+                assert_eq!(view.getattr(healthy).await.unwrap().size, 1);
+            }
+            let counts = (
+                server.lists.load(Ordering::SeqCst) - lists,
+                server.heads.load(Ordering::SeqCst) - heads,
+                server.healthy_heads.load(Ordering::SeqCst) - 1,
+            );
+            eprintln!("{status} (LIST, rejected HEAD, healthy HEAD) = {counts:?}");
+            assert_eq!(
+                counts,
+                match status {
+                    "404 Missing" => (10, 9, 0),
+                    "412 Precondition Failed" => (0, 29, 0),
+                    _ => (0, 9, 0),
+                }
+            );
+            server.resume.notify_one();
+            assert_eq!(read.await.unwrap(), &b"H"[..]);
+            for _ in 0..10 {
+                assert_eq!(vfs.read(healthy, 0, 1).await.unwrap(), &b"H"[..]);
+            }
+            assert_eq!(view.report.contact(), Contact::Ready);
+        });
+    }
+}
+
+#[test]
+fn isolated_refresh_restarts_shared_ranges_for_both_readers() {
+    shared(async |vfs, view, server, ino| {
+        vfs.read(ino, CHUNK, 1).await.unwrap();
+        server.pause.store(true, Ordering::SeqCst);
+        let (leader, follower) = tokio::join!(vfs.read(ino, CHUNK - 1, CHUNK as u32 + 2), async {
+            server.started.notified().await;
+            view.refresh().unwrap();
+            view.getattr(ino).await.unwrap();
+            let mut follower = Box::pin(vfs.read(ino, 0, 1));
+            assert!(futures::poll!(&mut follower).is_pending());
+            server.pause.store(false, Ordering::SeqCst);
+            server.resume.notify_one();
+            follower.await
+        });
+        assert_eq!(leader.unwrap().len(), CHUNK as usize + 2);
+        assert_eq!(follower.unwrap(), &b"a"[..]);
+    });
+}
+
+#[test]
+fn isolated_cancelled_leader_has_one_successor() {
+    shared(async |vfs, _, server, ino| {
+        server.pause.store(true, Ordering::SeqCst);
+        let mut leader = Box::pin(vfs.read(ino, 0, 1));
+        tokio::select! {
+            _ = server.started.notified() => {}
+            result = &mut leader => panic!("GET did not pause: {result:?}"),
+        }
+        let mut followers =
+            Box::pin(async { tokio::join!(vfs.read(ino, 0, 1), vfs.read(ino, 1, 1)) });
+        assert!(futures::poll!(&mut followers).is_pending());
+        drop(leader);
+        server.pause.store(false, Ordering::SeqCst);
+        server.resume.notify_one();
+        let (a, b) = followers.await;
+        assert_eq!(a.unwrap(), &b"a"[..]);
+        assert_eq!(b.unwrap(), &b"b"[..]);
+        assert_eq!(server.reads.lock().len(), 2);
+    });
+}
+
+#[test]
+fn isolated_timeout_waiting_on_another_reader_preserves_health() {
+    shared(async |vfs, view, server, ino| {
+        server.pause.store(true, Ordering::SeqCst);
+        let mut leader = Box::pin(vfs.read(ino, 0, 1));
+        tokio::select! {
+            _ = server.started.notified() => {}
+            result = &mut leader => panic!("GET did not pause: {result:?}"),
+        }
+        // Keep the owner alive without polling its timer.
+        let err = vfs.read(ino, 0, 1).await.unwrap_err();
+        assert_eq!(
+            crate::classify_vfs_error(&err),
+            crate::BridgeVfsErrorKind::TimedOut
+        );
+        assert_eq!(server.reads.lock().len(), 1);
+        assert_eq!(view.report.contact(), Contact::Ready);
+    });
+}
+
+#[test]
+fn isolated_foreign_refresh_does_not_spend_replacement_retries() {
+    shared(async |vfs, view, server, ino| {
+        view.refresh().unwrap();
+        server.pause_head.store(true, Ordering::SeqCst);
+        tokio::select! {
+            result = vfs.read(ino, 0, 1) => assert_eq!(result.unwrap(), &b"a"[..]),
+            () = async {
+                for _ in 0..4 {
+                    server.started.notified().await;
+                    view.refresh().unwrap();
+                    server.resume.notify_one();
+                }
+                server.pause_head.store(false, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            } => unreachable!(),
+        }
+        assert_eq!(server.heads.load(Ordering::SeqCst), 6);
+    });
+}
+
+#[test]
+fn isolated_exhausted_read_cannot_confirm_stale_eof() {
+    shared(async |vfs, _, server, ino| {
+        *server.fail.lock() = Some("412 Precondition Failed");
+        assert!(vfs.read(ino, 0, 1).await.is_err());
+        assert!(vfs.read(ino, SIZE, 1).await.is_err());
+        *server.fail.lock() = None;
+        *server.size.lock() = Some(SIZE + 1);
+        server.changed.store(true, Ordering::SeqCst);
+        assert_eq!(vfs.read(ino, SIZE, 1).await.unwrap(), &b"Z"[..]);
+    });
+}
+
+#[test]
+fn isolated_object_denial_does_not_reject_credentials() {
+    shared(async |vfs, view, server, ino| {
+        *server.fail.lock() = Some("403 Forbidden");
+        assert!(vfs.read(ino, 0, 1).await.is_err());
+        assert_eq!(view.report.contact(), Contact::Ready);
+    });
+}
+
+#[test]
+fn isolated_throttling_is_a_blocking_io_error() {
+    for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+        shared(async |vfs, _, server, ino| {
+            *server.fail.lock() = Some(status);
+            let err = vfs.read(ino, 0, 1).await.unwrap_err();
+            assert_eq!(
+                crate::classify_vfs_error(&err),
+                crate::BridgeVfsErrorKind::GenericFailure
+            );
+        });
+    }
+}
+
+#[test]
+fn isolated_rejected_head_fences_old_disk_hits() {
+    for status in ["404 Missing", "403 Forbidden"] {
+        shared(async |vfs, view, server, ino| {
+            assert_eq!(vfs.read(ino, 0, 1).await.unwrap(), &b"a"[..]);
+            view.refresh().unwrap();
+            *server.head_failure.lock() = Some(status);
+            assert!(vfs.read(ino, 0, 1).await.is_err());
+            *server.head_failure.lock() = None;
+            *server.fail.lock() = Some(status);
+            // A lagging HEAD repeats the original validator. A cached hit
+            // would bypass the continuing deletion or denial.
+            assert!(vfs.read(ino, 0, 1).await.is_err());
+            assert_eq!(server.reads.lock().len(), 2);
+        });
+    }
 }

@@ -18,6 +18,10 @@ impl<T> Default for Cache<T> {
 }
 
 impl<T> Cache<T> {
+    pub(super) fn invalidate(&self, ino: Ino) {
+        self.0.lock().remove(&ino);
+    }
+
     fn flight(&self, ino: Ino) -> VfsResult<Arc<Flight<T>>> {
         let mut map = self.0.lock();
         if let Some(cell) = map.get(&ino) {

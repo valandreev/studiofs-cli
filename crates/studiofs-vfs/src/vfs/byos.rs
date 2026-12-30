@@ -56,7 +56,7 @@ fn provider_error(error: Error) -> ErrorKind {
     match error {
         Error::NotFound => ErrorKind::NotFound,
         Error::AccessDenied => ErrorKind::PermissionDenied,
-        Error::RateLimited => ErrorKind::WouldBlock,
+        Error::RateLimited => ErrorKind::Other,
         Error::Transport => ErrorKind::NotConnected,
         _ => ErrorKind::InvalidData,
     }
@@ -81,7 +81,7 @@ struct Identity {
 #[derive(Clone)]
 struct Node {
     // Shared across stat refreshes, scoped to this inode and binding.
-    revalidation: Arc<Mutex<Option<uuid::Uuid>>>,
+    revalidation: Arc<Mutex<read::Revalidation>>,
     path: String,
     attr: InodeAttr,
 }
@@ -191,10 +191,13 @@ impl Report {
             .unwrap_or(Unsupported)
     }
 
-    // Report missing objects without marking their credentials rejected.
+    // Missing, archived or restricted keys say nothing about access to
+    // the prefix. Only a listing can establish a source-wide denial.
     fn object(&self, error: Option<&Error>) {
         match error {
-            Some(Error::VersionChanged | Error::InvalidRange) => {}
+            Some(
+                Error::NotFound | Error::AccessDenied | Error::VersionChanged | Error::InvalidRange,
+            ) => {}
             other => self.listing(other),
         }
     }
@@ -521,12 +524,12 @@ impl<'a, P: Provider> Projection<'a, P> {
         epoch
             .listings
             .get(dir.attr.ino, async {
-                let inventory = inventory::scan(
+                let inventory = read::provider_io(inventory::scan(
                     &self.provider,
                     &dir.path,
                     || self.authorize_request(epoch),
                     |error| self.report.listing(error),
-                )
+                ))
                 .await?;
                 let omitted = inventory.omitted.total();
                 self.report.omitted.lock().insert(dir.attr.ino, omitted);
@@ -571,7 +574,21 @@ impl<'a, P: Provider> Projection<'a, P> {
             .stats
             .get(node.attr.ino, async {
                 self.authorize_request(epoch)?;
-                let object = self.provider.stat(&node.path).await;
+                let object = read::provider_io(self.provider.stat(&node.path)).await;
+                if matches!(object, Err(Error::NotFound | Error::AccessDenied))
+                    && self
+                        .active
+                        .lock()
+                        .live()
+                        .is_ok_and(|live| std::ptr::eq(live.as_ref(), epoch))
+                {
+                    // Failed stats are never reused by Cache::flight. Also
+                    // fence old disk hits if the next HEAD is stale.
+                    node.revalidation.lock().reject();
+                    if matches!(object, Err(Error::NotFound)) {
+                        epoch.listings.invalidate(node.attr.parent);
+                    }
+                }
                 self.report.object(object.as_ref().err());
                 object.map_err(provider_error)
             })
