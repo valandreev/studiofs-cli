@@ -154,6 +154,10 @@ Do not install a speculative local binding.
   Check a stale create even when normal directory merging would drop it and
   redirect private children to a new owner. If an old parent has disappeared,
   hold its pending edits without blocking unrelated work.
+  A mount refreshes attachments before serving. A direct engine caller
+  that writes a long-freed name before its first refresh cannot distinguish
+  that work from a stale offline claim. It can get a durable false hold.
+  Synchronize first. Never guess freshness from an empty local journal.
   The optional redb table `byos_v1_recovery` maps byte keys to postcard
   records. Key 0 holds quarantined and completed half-open journal ranges.
   Key 1 records local-only completions. Their rows still protect draft
@@ -166,6 +170,15 @@ Do not install a speculative local binding.
   from later edits with equal bytes. A crash before the durable dispatch
   record cannot have sent the request. One redb transaction commits the
   replay position, completed ranges and retirement of the dispatch record.
+  Keep the whole held operation for recovery. A separate parent `SetAttr`
+  that records a child change has no authority over peer edits. Identify
+  these rows from intact writer groups, including after pruning and reopen.
+  Reconcile them at discovery, replay and restart against the replicated
+  base, preserving real pending or held edits. Local link counts include
+  private directories. When publishing around a hold, derive link counts
+  from shared directory entries plus the selected namespace changes. A
+  sibling or ancestor rename queued before catch-up carries its namespace
+  changes and times without republishing stale permissions or ownership.
   A held range pins the volume acknowledgement. Already published siblings
   can complete and their rows can be pruned. Ordinary volumes create none
   of these tables and keep their existing redb layout.
