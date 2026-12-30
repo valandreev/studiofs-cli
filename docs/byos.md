@@ -36,6 +36,15 @@ also requires a free name. It checks the source with the given keys before
 changing shared metadata. It never replaces an existing entry.
 Other mounts of the volume pick up the change without a remount.
 
+For the first activation on a PostgreSQL database, schedule a quiet
+maintenance window with snapshot operations paused. StudioFS installs
+the optional snapshot columns, checks and partial index in one transaction.
+These tables have at most one row each per snapshot. The scan can still
+take time on a database with a large history. Each lock wait is limited
+to two seconds, with no two-second guarantee for the entire installation.
+On a lock conflict the transaction rolls back. Retry connect when the
+database is quiet.
+
 After an upload completes, open a new listing or look up the name again.
 Directory and file metadata are cached for up to five seconds on each mount.
 Run `studiofs byos-refresh` on the attachment root to clear this mount's

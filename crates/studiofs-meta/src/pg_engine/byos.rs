@@ -10,10 +10,22 @@ impl From<tokio_postgres::Error> for Error {
     }
 }
 
+fn expansion_failure(error: tokio_postgres::Error) -> Error {
+    if error.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) {
+        Error::Conflict
+    } else {
+        Error::Storage
+    }
+}
+
 pub(super) async fn expand(client: &mut Client) -> Result<()> {
     let tx = client.transaction().await?;
+    // Match the migration lock budget, including the schema advisory lock.
+    // A busy snapshot catalog must leave the opt-in expansion retryable.
+    tx.batch_execute("SET LOCAL lock_timeout = '2s'").await?;
     tx.execute("SELECT pg_advisory_xact_lock($1)", &[&SCHEMA_ADVISORY_LOCK])
-        .await?;
+        .await
+        .map_err(expansion_failure)?;
     tx.batch_execute(
         "
 CREATE TABLE IF NOT EXISTS byos_v1_state (
@@ -42,7 +54,8 @@ CREATE TABLE IF NOT EXISTS byos_v1_stream (
  PRIMARY KEY(vol,revision)
 );",
     )
-    .await?;
+    .await
+    .map_err(expansion_failure)?;
     // Install the optional snapshot extension under the same schema lock.
     // A second activated volume can reuse a complete installation. A partial
     // installation must not silently produce a legacy snapshot.
@@ -55,10 +68,14 @@ CREATE TABLE IF NOT EXISTS byos_v1_stream (
                 OR (attrelid='snapshot_source_checkpoints'::regclass AND attname='root_manifest'))",
             &[],
         )
-        .await?
+        .await
+        .map_err(expansion_failure)?
         .get(0);
     match columns {
-        0 => tx.batch_execute(super::schema::SNAPSHOT_ROOTS_SQL).await?,
+        0 => tx
+            .batch_execute(super::schema::SNAPSHOT_ROOTS_SQL)
+            .await
+            .map_err(expansion_failure)?,
         5 => {}
         _ => return Err(Error::Corrupt),
     }
@@ -384,8 +401,6 @@ CREATE TABLE client_sessions(vol bigint,session_id text,owner text,fencing_token
 INSERT INTO client_sessions VALUES (1,'02020202-0202-0202-0202-020202020202','fixture',1,1,now()+interval '1 hour');
 CREATE TABLE volume_protocol(vol bigint,policy_epoch bigint);
 INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
-        expand(&mut client).await.unwrap();
-        expand(&mut client).await.unwrap();
         let (mut second, connection) = tokio_postgres::Config::new()
             .host("127.0.0.1")
             .port(port)
@@ -398,6 +413,51 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
             .batch_execute(&format!("SET search_path TO {schema}"))
             .await
             .unwrap();
+        // Hold a reader on the last table in the expansion. The catalog
+        // columns and partial index have already been created when it blocks.
+        client
+            .batch_execute(
+                "INSERT INTO snapshot_catalog SELECT 1 FROM generate_series(1,10000);
+            INSERT INTO snapshot_source_checkpoints SELECT 1 FROM generate_series(1,256)",
+            )
+            .await
+            .unwrap();
+        let reader = second.transaction().await.unwrap();
+        reader
+            .batch_execute("LOCK snapshot_source_checkpoints IN ACCESS SHARE MODE")
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(6), expand(&mut client))
+            .await
+            .expect("expansion must bound its lock wait while the reader is active");
+        assert!(
+            matches!(result, Err(Error::Conflict)),
+            "retryable activation refusal"
+        );
+        let clean: bool = client
+            .query_one(
+                "SELECT to_regclass('byos_v1_state') IS NULL
+              AND to_regclass('snapshot_root_request') IS NULL
+              AND NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='snapshot_catalog'::regclass
+                AND attname='root_revision')",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(clean, "lock timeout must roll back the whole expansion");
+        reader.rollback().await.unwrap();
+        expand(&mut client).await.unwrap();
+        expand(&mut client).await.unwrap();
+        let rows: i64 = client
+            .query_one(
+                "SELECT count(*) FROM snapshot_catalog WHERE root_request IS NULL",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(rows, 10000);
         // Reproduce admin restore's parent lock, then prove the waiting
         // first insert has not already acquired the metadata row.
         let pid: i32 = second
