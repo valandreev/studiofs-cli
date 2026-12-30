@@ -7,7 +7,7 @@ pub(super) type Listing = (Vec<DirEntry>, HashMap<Ino, InodeAttr>);
 
 pub(in crate::vfs) struct Namespace {
     pub(in crate::vfs) rename_commit: parking_lot::Mutex<()>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     metadata: std::sync::OnceLock<Arc<dyn Dispatch>>,
     pub(in crate::vfs) files: std::sync::OnceLock<Files>,
     pub(super) cold: cold::Loader,
@@ -18,7 +18,7 @@ impl Namespace {
     pub(in crate::vfs) fn new(cache_dir: &std::path::Path, cache_size: u64) -> Self {
         Self {
             rename_commit: parking_lot::Mutex::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             metadata: std::sync::OnceLock::new(),
             files: std::sync::OnceLock::new(),
             cold: cold::Loader::default(),
@@ -39,6 +39,7 @@ pub(in crate::vfs) trait Dispatch: Send + Sync {
         ino: Ino,
         required: AccessLevel,
     ) -> VfsResult<()>;
+    fn check_delete_ancestor(self: Arc<Self>, vfs: &StudioVfs, ino: Ino) -> VfsResult<()>;
     fn check_unlink(self: Arc<Self>, vfs: &StudioVfs, parent: Ino, name: &[u8]) -> VfsResult<()>;
     fn check_rmdir(self: Arc<Self>, vfs: &StudioVfs, parent: Ino, name: &[u8]) -> VfsResult<()>;
     fn check_rename(
@@ -80,9 +81,9 @@ impl StudioVfs {
         if let Some(files) = self.byos.files.get() {
             return Some(files.index.read().clone());
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         return self.byos.metadata.get().cloned();
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-utils")))]
         None
     }
 
@@ -97,6 +98,31 @@ impl StudioVfs {
             self.enforce_projected_access(ino, AccessLevel::ReadWrite)?;
         }
         Ok(())
+    }
+
+    /// Capture an overwritten inode for adapter bookkeeping. Check both
+    /// operands before lookup so even a cold external target stays local.
+    /// The rename itself repeats the policy check at commit.
+    ///
+    /// # Errors
+    ///
+    /// Propagates namespace protection errors. A missing target is ordinary.
+    pub fn lookup_rename_destination(
+        &self,
+        parent: Ino,
+        name: &[u8],
+        new_parent: Ino,
+        new_name: &[u8],
+    ) -> VfsResult<Option<InodeAttr>> {
+        if parent == new_parent && name == new_name {
+            return Ok(None);
+        }
+        self.reject_external_mutation(parent)?;
+        self.reject_external_mutation(new_parent)?;
+        if let Some(index) = self.projections() {
+            index.check_rename(self, parent, name, new_parent, new_name)?;
+        }
+        Ok(self.lookup(new_parent, new_name).ok())
     }
 
     /// Inherited read access for an external inode. Any other request is refused
@@ -147,6 +173,16 @@ impl<P: Provider + 'static> Dispatch for Index<P> {
         }
         view.epoch()?;
         view.node(ino).map(drop)
+    }
+
+    fn check_delete_ancestor(self: Arc<Self>, vfs: &StudioVfs, ino: Ino) -> VfsResult<()> {
+        let registry = Registry { vfs, index: self };
+        for view in registry.views() {
+            if view.protects_ancestor(|current, _| Ok(current == ino))? {
+                return Err(io(ErrorKind::ReadOnlyFilesystem));
+            }
+        }
+        Ok(())
     }
 
     fn check_unlink(self: Arc<Self>, vfs: &StudioVfs, parent: Ino, name: &[u8]) -> VfsResult<()> {
@@ -230,5 +266,90 @@ impl<P: Provider + 'static> Dispatch for Index<P> {
         attrs: &mut HashMap<Ino, InodeAttr>,
     ) {
         Registry { vfs, index: self }.append_roots(parent, entries, attrs);
+    }
+}
+
+#[cfg(feature = "test-utils")]
+mod bridge_fixture {
+    use super::*;
+    use studiofs_data::store::byos::{Entry, Page};
+
+    // Exercise the real owner index and live policy in native callback tests.
+    // No external store, credentials, payload reads or activation path.
+    struct Local;
+
+    impl Provider for Local {
+        type Cursor = ();
+        type Identity = ();
+
+        async fn list_page(&self, directory: &str, _: Option<()>) -> Result<Page<()>, Error> {
+            let mut entries = vec![Entry::File("clip".into(), 4)];
+            if directory.is_empty() {
+                entries.push(Entry::Directory("day".into()));
+            }
+            Ok(Page {
+                entries,
+                omitted_invalid: 0,
+                invalid_names: Vec::new(),
+                next: None,
+            })
+        }
+
+        async fn stat(&self, _: &str) -> Result<Object<()>, Error> {
+            Ok(Object {
+                size: 4,
+                identity: (),
+            })
+        }
+
+        async fn read_range_if_match(
+            &self,
+            _: &(),
+            _: std::ops::Range<u64>,
+        ) -> Result<bytes::Bytes, Error> {
+            Err(Error::AccessDenied)
+        }
+    }
+
+    impl StudioVfs {
+        /// Install a metadata-only `media` binding for native bridge tests.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if registration fails or a fixture already exists.
+        pub fn install_external_fixture_for_test(&self, parent: Ino) -> VfsResult<Ino> {
+            let binding = Binding::new(
+                parent,
+                "media",
+                uuid::Uuid::nil(),
+                Identity {
+                    attachment: [1; 16],
+                    generation: 1,
+                },
+                Local,
+                Lifecycle::Live(Epoch::new(Arc::new(()))),
+            )?;
+            let root = binding.root;
+            let index = Index::default().with(Arc::new(binding))?;
+            self.byos
+                .metadata
+                .set(Arc::new(index))
+                .map_err(|_| io(ErrorKind::AlreadyExists))?;
+            Ok(root)
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn byos_bridge_fixture_exercises_live_namespace_policy() {
+        super::super::tests::fixture(async |vfs, parent| {
+            let root = vfs.install_external_fixture_for_test(parent).unwrap();
+            assert_eq!(vfs.lookup(parent, b"media").unwrap().ino, root);
+            let file = vfs.lookup(root, b"clip").unwrap().ino;
+            assert_eq!(vfs.readdir_with_attrs(root).unwrap().len(), 2);
+            for ino in [root, file] {
+                super::super::tests::protected(vfs.reject_external_mutation(ino));
+            }
+        });
     }
 }

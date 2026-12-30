@@ -90,7 +90,7 @@ impl Provider for Fake {
         unreachable!()
     }
 }
-fn fixture(test: impl AsyncFnOnce(&StudioVfs, Ino)) {
+pub(super) fn fixture(test: impl AsyncFnOnce(&StudioVfs, Ino)) {
     let temp = studiofs_test_support::workspace_target_tempdir("byos-");
     let (rt, vfs, _meta) = make_unstarted_test_vfs(&temp, "byos");
     let _guard = rt.enter();

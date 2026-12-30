@@ -628,6 +628,9 @@ impl StudioVfs {
     pub fn enforce_retained_view_delete_access(&self, view_ino: Ino) -> VfsResult<()> {
         self.reject_external_mutation(view_ino)?;
         if view_ino < super::FIRST_IGNORED_INO {
+            if let Some(index) = self.projections() {
+                index.check_delete_ancestor(self, view_ino)?;
+            }
             return Ok(());
         }
         let Some(ignored) = self.ignored_entry(view_ino) else {

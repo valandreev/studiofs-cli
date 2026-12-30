@@ -723,6 +723,7 @@ fn live_unverified_metadata_suspends_and_recovers_the_same_root() {
             ExternalHealth::Suspended
         );
         assert!(a.create(shared, b"media", 0, 0, 0o644).is_err());
+        super::super::tests::protected(a.enforce_retained_view_delete_access(shared));
         store.fail(None);
         refresh().await.unwrap();
         assert_eq!(root(a, shared).await.unwrap().ino, before);
@@ -1309,6 +1310,64 @@ fn live_projection_refresh_folds_slot_without_provider_io() {
             .unwrap();
         let before = source.requests.load(Ordering::SeqCst);
         a.refresh_external_listing("shared/ME\u{301}DIA").unwrap();
+        assert_eq!(source.requests.load(Ordering::SeqCst), before);
+    });
+}
+
+#[test]
+fn live_mutating_windows_paths_stop_at_the_attachment() {
+    run(async |a, _, shared, _, source| {
+        connect(a, source.at("camera")).await;
+        let before = source.requests.load(Ordering::SeqCst);
+        callback(a, move |vfs| {
+            let resolver = vfs.namespace_resolver(crate::NamespacePathStyle::Windows);
+            let path = r"\shared\media\day1\note.txt";
+            super::super::tests::protected(resolver.resolve_path_for_mutation(path));
+            super::super::tests::protected(resolver.resolve_parent_for_mutation(path));
+            super::super::tests::protected(resolver.resolve_path_for_mutation(r"\shared\media"));
+            assert_eq!(
+                resolver.resolve_path_for_mutation(r"\shared").unwrap().ino,
+                shared
+            );
+            super::super::tests::protected(vfs.enforce_retained_view_delete_access(shared));
+        })
+        .await;
+        assert_eq!(source.requests.load(Ordering::SeqCst), before);
+    });
+}
+
+#[test]
+fn live_rename_bookkeeping_never_looks_up_external_targets() {
+    run(async |a, _, shared, _, source| {
+        connect(a, source.at("camera")).await;
+        let root = root(a, shared).await.unwrap().ino;
+        let local = a.create(shared, b"local", 0, 0, 0o644).unwrap().ino;
+        let before = source.requests.load(Ordering::SeqCst);
+        callback(a, move |vfs| {
+            for (parent, name, dest, target) in [
+                (shared, b"local".as_slice(), root, b"day1".as_slice()),
+                (root, b"day1", shared, b"local"),
+                (shared, b"media", shared, b"local"),
+                (shared, b"local", shared, b"media"),
+            ] {
+                super::super::tests::protected(
+                    vfs.lookup_rename_destination(parent, name, dest, target),
+                );
+            }
+            assert!(
+                vfs.lookup_rename_destination(shared, b"media", shared, b"media")
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                vfs.lookup_rename_destination(shared, b"other", shared, b"local")
+                    .unwrap()
+                    .unwrap()
+                    .ino,
+                local
+            );
+        })
+        .await;
         assert_eq!(source.requests.load(Ordering::SeqCst), before);
     });
 }
