@@ -524,7 +524,7 @@ fn check_transition(
         }
     }
     let found = proposed.write_requirement;
-    let ceiling = if byos_required(new) {
+    let ceiling = if !byos_required(old) && byos_required(new) {
         // Explicit activation only. A raw policy update cannot claim level 2
         // without the guarded BYOS Activate request and full role capability.
         if !BYOS_ACTIVATION
@@ -542,10 +542,20 @@ fn check_transition(
             return Err(ProtocolRejection::CutoverRefused(BYOS_RECOVERY.into()));
         }
         BYOS_FLOOR
-    } else {
-        if byos_required(old) {
+    } else if byos_required(old) {
+        // Once BYOS is activated, both BYOS capabilities and the level-2 floor
+        // remain mandatory while unrelated feature cutovers stay permitted.
+        if !BYOS.iter().all(|name| {
+            new.features.get(*name) == Some(&FeatureState::Required)
+                && new.read.contains(*name)
+                && new.write.contains(*name)
+                && new.maintain.contains(*name)
+        }) || found < BYOS_FLOOR
+        {
             return Err(ProtocolRejection::CutoverRefused(BYOS_RECOVERY.into()));
         }
+        SHARED_WRITE_REQUIREMENT.current
+    } else {
         SHARED_WRITE_REQUIREMENT.current
     };
     let rule = if found > ceiling {
@@ -1130,7 +1140,14 @@ pub fn evaluate_cutover_readiness(
     if request.phase == CutoverPhase::Migrate
         && let Some(next) = &proposed
     {
-        let oldest = ClientCapabilities::oldest_supported(actor.backend);
+        let mut oldest = ClientCapabilities::oldest_supported(actor.backend);
+        if current.byos_activated() {
+            for name in BYOS {
+                oldest.read.insert(name);
+                oldest.write.insert(name);
+                oldest.maintain.insert(name);
+            }
+        }
         if next
             .check_operations_with_client(
                 &oldest,

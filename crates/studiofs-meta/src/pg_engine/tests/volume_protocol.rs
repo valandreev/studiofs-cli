@@ -892,8 +892,9 @@ fn mount_policy_change_freezes_local_writer() {
             Some(epoch)
         );
     };
-    let baseline = crate::version::SHARED_WRITE_REQUIREMENT.current;
-    set_policy(2, baseline + 1);
+    let baseline = VolumeProtocol::baseline().write_requirement;
+    let unsupported = crate::version::SHARED_WRITE_REQUIREMENT.current + 1;
+    set_policy(2, unsupported);
     pg.sync_metadata()
         .expect("read-compatible policy still syncs");
     assert!(!pg.pg_sync_status().allows_new_mutations());

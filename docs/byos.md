@@ -49,7 +49,10 @@ Upgrade every client of the target volume to StudioFS 0.3.6 or later, ensure all
 mounts are cleanly unmounted with no pending local work, and run the explicit
 Expand–Migrate–Activate sequence with `studiofs mupdate` from a stopped client
 cache. Pass `--cache-dir` if the last writable mount used a custom cache path,
-and run `--dry-run` first to inspect readiness and the current policy epoch.
+and run `studiofs mupdate <volume> --dry-run` first to inspect readiness and the
+current policy epoch. The example below assumes a pristine baseline volume at
+epoch 1; substitute your volume's current epoch from the dry-run output and
+increment `--expected-epoch` by 1 after each successful step.
 
 ```bash
 studiofs mupdate <volume> --feature byos.namespace.v1 --phase expand --expected-epoch 1

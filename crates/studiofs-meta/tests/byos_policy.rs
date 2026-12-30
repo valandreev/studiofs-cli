@@ -126,5 +126,43 @@ fn byos_policy_shipping_library_evaluates_guarded_activation_sequence() {
         );
         assert!(!blocked.is_ready());
         assert!(blocked.proposed.is_none());
+
+        // Unrelated feature cutovers remain allowed after BYOS activation while
+        // preserving both BYOS capabilities and the level-2 floor.
+        let mut future_actor = actor.clone();
+        future_actor.read.insert("metadata.future_feature.v1");
+        for (phase, roles) in [
+            (CutoverPhase::Expand, Default::default()),
+            (CutoverPhase::Migrate, Default::default()),
+            (CutoverPhase::Activate, [CapabilityRole::Read].into()),
+            (CutoverPhase::Deactivate, Default::default()),
+            (CutoverPhase::Deactivate, Default::default()),
+            (CutoverPhase::Contract, Default::default()),
+        ] {
+            let unrelated = CutoverRequest {
+                feature: "metadata.future_feature.v1".into(),
+                phase,
+                roles,
+                write_requirement: None,
+                offline_client_policy: OfflineClientPolicy::AcceptFence,
+            };
+            let report = evaluate_cutover_readiness(
+                &policy,
+                &unrelated,
+                &future_actor,
+                &[],
+                &CutoverLocalState::default(),
+                &shared,
+            );
+            assert!(
+                report.is_ready(),
+                "{backend:?} {phase:?}: {:?}",
+                report.blockers
+            );
+            policy = report.proposed.expect("proposed protocol");
+            policy.epoch = report.next_epoch;
+            assert!(policy.byos_activated());
+            assert_eq!(policy.write_requirement, 2);
+        }
     }
 }
