@@ -69,26 +69,46 @@ pub struct Object<'a> {
 /// rejecting changed validators, range or length before returning bytes.
 /// The VFS owner must validate ACL and freshness even on warm hits.
 pub trait Source: Sync {
-    type Error;
+    type Error: Clone + Send + Sync + 'static;
     fn object(&self) -> Object<'_>;
+    /// A rejected stat needs a new conditional GET, even if a lagging HEAD
+    /// repeats its validators. Readers of the same retry can share that GET.
+    fn revalidation(&self) -> Option<Uuid> {
+        None
+    }
+    /// Check local authorization just before each GET. A stale owner
+    /// cannot speak for the provider or for another reader's epoch.
+    fn is_current(&self) -> bool {
+        true
+    }
     fn read_if_match(
         &self,
         range: Range<u64>,
     ) -> impl Future<Output = Result<Bytes, Self::Error>> + Send;
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Error<E> {
     Retired,
     InvalidRange,
     InvalidResponse,
     Provider(E),
     Interrupted,
+    Stale,
     Local,
 }
 
 type Key = String;
-type Flights = Mutex<HashMap<Key, watch::Sender<Option<Bytes>>>>;
+// One RangeCache can serve different Source implementations. Keep the
+// provider's typed error only for the lifetime of this in-flight batch.
+type Failure = Arc<dyn std::any::Any + Send + Sync>;
+type Outcome = Option<Result<Bytes, Failure>>;
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct FlightKey {
+    disk: Key,
+    revalidation: Option<Uuid>,
+}
+type Flights = Mutex<HashMap<FlightKey, watch::Sender<Outcome>>>;
 
 impl Object<'_> {
     fn digest(&self, a: &Attachment) -> Sha256 {
@@ -113,10 +133,10 @@ impl Object<'_> {
 }
 
 struct Chunk<'a> {
-    key: Key,
+    key: FlightKey,
     range: Range<u64>,
     flights: &'a Flights,
-    follower: Option<watch::Receiver<Option<Bytes>>>,
+    follower: Option<watch::Receiver<Outcome>>,
     bytes: Option<Bytes>,
 }
 impl Drop for Chunk<'_> {
@@ -168,7 +188,13 @@ impl RangeCache {
         self.disk.lock().usage
     }
 
-    fn claim(&self, a: &Attachment, obj: &Object<'_>, r: &Range<u64>) -> Vec<Chunk<'_>> {
+    fn claim(
+        &self,
+        a: &Attachment,
+        obj: &Object<'_>,
+        r: &Range<u64>,
+        revalidation: Option<Uuid>,
+    ) -> Vec<Chunk<'_>> {
         let digest = obj.digest(a);
         let prefix = a.prefix();
         // Claim the entire batch atomically. Followers only depend on earlier
@@ -182,6 +208,10 @@ impl RangeCache {
                 for byte in digest.clone().chain_update(index.to_be_bytes()).finalize() {
                     write!(key, "{byte:02x}").unwrap();
                 }
+                let key = FlightKey {
+                    disk: key,
+                    revalidation,
+                };
                 let follower = match flights.entry(key.clone()) {
                     std::collections::hash_map::Entry::Vacant(v) => {
                         v.insert(watch::channel(None).0);
@@ -230,7 +260,7 @@ impl RangeCache {
         }
         let mut output = Vec::new();
         if !range.is_empty() {
-            let mut chunks = self.claim(a, &obj, &range);
+            let mut chunks = self.claim(a, &obj, &range, source.revalidation());
             self.fill(a, source, &mut chunks).await?;
             output.reserve((range.end - range.start) as usize);
             for chunk in &chunks {
@@ -253,11 +283,36 @@ impl RangeCache {
         source: &S,
         chunks: &mut [Chunk<'_>],
     ) -> Result<(), Error<S::Error>> {
+        let result = self.load(a, source, chunks).await;
+        // A failed condition rejects the whole batch, including failures
+        // received from an earlier overlapping flight. Only cancellation
+        // should look like an interrupted provider request to other readers.
+        let failure = result
+            .as_ref()
+            .err()
+            .map(|error| Arc::new(error.clone()) as Failure);
+        let flights = self.flights.lock();
+        for chunk in chunks.iter().filter(|c| c.follower.is_none()) {
+            let outcome = match &failure {
+                Some(error) => Some(Err(error.clone())),
+                None => chunk.bytes.clone().map(Ok),
+            };
+            flights[&chunk.key].send_replace(outcome);
+        }
+        result
+    }
+
+    async fn load<S: Source>(
+        &self,
+        a: &Attachment,
+        source: &S,
+        chunks: &mut [Chunk<'_>],
+    ) -> Result<(), Error<S::Error>> {
         let disk = self.disk.clone();
         let lookups: Vec<_> = chunks
             .iter()
-            .filter(|c| c.follower.is_none())
-            .map(|c| (c.key.clone(), c.range.end - c.range.start))
+            .filter(|c| c.follower.is_none() && c.key.revalidation.is_none())
+            .map(|c| (c.key.disk.clone(), c.range.end - c.range.start))
             .collect();
         let hits = tokio::task::spawn_blocking(move || {
             let mut disk = disk.lock();
@@ -273,10 +328,22 @@ impl RangeCache {
         for chunk in chunks.iter_mut() {
             chunk.bytes = if let Some(rx) = &mut chunk.follower {
                 // A late subscriber may already see the published value.
-                rx.wait_for(Option::is_some)
+                let outcome = rx
+                    .wait_for(Option::is_some)
                     .await
-                    .map_err(|_| Error::Interrupted)?
-                    .clone()
+                    .map_err(|_| Error::Interrupted)?;
+                match &*outcome {
+                    Some(Ok(bytes)) => Some(bytes.clone()),
+                    Some(Err(error)) => {
+                        return Err(error
+                            .downcast_ref::<Error<S::Error>>()
+                            .cloned()
+                            .unwrap_or(Error::Interrupted));
+                    }
+                    None => return Err(Error::Interrupted),
+                }
+            } else if chunk.key.revalidation.is_some() {
+                None
             } else {
                 hits.next().unwrap()
             };
@@ -301,6 +368,9 @@ impl RangeCache {
             if a.retired.load(Ordering::Acquire) {
                 return Err(Error::Retired);
             }
+            if !source.is_current() {
+                return Err(Error::Stale);
+            }
             let mut data = source
                 .read_if_match(start..end)
                 .await
@@ -310,7 +380,7 @@ impl RangeCache {
             }
             for chunk in &mut chunks[i..j] {
                 let bytes = data.split_to((chunk.range.end - chunk.range.start) as usize);
-                writes.push((chunk.key.clone(), bytes.clone()));
+                writes.push((chunk.key.disk.clone(), bytes.clone()));
                 chunk.bytes = Some(bytes);
             }
             i = j;
@@ -335,10 +405,6 @@ impl RangeCache {
             .await
             .map_err(|_| Error::Local)?
             .map_err(|_| Error::Local)?;
-        }
-        let flights = self.flights.lock();
-        for chunk in chunks.iter().filter(|c| c.follower.is_none()) {
-            flights[&chunk.key].send_replace(chunk.bytes.clone());
         }
         Ok(())
     }

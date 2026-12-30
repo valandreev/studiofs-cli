@@ -6,10 +6,38 @@ use std::ops::Range;
 use studiofs_cache::byos::{self as ranges, RangeCache, Source};
 use studiofs_data::store::byos::{Identity as Validator, S3};
 
+// A read may time out in local storage or waiting for a different
+// request. Only the task polling a provider future can report an outage.
+tokio::task_local! {
+    pub(super) static PROVIDER_IO: std::cell::Cell<bool>;
+}
+
+pub(super) async fn provider_io<T>(request: impl Future<Output = T>) -> T {
+    let _ = PROVIDER_IO.try_with(|active| active.set(true));
+    let result = request.await;
+    let _ = PROVIDER_IO.try_with(|active| active.set(false));
+    result
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Revalidation {
+    // Keep the revision after success to fence late failures from older GETs.
+    revision: uuid::Uuid,
+    pending: bool,
+}
+
+impl Revalidation {
+    pub(super) fn reject(&mut self) {
+        self.revision = uuid::Uuid::new_v4();
+        self.pending = true;
+    }
+}
+
 struct Request<'a> {
     view: &'a Projection<'a, S3>,
     epoch: &'a Epoch<Validator>,
     path: &'a str,
+    revalidation: Option<uuid::Uuid>,
     object: &'a Object<Validator>,
 }
 
@@ -26,15 +54,21 @@ impl Source for Request<'_> {
         }
     }
 
+    fn revalidation(&self) -> Option<uuid::Uuid> {
+        self.revalidation
+    }
+
+    fn is_current(&self) -> bool {
+        self.view.authorize_request(self.epoch).is_ok()
+    }
+
     async fn read_if_match(&self, range: Range<u64>) -> Result<Bytes, Error> {
-        self.view
-            .authorize_request(self.epoch)
-            .map_err(|_| Error::NotFound)?;
-        let bytes = self
-            .view
-            .provider
-            .read_range_if_match(&self.object.identity, range)
-            .await;
+        let bytes = provider_io(
+            self.view
+                .provider
+                .read_range_if_match(&self.object.identity, range),
+        )
+        .await;
         self.view.report.object(bytes.as_ref().err());
         bytes
     }
@@ -110,89 +144,165 @@ impl Handle<'_> {
             return Err(hidden().into());
         }
         let mut epoch = self.view.epoch()?;
-        let mut failed: Option<Arc<Object<Validator>>> = None;
-        let mut retried = false;
-        loop {
-            let stat = tokio::time::timeout(
-                super::super::REMOTE_OBJECT_IO_TIMEOUT,
-                self.view.file_stat(&epoch, self.ino),
-            )
-            .await
-            .map_err(|_| io(ErrorKind::TimedOut))?;
-            let mut rejected = None;
-            let result = match stat {
-                Err(error) => Err(error.into()),
-                Ok(current) => {
-                    self.view.access()?;
-                    let result = if !Arc::ptr_eq(self.view.active.lock().live()?, &epoch) {
-                        // No payload access from a stale stat. The completion
-                        // fence below distinguishes refresh from reconnect.
-                        Err(hidden().into())
-                    } else if failed.as_ref().is_some_and(|old| {
-                        old.identity.validators() == current.identity.validators()
-                    }) {
-                        Err(ReadError::VersionChanged)
-                    } else {
-                        self.fetch(&epoch, &current, offset, size).await
-                    };
-                    if matches!(result, Err(ReadError::VersionChanged)) {
-                        rejected = Some(current);
+        let node = self.view.node(self.ino)?;
+        let connection = epoch.connection.clone();
+        let range = offset..offset.saturating_add(u64::from(size));
+        let request = async {
+            let mut restarts = 2;
+            // A lagging HEAD may return any validator rejected by this read.
+            let mut failed: Vec<Arc<Object<Validator>>> = Vec::new();
+            loop {
+                let attempt = *node.revalidation.lock();
+                let result = self
+                    .fetch(&epoch, &node, attempt, range.clone(), &mut failed)
+                    .await;
+                let access = self.view.access();
+                {
+                    let state = self.view.active.lock();
+                    let live = state.live()?;
+                    if !Arc::ptr_eq(&live.connection, &connection) {
+                        return Err(hidden().into());
                     }
-                    result
+                    let mut object = node.revalidation.lock();
+                    let same_epoch = Arc::ptr_eq(live, &epoch);
+                    let current = same_epoch && object.revision == attempt.revision;
+                    // A late failure must leave newer flights alone. Revoke
+                    // the rejected stat even on access loss or exhaustion.
+                    if current
+                        && matches!(
+                            result,
+                            Err(ReadError::VersionChanged
+                                | ReadError::Cache(ranges::Error::Provider(
+                                    Error::NotFound | Error::AccessDenied
+                                )))
+                        )
+                    {
+                        object.reject();
+                        epoch.stats.invalidate(self.ino);
+                        if matches!(
+                            result,
+                            Err(ReadError::Cache(ranges::Error::Provider(Error::NotFound)))
+                        ) {
+                            epoch.listings.invalidate(node.attr.parent);
+                        }
+                    }
+                    access?;
+                    match result {
+                        Err(ReadError::Cache(
+                            ranges::Error::Stale | ranges::Error::Interrupted,
+                        )) => {}
+                        Err(ReadError::VersionChanged) => {
+                            if restarts == 0 {
+                                return Err(ReadError::VersionChanged);
+                            }
+                            restarts -= 1;
+                        }
+                        Err(error) if same_epoch => return Err(error),
+                        Ok((bytes, confirmed)) if current => {
+                            if confirmed {
+                                object.pending = false;
+                            }
+                            return deliver(bytes);
+                        }
+                        _ => {}
+                    }
+                    epoch = live.clone();
                 }
-            };
-
-            // Only a refresh on the same verified connection may restart a
-            // staged read. Share the single retry with provider replacement.
-            let access = self.view.access();
-            let mut state = self.view.active.lock();
-            let live = state.live()?;
-            if !Arc::ptr_eq(&live.connection, &epoch.connection) {
-                return Err(hidden().into());
+                // Foreign refresh and cancelled owners only cost time. Drop
+                // the old batch before racing to claim the next flight.
+                tokio::task::yield_now().await;
             }
-            if rejected.is_some() {
-                // Even a revoked or exhausted request must invalidate a 412.
-                *state = Lifecycle::Live(Epoch::new(epoch.connection.clone()));
-                failed = rejected;
-            } else if Arc::ptr_eq(live, &epoch) {
-                access?;
-                return result.and_then(deliver);
-            }
-            access?;
-            if retried {
-                return Err(ReadError::VersionChanged);
-            }
-            retried = true;
-            epoch = state.live()?.clone();
-        }
+        };
+        let request = Box::pin(request);
+        PROVIDER_IO
+            .scope(false.into(), async {
+                match tokio::time::timeout(super::super::REMOTE_OBJECT_IO_TIMEOUT, request).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        self.view.access()?;
+                        if !Arc::ptr_eq(&self.view.active.lock().live()?.connection, &connection) {
+                            return Err(hidden().into());
+                        }
+                        if PROVIDER_IO.with(std::cell::Cell::get) {
+                            self.view.report.record(Contact::Unreachable);
+                        }
+                        Err(io(ErrorKind::TimedOut).into())
+                    }
+                }
+            })
+            .await
     }
 
     async fn fetch(
         &self,
-        epoch: &Epoch<Validator>,
-        current: &Object<Validator>,
-        offset: u64,
-        size: u32,
-    ) -> Result<Bytes, ReadError> {
-        let node = self.view.node(self.ino)?;
+        epoch: &Arc<Epoch<Validator>>,
+        node: &Node,
+        attempt: Revalidation,
+        mut range: Range<u64>,
+        failed: &mut Vec<Arc<Object<Validator>>>,
+    ) -> Result<(Bytes, bool), ReadError> {
+        let current = self.view.file_stat(epoch, self.ino).await?;
+        self.view.access()?;
+        let revalidation = attempt.pending.then_some(attempt.revision);
+        if !Arc::ptr_eq(self.view.active.lock().live()?, epoch) {
+            // The completion fence distinguishes refresh from reconnect.
+            return Err(hidden().into());
+        }
+        if failed
+            .iter()
+            .any(|old| old.identity.validators() == current.identity.validators())
+        {
+            return Err(ReadError::VersionChanged);
+        }
+        // A later call may see a lagging HEAD after the earlier read
+        // exhausted its retries. EOF bypasses cache claims, so confirm the
+        // final chunk conditionally before accepting that size. A new
+        // validator within this retry loop already supersedes the old size.
+        let probe = attempt.pending
+            && failed.is_empty()
+            && !range.is_empty()
+            && current.size > 0
+            && range.start >= current.size;
+        if probe {
+            range = current.size - 1..current.size;
+        }
         let source = Request {
             view: self.view,
             epoch,
             path: &node.path,
-            object: current,
+            object: &current,
+            revalidation,
         };
-        let range = offset..offset.saturating_add(u64::from(size));
-        tokio::time::timeout(
-            super::super::REMOTE_OBJECT_IO_TIMEOUT,
+        // A lagging HEAD may describe an older, empty version even
+        // immediately after a 412. There is no last byte to range-read.
+        let confirm_empty = attempt.pending && current.size == 0 && !range.is_empty();
+        let result = if confirm_empty {
+            if !source.is_current() {
+                return Err(ReadError::Cache(ranges::Error::Stale));
+            }
+            let check =
+                provider_io(self.view.provider.confirm_empty_if_match(&current.identity)).await;
+            self.view.report.object(check.as_ref().err());
+            check
+                .map(|()| Bytes::new())
+                .map_err(ranges::Error::Provider)
+        } else {
             self.cache
-                .read(&self.view.gate, &source, range, Bytes::copy_from_slice),
-        )
-        .await
-        .map_err(|_| io(ErrorKind::TimedOut))?
-        .map_err(|error| match error {
-            ranges::Error::Provider(Error::VersionChanged) => ReadError::VersionChanged,
-            other => ReadError::Cache(other),
-        })
+                .read(&self.view.gate, &source, range, Bytes::copy_from_slice)
+                .await
+        };
+        match result {
+            Err(ranges::Error::Provider(Error::VersionChanged)) => {
+                failed.push(current);
+                Err(ReadError::VersionChanged)
+            }
+            Ok(_) if probe || confirm_empty => Ok((Bytes::new(), true)),
+            Ok(bytes) => {
+                let confirmed = !bytes.is_empty();
+                Ok((bytes, confirmed))
+            }
+            Err(error) => Err(ReadError::Cache(error)),
+        }
     }
 }
 
@@ -200,13 +310,13 @@ impl From<ReadError> for VfsError {
     fn from(error: ReadError) -> Self {
         match error {
             ReadError::Vfs(error) => error,
-            ReadError::VersionChanged => Self::WouldBlock,
+            ReadError::VersionChanged => io(ErrorKind::Other),
             ReadError::Cache(error) => match error {
                 ranges::Error::Retired => hidden(),
                 ranges::Error::InvalidRange => Self::OperationNotSupported,
                 ranges::Error::InvalidResponse => io(ErrorKind::InvalidData),
                 ranges::Error::Provider(error) => io(provider_error(error)),
-                ranges::Error::Interrupted => io(ErrorKind::Interrupted),
+                ranges::Error::Interrupted | ranges::Error::Stale => io(ErrorKind::Interrupted),
                 ranges::Error::Local => io(ErrorKind::Other),
             },
         }

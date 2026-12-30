@@ -18,6 +18,10 @@ impl<T> Default for Cache<T> {
 }
 
 impl<T> Cache<T> {
+    pub(super) fn invalidate(&self, ino: Ino) {
+        self.0.lock().remove(&ino);
+    }
+
     fn flight(&self, ino: Ino) -> VfsResult<Arc<Flight<T>>> {
         let mut map = self.0.lock();
         if let Some(cell) = map.get(&ino) {
@@ -37,7 +41,7 @@ impl<T> Cache<T> {
                 .filter(|(_, cell)| Arc::strong_count(cell) == 1)
                 .min_by_key(|(_, cell)| cell.get().map(|(at, _)| *at))
                 .map(|(&key, _)| key)
-                .ok_or(VfsError::WouldBlock)?;
+                .ok_or_else(|| io(ErrorKind::Other))?;
             map.remove(&victim);
         }
         Ok(map.entry(ino).or_default().clone())

@@ -207,9 +207,9 @@ async fn retire_during_fetch() {
 async fn subscriber_between_publication_and_leader_drop() {
     let (_root, c, a) = setup();
     let s = Fake::new(8);
-    let mut leader = c.claim(&a, &s.object(), &(0..1));
+    let mut leader = c.claim(&a, &s.object(), &(0..1), None);
     c.fill(&a, &s, &mut leader).await.unwrap();
-    let mut late = c.claim(&a, &s.object(), &(0..1));
+    let mut late = c.claim(&a, &s.object(), &(0..1), None);
     drop(leader);
     assert_eq!(c.fill(&a, &s, &mut late).await, Ok(()));
     assert_eq!(s.calls().len(), 1);
@@ -219,8 +219,8 @@ async fn subscriber_between_publication_and_leader_drop() {
 async fn cancelled_owner_releases_waiters_and_allows_retry() {
     let (_root, c, a) = setup();
     let s = Fake::new(8);
-    let owner = c.claim(&a, &s.object(), &(0..1));
-    let mut waiting = c.claim(&a, &s.object(), &(0..1));
+    let owner = c.claim(&a, &s.object(), &(0..1), None);
+    let mut waiting = c.claim(&a, &s.object(), &(0..1), None);
     drop(owner);
     assert_eq!(
         tokio::time::timeout(
@@ -256,7 +256,7 @@ async fn restart_validates_content_and_reclaims_only_external_files() {
     ordinary.pin(42);
     assert!(RangeCache::open(root.path(), 0, 0).is_err());
     c.read(&a, &s, 0..1, sample).await.unwrap();
-    let key = c.claim(&a, &s.object(), &(0..1))[0].key.clone();
+    let key = c.claim(&a, &s.object(), &(0..1), None)[0].key.disk.clone();
     assert_eq!(key.len(), 128);
     assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
     let dir = root.path().join("byos").join(&key[..2]);
@@ -355,4 +355,69 @@ async fn retired_generation_reclaims_in_batches_after_reopen() {
     assert!(c.reclaim_retired(&next).await.is_err());
     c.read(&next, &s, 0..1, sample).await.unwrap();
     assert_eq!(s.calls().len(), 16);
+}
+
+#[tokio::test]
+async fn failed_condition_reaches_every_waiter_without_another_get() {
+    let (_root, cache, attachment) = setup();
+    let source = Fake::new(10);
+    *source.fail.lock() = Some(0);
+    let mut leader = cache.claim(&attachment, &source.object(), &(0..1), None);
+    let mut follower = cache.claim(&attachment, &source.object(), &(0..1), None);
+    assert_eq!(
+        cache.fill(&attachment, &source, &mut leader).await,
+        Err(Error::Provider("changed"))
+    );
+    drop(leader);
+    assert_eq!(
+        cache.fill(&attachment, &source, &mut follower).await,
+        Err(Error::Provider("changed"))
+    );
+    assert_eq!(source.calls().len(), 1);
+    assert_eq!(cache.usage(), 0);
+}
+
+#[tokio::test]
+async fn replacing_identical_bytes_evicts_the_old_version_under_pressure() {
+    let (root, _, attachment) = setup();
+    let cache = RangeCache::open(root.path(), 40, 4).unwrap();
+    let mut source = Fake::new(8);
+    for version in [b"1", b"2", b"1"] {
+        source.version = Some(version);
+        for _ in 0..2 {
+            assert_eq!(
+                cache.read(&attachment, &source, 0..1, sample).await,
+                Ok((1, 0, 0))
+            );
+        }
+        assert_eq!(source.calls().len(), 1);
+        assert_eq!(cache.usage(), 40);
+    }
+}
+
+#[tokio::test]
+async fn revalidation_skips_disk_and_older_flights_then_reuses_the_fill() {
+    let (_root, cache, attachment) = setup();
+    let source = Fake::new(8);
+    cache
+        .read(&attachment, &source, 0..1, sample)
+        .await
+        .unwrap();
+    let older = cache.claim(&attachment, &source.object(), &(0..1), None);
+    let retry = Some(Uuid::from_u128(42));
+    let mut first = cache.claim(&attachment, &source.object(), &(0..1), retry);
+    let mut second = cache.claim(&attachment, &source.object(), &(0..1), retry);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        cache.fill(&attachment, &source, &mut first).await.unwrap();
+        cache.fill(&attachment, &source, &mut second).await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(source.calls().len(), 2);
+    drop(older);
+    assert_eq!(
+        cache.read(&attachment, &source, 0..1, sample).await,
+        Ok((1, 0, 0))
+    );
+    assert!(source.calls().is_empty());
 }

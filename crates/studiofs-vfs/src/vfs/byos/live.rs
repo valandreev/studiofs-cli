@@ -1019,4 +1019,4 @@ async fn reclaim(vfs: Weak<StudioVfs>, binding: Arc<Binding<S3>>) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

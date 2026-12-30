@@ -442,3 +442,6 @@ fn postgres_dsn() -> String {
 fn two_mounts_connect_and_disconnect_over_valkey() {
     mounted_contract(&required_env("STUDIOFS_TEST_REDIS_URL"));
 }
+
+#[path = "byos_mounted/replacement.rs"]
+mod replacement;
