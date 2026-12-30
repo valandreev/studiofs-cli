@@ -233,8 +233,7 @@ const COLD_OBSERVER_NESTED_FILE: &str = "nested/child.txt";
 mod actions;
 mod advanced_mounted;
 mod assertions;
-#[cfg(test)]
-mod byos;
+pub(super) mod byos;
 pub(super) mod cache_scrub;
 pub(super) mod compression;
 mod concurrent_mkdir;

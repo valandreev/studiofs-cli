@@ -126,6 +126,19 @@ pub(crate) fn run_supervised_scenario(
 }
 
 fn scenario_child_command(input: &SupervisedScenarioInput<'_>) -> Result<CommandSpec, RunnerError> {
+    let mut env = vec![
+        ("STUDIOFS_E2E_SCENARIO_CHILD".to_string(), "1".to_string()),
+        ("STUDIOFS_E2E_STREAM_OUTPUT".to_string(), "1".to_string()),
+    ];
+    if input.definition.name == scenario::MOUNTED_BYOS && input.request_infra == InfraMode::Compose
+    {
+        env.push((
+            "STUDIOFS_TLS_CA_FILE".into(),
+            crate::infra::run_ca_file(input.sandbox)
+                .display()
+                .to_string(),
+        ));
+    }
     Ok(CommandSpec {
         program: std::env::current_exe()?.display().to_string(),
         args: vec![
@@ -143,10 +156,7 @@ fn scenario_child_command(input: &SupervisedScenarioInput<'_>) -> Result<Command
             "--infra".to_string(),
             infra_cli_value(input.request_infra).to_string(),
         ],
-        env: vec![
-            ("STUDIOFS_E2E_SCENARIO_CHILD".to_string(), "1".to_string()),
-            ("STUDIOFS_E2E_STREAM_OUTPUT".to_string(), "1".to_string()),
-        ],
+        env,
         cwd: None,
         timeout: Some(scenario_child_timeout(input.request_timeout)?),
     })
@@ -369,5 +379,32 @@ mod tests {
         assert_eq!(lifecycle.report.status, ScenarioStatus::TimedOut);
         assert!(lifecycle.report.artifacts.is_empty());
         assert!(lifecycle.outcome.artifacts.is_empty());
+    }
+
+    #[test]
+    fn byos_child_trusts_only_its_run_ca_for_admin_calls() {
+        let temp = studiofs_test_support::workspace_target_tempdir("byos-child-");
+        let input = SupervisedScenarioInput {
+            events_path: temp.path(),
+            run_id: "byos",
+            root: temp.path(),
+            sandbox: temp.path(),
+            request_seed: 1,
+            request_platform: crate::runner::PlatformSelection::Auto,
+            request_infra: InfraMode::Compose,
+            request_timeout: None,
+            definition: scenario::ScenarioDefinition {
+                name: "mounted-byos",
+                description: "BYOS",
+                requires_studiofs_bin: true,
+            },
+            scenario_progress: ScenarioProgress { index: 1, total: 1 },
+            executor: &crate::infra::SystemCommandExecutor,
+        };
+        let command = scenario_child_command(&input).unwrap();
+        assert!(command.env.contains(&(
+            "STUDIOFS_TLS_CA_FILE".into(),
+            crate::infra::run_ca_file(temp.path()).display().to_string()
+        )));
     }
 }

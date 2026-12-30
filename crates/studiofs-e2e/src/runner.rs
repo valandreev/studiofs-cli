@@ -551,7 +551,12 @@ pub fn run_with_executor(
     let mut scenario_outcomes = Vec::new();
     let mut cleanup_errors = Vec::new();
     let scenario_total = scenarios.len();
-    let supervise_scenarios = scenario_total > 1;
+    // BYOS fixture activation uses the process-wide PostgreSQL connector.
+    // Give even a single scenario its own run CA and a hard deadline.
+    let supervise_scenarios = scenario_total > 1
+        || scenarios
+            .iter()
+            .any(|s| s.definition.name == scenario::MOUNTED_BYOS);
     let mut mounted_cleanup_block: Option<String> = None;
     for (scenario_index, resolved) in scenarios.into_iter().enumerate() {
         let definition = resolved.definition;

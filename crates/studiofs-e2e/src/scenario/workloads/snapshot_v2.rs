@@ -854,7 +854,7 @@ fn write_summary(
     Ok(())
 }
 
-fn finish_snapshot_with_cleanup(
+pub(super) fn finish_snapshot_with_cleanup(
     client: &ClientSpec,
     context: &ScenarioContext,
     config: &ClientControllerConfig,
@@ -875,7 +875,7 @@ fn finish_snapshot_with_cleanup(
     }
 }
 
-struct SnapshotMountProcess {
+pub(super) struct SnapshotMountProcess {
     child: Child,
     job: ChildJob,
 }
@@ -911,7 +911,7 @@ fn spawn_snapshot_create(
     })
 }
 
-fn spawn_snapshot_mount(
+pub(super) fn spawn_snapshot_mount(
     config: &ClientControllerConfig,
     client: &ClientSpec,
     context: &ScenarioContext,
@@ -1456,7 +1456,7 @@ fn percent_encode(value: &[u8]) -> String {
     encoded
 }
 
-fn snapshot_mount_path(
+pub(super) fn snapshot_mount_path(
     context: &ScenarioContext,
     volume_name: &str,
 ) -> Result<PathBuf, ScenarioError> {
@@ -1470,7 +1470,7 @@ fn snapshot_mount_path(
         })
 }
 
-fn wait_for_snapshot_mount(
+pub(super) fn wait_for_snapshot_mount(
     process: &mut SnapshotMountProcess,
     path: &Path,
     timeout: Duration,
