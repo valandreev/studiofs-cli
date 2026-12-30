@@ -5294,9 +5294,10 @@ mod tests {
     fn byos_live_binding_refuses_shortcuts_and_bypasses_directory_snapshots() {
         let (_tmp, vfs, ctx, _queue) = make_test_context("byos-mutations");
         let root = vfs.install_external_fixture_for_test(ROOT_INO).unwrap();
-        let ino = vfs.lookup(root, b"clip").unwrap().ino;
+        let day = vfs.lookup(root, b"day").unwrap().ino;
+        let ino = vfs.lookup(day, b"clip").unwrap().ino;
         let handle = StudioFileHandle::new(ino, false, 0, OpenFlags::RDONLY);
-        let name = U16CString::from_str(r"\media\clip").unwrap();
+        let name = U16CString::from_str(r"\media\day\clip").unwrap();
         let name = name.as_ucstr();
         let mut info = winfsp::filesystem::FileInfo::default();
         for constrained in [false, true] {
@@ -5327,6 +5328,23 @@ mod tests {
             (stats.hits, stats.misses, stats.occupancy_entries),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn byos_guards_preserve_ordinary_reparse_errors() {
+        let (_tmp, vfs, ctx, _queue) = make_test_context("ordinary-reparse");
+        let attr = vfs.create(ROOT_INO, b"ordinary", 0, 0, 0o644).unwrap();
+        let handle = StudioFileHandle::new(attr.ino, false, 0, OpenFlags::RDONLY);
+        let name = U16CString::from_str(r"\ordinary").unwrap();
+        for result in [
+            FileSystemContext::set_reparse_point(&ctx, &handle, name.as_ucstr(), &[]),
+            FileSystemContext::delete_reparse_point(&ctx, &handle, name.as_ucstr(), &[]),
+        ] {
+            assert_eq!(
+                result.unwrap_err().to_ntstatus(),
+                super::STATUS_UNSUCCESSFUL.0
+            );
+        }
     }
 
     #[test]
