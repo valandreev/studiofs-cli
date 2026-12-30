@@ -1,6 +1,9 @@
 //! Retain a cursor per projected transition, separately from the inode queue.
 //! A redb sweep cannot reconstruct names from a retired attachment.
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Instant,
+};
 
 pub(super) const FILE_SUPERSEDE_DISPOSITION: u32 = 0;
 pub(super) const FILE_OVERWRITE_DISPOSITION: u32 = 4;
@@ -15,45 +18,65 @@ pub(super) fn destructive(disposition: u32) -> bool {
     )
 }
 
-// Store only the earliest preceding transition for each slot. Matching
-// walks path components and never scans all jobs for each ordinary key.
-pub(super) struct Barriers(std::collections::HashMap<String, usize>);
+// Ordinary parent names use Windows trimming and dentry case folding. Only
+// the attachment name within that parent gets BYOS canonical equivalence.
+// Index the earliest preceding transition for each (parent, slot) pair.
+pub(super) struct Barriers(HashMap<String, HashMap<String, usize>>);
 
-fn folded(path: &str) -> String {
-    use unicode_normalization::UnicodeNormalization;
-    let mut result = String::with_capacity(path.len());
-    for part in path.split('\\').skip(1) {
-        result.push('\\');
-        let part = part.trim_end_matches([' ', '.']);
-        if part.is_ascii() {
-            result.extend(part.chars().map(|c| c.to_ascii_lowercase()));
-        } else {
-            result.push_str(&part.nfc().collect::<String>().to_lowercase());
-        }
+fn push_parent_component(parent: &mut String, name: &str) {
+    parent.push('\\');
+    let name = name.trim_end_matches([' ', '.']);
+    if name.is_ascii() {
+        parent.extend(name.chars().map(|c| c.to_ascii_lowercase()));
+    } else {
+        parent.push_str(&name.to_lowercase());
     }
-    result
+}
+
+fn slot_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let name = name.trim_end_matches([' ', '.']);
+    if name.is_ascii() {
+        name.to_ascii_lowercase()
+    } else {
+        name.nfc().collect::<String>().to_lowercase()
+    }
 }
 
 impl Barriers {
     pub(super) fn new(slots: Vec<(usize, String)>) -> Self {
-        let mut first = std::collections::HashMap::new();
+        let mut first = Self(HashMap::new());
         for (offset, path) in slots {
-            first.entry(folded(&path)).or_insert(offset);
+            let Some((prefix, name)) = path.rsplit_once('\\') else {
+                continue;
+            };
+            let mut parent = String::with_capacity(prefix.len());
+            for part in prefix.split('\\').skip(1) {
+                push_parent_component(&mut parent, part);
+            }
+            first
+                .0
+                .entry(parent)
+                .or_default()
+                .entry(slot_key(name))
+                .or_insert(offset);
         }
-        Self(first)
+        first
     }
 
     pub(super) fn allows(&self, index: usize, path: &str) -> bool {
-        let path = folded(path);
-        let mut prefix = path.as_str();
-        while !prefix.is_empty() {
-            if self.0.get(prefix).is_some_and(|offset| *offset <= index) {
+        let mut parent = String::with_capacity(path.len());
+        for part in path.split('\\').skip(1) {
+            if let Some(slots) = self.0.get(&parent)
+                && slots
+                    .get(&slot_key(part))
+                    .is_some_and(|offset| *offset <= index)
+            {
                 return false;
             }
-            let Some((parent, _)) = prefix.rsplit_once('\\') else {
-                break;
-            };
-            prefix = parent;
+            // A candidate slot can also be an ordinary ancestor of a later
+            // slot. Continue from its original spelling in that role.
+            push_parent_component(&mut parent, part);
         }
         true
     }
@@ -432,6 +455,58 @@ mod tests {
             assert!(slots.allows(0, path));
         }
         assert!(slots.allows(0, r"\media2"));
+    }
+
+    #[test]
+    fn byos_composed_parent_does_not_block_decomposed_sibling() {
+        check_distinct_parents("café", "cafe\u{301}");
+    }
+
+    #[test]
+    fn byos_decomposed_parent_does_not_block_composed_sibling() {
+        check_distinct_parents("cafe\u{301}", "café");
+    }
+
+    fn check_distinct_parents(parent: &str, sibling: &str) {
+        let slot = format!("\\{parent}\\média");
+        let slots = Barriers::new(vec![(0, slot.clone())]);
+        for suffix in ["", r"\day\clip.mov"] {
+            let same = format!("\\{}. \\ME\u{301}DIA .{suffix}", parent.to_uppercase());
+            let other = format!("\\{sibling}\\média{suffix}");
+            assert!(!slots.allows(0, &same), "aliased slot {same:?}");
+            assert!(slots.allows(0, &other), "distinct parent {other:?}");
+        }
+    }
+
+    #[test]
+    fn byos_nested_slots_keep_ordinary_ancestors_and_offsets_across_retry() {
+        let mut q = Pending::default();
+        let same = |_: &&str, _: &&str| false;
+        // The same name is an ordinary parent for the later, nested slot.
+        let first = r"\base\café";
+        let nested = "\\base\\cafe\u{301}\\média";
+        assert!(q.push(first, 0, 4, same));
+        assert!(q.push(nested, 1, 4, same));
+        assert_eq!(q.begin(3), (0, Some(first)));
+        q.finish(false, None);
+        assert_eq!(q.begin(3), (0, Some(first)));
+        let names = [
+            nested,
+            "\\base\\cafe\u{301}\\me\u{301}dia\\file",
+            r"\base\café\média",
+        ];
+        let slots = Barriers::new(q.slots(3, |path| (*path).to_owned()));
+        let mut take = std::array::from_fn::<_, 3, _>(|i| slots.allows(i, names[i]));
+        q.choose(&mut take, true, same);
+        assert_eq!(take, [false, false, false]);
+        q.choose(&mut take, false, same);
+        assert_eq!(take, [true, false, false]);
+        q.finish(true, None);
+        assert_eq!(q.begin(2), (0, Some(nested)));
+        let slots = Barriers::new(q.slots(2, |path| (*path).to_owned()));
+        let mut take = [slots.allows(0, names[1]), slots.allows(1, names[2])];
+        q.choose(&mut take, true, same);
+        assert_eq!(take, [false, true]);
     }
 
     #[test]

@@ -5423,6 +5423,55 @@ mod tests {
     }
 
     #[test]
+    fn byos_declined_sweep_keeps_distinct_unicode_parents_independent() {
+        for (parent, sibling) in [("café", "cafe\u{301}"), ("cafe\u{301}", "café")] {
+            let (_tmp, v, c, q) = make_test_context("byos-unicode-parents");
+            let mkdir = |p, name: &str| v.mkdir(p, name.as_bytes(), 0, 0, 0o755).unwrap().ino;
+            let owner = mkdir(ROOT_INO, parent);
+            let other = mkdir(ROOT_INO, sibling);
+            assert_ne!(owner, other);
+            let resolver = v.namespace_resolver(studiofs_vfs::NamespacePathStyle::Windows);
+            for (ino, name) in [(owner, parent), (other, sibling)] {
+                let path = format!("\\{name}");
+                assert_eq!(
+                    resolver.projected_parent_path(ino).unwrap(),
+                    Some(path.clone())
+                );
+                assert_eq!(resolver.resolve_path(&path).unwrap().ino, ino);
+            }
+            let a = WinfspKernelInvalidator::new(q.clone());
+            let tree = v.external_tree_for_test(owner, 600, studiofs_vfs::ProjectedChange::Removed);
+            a.inval_projected_directory(owner, "média".as_bytes(), tree);
+            let declined = c.should_notify().unwrap();
+            let replacement = mkdir(owner, "ME\u{301}DIA");
+            let child = mkdir(replacement, "new");
+            let independent = mkdir(other, "média");
+            let nested = mkdir(independent, "child");
+            q.extend([replacement, child, independent, nested]);
+            drop(declined);
+            for page in 0..3 {
+                let mut batch = c.should_notify().unwrap();
+                let ordinary: Vec<_> = batch
+                    .iter()
+                    .filter_map(|n| {
+                        [replacement, child, independent, nested]
+                            .contains(&n.ino)
+                            .then_some(n.ino)
+                    })
+                    .collect();
+                match page {
+                    0 => assert_eq!(ordinary, [independent, nested]),
+                    1 => assert!(ordinary.is_empty()),
+                    _ => assert_eq!(ordinary, [replacement, child]),
+                }
+                batch.mark_published();
+            }
+            assert!(q.is_empty());
+            assert_eq!(q.delivery_snapshot().failed_notifications, 0);
+        }
+    }
+
+    #[test]
     fn byos_declined_subtree_holds_replacement_but_allows_unrelated_traffic() {
         let (_tmp, v, c, q) = make_test_context("byos-retry-descendant");
         let tree = v.external_tree_for_test(ROOT_INO, 600, studiofs_vfs::ProjectedChange::Removed);
