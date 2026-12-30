@@ -9,7 +9,7 @@ use studiofs_data::store::byos::{Identity as Validator, S3};
 // A read may time out in local storage or waiting for a different
 // request. Only the task polling a provider future can report an outage.
 tokio::task_local! {
-    static PROVIDER_IO: std::cell::Cell<bool>;
+    pub(super) static PROVIDER_IO: std::cell::Cell<bool>;
 }
 
 pub(super) async fn provider_io<T>(request: impl Future<Output = T>) -> T {
@@ -273,16 +273,30 @@ impl Handle<'_> {
             object: &current,
             revalidation,
         };
-        match self
-            .cache
-            .read(&self.view.gate, &source, range, Bytes::copy_from_slice)
-            .await
-        {
+        // A lagging HEAD may describe an older, empty version even
+        // immediately after a 412. There is no last byte to range-read.
+        let confirm_empty = attempt.pending && current.size == 0 && !range.is_empty();
+        let result = if confirm_empty {
+            if !source.is_current() {
+                return Err(ReadError::Cache(ranges::Error::Stale));
+            }
+            let check =
+                provider_io(self.view.provider.confirm_empty_if_match(&current.identity)).await;
+            self.view.report.object(check.as_ref().err());
+            check
+                .map(|()| Bytes::new())
+                .map_err(ranges::Error::Provider)
+        } else {
+            self.cache
+                .read(&self.view.gate, &source, range, Bytes::copy_from_slice)
+                .await
+        };
+        match result {
             Err(ranges::Error::Provider(Error::VersionChanged)) => {
                 failed.push(current);
                 Err(ReadError::VersionChanged)
             }
-            Ok(_) if probe => Ok((Bytes::new(), true)),
+            Ok(_) if probe || confirm_empty => Ok((Bytes::new(), true)),
             Ok(bytes) => {
                 let confirmed = !bytes.is_empty();
                 Ok((bytes, confirmed))

@@ -607,3 +607,44 @@ async fn encoded_continuation_must_fit_the_next_request_uri() {
         .await;
     }
 }
+
+#[tokio::test]
+async fn confirm_empty_requires_a_scoped_matching_zero_length_response() {
+    let empty = HEAD.replace("Length: 5", "Length: 0");
+    for (response, expected) in [
+        (empty.clone(), Ok(())),
+        (
+            empty.replace("200 OK", "206 Partial Content"),
+            Err(Error::Protocol),
+        ),
+        (
+            empty.replace("Content-Length: 0\r\n", ""),
+            Err(Error::Protocol),
+        ),
+        // The server sends no body. Reject the length from headers alone.
+        (HEAD.to_owned(), Err(Error::Protocol)),
+        (
+            empty.replace("abc-2", "changed"),
+            Err(Error::VersionChanged),
+        ),
+        (empty.replace("v1", "v2"), Err(Error::VersionChanged)),
+        (
+            empty.replace("200 OK", "412 Precondition Failed"),
+            Err(Error::VersionChanged),
+        ),
+    ] {
+        let requests = exchange("", &[&empty, &response], async |s| {
+            let object = s.stat("z").await.unwrap();
+            let other = adapter("http://127.0.0.1:1", "").unwrap();
+            assert_eq!(
+                other.confirm_empty_if_match(&object.identity).await,
+                Err(Error::InvalidInput)
+            );
+            assert_eq!(s.confirm_empty_if_match(&object.identity).await, expected);
+        })
+        .await;
+        assert!(requests[1].starts_with("GET /bucket/z HTTP/"));
+        assert!(requests[1].contains("if-match: \"abc-2\"\n"));
+        assert!(!requests[1].contains("range:"));
+    }
+}

@@ -24,6 +24,9 @@ struct Server {
     healthy_heads: AtomicU64,
     fail: Mutex<Option<&'static str>>,
     pause_head: AtomicBool,
+    pause_list: AtomicBool,
+    stale_empty: AtomicBool,
+    empty_checks: AtomicU64,
     same_tag: AtomicBool,
     churn: AtomicBool,
     full_body: AtomicBool,
@@ -85,6 +88,10 @@ impl Server {
                 || request.starts_with("GET /bucket/?")
             {
                 self.lists.fetch_add(1, Ordering::SeqCst);
+                if self.pause_list.load(Ordering::SeqCst) {
+                    self.started.notify_one();
+                    self.resume.notified().await;
+                }
                 body = format!("<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>bad%3F</Key><Size>1</Size></Contents><Contents><Key>healthy</Key><Size>1</Size></Contents><Contents><Key>z</Key><Size>{SIZE}</Size></Contents></ListBucketResult>").into_bytes();
                 format!("200 OK\r\nContent-Length: {}", body.len())
             } else if request == "HEAD /bucket/healthy HTTP/1.1" {
@@ -104,10 +111,21 @@ impl Server {
                     self.started.notify_one();
                     self.resume.notified().await;
                 }
-                if let Some(status) = *self.head_failure.lock() {
+                if self.stale_empty.swap(false, Ordering::SeqCst) {
+                    "200 OK\r\nContent-Length: 0\r\nETag: \"empty\"\r\nx-amz-version-id: old".into()
+                } else if let Some(status) = *self.head_failure.lock() {
                     format!("{status}\r\nContent-Length: 0")
                 } else {
                     format!("200 OK\r\nContent-Length: {size}\r\n{headers}")
+                }
+            } else if request == "GET /bucket/z HTTP/1.1" && range.is_none() {
+                self.empty_checks.fetch_add(1, Ordering::SeqCst);
+                if size == 0 {
+                    assert_eq!(condition.unwrap(), format!("\"{tag}\""));
+                    format!("200 OK\r\nContent-Length: 0\r\n{headers}")
+                } else {
+                    assert_eq!(condition.unwrap(), "\"empty\"");
+                    "412 Precondition Failed\r\nContent-Length: 0".into()
                 }
             } else {
                 assert!(request == "GET /bucket/z HTTP/1.1" && condition.is_some());
@@ -497,6 +515,10 @@ fn replacement_recomputes_eof() {
             server.changed.store(true, Ordering::SeqCst);
             assert_eq!(file.read(SIZE - 1, 12).await.unwrap(), vec![b'Z'; expected]);
             assert_eq!(view.getattr(ino).await.unwrap().size, size);
+            if size == 0 {
+                assert!(file.read(0, 1).await.unwrap().is_empty());
+                assert_eq!(server.empty_checks.load(Ordering::SeqCst), 1);
+            }
             assert_eq!(server.reads.lock().len(), if expected == 0 { 1 } else { 2 });
         });
     }
@@ -1490,4 +1512,81 @@ fn isolated_rejected_head_fences_old_disk_hits() {
             assert_eq!(server.reads.lock().len(), 2);
         });
     }
+}
+
+#[test]
+fn stale_empty_head_after_failed_condition() {
+    shared(async |vfs, _, server, ino| {
+        server.changed.store(true, Ordering::SeqCst);
+        server.stale_empty.store(true, Ordering::SeqCst);
+        assert_eq!(vfs.read(ino, 0, 1).await.unwrap(), &b"Z"[..]);
+        assert_eq!(server.empty_checks.load(Ordering::SeqCst), 1);
+        assert_eq!(server.reads.lock().len(), 2);
+    });
+}
+
+#[test]
+fn stale_empty_head_after_deletion_and_reupload() {
+    shared(async |vfs, view, server, ino| {
+        view.refresh().unwrap();
+        server.stale_empty.store(true, Ordering::SeqCst);
+        assert!(vfs.read(ino, 0, 1).await.unwrap().is_empty());
+        assert_eq!(server.empty_checks.load(Ordering::SeqCst), 0);
+        view.refresh().unwrap();
+        *server.head_failure.lock() = Some("404 Missing");
+        assert!(vfs.read(ino, 0, 1).await.is_err());
+        *server.head_failure.lock() = None;
+        *server.size.lock() = Some(5);
+        server.changed.store(true, Ordering::SeqCst);
+        server.stale_empty.store(true, Ordering::SeqCst);
+        assert_eq!(vfs.read(ino, 0, 1).await.unwrap(), &b"Z"[..]);
+        assert_eq!(server.empty_checks.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn metadata_timeout_during_head_reports_unreachable() {
+    fixture(async |view, _, server, ino| {
+        view.refresh().unwrap();
+        server.pause_head.store(true, Ordering::SeqCst);
+        let error = view.getattr(ino).await.unwrap_err();
+        assert_eq!(
+            crate::classify_vfs_error(&error),
+            crate::BridgeVfsErrorKind::TimedOut
+        );
+        assert_eq!(view.report.contact(), Contact::Unreachable);
+    });
+}
+
+#[test]
+fn metadata_timeout_during_list_reports_unreachable() {
+    fixture(async |view, _, server, _| {
+        view.refresh().unwrap();
+        server.pause_list.store(true, Ordering::SeqCst);
+        let error = view.lookup(view.root, b"z").await.unwrap_err();
+        assert_eq!(
+            crate::classify_vfs_error(&error),
+            crate::BridgeVfsErrorKind::TimedOut
+        );
+        assert_eq!(view.report.contact(), Contact::Unreachable);
+    });
+}
+
+#[test]
+fn metadata_timeout_waiting_for_another_listing_preserves_health() {
+    fixture(async |view, _, server, _| {
+        view.refresh().unwrap();
+        server.pause_list.store(true, Ordering::SeqCst);
+        let mut owner = Box::pin(view.lookup(view.root, b"z"));
+        tokio::select! {
+            _ = server.started.notified() => {}
+            result = &mut owner => panic!("LIST did not pause: {result:?}"),
+        }
+        let error = view.entries(view.root, true).await.unwrap_err();
+        assert_eq!(
+            crate::classify_vfs_error(&error),
+            crate::BridgeVfsErrorKind::TimedOut
+        );
+        assert_eq!(view.report.contact(), Contact::Ready);
+    });
 }

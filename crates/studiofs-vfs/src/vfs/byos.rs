@@ -496,9 +496,19 @@ impl<'a, P: Provider> Projection<'a, P> {
             request.await
         } else {
             // A local refresh cannot extend the provider deadline.
-            tokio::time::timeout_at(deadline, request)
+            let request = Box::pin(request);
+            read::PROVIDER_IO
+                .scope(false.into(), async {
+                    tokio::time::timeout_at(deadline, request)
+                        .await
+                        .map_err(|_| {
+                            if read::PROVIDER_IO.with(std::cell::Cell::get) {
+                                self.report.record(Contact::Unreachable);
+                            }
+                            io(ErrorKind::TimedOut)
+                        })?
+                })
                 .await
-                .map_err(|_| io(ErrorKind::TimedOut))?
         }
     }
 

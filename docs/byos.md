@@ -147,7 +147,10 @@ without reading those bytes. After a rejection, even a later call needs
 a successful conditional GET before it can use warm chunks again. If a
 later call starts at or beyond the reported end of a nonempty object
 while that check is pending, the mount conditionally fetches the final
-chunk to confirm EOF. A fresh HEAD reporting zero bytes needs no GET.
+chunk to confirm EOF. If HEAD reports zero bytes during revalidation,
+the mount sends a GET with `If-Match` and no `Range`. Only a 200 response
+with matching validators and `Content-Length: 0` confirms EOF. A 412
+uses the same retry budget. Ordinary empty files need no GET.
 
 Rejection applies to one file. A missing key also drops its parent listing.
 A refresh on the same connection or cancellation of a shared fetch can
@@ -156,11 +159,11 @@ retry. Waiters share the next fetch. If the mount suspends, reconnects
 or detaches the binding during a read, that attempt fails.
 Reattaching at the same path never redirects the old descriptor.
 
-The mount remembers rejected validators in memory. After a remount the
-disk cache can still contain the old chunks. If HEAD still returns the
-old size and validators, reads can use those chunks until the next stat
-check, up to five seconds per successful HEAD. A provider that continues
-to return stale metadata can extend that interval.
+The mount keeps a per-file revalidation flag in memory until a
+conditional GET succeeds or the mount closes. After either event, if
+HEAD returns an older size and validators again, matching old chunks
+can be served from disk for up to five seconds per successful HEAD.
+A provider that continues to return stale metadata can extend that interval.
 
 | Read failure | POSIX | WinFSP mapping |
 | --- | --- | --- |
