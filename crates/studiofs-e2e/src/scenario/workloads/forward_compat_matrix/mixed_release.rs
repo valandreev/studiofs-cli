@@ -287,12 +287,17 @@ fn compatible_write_requirement_identity(
         && i16::try_from(succ_cur).is_ok()
 }
 
-fn compatible_identities(baseline: &[serde_json::Value], successor: &[serde_json::Value]) -> bool {
+fn compatible_identities(
+    baseline: &[serde_json::Value],
+    successor: &[serde_json::Value],
+    allow_additive_write_requirement: bool,
+) -> bool {
     baseline.len() == successor.len()
-        && baseline
-            .iter()
-            .zip(successor)
-            .all(|(base, succ)| base == succ || compatible_write_requirement_identity(base, succ))
+        && baseline.iter().zip(successor).all(|(base, succ)| {
+            base == succ
+                || (allow_additive_write_requirement
+                    && compatible_write_requirement_identity(base, succ))
+        })
 }
 
 fn binary_check_failures(
@@ -404,7 +409,11 @@ fn binary_check_failures(
             "baseline reports no persisted format identities",
         ),
         (
-            compatible_identities(&pair.baseline.identities, &pair.successor.identities),
+            compatible_identities(
+                &pair.baseline.identities,
+                &pair.successor.identities,
+                candidate.is_some_and(|patch| patch >= 6),
+            ),
             "released clients disagree on persisted format identities",
         ),
     ]
@@ -1949,13 +1958,45 @@ mod tests {
         );
 
         // Out-of-range write requirement (> i16::MAX) is rejected.
-        let mut overflow = successor_identities;
+        let mut overflow = successor_identities.clone();
         overflow[2]["current"] = (u64::from(i16::MAX.unsigned_abs()) + 1).into();
-        let (pair, provenance) = make_pair(base_identities, overflow);
+        let (pair, provenance) = make_pair(base_identities.clone(), overflow);
         assert_eq!(
             binary_check_failures(&pair, &provenance),
             ["released clients disagree on persisted format identities"]
         );
+
+        // Pre-0.3.6 candidates must not use the 0.3.6+ additive write requirement exception.
+        for (base_release, base_redb, cand_release, expected_ok) in [
+            ("0.2.5", "4.4.0", "0.2.6", false),
+            ("0.3.0", "5.0.0", "0.3.5", false),
+            ("0.3.4", "5.0.1", "0.3.5", false),
+            ("0.3.0", "5.0.0", "0.3.6", true),
+            ("0.3.0", "5.0.0", "0.3.7", true),
+        ] {
+            let (mut pair, mut provenance) =
+                make_pair(base_identities.clone(), successor_identities.clone());
+            pair.pair_id = format!("{base_release}-published-vs-workspace");
+            pair.baseline.label = format!("v{base_release}");
+            pair.baseline.client_release = base_release.into();
+            pair.successor.client_release = cand_release.into();
+            provenance.baseline_tag = format!("v{base_release}");
+            provenance.baseline_redb = base_redb.into();
+            provenance.candidate_release = cand_release.into();
+            let failures = binary_check_failures(&pair, &provenance);
+            if expected_ok {
+                assert!(
+                    failures.is_empty(),
+                    "{base_release} -> {cand_release}: {failures:?}"
+                );
+            } else {
+                assert_eq!(
+                    failures,
+                    ["released clients disagree on persisted format identities"],
+                    "{base_release} -> {cand_release}"
+                );
+            }
+        }
     }
 
     #[test]
