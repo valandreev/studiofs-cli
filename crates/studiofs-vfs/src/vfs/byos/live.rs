@@ -125,6 +125,8 @@ pub struct ExternalAttachment {
     pub health: ExternalHealth,
     /// Names hidden in directories listed so far.
     pub skipped: u64,
+    /// Bounded, escaped examples relative to this attachment, with reasons.
+    pub omission_examples: Vec<String>,
 }
 
 struct Entry {
@@ -732,6 +734,7 @@ impl StudioVfs {
             credential: ExternalCredential::Present,
             health: ExternalHealth::Healthy,
             skipped: 0,
+            omission_examples: Vec::new(),
         };
         let generation = attached.generation;
         self.install_external(
@@ -767,6 +770,31 @@ impl StudioVfs {
             return Err(ExternalError::InvalidPath);
         }
         Ok(())
+    }
+
+    /// Clear this mount's cached listings and stats without contacting the
+    /// provider or changing the attachment, its open handles or other mounts.
+    ///
+    /// # Errors
+    ///
+    /// Requires a live, visible attachment root and an enabled writable mount.
+    pub fn refresh_external_listing(&self, path: &str) -> Result<(), ExternalError> {
+        self.check_external_control()?;
+        let files = self.byos.files.get().ok_or(ExternalError::NotAttached)?;
+        let index = files.index.read().clone();
+        let registry = registry::Registry { vfs: self, index };
+        // Match only the exact local path. Resolving an arbitrary path through
+        // the mount could load a provider directory for a nested argument.
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        for view in registry.views().filter(|view| view.name == name) {
+            let current = self
+                .resolve_tracked_directory_path(view.parent)
+                .map_err(|_| ExternalError::Local)?;
+            if current.as_deref() == Some(parent.as_bytes()) {
+                return view.refresh().map_err(|_| ExternalError::NotAttached);
+            }
+        }
+        Err(ExternalError::NotAttached)
     }
 
     /// Retires the attachment at a path. Never contacts the external source
@@ -868,6 +896,10 @@ impl StudioVfs {
                 let occupied = binding
                     .clone()
                     .is_some_and(|binding| self.external_view(binding).occupied().unwrap_or(false));
+                let (skipped, omission_examples) = binding
+                    .and_then(|b| b.active.lock().live().ok().cloned())
+                    .map(|epoch| epoch.omissions.lock().status())
+                    .unwrap_or_default();
                 Some(ExternalAttachment {
                     path: String::from_utf8_lossy(&path).into_owned(),
                     id: attachment.id,
@@ -890,10 +922,8 @@ impl StudioVfs {
                         Some(Contact::Unverified) => ExternalHealth::Unverified,
                         Some(_) => ExternalHealth::Unavailable,
                     },
-                    skipped: binding.map_or(0, |binding| {
-                        let omitted = binding.report.omitted.lock();
-                        omitted.values().map(|&count| count as u64).sum()
-                    }),
+                    skipped,
+                    omission_examples,
                 })
             })
             .collect();

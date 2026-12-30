@@ -532,3 +532,16 @@ fn reject_non_origin_endpoints_and_invalid_buckets() {
         ));
     }
 }
+
+#[test]
+fn invalid_names_count_once_across_provider_pages() {
+    let item = item("safe/%FF", 1);
+    let first = parse_fixture(
+        fixture_cursor(),
+        &item,
+        "<NextContinuationToken>next</NextContinuationToken>",
+    )
+    .unwrap();
+    let second = parse_fixture(first.next.unwrap(), &item, "").unwrap();
+    assert_eq!(first.omitted_invalid + second.omitted_invalid, 1);
+}

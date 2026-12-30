@@ -66,7 +66,7 @@ pub(crate) struct ByosConnectArgs {
 }
 
 #[derive(clap::Args)]
-pub(crate) struct ByosDisconnectArgs {
+pub(crate) struct ByosPathArgs {
     /// Absolute path of the attachment inside a live mount
     #[arg(value_name = "mounted-path")]
     path: PathBuf,
@@ -78,9 +78,9 @@ impl std::fmt::Debug for ByosConnectArgs {
     }
 }
 
-impl std::fmt::Debug for ByosDisconnectArgs {
+impl std::fmt::Debug for ByosPathArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ByosDisconnectArgs").finish_non_exhaustive()
+        f.debug_struct("ByosPathArgs").finish_non_exhaustive()
     }
 }
 
@@ -157,8 +157,17 @@ fn pair(source: impl Read) -> Result<(String, String)> {
     }
 }
 
-impl ByosDisconnectArgs {
-    pub(super) fn execute(&self) -> Result<i32> {
+impl ByosPathArgs {
+    pub(super) fn refresh(&self) -> Result<i32> {
+        let (client, path) = live_target(&self.path)?;
+        crate::runtime_bridge::block_on(client.byos(ByosOperation::Refresh { path }))?;
+        println!(
+            "Cleared this mount's cached listings and file metadata. Reopen the directory to see changes."
+        );
+        Ok(0)
+    }
+
+    pub(super) fn disconnect(&self) -> Result<i32> {
         let (client, path) = live_target(&self.path)?;
         let row = crate::runtime_bridge::block_on(client.byos(ByosOperation::Disconnect { path }))?;
         println!("{}", report("Disconnected", &row.ok_or_else(unanswered)?));

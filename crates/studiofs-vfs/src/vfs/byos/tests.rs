@@ -64,6 +64,7 @@ impl Provider for Fake {
         Ok(Page {
             entries,
             omitted_invalid,
+            invalid_names: Vec::new(),
             next,
         })
     }
@@ -209,7 +210,7 @@ fn ancestor_cannot_be_removed() {
     });
 }
 
-fn protected(result: VfsResult<impl std::fmt::Debug>) {
+pub(super) fn protected(result: VfsResult<impl std::fmt::Debug>) {
     assert!(
         matches!(result,Err(VfsError::Io(ref e)) if e.kind()==ErrorKind::ReadOnlyFilesystem),
         "{result:?}"
@@ -1435,7 +1436,7 @@ fn rename_after_destination_move(destination: &[u8], excluded: bool) {
     });
 }
 
-async fn install_byos_ignore_rules(vfs: &StudioVfs, rules_bytes: &[u8]) {
+pub(super) async fn install_byos_ignore_rules(vfs: &StudioVfs, rules_bytes: &[u8]) {
     vfs.wait_for_ignore_rules_bootstrap().await;
     let rules = vfs.create(ROOT_INO, b"rules.stage", 0, 0, 0o644).unwrap();
     let fh = vfs

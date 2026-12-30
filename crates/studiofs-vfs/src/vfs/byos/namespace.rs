@@ -86,6 +86,19 @@ impl StudioVfs {
         None
     }
 
+    /// Check an adapter-local mutation before a shortcut can acknowledge it
+    /// without calling the ordinary VFS write path.
+    ///
+    /// # Errors
+    ///
+    /// Visible external inodes are read-only. Hidden or stale ones stay hidden.
+    pub fn reject_external_mutation(&self, ino: Ino) -> VfsResult<()> {
+        if contains(ino) {
+            self.enforce_projected_access(ino, AccessLevel::ReadWrite)?;
+        }
+        Ok(())
+    }
+
     /// Inherited read access for an external inode. Any other request is refused
     /// here, because every ordinary mutation checks its operands first.
     pub(in crate::vfs) fn enforce_projected_access(

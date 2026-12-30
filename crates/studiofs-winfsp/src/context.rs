@@ -40,7 +40,7 @@ use studiofs_vfs::{
 use tokio::runtime::Handle;
 use tracing::{debug, error, info, trace, warn};
 use windows::Win32::Foundation::{
-    NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_DISK_FULL, STATUS_END_OF_FILE,
+    NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_FILE_TOO_LARGE,
     STATUS_IO_DEVICE_ERROR, STATUS_IO_REPARSE_DATA_INVALID, STATUS_MEDIA_WRITE_PROTECTED,
     STATUS_NOT_SUPPORTED,
 };
@@ -1050,6 +1050,7 @@ fn vfs_to_winfsp_err(e: studiofs_vfs::VfsError) -> winfsp::FspError {
         BridgeVfsErrorKind::ReadOnlyFilesystem => {
             winfsp::FspError::from(STATUS_MEDIA_WRITE_PROTECTED)
         }
+        BridgeVfsErrorKind::FileTooLarge => winfsp::FspError::from(STATUS_FILE_TOO_LARGE),
         BridgeVfsErrorKind::StorageFull => winfsp::FspError::from(STATUS_DISK_FULL),
         BridgeVfsErrorKind::DataCorruption => winfsp::FspError::from(STATUS_DATA_ERROR),
         BridgeVfsErrorKind::Retryable => {
@@ -1627,6 +1628,9 @@ impl StudioFsContext {
         let (fh, ino) = (handle.fh, handle.ino);
         let attr = match action {
             FileSizeCallbackAction::KeepLogicalSize => {
+                self.vfs
+                    .reject_external_mutation(ino)
+                    .map_err(vfs_to_winfsp_err)?;
                 self.vfs.getattr(ino).map_err(vfs_to_winfsp_err)?
             }
             FileSizeCallbackAction::SetLogicalSize(new_size) => self
@@ -2028,6 +2032,9 @@ impl FileSystemContext for StudioFsContext {
         file_info: &mut FileInfo,
     ) -> winfsp::Result<u32> {
         self.ensure_writable()?;
+        self.vfs
+            .reject_external_mutation(context.ino)
+            .map_err(vfs_to_winfsp_err)?;
         self.vfs.note_winfsp_write_callback();
         let callback_started = Instant::now();
         // Resolve actual write offset.  Prefer the in-memory dirty attr (free)
@@ -4973,6 +4980,15 @@ mod tests {
     }
 
     #[test]
+    fn oversized_byos_inventory_maps_to_native_error() {
+        let err = VfsError::Io(std::io::ErrorKind::FileTooLarge.into());
+        assert_eq!(
+            vfs_to_winfsp_err(err).to_ntstatus(),
+            super::STATUS_FILE_TOO_LARGE.0
+        );
+    }
+
+    #[test]
     fn read_only_filesystem_maps_to_native_error() {
         let err = VfsError::Io(std::io::ErrorKind::ReadOnlyFilesystem.into());
         assert_eq!(
@@ -5190,6 +5206,21 @@ mod tests {
             vfs.readdir(dir.ino).expect("readdir after heal").is_empty(),
             "legacy ghost child should be removed during delete precheck healing"
         );
+    }
+
+    #[test]
+    fn byos_delete_disposition_rejects_a_stale_owner_before_cleanup() {
+        let (_tmp, _vfs, ctx, _queue) = make_test_context("byos-set-delete");
+        let handle = StudioFileHandle::new(6 << 61, false, 0, OpenFlags::RDONLY);
+        let name = U16CString::from_str(r"\media\clip").unwrap();
+        let error = <StudioFsContext as FileSystemContext>::set_delete(
+            &ctx,
+            &handle,
+            name.as_ucstr(),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_ntstatus(), STATUS_OBJECT_NAME_NOT_FOUND.0);
     }
 
     #[test]

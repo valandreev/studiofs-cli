@@ -38,6 +38,13 @@ async fn change(
                 .await
                 .map(Some)
         }
+        ByosOperation::Refresh { path } => {
+            let vfs = vfs.clone();
+            tokio::task::spawn_blocking(move || vfs.refresh_external_listing(&path))
+                .await
+                .map_err(|_| ExternalError::Local)??;
+            Ok(None)
+        }
         ByosOperation::Disconnect { path } => vfs.disconnect_external(path).await.map(Some),
     }
 }

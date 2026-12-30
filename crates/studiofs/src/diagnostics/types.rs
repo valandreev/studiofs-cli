@@ -736,6 +736,9 @@ pub(crate) enum ByosOperation {
         access_key: String,
         secret_key: String,
     },
+    Refresh {
+        path: String,
+    },
     Disconnect {
         path: String,
     },
@@ -912,6 +915,8 @@ pub(crate) struct ByosAttachmentStatus {
     pub credential_state: ByosCredentialState,
     pub health: ByosHealth,
     pub skipped_incompatible_names: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omission_examples: Vec<String>,
 }
 
 impl From<studiofs_vfs::ExternalAttachment> for ByosAttachmentStatus {
@@ -937,6 +942,7 @@ impl From<studiofs_vfs::ExternalAttachment> for ByosAttachmentStatus {
                 ExternalHealth::Suspended => ByosHealth::Suspended,
             },
             skipped_incompatible_names: row.skipped,
+            omission_examples: row.omission_examples,
         }
     }
 }

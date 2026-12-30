@@ -47,6 +47,8 @@ pub struct Page<C> {
     pub entries: Vec<Entry>,
     /// Scoped children that could not be represented as relative names.
     pub omitted_invalid: usize,
+    /// Raw scoped names for escaped diagnostics only. Never issue requests for them.
+    pub invalid_names: Vec<Vec<u8>>,
     pub next: Option<C>,
 }
 pub struct Object<I> {
@@ -107,8 +109,9 @@ pub struct Cursor {
     prefix: String,
     token: String,
     tokens: HashSet<String>,
-    // Markers and common prefixes can straddle pages.
-    seen: HashSet<(String, bool)>,
+    // Preserve the trailing slash. Nonempty slash objects are invalid and
+    // must not suppress a separate common prefix with the same bytes.
+    seen: HashSet<(Vec<u8>, bool)>,
 }
 
 fn canonical(path: &str) -> bool {
@@ -388,7 +391,7 @@ impl Cursor {
             return Err(Error::Protocol);
         }
         let mut entries = Vec::new();
-        let mut omitted_invalid = 0;
+        let mut invalid_names = Vec::new();
         for item in items {
             let (key, size) = match item {
                 Item::Contents { key, size } => (decode(&key)?, Some(size)),
@@ -406,21 +409,22 @@ impl Cursor {
             if name.contains(&b'/') || (!directory && size.is_none()) {
                 return Err(Error::Protocol);
             }
-            let Ok(name) = std::str::from_utf8(name) else {
-                omitted_invalid += 1;
+            let invalid_marker = directory && size.is_some_and(|len| len != 0);
+            if !self.seen.insert((relative.to_vec(), invalid_marker)) {
+                continue;
+            }
+            let Some(name) = std::str::from_utf8(name)
+                .ok()
+                .filter(|name| !invalid_marker && canonical(name))
+            else {
+                invalid_names.push(relative.to_vec());
                 continue;
             };
-            if !canonical(name) || (directory && size.is_some_and(|len| len != 0)) {
-                omitted_invalid += 1;
-                continue;
-            }
-            if self.seen.insert((name.into(), directory)) {
-                entries.push(if directory {
-                    Entry::Directory(name.into())
-                } else {
-                    Entry::File(name.into(), size.ok_or(Error::Protocol)?)
-                });
-            }
+            entries.push(if directory {
+                Entry::Directory(name.into())
+            } else {
+                Entry::File(name.into(), size.ok_or(Error::Protocol)?)
+            });
         }
         if let Some(token) = next {
             if token.is_empty() || !self.tokens.insert(token.clone()) {
@@ -430,7 +434,8 @@ impl Cursor {
         }
         Ok(Page {
             entries,
-            omitted_invalid,
+            omitted_invalid: invalid_names.len(),
+            invalid_names,
             next: truncated.then_some(self),
         })
     }

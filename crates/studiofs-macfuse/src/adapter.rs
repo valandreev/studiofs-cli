@@ -2287,8 +2287,13 @@ impl StudioVfsAdapter {
         args: SetattrArgs,
         flags: Option<u32>,
     ) -> Result<stat, i32> {
-        if flags.is_some() && self.read_only {
-            return Err(libc::EROFS);
+        if flags.is_some() {
+            if self.read_only {
+                return Err(libc::EROFS);
+            }
+            self.vfs
+                .reject_external_mutation(ino)
+                .map_err(|error| vfs_err_to_errno(&error))?;
         }
         let attr = if args.is_empty() {
             self.getattr_attr(ino)?

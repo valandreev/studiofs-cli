@@ -103,6 +103,7 @@ pub fn vfs_err_to_errno(error: &VfsError) -> i32 {
         BridgeVfsErrorKind::RemoteUnavailable => libc::EHOSTUNREACH,
         BridgeVfsErrorKind::InsufficientResources => libc::ENOMEM,
         BridgeVfsErrorKind::ReadOnlyFilesystem => libc::EROFS,
+        BridgeVfsErrorKind::FileTooLarge => libc::EFBIG,
         BridgeVfsErrorKind::StorageFull => libc::ENOSPC,
         BridgeVfsErrorKind::DataCorruption
         | BridgeVfsErrorKind::CriticalRuntimeFailure
@@ -191,6 +192,12 @@ mod tests {
             vfs_err_to_errno(&VfsError::Meta(MetaError::InodeNotFound(2))),
             libc::ENOENT
         );
+    }
+
+    #[test]
+    fn oversized_byos_inventory_reports_efbig() {
+        let err = VfsError::Io(std::io::ErrorKind::FileTooLarge.into());
+        assert_eq!(vfs_err_to_errno(&err), libc::EFBIG);
     }
 
     #[test]

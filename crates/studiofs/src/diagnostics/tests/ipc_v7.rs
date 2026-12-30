@@ -637,6 +637,9 @@ fn byos_gate_authenticates_and_never_echoes_input() {
         for operation in [
             ByosOperation::Check,
             byos_connect_request("fixture-slot"),
+            ByosOperation::Refresh {
+                path: "fixture-slot".into(),
+            },
             ByosOperation::Disconnect {
                 path: "fixture-slot".into(),
             },

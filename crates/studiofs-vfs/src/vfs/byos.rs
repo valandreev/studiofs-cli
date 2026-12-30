@@ -134,6 +134,7 @@ struct Epoch<I> {
     connection: Arc<()>,
     listings: Cache<Inventory>,
     stats: Cache<Object<I>>,
+    omissions: Mutex<inventory::Diagnostics>,
 }
 impl<I> Epoch<I> {
     fn new(connection: Arc<()>) -> Arc<Self> {
@@ -141,6 +142,7 @@ impl<I> Epoch<I> {
             connection,
             listings: Cache::default(),
             stats: Cache::default(),
+            omissions: Mutex::default(),
         })
     }
 }
@@ -159,15 +161,12 @@ enum Contact {
 
 struct Report {
     contact: AtomicU8,
-    // Per directory listed so far. Bounded by the node limit.
-    omitted: Mutex<HashMap<Ino, usize>>,
 }
 
 impl Report {
     fn new(contact: Contact) -> Self {
         Self {
             contact: AtomicU8::new(contact as u8),
-            omitted: Mutex::default(),
         }
     }
 
@@ -427,7 +426,6 @@ impl<'a, P: Provider> Projection<'a, P> {
         self.active.lock().live().cloned()
     }
 
-    #[cfg(test)]
     fn refresh(&self) -> VfsResult<()> {
         self.access()?;
         let mut state = self.active.lock();
@@ -514,15 +512,14 @@ impl<'a, P: Provider> Projection<'a, P> {
         epoch
             .listings
             .get(dir.attr.ino, async {
-                let inventory = inventory::scan(
+                let mut inventory = inventory::scan(
                     &self.provider,
                     &dir.path,
                     || self.authorize_request(epoch),
                     |error| self.report.listing(error),
                 )
                 .await?;
-                let omitted = inventory.omitted.total();
-                self.report.omitted.lock().insert(dir.attr.ino, omitted);
+                epoch.omissions.lock().record(&dir.path, &mut inventory);
                 Ok(inventory)
             })
             .await
@@ -626,6 +623,7 @@ impl<'a, P: Provider> Projection<'a, P> {
             return self.vfs.lookup_local_component(parent, name);
         }
         self.run(async |epoch| {
+            super::validate_component(name)?;
             let dir = self.resolve(epoch, parent).await?;
             let listing = self.list(epoch, &dir).await?;
             let name = std::str::from_utf8(name).map_err(|_| hidden())?;

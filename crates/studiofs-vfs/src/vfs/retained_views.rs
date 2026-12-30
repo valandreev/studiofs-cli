@@ -143,9 +143,9 @@ impl StudioVfs {
 
     /// Returns `true` when bridges must use zero entry/attribute kernel TTLs and
     /// bypass cached directory snapshots (trash containers, generated records,
-    /// retained views, and unavailable snapshot roots).
+    /// retained views, external inodes and unavailable snapshot roots).
     pub fn should_bypass_bridge_entry_cache(&self, ino: Ino) -> bool {
-        if self.is_snapshot_root(ino) {
+        if super::byos::contains(ino) || self.is_snapshot_root(ino) {
             return true;
         }
         if self.is_synthesized_ignored_ino(ino) {
@@ -623,9 +623,10 @@ impl StudioVfs {
         }
     }
 
-    /// Validates delete access on a retained view or generated `.trashinfo` before
+    /// Validates delete access on external and retained views before
     /// WinFSP / unlink marks delete disposition.
     pub fn enforce_retained_view_delete_access(&self, view_ino: Ino) -> VfsResult<()> {
+        self.reject_external_mutation(view_ino)?;
         if view_ino < super::FIRST_IGNORED_INO {
             return Ok(());
         }

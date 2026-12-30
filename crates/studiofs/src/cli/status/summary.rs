@@ -153,6 +153,9 @@ pub(super) fn render(
                 row.path, row.attachment_id, row.generation, row.bucket, row.prefix,
                 row.credential_state.as_str(), row.health.as_str(), row.skipped_incompatible_names
             ));
+            for example in &row.omission_examples {
+                report.push_str(&format!("\n  omitted {example:?}"));
+            }
         }
         report.push_str("\n\n");
         report.push_str(&super::format_sync_progress(

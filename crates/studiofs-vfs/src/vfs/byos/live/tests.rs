@@ -990,3 +990,244 @@ fn replicated_peers_converge_on_postgresql() {
 fn replicated_peers_converge_on_valkey() {
     replicated_peers("ATTACHMENTS_VALKEY_URL");
 }
+
+#[test]
+fn live_projection_rejects_delete_disposition_before_cleanup() {
+    run(async |a, _, shared, _, source| {
+        connect(a, source.at("camera")).await;
+        let root = root(a, shared).await.unwrap().ino;
+        let file = callback(a, move |vfs| vfs.lookup(root, b"clip.mov"))
+            .await
+            .unwrap()
+            .ino;
+        for ino in [root, file] {
+            super::super::tests::protected(a.enforce_retained_view_delete_access(ino));
+        }
+    });
+}
+
+#[test]
+fn live_projection_rejects_reserved_xattr_mutations_as_read_only() {
+    run(async |a, _, shared, _, source| {
+        connect(a, source.at("camera")).await;
+        let root = root(a, shared).await.unwrap().ino;
+        let file = callback(a, move |vfs| vfs.lookup(root, b"clip.mov"))
+            .await
+            .unwrap()
+            .ino;
+        for ino in [root, file] {
+            let name = b"user.studiofs.scratch";
+            super::super::tests::protected(a.set_xattr(ino, name, b"1", 0));
+            super::super::tests::protected(a.remove_xattr(ino, name));
+        }
+    });
+}
+
+#[test]
+fn live_projection_protects_truncation_and_keeps_read_only_sync_local() {
+    run(async |a, _, shared, _, source| {
+        use super::super::tests::protected;
+        connect(a, source.at("camera")).await;
+        let root = root(a, shared).await.unwrap().ino;
+        let (file, fh) = callback(a, move |vfs| {
+            let file = vfs.lookup(root, b"clip.mov").unwrap().ino;
+            let fh = vfs.open_file(file, OpenFlags::RDONLY, false).unwrap();
+            (file, fh)
+        })
+        .await;
+        source.offline.store(true, Ordering::SeqCst);
+        let before = source.requests.load(Ordering::SeqCst);
+        protected(a.write(file, 0, b"x").await);
+        protected(a.setattr_with_handle(Some(fh), file, crate::vfs::SetattrArgs::size_only(0)));
+        protected(a.open_file(file, OpenFlags::RDONLY, true));
+        a.create(shared, b"local", 0, 0, 0o644).unwrap();
+        protected(a.rename(shared, b"local", shared, b"media", true));
+        protected(a.unlink(shared, b"media"));
+        protected(a.set_xattr(root, b"user.test", b"value", 0));
+        protected(a.remove_xattr(root, b"user.test"));
+        a.flush_fh(fh).await.unwrap();
+        a.fsync_fh(fh).await.unwrap();
+        a.fsync(file, false).await.unwrap();
+        a.release_fh(fh).await.unwrap();
+        assert_eq!(source.requests.load(Ordering::SeqCst), before);
+    });
+}
+
+#[test]
+fn live_projection_preserves_ancestor_and_ignores_scratch_rules() {
+    run(async |a, _, shared, _, source| {
+        use super::super::tests::{install_byos_ignore_rules, protected};
+        let row = connect(a, source.at("camera")).await;
+        let media = root(a, shared).await.unwrap().ino;
+        let file = callback(a, move |vfs| vfs.lookup(media, b"clip.mov"))
+            .await
+            .unwrap()
+            .ino;
+        a.spawn_background_task(a.clone().background_ignore_rules());
+        install_byos_ignore_rules(a, b"media/\n*.mov\nbuild/\n").await;
+        let scratch = a.mkdir(ROOT_INO, b"build", 0, 0, 0o755).unwrap().ino;
+        assert!(a.is_scratch_inode(scratch).unwrap());
+        for ino in [media, file] {
+            assert!(!a.is_scratch_inode(ino).unwrap());
+        }
+        protected(a.rmdir(ROOT_INO, b"shared"));
+        protected(a.rename(ROOT_INO, b"shared", scratch, b"child", false));
+        for name in [
+            b".Trash" as &[u8],
+            b".Trashes",
+            b"$RECYCLE.BIN",
+            b".Spotlight-V100",
+            b".fseventsd",
+        ] {
+            protected(a.rename(ROOT_INO, b"shared", ROOT_INO, name, true));
+        }
+        for name in [b".Trash" as &[u8], b".Spotlight-V100"] {
+            let excluded = a.mkdir(ROOT_INO, name, 0, 0, 0o755).unwrap().ino;
+            protected(a.rename(ROOT_INO, b"shared", excluded, b"child", true));
+        }
+        a.rename(ROOT_INO, b"shared", ROOT_INO, b"moved", false)
+            .unwrap();
+        let after = a.external_attachments().pop().unwrap();
+        assert_eq!(after.path, "moved/media");
+        assert_eq!((after.id, after.generation), (row.id, row.generation));
+        assert_eq!(root(a, shared).await.unwrap().ino, media);
+        assert_eq!(a.lookup(media, b"clip.mov").unwrap().ino, file);
+    });
+}
+
+#[test]
+fn live_projection_omissions_identify_candidates_and_reasons() {
+    run(async |a, _, shared, _, source| {
+        connect(a, source.at("camera")).await;
+        for name in ["%FF", "bad%0A%1B%3F", "dual", "dual/item", "é", "e\u{301}"] {
+            source
+                .objects
+                .lock()
+                .insert(format!("camera/{name}"), vec![1]);
+        }
+        let root = root(a, shared).await.unwrap().ino;
+        callback(a, move |vfs| {
+            for _ in 0..2 {
+                assert_eq!(vfs.readdir(root).unwrap().len(), 2);
+                for name in ["Same", "same", "dual", "é", "e\u{301}"] {
+                    assert!(matches!(vfs.lookup(root, name.as_bytes()), Err(VfsError::Io(e)) if e.kind() == ErrorKind::NotFound));
+                }
+            }
+        }).await;
+        let rows = a.external_attachments();
+        assert_eq!(rows[0].skipped, 8);
+        let examples = &rows[0].omission_examples;
+        assert_eq!(examples.len(), 8);
+        for sample in [
+            "invalid name: %FF",
+            "invalid name: bad%0A%1B%3F",
+            "file/directory collision: dual",
+            "case/Unicode collision: Same",
+            "case/Unicode collision: e%CC%81",
+        ] {
+            assert!(examples.iter().any(|s| s == sample), "{examples:?}");
+        }
+    });
+}
+
+#[test]
+fn live_projection_enumeration_bypasses_persistent_bridge_snapshots() {
+    run(async |a, _, shared, _, source| {
+        connect(a, source.at("camera")).await;
+        let root = root(a, shared).await.unwrap().ino;
+        let day = callback(a, move |vfs| vfs.lookup(root, b"day1"))
+            .await
+            .unwrap()
+            .ino;
+        assert!(a.should_bypass_bridge_entry_cache(root));
+        assert!(a.should_bypass_bridge_entry_cache(day));
+        assert!(!a.should_bypass_bridge_entry_cache(shared));
+    });
+}
+
+#[test]
+fn live_projection_validates_lookup_components_before_loading() {
+    run(async |a, _, shared, _, source| {
+        connect(a, source.at("camera")).await;
+        let root = root(a, shared).await.unwrap().ino;
+        let before = source.requests.load(Ordering::SeqCst);
+        callback(a, move |vfs| {
+            assert!(matches!(
+                vfs.lookup(root, &[b'x'; 256]),
+                Err(VfsError::NameTooLong(256))
+            ));
+            for name in [b"" as &[u8], b".", b"..", b"dir/file", b"nul\0byte"] {
+                assert!(matches!(
+                    vfs.lookup(root, name),
+                    Err(VfsError::InvalidName(_))
+                ));
+            }
+        })
+        .await;
+        assert_eq!(source.requests.load(Ordering::SeqCst), before);
+    });
+}
+
+#[test]
+fn live_projection_rejects_collisions_with_overlong_decomposed_names() {
+    run(async |a, _, shared, _, source| {
+        connect(a, source.at("camera")).await;
+        let root = root(a, shared).await.unwrap().ino;
+        for name in ["é".repeat(86), "e\u{301}".repeat(86)] {
+            source
+                .objects
+                .lock()
+                .insert(format!("camera/{name}"), vec![1]);
+        }
+        callback(a, move |vfs| {
+            let entries = vfs.readdir(root).unwrap();
+            assert_eq!(entries.len(), 2);
+            assert!(vfs.lookup(root, "é".repeat(86).as_bytes()).is_err());
+        })
+        .await;
+        assert_eq!(a.external_attachments()[0].skipped, 4);
+    });
+}
+
+#[test]
+fn live_projection_omission_samples_are_bounded_and_replaced_on_rescan() {
+    run(async |a, _, shared, _, source| {
+        connect(a, source.at("camera")).await;
+        let media = root(a, shared).await.unwrap().ino;
+        for i in 0..12 {
+            source
+                .objects
+                .lock()
+                .insert(format!("camera/day1/{i:02}-{}?", "x".repeat(180)), vec![]);
+        }
+        let list = move |vfs: &Arc<StudioVfs>| {
+            let day = vfs.lookup(media, b"day1").unwrap();
+            vfs.readdir(day.ino).unwrap();
+        };
+        callback(a, list).await;
+        let row = a.external_attachments().pop().unwrap();
+        assert_eq!(row.skipped, 14);
+        assert_eq!(row.omission_examples.len(), 8);
+        assert!(
+            row.omission_examples
+                .iter()
+                .all(|s| s.is_ascii() && s.len() <= 160)
+        );
+        assert!(row.omission_examples[2].starts_with("invalid name: day1/00-"));
+        assert!(row.omission_examples[2].ends_with("..."));
+
+        // The refreshed epoch must not inherit a previous scan's examples.
+        let requests = source.requests.load(Ordering::SeqCst);
+        assert!(matches!(
+            a.refresh_external_listing("shared/media/day1"),
+            Err(ExternalError::NotAttached)
+        ));
+        a.refresh_external_listing("shared/media").unwrap();
+        assert_eq!(source.requests.load(Ordering::SeqCst), requests);
+        let cleared = a.external_attachments().pop().unwrap();
+        assert_eq!(cleared.skipped, 0);
+        assert!(cleared.omission_examples.is_empty());
+        callback(a, list).await;
+        assert_eq!(a.external_attachments()[0], row);
+    });
+}
