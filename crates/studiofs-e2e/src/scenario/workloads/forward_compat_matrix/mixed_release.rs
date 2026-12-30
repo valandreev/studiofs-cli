@@ -251,6 +251,50 @@ fn release_patch(release: &str, prefix: &str) -> Option<u64> {
     (number.to_string() == patch).then_some(number)
 }
 
+/// Ordinary volumes stay at the baseline `shared write requirement` (1), while
+/// newer releases such as 0.3.6+ may raise their maximum supported floor (`current`)
+/// for explicitly activated volumes without raising `min_supported`.
+fn compatible_write_requirement_identity(
+    baseline: &serde_json::Value,
+    successor: &serde_json::Value,
+) -> bool {
+    let write_req_name = studiofs_meta::version::SHARED_WRITE_REQUIREMENT.name;
+    let (Some(base), Some(succ)) = (baseline.as_object(), successor.as_object()) else {
+        return false;
+    };
+    if base.len() != 3 || succ.len() != 3 {
+        return false;
+    }
+    if base.get("name").and_then(serde_json::Value::as_str) != Some(write_req_name)
+        || succ.get("name").and_then(serde_json::Value::as_str) != Some(write_req_name)
+    {
+        return false;
+    }
+    let (Some(base_min), Some(base_cur), Some(succ_min), Some(succ_cur)) = (
+        base.get("min_supported")
+            .and_then(serde_json::Value::as_u64),
+        base.get("current").and_then(serde_json::Value::as_u64),
+        succ.get("min_supported")
+            .and_then(serde_json::Value::as_u64),
+        succ.get("current").and_then(serde_json::Value::as_u64),
+    ) else {
+        return false;
+    };
+    base_min >= 1
+        && base_min <= base_cur
+        && succ_min == base_min
+        && succ_cur >= base_cur
+        && i16::try_from(succ_cur).is_ok()
+}
+
+fn compatible_identities(baseline: &[serde_json::Value], successor: &[serde_json::Value]) -> bool {
+    baseline.len() == successor.len()
+        && baseline
+            .iter()
+            .zip(successor)
+            .all(|(base, succ)| base == succ || compatible_write_requirement_identity(base, succ))
+}
+
 fn binary_check_failures(
     pair: &ReleasePairReport,
     provenance: &BinaryProvenance,
@@ -360,7 +404,7 @@ fn binary_check_failures(
             "baseline reports no persisted format identities",
         ),
         (
-            pair.baseline.identities == pair.successor.identities,
+            compatible_identities(&pair.baseline.identities, &pair.successor.identities),
             "released clients disagree on persisted format identities",
         ),
     ]
@@ -1798,6 +1842,120 @@ mod tests {
         let filtered = recorded_client_settings(&with_secrets);
         assert_eq!(filtered, recorded);
         assert!(!serde_json::to_string(&filtered).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn binary_checks_allow_additive_shared_write_requirement_only() {
+        let base_identities = vec![
+            serde_json::json!({"name": "shared volume format", "current": 7, "min_supported": 7}),
+            serde_json::json!({"name": "PostgreSQL core schema", "current": 1, "min_supported": 1}),
+            serde_json::json!({
+                "name": studiofs_meta::version::SHARED_WRITE_REQUIREMENT.name,
+                "current": 1,
+                "min_supported": 1,
+            }),
+        ];
+        let mut successor_identities = base_identities.clone();
+        successor_identities[2]["current"] = 2.into();
+
+        let make_pair = |base_ids: Vec<serde_json::Value>, succ_ids: Vec<serde_json::Value>| {
+            let provenance = BinaryProvenance {
+                candidate_path: PathBuf::from("target/debug/studiofs"),
+                candidate_release: "0.3.6".into(),
+                candidate_sha256: "b".repeat(64),
+                candidate_commit: "candidate-commit".into(),
+                candidate_dirty: false,
+                candidate_redb: "5.0.1".into(),
+                baseline_sha256: "a".repeat(64),
+                baseline_tag: "v0.3.5".into(),
+                baseline_commit: "baseline-commit".into(),
+                baseline_archive: "published.tar.gz".into(),
+                baseline_archive_sha256: "c".repeat(64),
+                baseline_redb: "5.0.1".into(),
+            };
+            let pair = ReleasePairReport {
+                pair_id: "0.3.5-published-vs-workspace".into(),
+                baseline: BinaryIdentityRecord {
+                    label: "v0.3.5".into(),
+                    client_release: "0.3.5".into(),
+                    binary_sha256: "a".repeat(64),
+                    successor_build: None,
+                    identities: base_ids,
+                    declared_changes: Vec::new(),
+                },
+                successor: BinaryIdentityRecord {
+                    label: "workspace".into(),
+                    client_release: "0.3.6".into(),
+                    binary_sha256: "b".repeat(64),
+                    successor_build: None,
+                    identities: succ_ids,
+                    declared_changes: Vec::new(),
+                },
+                observed_protocol: ObservedProtocolState::default(),
+                cells: Vec::new(),
+            };
+            (pair, provenance)
+        };
+
+        // 0.3.6 raises shared write requirement current 1 -> 2 while keeping min_supported 1.
+        let (pair, provenance) = make_pair(base_identities.clone(), successor_identities.clone());
+        assert!(
+            binary_check_failures(&pair, &provenance).is_empty(),
+            "{:?}",
+            binary_check_failures(&pair, &provenance)
+        );
+
+        // Raising min_supported breaks compatibility with ordinary baseline volumes.
+        let mut raised_min = successor_identities.clone();
+        raised_min[2]["min_supported"] = 2.into();
+        let (pair, provenance) = make_pair(base_identities.clone(), raised_min);
+        assert_eq!(
+            binary_check_failures(&pair, &provenance),
+            ["released clients disagree on persisted format identities"]
+        );
+
+        // Regressing current below baseline is rejected.
+        let (pair, provenance) = make_pair(successor_identities.clone(), base_identities.clone());
+        assert_eq!(
+            binary_check_failures(&pair, &provenance),
+            ["released clients disagree on persisted format identities"]
+        );
+
+        // Unexpected extra keys on shared write requirement are rejected.
+        let mut extra_key = successor_identities.clone();
+        extra_key[2]["extra"] = true.into();
+        let (pair, provenance) = make_pair(base_identities.clone(), extra_key);
+        assert_eq!(
+            binary_check_failures(&pair, &provenance),
+            ["released clients disagree on persisted format identities"]
+        );
+
+        // Any other persisted identity bumping current (even with unchanged min_supported) is rejected.
+        let mut core_bumped = successor_identities.clone();
+        core_bumped[1]["current"] = 2.into();
+        let (pair, provenance) = make_pair(base_identities.clone(), core_bumped);
+        assert_eq!(
+            binary_check_failures(&pair, &provenance),
+            ["released clients disagree on persisted format identities"]
+        );
+
+        // Dropped or added identities are rejected.
+        let mut truncated = successor_identities.clone();
+        truncated.pop();
+        let (pair, provenance) = make_pair(base_identities.clone(), truncated);
+        assert_eq!(
+            binary_check_failures(&pair, &provenance),
+            ["released clients disagree on persisted format identities"]
+        );
+
+        // Out-of-range write requirement (> i16::MAX) is rejected.
+        let mut overflow = successor_identities;
+        overflow[2]["current"] = (u64::from(i16::MAX.unsigned_abs()) + 1).into();
+        let (pair, provenance) = make_pair(base_identities, overflow);
+        assert_eq!(
+            binary_check_failures(&pair, &provenance),
+            ["released clients disagree on persisted format identities"]
+        );
     }
 
     #[test]
