@@ -409,12 +409,24 @@ impl StudioVfs {
         if !damaged && state.verified.is_some_and(|at| at.elapsed() < GRACE) {
             return;
         }
+        // The changes gate serializes transitions. Release the control-state
+        // mutex before any adapter can walk the namespace or inspect status.
+        let mut hidden = Vec::new();
         for entry in state.entries.values_mut() {
             if entry.paused.is_none()
                 && let Some(binding) = &entry.binding
             {
-                entry.paused = Some(self.external_view(binding.clone()).suspend());
+                let view = self.external_view(binding.clone());
+                let (ticket, was_live) = view.suspend_transition();
+                entry.paused = Some(ticket);
+                if was_live {
+                    hidden.push(view);
+                }
             }
+        }
+        drop(state);
+        for view in hidden {
+            view.invalidate_slot(ProjectedChange::Removed);
         }
     }
 
@@ -450,8 +462,14 @@ impl StudioVfs {
         }
         let mut state = self.byos.control.state.lock();
         state.verified = Some(Instant::now());
-        for entry in state.entries.values_mut() {
-            self.resume_external(entry);
+        let resumed: Vec<_> = state
+            .entries
+            .values_mut()
+            .filter_map(|entry| self.resume_external(entry))
+            .collect();
+        drop(state);
+        for view in resumed {
+            view.invalidate_slot(ProjectedChange::Added);
         }
     }
 
@@ -460,15 +478,16 @@ impl StudioVfs {
         state.entries.get_mut(&generation).map(read)
     }
 
-    fn resume_external(&self, entry: &mut Entry) {
-        if entry.credential == ExternalCredential::Present
-            && let (Some(binding), Some(ticket)) = (&entry.binding, &entry.paused)
-            && self
-                .external_view(binding.clone())
-                .resume_verified(ticket, entry.identity())
-        {
-            entry.paused = None;
+    fn resume_external(&self, entry: &mut Entry) -> Option<Projection<'_, S3>> {
+        if entry.credential != ExternalCredential::Present {
+            return None;
         }
+        let view = self.external_view(entry.binding.clone()?);
+        if !view.resume_transition(entry.paused.as_ref()?, entry.identity()) {
+            return None;
+        }
+        entry.paused = None;
+        Some(view)
     }
 
     // Reserves the slot at once. Serving starts only with an opened credential.
@@ -492,9 +511,13 @@ impl StudioVfs {
             credential,
             paused: Some(ticket),
         };
-        self.resume_external(&mut entry);
+        let resumed = self.resume_external(&mut entry);
         let mut state = self.byos.control.state.lock();
         state.entries.insert(entry.attachment.generation, entry);
+        drop(state);
+        if let Some(view) = resumed {
+            view.invalidate_slot(ProjectedChange::Added);
+        }
     }
 
     fn external_binding(
@@ -600,7 +623,9 @@ impl StudioVfs {
             return;
         };
         let view = self.external_view(binding.clone());
-        view.retire(entry.identity());
+        // Fence retained handles before releasing the slot. The final
+        // invalidation also covers lookups crossing the index exchange.
+        view.retire_transition(entry.identity());
         let _ = self.change_external_index(|index| Ok(index.without(attachment.generation)));
         view.invalidate_slot(super::ProjectedChange::Removed);
         let vfs = Arc::downgrade(self);

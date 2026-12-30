@@ -331,6 +331,55 @@ mod bridge_fixture {
     }
 
     impl StudioVfs {
+        /// Build a synthetic tree with nested files for paged adapter tests.
+        ///
+        /// # Panics
+        /// Panics when the requested tree exceeds the projection limits.
+        pub fn external_tree_for_test(
+            &self,
+            parent: Ino,
+            n: usize,
+            change: ProjectedChange,
+        ) -> ProjectedInvalidation {
+            let b = Binding::new(
+                parent,
+                "media",
+                uuid::Uuid::nil(),
+                Identity {
+                    attachment: [7; 16],
+                    generation: 7,
+                },
+                Local,
+                Lifecycle::Live(Epoch::new(Arc::new(()))),
+            )
+            .unwrap();
+            let mut nodes = b.nodes.lock();
+            let d = nodes.intern(b.root, "day1".into(), true).unwrap().attr.ino;
+            let mut folder = d;
+            for i in 0..n {
+                if i % 4096 == 0 {
+                    folder = nodes
+                        .intern(d, format!("day1/d{}", i / 4096), true)
+                        .unwrap()
+                        .attr
+                        .ino;
+                }
+                nodes
+                    .intern(folder, format!("day1/d{}/f{i}", i / 4096), false)
+                    .unwrap();
+            }
+            drop(nodes);
+            let p = Projection {
+                vfs: self,
+                binding: Arc::new(b),
+                immediate: false,
+            };
+            if change == ProjectedChange::Removed {
+                assert!(p.retire_transition(p.identity));
+            }
+            p.notification(change)
+        }
+
         /// Capture the same provider-free cursor used for a native notification.
         ///
         /// # Errors

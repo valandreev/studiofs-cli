@@ -5247,6 +5247,168 @@ mod tests {
     }
 
     #[test]
+    fn byos_retry_ordinary_and_retired() {
+        use studiofs_vfs::ProjectedChange::*;
+        let (_tmp, v, c, q) = make_test_context("byos-overflow");
+        let p = v.mkdir(ROOT_INO, b"shared", 0, 0, 0o755).unwrap().ino;
+        let a = WinfspKernelInvalidator::new(q.clone());
+
+        let old = v.external_tree_for_test(p, 9000, Removed);
+        let new = v.external_tree_for_test(p, 1, Added);
+        let replacement = new.root;
+        a.inval_projected_directory(p, b"media", old);
+        for n in 0..8192 {
+            q.push_deleted_path(100_000 + n, format!(r"\old{n}"), FileType::RegularFile);
+        }
+        q.push(p);
+        let rejected = c.should_notify().unwrap();
+        assert_eq!(rejected.len(), 8192);
+        a.inval_projected_directory(p, b"media", new);
+        drop(rejected);
+        let mut removed = BTreeSet::new();
+        let mut ordinary = BTreeSet::new();
+        let mut added = 0;
+        let mut rejected_middle = false;
+        for tick in 0..55 {
+            if (1..=3).contains(&tick) {
+                q.extend(300_000..308_194);
+            }
+            if let Some(mut b) = c.should_notify() {
+                assert!(b.len() <= 8192);
+                if tick == 9 {
+                    rejected_middle = true;
+                    drop(b);
+                    continue;
+                }
+                let mut count = 0;
+                for e in b.iter() {
+                    if e.path.starts_with(r"\old") {
+                        assert_eq!(e.info.action, 2);
+                        assert!(ordinary.insert(e.path.clone()));
+                    } else if e.path.starts_with(r"\shared\media") {
+                        count += 1;
+                        if e.ino == replacement {
+                            assert_eq!(removed.len(), 9005);
+                            assert_eq!(e.info.action, 1);
+                            added += 1;
+                        } else if added == 0 {
+                            assert_eq!(e.info.action, 2);
+                            assert!(removed.insert(e.path.clone()));
+                        } else {
+                            assert_eq!(e.info.action, 3);
+                        }
+                    }
+                }
+                assert!(count <= 256);
+                b.mark_published();
+            }
+            if q.is_empty() {
+                break;
+            }
+        }
+        assert!(rejected_middle);
+        assert_eq!((ordinary.len(), removed.len(), added), (8192, 9005, 1));
+        for i in 0..9000 {
+            assert!(removed.contains(&format!(r"\shared\media\day1\d{}\f{i}", i / 4096)));
+        }
+        assert!(q.is_empty() && !a.invalidation_recovery_pending());
+        assert!(q.pending_delivery_age_ms().is_none());
+    }
+
+    #[test]
+    fn byos_refresh_progress() {
+        let (_tmp, v, c, q) = make_test_context("byos-progress");
+        let a = WinfspKernelInvalidator::new(q.clone());
+        let tree = v.external_tree_for_test(ROOT_INO, 600, studiofs_vfs::ProjectedChange::Modified);
+        q.extend(10_000..18_193);
+        assert!(a.invalidation_recovery_pending());
+        let mut seen = BTreeSet::new();
+        for _ in 0..12 {
+            a.inval_projected_directory(ROOT_INO, b"media", tree.clone());
+            let mut b = c.should_notify().unwrap();
+            assert_eq!(b[0].info.action, 3);
+            for e in b.iter() {
+                seen.insert(e.path.clone());
+            }
+            b.mark_published();
+        }
+        let during = seen.len();
+        assert!(!a.invalidation_recovery_pending());
+        let mut extra = 0;
+        while let Some(mut b) = c.should_notify() {
+            extra += 1;
+            assert!(extra <= 3);
+            for e in b.iter() {
+                seen.insert(e.path.clone());
+            }
+            b.mark_published();
+        }
+
+        assert!(!a.invalidation_recovery_pending());
+        assert_eq!(seen.len(), 604);
+        assert_eq!(during, 604, "refresh starved tail despite accepted pages");
+    }
+
+    #[test]
+    fn byos_ordinary_retry_order() {
+        for mixed in [false, true] {
+            let (_tmp, v, c, q) = make_test_context("byos-order");
+            let old = v.create(ROOT_INO, b"same", 0, 0, 0o644).unwrap().ino;
+            v.unlink(ROOT_INO, b"same").unwrap();
+            let new = v.create(ROOT_INO, b"same", 0, 0, 0o644).unwrap().ino;
+            assert_ne!(old, new);
+            q.push_deleted_path(old, r"\same".into(), FileType::RegularFile);
+            q.extend(100_000..107_935);
+            q.push(new);
+            if mixed {
+                WinfspKernelInvalidator::new(q.clone()).inval_projected_directory(
+                    ROOT_INO,
+                    b"media",
+                    v.external_tree_for_test(ROOT_INO, 0, studiofs_vfs::ProjectedChange::Added),
+                );
+            }
+            let declined = c.should_notify().unwrap();
+            assert_eq!(declined[0].path, r"\same");
+            assert_eq!(declined[0].info.action, 2);
+            drop(declined);
+            let mut actions = Vec::new();
+            for _ in 0..3 {
+                if let Some(mut b) = c.should_notify() {
+                    actions.extend(
+                        b.iter()
+                            .filter(|e| e.path == r"\same")
+                            .map(|e| (e.ino, e.info.action)),
+                    );
+                    b.mark_published();
+                }
+            }
+
+            assert!(q.is_empty());
+            assert_eq!(actions, [(old, 2), (new, 3)], "mixed={mixed}");
+        }
+    }
+
+    #[test]
+    fn byos_slot_reused_by_tracked_directory() {
+        let (_tmp, v, c, q) = make_test_context("byos-reuse");
+        let t = v.external_tree_for_test(ROOT_INO, 0, studiofs_vfs::ProjectedChange::Removed);
+        let old = t.root;
+        WinfspKernelInvalidator::new(q.clone()).inval_projected_directory(ROOT_INO, b"media", t);
+        let b = c.should_notify().unwrap();
+        let new = v.mkdir(ROOT_INO, b"media", 0, 0, 0o755).unwrap().ino;
+        q.push(new);
+        drop(b);
+        let mut retry = c.should_notify().unwrap();
+        let actions: Vec<_> = retry
+            .iter()
+            .filter(|e| e.path == r"\media")
+            .map(|e| (e.ino, e.info.action))
+            .collect();
+        retry.mark_published();
+        assert_eq!(actions, [(old, 2), (new, 3)]);
+    }
+
+    #[test]
     fn byos_notify_preserves_virtual_directory_path_and_parent() {
         use studiofs_vfs::ProjectedChange::{Added, Modified, Removed};
         for (change, action) in [

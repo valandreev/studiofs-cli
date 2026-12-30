@@ -394,14 +394,19 @@ impl<'a, P: Provider> Projection<'a, P> {
 
     // Keep the namespace reserved while replay verifies the cut. Each resume
     // starts a different connection even if the descriptor stayed identical.
-    fn suspend(&self) -> Arc<()> {
+    fn suspend_transition(&self) -> (Arc<()>, bool) {
         let ticket = Arc::new(());
         let mut state = self.active.lock();
         let was_live = matches!(*state, Lifecycle::Live(_));
         if !matches!(*state, Lifecycle::Retired) {
             *state = Lifecycle::Suspended(ticket.clone());
         }
-        drop(state);
+        (ticket, was_live)
+    }
+
+    #[cfg(test)]
+    fn suspend(&self) -> Arc<()> {
+        let (ticket, was_live) = self.suspend_transition();
         if was_live {
             self.invalidate_slot(ProjectedChange::Removed);
         }
@@ -409,7 +414,7 @@ impl<'a, P: Provider> Projection<'a, P> {
     }
 
     // Only the latest catch-up can certify the still-reserved slot.
-    fn resume_verified(&self, ticket: &Arc<()>, id: Identity) -> bool {
+    fn resume_transition(&self, ticket: &Arc<()>, id: Identity) -> bool {
         let mut state = self.active.lock();
         if self.identity != id
             || !matches!(&*state, Lifecycle::Suspended(current) if Arc::ptr_eq(current, ticket))
@@ -417,9 +422,16 @@ impl<'a, P: Provider> Projection<'a, P> {
             return false;
         }
         *state = Lifecycle::Live(Epoch::new(ticket.clone()));
-        drop(state);
-        self.invalidate_slot(ProjectedChange::Added);
         true
+    }
+
+    #[cfg(test)]
+    fn resume_verified(&self, ticket: &Arc<()>, id: Identity) -> bool {
+        let resumed = self.resume_transition(ticket, id);
+        if resumed {
+            self.invalidate_slot(ProjectedChange::Added);
+        }
+        resumed
     }
 
     fn retired(&self) -> bool {
@@ -441,7 +453,7 @@ impl<'a, P: Provider> Projection<'a, P> {
     }
 
     // Apply an already authorized retirement even if ACLs have since changed.
-    fn retire(&self, id: Identity) -> bool {
+    fn retire_transition(&self, id: Identity) -> bool {
         let mut state = self.active.lock();
         if self.identity != id || matches!(*state, Lifecycle::Retired) {
             return false;
@@ -449,8 +461,16 @@ impl<'a, P: Provider> Projection<'a, P> {
         *state = Lifecycle::Retired;
         drop(state);
         self.gate.retire();
-        self.invalidate_slot(ProjectedChange::Removed);
         true
+    }
+
+    #[cfg(test)]
+    fn retire(&self, id: Identity) -> bool {
+        let retired = self.retire_transition(id);
+        if retired {
+            self.invalidate_slot(ProjectedChange::Removed);
+        }
+        retired
     }
 
     #[cfg(test)]

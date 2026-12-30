@@ -1440,3 +1440,78 @@ fn live_restart_reclaims_ranges_detached_while_offline() {
         vfs.shutdown(Duration::from_secs(5)).await.unwrap();
     });
 }
+
+#[test]
+fn byos_live_notifications_release_control_and_remove_once() {
+    use crate::ProjectedChange::{self, Added, Modified, Removed};
+    struct Witness {
+        v: Weak<StudioVfs>,
+        events: Mutex<Vec<(ProjectedChange, bool, Vec<String>)>>,
+    }
+    impl crate::KernelInvalidator for Witness {
+        fn inval_inode(&self, _: Ino) {}
+        fn inval_projected_directory(
+            &self,
+            _: Ino,
+            name: &[u8],
+            mut t: crate::ProjectedInvalidation,
+        ) {
+            assert_eq!(name, b"media");
+            let v = self.v.upgrade().unwrap();
+            let free = v.byos.control.state.try_lock().is_some();
+            let mut paths = Vec::new();
+            while t.has_more() {
+                let page = t.next_page(2);
+                assert!(!page.is_empty());
+                paths.extend(page.into_iter().map(|x| x.1));
+            }
+            self.events.lock().push((t.change, free, paths));
+        }
+    }
+    let s = Source::start();
+    let store = store();
+    let tmp = studiofs_test_support::workspace_target_tempdir("byos-notify-");
+    let (rt, v, meta) = make_unstarted_test_vfs(&tmp, "byos-notify");
+    let mut f = studiofs_meta::MetaFormat::get_format_info(meta.as_ref()).unwrap();
+    f.uuid = store.volume.to_string();
+    studiofs_meta::MetaFormat::set_format_info(meta.as_ref(), &f).unwrap();
+    assert!(v.byos.control.store.set(store.peer()).is_ok());
+    rt.block_on(async {
+        v.byos.cold.start(&v);
+        let p = v.mkdir(ROOT_INO, b"shared", 0, 0, 0o755).unwrap().ino;
+        let w = Arc::new(Witness {
+            v: Arc::downgrade(&v),
+            events: Mutex::default(),
+        });
+        v.set_kernel_invalidator(w.clone());
+        connect(&v, s.at("camera")).await;
+        let r = root(&v, p).await.unwrap().ino;
+        callback(&v, move |v| {
+            let d = v.lookup(r, b"day1").unwrap().ino;
+            v.lookup(d, b"a.txt").unwrap();
+        })
+        .await;
+        s.objects.lock().remove("camera/day1/a.txt").unwrap();
+        let before = s.requests.load(Ordering::SeqCst);
+        v.refresh_external_listing("shared/media").unwrap();
+        {
+            let _serial = v.byos.control.changes.lock().await;
+            v.suspend_external(&AttachmentError::Corrupt);
+            v.refresh_external().await.unwrap();
+        }
+        v.disconnect_external("shared/media".into()).await.unwrap();
+        assert_eq!(s.requests.load(Ordering::SeqCst), before);
+        let events = w.events.lock().clone();
+        assert!(
+            events.iter().all(|e| e.1),
+            "control.state held inside adapter"
+        );
+        let actions: Vec<_> = events.iter().map(|e| e.0).collect();
+
+        assert_eq!(actions, [Added, Modified, Removed, Added, Removed]);
+        for e in &events[1..] {
+            assert!(e.2.iter().any(|n| n == "day1/a.txt"));
+        }
+        v.shutdown(Duration::from_secs(5)).await.unwrap();
+    });
+}
