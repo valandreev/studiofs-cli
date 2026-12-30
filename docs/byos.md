@@ -9,7 +9,8 @@ BYOS is opt-in per volume. Ordinary volumes refuse `byos-connect`,
 `byos-refresh` and `byos-disconnect` with `feature_unavailable` before reading
 attachment credentials until an operator explicitly enables BYOS on that volume
 with `studiofs mupdate`. See [ADR 0024](adr/0024-byos-attachment-contract.md)
-for the activation contract and mixed-client safeguards.
+for the activation contract and mixed-client safeguards. BYOS supports both
+PostgreSQL and Valkey metadata backends.
 
 Under the [BYOS exception](adr/0024-byos-attachment-contract.md), only a volume explicitly
 enabled for BYOS requires BYOS-capable StudioFS 0.3.6 or later on every
@@ -72,6 +73,11 @@ maintenance on that volume.
 Use an absolute path in a live mount on this machine. Connect and disconnect
 require a writable mount. Refresh also works on a read-only live mount for
 an attachment you can read. Snapshot mounts refuse all three commands.
+
+Example absolute paths inside an existing StudioFS mount: Windows
+`S:\Project\Media`, macOS `/Volumes/StudioFS/Project/Media`, and Linux
+`/mnt/studiofs/Project/Media`. Replace the mount location with your actual
+mount path.
 
 ```bash
 studiofs byos-connect <mounted-path> --endpoint <origin> --bucket <name> \
