@@ -20,6 +20,14 @@ fn denied(operation: &str, result: std::io::Result<()>) {
     );
 }
 
+fn file_denied(operation: &str, result: std::io::Result<()>) {
+    assert_eq!(
+        result.expect_err(operation).raw_os_error(),
+        Some(libc::EROFS),
+        "{operation}"
+    );
+}
+
 fn xattr(path: &str, remove: bool) -> std::io::Result<()> {
     let path = std::ffi::CString::new(path).unwrap();
     let name = c"user.fixture";
@@ -45,12 +53,14 @@ fn mutations(client: &Client) {
     let inside = client.path("footage/inside");
     denied("mkdir", fs::create_dir(&inside));
     denied("symlink", symlink("local", &inside));
-    denied("link out", fs::hard_link(&file, &outside));
+    file_denied("link out", fs::hard_link(&file, &outside));
     denied("link in", fs::hard_link(&local, &inside));
     denied("rename in", fs::rename(&local, &inside));
     denied("replace", fs::rename(&local, &file));
-    denied("truncate", fs::File::create(&file).map(drop));
+    file_denied("truncate", fs::File::create(&file).map(drop));
     for path in [client.path("footage"), file.clone()] {
+        // Only directories have non-writable mode bits on Linux.
+        let denied = if path == file { file_denied } else { denied };
         denied(
             "chmod",
             fs::set_permissions(&path, fs::Permissions::from_mode(0o777)),
@@ -70,7 +80,10 @@ fn stalled_listing(client: &Client, link: &Link) {
     *link.stalled.lock().unwrap() = Some(tx);
     link.cut();
     let path = client.path("footage");
-    let listing = std::thread::spawn(move || names(&path));
+    let (listed, result) = std::sync::mpsc::channel();
+    let listing = std::thread::spawn(move || {
+        let _ = listed.send(names(&path));
+    });
     let mut request = rx
         .recv_timeout(Duration::from_secs(4))
         .expect("cold request");
@@ -81,26 +94,41 @@ fn stalled_listing(client: &Client, link: &Link) {
     request.read_exact(&mut method).unwrap();
     assert_eq!(&method, b"GET ");
     let started = Instant::now();
-    for dir in ["", "neighbour"] {
-        let dir = PathBuf::from(client.path(dir));
-        let path = dir.join("new");
-        let renamed = dir.join("renamed");
-        let mut file = fs::File::create(&path).unwrap();
-        file.write_all(b"ordinary").unwrap();
-        file.sync_all().unwrap();
-        drop(file);
-        fs::rename(&path, &renamed).unwrap();
-        assert_eq!(fs::metadata(&renamed).unwrap().len(), 8);
-        assert!(
-            names(dir.to_str().unwrap())
-                .unwrap()
-                .iter()
-                .any(|n| n == "renamed")
-        );
-        fs::remove_file(renamed).unwrap();
-    }
-    assert!(!listing.is_finished() && started.elapsed() < Duration::from_secs(4));
-    let error = listing.join().unwrap().unwrap_err();
+    let dirs = ["", "neighbour"].map(|dir| PathBuf::from(client.path(dir)));
+    let (done, completed) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        for dir in dirs {
+            let path = dir.join("new");
+            let renamed = dir.join("renamed");
+            let mut file = fs::File::create(&path).unwrap();
+            file.write_all(b"ordinary").unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+            fs::rename(&path, &renamed).unwrap();
+            assert_eq!(fs::metadata(&renamed).unwrap().len(), 8);
+            assert!(
+                names(dir.to_str().unwrap())
+                    .unwrap()
+                    .iter()
+                    .any(|n| n == "renamed")
+            );
+            fs::remove_file(renamed).unwrap();
+        }
+        let _ = done.send(());
+    });
+    completed
+        .recv_timeout(Duration::from_secs(4))
+        .expect("ordinary IO blocked behind a stalled provider");
+    worker.join().unwrap();
+    assert!(matches!(
+        result.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    let error = result
+        .recv_timeout(Duration::from_secs(8).saturating_sub(started.elapsed()))
+        .expect("listing deadline")
+        .unwrap_err();
+    listing.join().unwrap();
     assert_eq!(error.raw_os_error(), Some(libc::ETIMEDOUT));
     assert!(started.elapsed() < Duration::from_secs(8));
     link.stalled.lock().unwrap().take();
