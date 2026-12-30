@@ -1344,6 +1344,23 @@ both commits. A successor's Activate must not invalidate pending 0.2.5 work
 that it can still apply; if it cannot, the operator documentation must say so
 before Activate.
 
+### Rust consumers of the BYOS additions
+
+The rolling client guarantee concerns persisted and wire formats. Two
+public Rust structures also changed. Exhaustive literals from the earlier
+source tree require changes when recompiling against this version.
+
+- For `studiofs_meta::PgSyncDiagnostics`, use `byos_quarantined_events: 0`
+  when there is no held work, or use `..Default::default()` for omitted
+  fields. Old JSON without the field decodes to zero. Zero is omitted on
+  serialization. A nonzero count is part of the recovery status.
+- For `studiofs_meta::shared_metadata::PublishEventBatchRequest`, use
+  `attachment_cut: None` for ordinary publication. This request is an
+  in-process transport argument. The journal coordinator supplies the
+  checked head and revision for activated publication. Omitting proof
+  there fails closed. External callers cannot mint it by filling public
+  version fields.
+
 ### Snapshot and GC
 
 Destructive work runs only when the actor's maintenance capability matches the

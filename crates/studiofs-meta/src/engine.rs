@@ -3269,6 +3269,7 @@ mod tests {
         })
         .expect("diagnostics serialize");
         assert_eq!(payload["backend"], "redis_compatible");
+        assert!(payload.get("byos_quarantined_events").is_none());
         payload
             .as_object_mut()
             .expect("diagnostics serialize as an object")
@@ -3278,6 +3279,16 @@ mod tests {
             serde_json::from_value(payload).expect("pre-backend payload deserializes");
         assert_eq!(decoded.backend, None);
         assert_eq!(decoded, PgSyncDiagnostics::default());
+        let held = PgSyncDiagnostics {
+            byos_quarantined_events: 2,
+            ..decoded
+        };
+        let value = serde_json::to_value(&held).unwrap();
+        assert_eq!(value["byos_quarantined_events"], 2);
+        assert_eq!(
+            serde_json::from_value::<PgSyncDiagnostics>(value).unwrap(),
+            held
+        );
     }
 
     #[test]
