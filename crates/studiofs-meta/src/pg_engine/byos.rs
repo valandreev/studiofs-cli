@@ -43,6 +43,25 @@ CREATE TABLE IF NOT EXISTS byos_v1_stream (
 );",
     )
     .await?;
+    // Install the optional snapshot extension under the same schema lock.
+    // A second activated volume can reuse a complete installation. A partial
+    // installation must not silently produce a legacy snapshot.
+    let columns: i64 = tx
+        .query_one(
+            "SELECT count(*) FROM pg_attribute
+             WHERE NOT attisdropped AND (
+                (attrelid='snapshot_catalog'::regclass AND attname IN
+                    ('root_revision','root_volume','root_proof','root_request'))
+                OR (attrelid='snapshot_source_checkpoints'::regclass AND attname='root_manifest'))",
+            &[],
+        )
+        .await?
+        .get(0);
+    match columns {
+        0 => tx.batch_execute(super::schema::SNAPSHOT_ROOTS_SQL).await?,
+        5 => {}
+        _ => return Err(Error::Corrupt),
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -356,6 +375,8 @@ pub(super) mod tests {
         let schema = format!("fixture_{}", uuid::Uuid::new_v4().simple());
         client.batch_execute(&format!("CREATE SCHEMA {schema}; SET search_path TO {schema};
 CREATE TABLE volumes(vol bigint primary key,uuid text);
+CREATE TABLE snapshot_catalog(vol bigint);
+CREATE TABLE snapshot_source_checkpoints(vol bigint);
 INSERT INTO volumes VALUES (1,'01010101-0101-0101-0101-010101010101');
 CREATE TABLE metadata_state(vol bigint primary key,version bigint,metadata_format_version smallint,write_requirement smallint,publication_epoch bigint);
 INSERT INTO metadata_state VALUES (1,4,7,1,1);

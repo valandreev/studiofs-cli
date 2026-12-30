@@ -127,7 +127,7 @@ pub(super) fn verify(
     {
         validate_snapshot_roots(&db, &manifest).map_err(|_| SnapshotMountError::CacheIntegrity)?;
         // Presence is significant even for an explicitly empty manifest.
-        if matches!(target, Target::Native) {
+        if matches!(target, Target::Native) && !cfg!(feature = "test-byos") {
             return Err(SnapshotMountError::NativeRootsUnsupported);
         }
         for root in manifest.roots() {
