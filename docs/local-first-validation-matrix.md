@@ -893,14 +893,17 @@ tests is in the [tests guide](tests.md#external-attachments-byos).
 | Invalid or ambiguous names stay hidden. Status gives bounded examples and scans never return partial results | `collisions_cross_pages`, `invalid_names_count_once_across_provider_pages`, `live_projection_omissions_identify_candidates_and_reasons`, `live_projection_omission_samples_are_bounded_and_replaced_on_rescan`, `bounded_scan_never_exposes_partial_inventory`, `oversized_byos_inventory_reports_efbig` |
 | Keys never reach replies, status, errors or logs | `byos_gate_authenticates_and_never_echoes_input`, `byos_credentials_come_from_one_source_and_never_reach_errors`, `byos_mounted_test` |
 | The CLI drives the same contract through two FUSE mounts | `byos_mounted_test` |
-| Seeking across chunks or to EOF fetches only bounded ranges. Warm hits issue no payload GET and the primary volume inventory stays unchanged | `reads_and_copies_over_postgres`, `reads_and_copies_over_valkey` |
+| Seeking across chunks or to EOF fetches only bounded ranges. Warm hits issue no payload GET. After a peer reads an ordinary marker, only its keys have been added to the primary inventory | `reads_and_copies_over_postgres`, `reads_and_copies_over_valkey` |
 | Every hit checks access and generation. Concurrent readers share a fetch within one mount and the dedicated disk budget is bounded | `shared_projected_sync_open_and_warm_permissions`, `shared_projected_retire_and_replace`, `overlapping_flight_and_retirement`, `live_range_budget_is_five_percent_with_floor_and_ceiling`, `restart_evict_and_shrink` |
 | Projected opens bypass file-data caching even under forced kernel policy. Ordinary handles keep their policy | `byos_file_data_bypasses_even_forced_kernel_cache`, `kernel_cache_policy_keeps_read_only_open_cache`, `byos_file_data_forces_direct_io_even_without_keep_cache` (macOS), `byos_file_data_bypasses_healthy_read_only_cache` (Windows) |
-| Write opens fail. Ordinary copies, including preserved modes, and nearby proxy files publish to a second mount and survive disconnect. Moves in either direction fail | `shared_projected_open_errors`, `byos_file_mode_allows_editing_preserved_copies_only`, `reads_and_copies_over_postgres`, `reads_and_copies_over_valkey` |
+| Read-only append opens allow reads and reject writes. Write-capable opens fail. Ordinary copies, including preserved modes, and nearby proxy files publish to a second mount and survive disconnect. Moves in either direction fail | `shared_projected_open_errors`, `byos_file_mode_allows_editing_preserved_copies_only`, `reads_and_copies_over_postgres`, `reads_and_copies_over_valkey` |
 
 The two `reads_and_copies` cases use Linux FUSE, a counting S3 fixture and a
 separate real primary object store. They need GNU cp and mv, rsync and Python
-3.10+ with splice support. Native macFUSE and WinFSP behavior needs separate
+3.10+ with splice support. They check private read-only mappings and expect
+shared mapping to return ENODEV by default. Repeat with
+`STUDIOFS_FUSE_DIRECT_IO_MMAP=1` on a supporting kernel to require both
+mapping types to return current bytes. Native macFUSE and WinFSP behavior needs separate
 qualification on those platforms.
 
 ## Tier policy gate (ADR 0023)
