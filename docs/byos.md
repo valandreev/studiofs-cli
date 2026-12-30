@@ -3,8 +3,7 @@
 BYOS lets you mount an S3-compatible bucket or prefix as a shared read-only
 directory inside a StudioFS volume. StudioFS reads objects on demand and leaves
 the originals at the source. BYOS v1 currently supports only S3-compatible
-storage; support for other storage providers is planned. External writes and
-offline access or connection are outside the scope of BYOS v1.
+storage; support for other storage providers is planned.
 
 BYOS is opt-in per volume. Ordinary volumes refuse `byos-connect`,
 `byos-refresh` and `byos-disconnect` with `feature_unavailable` before reading
