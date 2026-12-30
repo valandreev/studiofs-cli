@@ -1,9 +1,9 @@
 # External attachments (BYOS)
 
 **BYOS is unreleased.** Shipping builds refuse activation on both PostgreSQL
-and Valkey. On a live mount, the feature check refuses `byos-connect` and
-`byos-disconnect` with `feature_unavailable` before reading attachment
-credentials. See [ADR 0024](adr/0024-byos-attachment-contract.md) for the
+and Valkey. On a live mount, the feature check refuses `byos-connect`,
+`byos-refresh` and `byos-disconnect` with `feature_unavailable` before reading
+attachment credentials. See [ADR 0024](adr/0024-byos-attachment-contract.md) for the
 remaining release requirements.
 
 The planned feature would show an S3-compatible bucket or prefix as a shared
@@ -16,29 +16,38 @@ enabled for BYOS would require BYOS-capable StudioFS 0.3.6 or later on every
 client. Ordinary volumes keep the [rolling compatibility window](persisted-format-compatibility.md).
 
 The following command, status and limit descriptions cover the unreleased
-design. Provider and platform support remain unverified.
+design. Native macOS and Windows behavior still needs qualification.
 
-## Connect and disconnect
+## Connect, refresh and disconnect
 
-Both commands act on a live, writable mount on the same machine. The path is an
+These commands act on a live, writable mount on the same machine. The path is an
 absolute path inside that mount.
 
 ```bash
 studiofs byos-connect <mounted-path> --endpoint <origin> --bucket <name> \
   [--prefix <prefix>] [--region <region>] [--credentials-file <file>|-]
+studiofs byos-refresh <mounted-path>
 studiofs byos-disconnect <mounted-path>
 ```
 
-Both operations require read-write access to the parent directory. Connect
+Connect and disconnect require read-write access to the parent directory. Connect
 also requires a free name. It checks the source with the given keys before
 changing shared metadata. It never replaces an existing entry.
 Other mounts of the volume pick up the change without a remount.
+
+After an upload completes, open a new listing or look up the name again.
+Directory and file metadata are cached for up to five seconds on each mount.
+Run `studiofs byos-refresh` on the attachment root to clear this mount's
+listings, file metadata and omission report immediately. The next access
+contacts the provider. A refresh keeps the same attachment identity and
+does not change the source or other clients. Reopen or rewind an existing
+directory stream to start a fresh listing.
 
 Disconnect removes the shared directory and its stored keys. It does not contact
 the source, so it also works when the source is gone or the keys are revoked.
 External objects are not changed. Revoke the provider key yourself.
 
-If the reply is lost, the command says that the outcome is unknown. Check
+If a connect or disconnect reply is lost, the outcome is unknown. Check
 `studiofs status` before you repeat it.
 
 ## Credentials
@@ -76,13 +85,35 @@ path, ID, generation, bucket and prefix, and these fields:
 | | `conflict` | An ordinary entry has the same name. The entry stays visible, not the attachment. |
 | | `suspended` | The attachment could not be checked against shared metadata recently. |
 
-`skipped incompatible names` counts objects that cannot be shown as files, for
-example ambiguous or invalid names, in the directories listed so far.
+`skipped incompatible names` counts hidden children in the last complete
+listing of each directory visited since refresh or reconnection. Repeating a
+listing replaces that directory's count. The two sides of a file/directory
+conflict count separately. All spellings in a case or canonical Unicode
+collision are hidden from listing and lookup. A unique spelling keeps the
+original object key. See the [entry name rules](platform-bridges.md#entry-name-rules).
+
+Status includes up to eight examples per attachment in directory order.
+Each gives a reason and a relative path, with a trailing slash for a directory.
+Bytes outside ASCII letters, digits and `-._/` use `%HH` escapes. For example,
+`bad%3F` ends in a question mark. Long examples end in `...` and take at most
+160 bytes including the reason.
 
 ## Limits
 
-- Everything inside an attachment is read-only. Changes fail with a read-only
-  file system or permission error.
+- The root and everything inside it are read-only. The VFS refuses changes
+  with `EROFS` or `STATUS_MEDIA_WRITE_PROTECTED`. A kernel may deny a change
+  earlier with `EACCES` based on mode bits. Flushing and syncing a read-only
+  handle are harmless.
+- An ordinary rename of a tracked ancestor carries the attachment with it.
+  Removing that ancestor or moving it to Trash, Scratch or a discard directory
+  fails. A recursive delete can still remove unprotected siblings before it
+  fails. Ignore rules cannot turn the attachment into scratch storage.
+- A scan must finish within 256 provider pages and 8,192 children including
+  omissions. A larger root fails connect with `source_too_large`. An oversized
+  mounted listing fails with `EFBIG` or `STATUS_FILE_TOO_LARGE` and returns
+  no partial inventory. Each attachment holds up to 64 cached listings and
+  64 cached file stats, with at most 65,536 stable inodes and 1,024 bytes
+  per relative path.
 - The first listing of a directory waits up to six seconds for the source. A
   mount runs four such waits at once and returns "try again" for more.
 - After a disconnect Linux may still list the name for up to a second. Opening
