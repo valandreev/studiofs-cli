@@ -1347,6 +1347,15 @@ impl Drop for SessionInvalidationGuard<'_> {
 unsafe impl Send for SessionInvalidationTarget {}
 
 impl KernelInvalidator for LinuxFuseKernelInvalidator {
+    fn inval_entry(&self, parent: u64, name: &[u8]) {
+        if self.queue.push_entry(parent, name).is_err() {
+            debug!(
+                parent,
+                "Linux FUSE entry invalidation skipped after queue shutdown"
+            );
+        }
+    }
+
     fn inval_inode(&self, ino: u64) {
         self.enqueue(ino, FuseInvalidationKind::Data);
     }
@@ -11192,5 +11201,31 @@ mod tests {
             .expect("mounted VFS shutdown should succeed");
         drop(fixture);
         std::fs::remove_dir_all(&mount_point).expect("remove mount point");
+    }
+
+    #[test]
+    fn byos_peer_entry_reaches_linux_worker() {
+        use super::*;
+        let queue = FuseInvalidationQueue::with_capacity(2);
+        let bridge = LinuxFuseKernelInvalidator {
+            queue: queue.clone(),
+        };
+        bridge.inval_entry(1, b"media");
+        let (send, recv) = std::sync::mpsc::channel();
+        let worker = FuseInvalidationWorker::spawn_with_entry_observer(
+            queue,
+            FuseInodeLiveness::default(),
+            move |ino, _, name| {
+                send.send((ino, name.map(<[u8]>::to_vec))).unwrap();
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            worker.shutdown(Duration::from_secs(2)),
+            FuseInvalidationShutdownOutcome::Drained
+        );
+        assert_eq!(recv.try_recv(), Ok((1, Some(b"media".to_vec()))));
     }
 }
