@@ -405,7 +405,7 @@ impl LocalJournal<'_> {
                 super::local_state::merge_local_event_ranges(&mut completed);
                 crate::RedbMetaEngine::reconcile_held_parents(
                     &txn,
-                    &progress.held_parent_rows,
+                    &progress.quarantined,
                     &completed,
                 )?;
                 crate::RedbMetaEngine::save_attachment_progress(

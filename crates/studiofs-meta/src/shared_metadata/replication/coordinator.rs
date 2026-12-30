@@ -673,14 +673,55 @@ where
         })
         .unwrap_or_default();
 
-    let retained_publication_digest = publication_digest(client_id, &events)?;
-    let batches: Vec<EncodedEventBatch> = split_projected_event_batches(
-        events,
-        client_id,
-        max_response_bytes,
-        oversized_event_span,
-        attachment_cut.is_some(),
-    )?;
+    // Sparse publication can merge or move a peer directory in one
+    // batch and reuse its name in the next. A corrected postcard integer
+    // can itself change a split. Recheck the cuts before sealing the
+    // digest and dispatch record. Each pass must settle another prefix.
+    let mut widths = if cfg!(feature = "test-byos")
+        && attachment_cut.is_some()
+        && event_seqs.is_some()
+        && !local.attachment_progress()?.quarantined.is_empty()
+    {
+        Some(vec![events.len()])
+    } else {
+        None
+    };
+    let mut settled = 0;
+    let mut events = events;
+    let (batches, retained_publication_digest) = loop {
+        if let Some(widths) = &widths {
+            local.project_directory_links(&mut events, widths)?;
+        }
+        let digest = publication_digest(client_id, &events)?;
+        let batches = split_projected_event_batches(
+            events,
+            client_id,
+            max_response_bytes,
+            oversized_event_span,
+            attachment_cut.is_some(),
+        )?;
+        let Some(previous) = &mut widths else {
+            break (batches, digest);
+        };
+        let actual: Vec<_> = batches.iter().map(|batch| batch.events.len()).collect();
+        if *previous == actual {
+            break (batches, digest);
+        }
+        let prefix = previous
+            .iter()
+            .zip(&actual)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if prefix < settled {
+            return Err(MetaError::TargetChanged);
+        }
+        settled = prefix + 1;
+        *previous = actual;
+        events = batches
+            .into_iter()
+            .flat_map(|batch| batch.events.into_iter().map(|e| e.event))
+            .collect();
+    };
 
     // Publication fence: an unclean shutdown keeps only durable commits, so
     // make the published journal durable first. A recovered image then

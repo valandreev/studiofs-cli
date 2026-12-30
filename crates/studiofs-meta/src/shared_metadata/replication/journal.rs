@@ -217,7 +217,7 @@ impl<'a> LocalJournal<'a> {
         }
         let parents = self.local.held_parent_rows(&blocked)?;
         let tx = self.local.begin_write_txn()?;
-        RedbMetaEngine::reconcile_held_parents(&tx, &parents, &progress.completed)?;
+        RedbMetaEngine::reconcile_held_parents(&tx, &blocked, &progress.completed)?;
         RedbMetaEngine::save_attachment_progress(
             &tx,
             &blocked,
@@ -980,17 +980,17 @@ impl<'a> LocalJournal<'a> {
                     .collect::<Vec<_>>(),
             )
         };
-        let parents = if cfg!(feature = "test-byos") {
+        let held = if cfg!(feature = "test-byos") {
             self.local_event_progress
                 .lock()
                 .map_err(|_| MetaError::Storage("local journal progress poisoned".into()))?
-                .held_parent_rows
+                .quarantined
                 .clone()
         } else {
             Vec::new()
         };
         self.local
-            .apply_pending_serving_state(&serving_events, &parents, &replay_exclusions)
+            .apply_pending_serving_state(&serving_events, &held, &replay_exclusions)
             .map_err(|source| MetaError::LocalReplayFailed {
                 operation: "restoring pending serving state",
                 start_seq: replay_start,

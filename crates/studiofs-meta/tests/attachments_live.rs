@@ -577,6 +577,15 @@ enum PublicationCase {
     Links,
     Split,
     SplitParent,
+    HeldRename,
+    QueuedXattr,
+    ReplacePages,
+    FoldCreate,
+    FoldDelete,
+    FoldRename,
+    FoldMove,
+    FoldRemove,
+    FoldExact,
     HeldEdit,
     QueuedSibling,
     LateHold,
@@ -592,8 +601,18 @@ enum PublicationCase {
 fn publication_case(server: &str, case: PublicationCase) {
     use studiofs_meta::contract_harness::attachments::{before_publication, interrupt_publication};
     use studiofs_meta::tier::{TierChange, TierError, TierTarget};
-    if matches!(case, PublicationCase::Split | PublicationCase::SplitParent)
-        && std::env::var_os("SFS_SPLIT_TEST").is_none()
+    if matches!(
+        case,
+        PublicationCase::Split
+            | PublicationCase::SplitParent
+            | PublicationCase::ReplacePages
+            | PublicationCase::FoldCreate
+            | PublicationCase::FoldDelete
+            | PublicationCase::FoldRename
+            | PublicationCase::FoldMove
+            | PublicationCase::FoldRemove
+            | PublicationCase::FoldExact
+    ) && std::env::var_os("SFS_SPLIT_TEST").is_none()
     {
         // The child has its own static mutex. Serialize it here with all
         // in-process provisioning against the same disposable controller.
@@ -809,6 +828,8 @@ fn publication_case(server: &str, case: PublicationCase) {
             }
         }
         PublicationCase::HeldParent
+        | PublicationCase::HeldRename
+        | PublicationCase::QueuedXattr
         | PublicationCase::HeldRoot
         | PublicationCase::HeldLinks
         | PublicationCase::PendingParent
@@ -826,7 +847,16 @@ fn publication_case(server: &str, case: PublicationCase) {
             }
             a.flush_metadata().unwrap();
             b.sync_metadata().unwrap();
-            if hold {
+            if matches!(case, PublicationCase::HeldRename) {
+                a.create_dir(ROOT_INO, b"source", 0, 0, 0o755).unwrap();
+                a.flush_metadata().unwrap();
+                b.sync_metadata().unwrap();
+                store
+                    .attach(&request(p, b"reserved"), &free, sealer())
+                    .unwrap();
+                b.rename(ROOT_INO, b"source", p, b"reserved").unwrap();
+                b.flush_metadata().unwrap();
+            } else if hold {
                 for name in [b"reserved".as_slice(), b"second"] {
                     store.attach(&request(p, name), &free, sealer()).unwrap();
                     b.create_dir(p, name, 0, 0, 0o755).unwrap();
@@ -857,7 +887,10 @@ fn publication_case(server: &str, case: PublicationCase) {
                 local.ctime = 1_700_000_000_000_000_002;
                 b.set_attr(&local).unwrap();
             }
-            let expected_ctime = if pending {
+            let expected_ctime = if matches!(case, PublicationCase::QueuedXattr) {
+                b.set_xattr(p, b"user.changed", b"value", 0).unwrap();
+                b.get_attr(p).unwrap().ctime
+            } else if pending {
                 1_700_000_000_000_000_002
             } else {
                 update.ctime
@@ -903,6 +936,12 @@ fn publication_case(server: &str, case: PublicationCase) {
             let c = client(&tmp.path().join("c"), &fmt, &checkpoint);
             c.sync_metadata().unwrap();
             for peer in [&a, &c] {
+                if matches!(case, PublicationCase::QueuedXattr) {
+                    assert_eq!(
+                        peer.get_xattr(p, b"user.changed").unwrap().as_deref(),
+                        Some(b"value".as_slice())
+                    );
+                }
                 assert_eq!(snapshot(&**peer), expected);
                 assert!(peer.get_attr(p).unwrap().ctime >= expected_ctime);
                 assert_eq!(peer.get_attr(p).unwrap().nlink, initial + 1);
@@ -927,6 +966,176 @@ fn publication_case(server: &str, case: PublicationCase) {
             a.sync_metadata().unwrap();
             assert_eq!(a.get_attr(parent).unwrap().nlink, 3);
             assert_eq!(b.get_attr(parent).unwrap().nlink, 4);
+        }
+        PublicationCase::FoldCreate
+        | PublicationCase::FoldDelete
+        | PublicationCase::FoldRename
+        | PublicationCase::FoldMove
+        | PublicationCase::FoldRemove
+        | PublicationCase::FoldExact => {
+            store
+                .attach(&request(parent, b"reserved"), &free, sealer())
+                .unwrap();
+            b.create_dir(parent, b"reserved", 0, 0, 0o755).unwrap();
+            b.flush_metadata().unwrap();
+            let canonical = a.create_dir(parent, b"Foo", 0, 0, 0o755).unwrap().ino;
+            let accent = a
+                .create_dir(parent, "É".as_bytes(), 0, 0, 0o755)
+                .unwrap()
+                .ino;
+            a.flush_metadata().unwrap();
+            let mut additional = None;
+            if matches!(
+                case,
+                PublicationCase::FoldMove | PublicationCase::FoldRemove
+            ) {
+                b.sync_metadata().unwrap();
+                assert_eq!(b.lookup(parent, b"foo").unwrap().ino, canonical);
+                b.rename(parent, b"Foo", parent, b"foo").unwrap();
+                assert!(b.readdir(parent).unwrap().iter().any(|d| d.name == b"Foo"));
+                if matches!(case, PublicationCase::FoldMove) {
+                    b.rename(parent, b"foo", parent, b"moved").unwrap();
+                } else {
+                    b.rmdir(parent, b"foo").unwrap();
+                }
+            } else if matches!(case, PublicationCase::FoldExact) {
+                let stage = b.create_dir(parent, b"stage", 0, 0, 0o755).unwrap();
+                additional = Some(("foo".to_owned(), stage.ino));
+                b.rename(parent, b"stage", parent, b"foo").unwrap();
+            } else {
+                b.create_dir(parent, b"foo", 0, 0, 0o755).unwrap();
+                if matches!(case, PublicationCase::FoldDelete) {
+                    b.rmdir(parent, b"foo").unwrap();
+                }
+                if matches!(case, PublicationCase::FoldRename) {
+                    b.rename(parent, b"foo", parent, b"moved").unwrap();
+                }
+                if matches!(case, PublicationCase::FoldCreate) {
+                    b.create_dir(parent, "é".as_bytes(), 0, 0, 0o755).unwrap();
+                    let decomposed = "e\u{301}";
+                    let child = b
+                        .create_dir(parent, decomposed.as_bytes(), 0, 0, 0o755)
+                        .unwrap();
+                    additional = Some((decomposed.to_owned(), child.ino));
+                }
+            }
+            for i in 0..2 {
+                b.set_xattr(
+                    parent,
+                    format!("user.pad{i}").as_bytes(),
+                    &vec![42; 36 * 1024],
+                    0,
+                )
+                .unwrap();
+            }
+            // After merging and moving the peer directory, the next
+            // replay batch can use its original spelling again.
+            let later = if matches!(case, PublicationCase::FoldRename) {
+                "Foo"
+            } else {
+                "sibling"
+            };
+            let sibling = b.create_dir(parent, later.as_bytes(), 0, 0, 0o755).unwrap();
+            interrupt_publication(false);
+            assert!(
+                b.flush_metadata()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixture stopped")
+            );
+            let head = || a.pg_sync_diagnostics().local_applied_version.unwrap();
+            let mut last = head();
+            let mut pages = Vec::new();
+            for _ in 0..6 {
+                a.sync_metadata_for_invalidation_poll().unwrap();
+                if head() == last {
+                    break;
+                }
+                assert_eq!(head(), last + 1);
+                last = head();
+                let mut names = a
+                    .readdir(parent)
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| (String::from_utf8(e.name).unwrap(), e.ino))
+                    .collect::<Vec<_>>();
+                names.sort();
+                pages.push((names, a.get_attr(parent).unwrap().nlink));
+            }
+            assert_eq!(pages.len(), 2);
+            for (page, (names, links)) in pages.iter().enumerate() {
+                let mut expected = vec![("É".to_owned(), accent)];
+                match case {
+                    PublicationCase::FoldMove | PublicationCase::FoldRename => {
+                        expected.push(("moved".to_owned(), canonical))
+                    }
+                    PublicationCase::FoldRemove => {}
+                    _ => expected.push(("Foo".to_owned(), canonical)),
+                }
+                expected.extend(additional.iter().cloned());
+                if page == 1 {
+                    expected.push((later.to_owned(), sibling.ino));
+                }
+                expected.sort();
+                assert_eq!(names, &expected);
+                assert_eq!(*links, u32::try_from(names.len()).unwrap() + 2);
+            }
+        }
+        PublicationCase::ReplacePages => {
+            store
+                .attach(&request(parent, b"reserved"), &free, sealer())
+                .unwrap();
+            let q = a.create_dir(ROOT_INO, b"other", 0, 0, 0o755).unwrap().ino;
+            a.create_dir(parent, b"one", 0, 0, 0o755).unwrap();
+            a.create_dir(q, b"old", 0, 0, 0o755).unwrap();
+            a.flush_metadata().unwrap();
+            b.sync_metadata().unwrap();
+            b.create_dir(parent, b"reserved", 0, 0, 0o755).unwrap();
+            b.flush_metadata().unwrap();
+            let pad = |i| {
+                for j in 0..2 {
+                    b.set_xattr(
+                        ROOT_INO,
+                        format!("user.pad{i}{j}").as_bytes(),
+                        &vec![42; 36000],
+                        0,
+                    )
+                    .unwrap();
+                }
+            };
+            b.create_dir(parent, b"two", 0, 0, 0o755).unwrap();
+            pad(1);
+            b.rename(parent, b"two", q, b"old").unwrap();
+            pad(2);
+            b.rmdir(parent, b"one").unwrap();
+            pad(3);
+            b.rename(q, b"old", parent, b"back").unwrap();
+            pad(4);
+            b.rmdir(parent, b"back").unwrap();
+            interrupt_publication(true);
+            assert!(
+                b.flush_metadata()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixture stopped")
+            );
+            b.prepare_for_close().unwrap();
+            drop(b);
+            let b = client(&path, &fmt, &checkpoint);
+            b.sync_metadata().unwrap();
+            b.flush_metadata().unwrap();
+            let c = client(&tmp.path().join("c"), &fmt, &checkpoint);
+            c.sync_metadata().unwrap();
+            for peer in [&b, &c] {
+                assert!(peer.readdir(q).unwrap().is_empty());
+                assert_eq!(peer.get_attr(q).unwrap().nlink, 2);
+            }
+            assert_eq!(b.get_attr(parent).unwrap().nlink, 3);
+            assert_eq!(c.get_attr(parent).unwrap().nlink, 2);
+            b.prepare_for_close().unwrap();
+            c.prepare_for_close().unwrap();
+            a.prepare_for_close().unwrap();
+            return;
         }
         PublicationCase::SplitParent => {
             store
@@ -1217,6 +1426,72 @@ publication!(
     publication_valkey_parent_split_pages,
     "ATTACHMENTS_VALKEY_URL",
     SplitParent
+);
+publication!(publication_pg_fold_create, "ATTACHMENTS_PG_URL", FoldCreate);
+publication!(publication_pg_fold_delete, "ATTACHMENTS_PG_URL", FoldDelete);
+publication!(publication_pg_fold_rename, "ATTACHMENTS_PG_URL", FoldRename);
+publication!(publication_pg_fold_move, "ATTACHMENTS_PG_URL", FoldMove);
+publication!(publication_pg_fold_remove, "ATTACHMENTS_PG_URL", FoldRemove);
+publication!(publication_pg_fold_exact, "ATTACHMENTS_PG_URL", FoldExact);
+publication!(
+    publication_valkey_fold_create,
+    "ATTACHMENTS_VALKEY_URL",
+    FoldCreate
+);
+publication!(
+    publication_valkey_fold_delete,
+    "ATTACHMENTS_VALKEY_URL",
+    FoldDelete
+);
+publication!(
+    publication_valkey_fold_rename,
+    "ATTACHMENTS_VALKEY_URL",
+    FoldRename
+);
+publication!(
+    publication_valkey_fold_move,
+    "ATTACHMENTS_VALKEY_URL",
+    FoldMove
+);
+publication!(
+    publication_valkey_fold_remove,
+    "ATTACHMENTS_VALKEY_URL",
+    FoldRemove
+);
+publication!(
+    publication_valkey_fold_exact,
+    "ATTACHMENTS_VALKEY_URL",
+    FoldExact
+);
+publication!(
+    publication_pg_review_held_rename,
+    "ATTACHMENTS_PG_URL",
+    HeldRename
+);
+publication!(
+    publication_pg_review_queued_xattr,
+    "ATTACHMENTS_PG_URL",
+    QueuedXattr
+);
+publication!(
+    publication_pg_review_replace_pages,
+    "ATTACHMENTS_PG_URL",
+    ReplacePages
+);
+publication!(
+    publication_valkey_review_held_rename,
+    "ATTACHMENTS_VALKEY_URL",
+    HeldRename
+);
+publication!(
+    publication_valkey_review_queued_xattr,
+    "ATTACHMENTS_VALKEY_URL",
+    QueuedXattr
+);
+publication!(
+    publication_valkey_review_replace_pages,
+    "ATTACHMENTS_VALKEY_URL",
+    ReplacePages
 );
 publication!(publication_pg_review_split, "ATTACHMENTS_PG_URL", Split);
 publication!(

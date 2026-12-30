@@ -257,6 +257,8 @@ impl Dependencies {
 struct Operations {
     pairs: Vec<(u64, u64)>,
     bookkeeping: HashSet<u64>,
+    // A user xattr mutation journals one additional SetAttr for ctime.
+    xattr_times: HashSet<u64>,
 }
 
 impl Operations {
@@ -276,6 +278,19 @@ impl Operations {
         // Consume one complete writer pattern at a time. In particular a
         // draft's final RemoveAttr can never start a neighbouring rmdir.
         while let Some((start, _)) = rest.first() {
+            if let [
+                (_, SetXattr { ino, name, .. } | RemoveXattr { ino, name }),
+                (seq, SetAttr { attr }),
+                ..,
+            ] = rest
+                && start.checked_add(1) == Some(*seq)
+                && attr.ino == *ino
+                && attr.kind == FileType::Directory
+                && !crate::tier::reserved(*ino, name)
+                && name != crate::trash::RETAINED_RECEIPT_XATTR
+            {
+                groups.xattr_times.insert(*seq);
+            }
             let (len, parent_offset) = match rest {
                 [
                     (_, SetAttr { attr: child }),
@@ -593,11 +608,11 @@ impl RedbMetaEngine {
     // appended since the page was read. Never rebase a real local edit.
     pub(crate) fn reconcile_held_parents(
         tx: &RedbWriteTransaction<'_>,
-        parents: &[(u64, Ino)],
+        held: &[LocalEventRange],
         completed: &[LocalEventRange],
     ) -> MetaResult<()> {
         use crate::shared_metadata::replication::coordinator::local_event_range_contains;
-        if parents.is_empty() {
+        if held.is_empty() {
             return Ok(());
         }
         let start = tx
@@ -612,29 +627,62 @@ impl RedbMetaEngine {
         let rows: Vec<_> = keys.into_iter().zip(&events).collect();
         let groups = Operations::from_rows(&rows);
         let mut edited = HashSet::new();
+        let mut touches = HashMap::new();
+        let mut parents = HashSet::new();
+        let mut rebase = HashSet::new();
         for (seq, event) in rows {
-            if groups.bookkeeping.contains(&seq) || local_event_range_contains(completed, seq) {
-                continue;
-            }
+            let private = local_event_range_contains(held, seq);
+            let done = local_event_range_contains(completed, seq);
             match event {
                 MetaEvent::SetAttr { attr } => {
-                    edited.insert(attr.ino);
+                    if groups.bookkeeping.contains(&seq) {
+                        if private {
+                            rebase.insert(attr.ino);
+                        }
+                    } else if !done {
+                        if groups.xattr_times.contains(&seq) {
+                            touches.insert(attr.ino, attr.ctime);
+                        } else {
+                            edited.insert(attr.ino);
+                        }
+                    }
                 }
-                MetaEvent::RenameEntry { entry, .. } => {
-                    edited.insert(entry.ino);
+                MetaEvent::RenameEntry {
+                    entry,
+                    parent,
+                    new_parent,
+                    ..
+                } => {
+                    // Pending replay can restore a displaced directory that is
+                    // removed again on self-ack. Recount both ends, even when
+                    // only one of them contains the original held name.
+                    if entry.kind == FileType::Directory {
+                        parents.extend([*parent, *new_parent]);
+                    }
+                    if private {
+                        rebase.extend([*parent, *new_parent]);
+                    }
+                    if !done {
+                        edited.insert(entry.ino);
+                    }
                 }
                 _ => (),
             }
         }
-        for parent in parents.iter().map(|&(_, ino)| ino).collect::<HashSet<_>>() {
+        parents.extend(&rebase);
+        for parent in parents {
             let current = match Self::get_attr_merged_in_write_txn(tx, parent) {
                 Ok(attr) if attr.kind == FileType::Directory => attr,
                 Ok(_) | Err(MetaError::InodeNotFound(_)) => continue,
                 Err(e) => return Err(e),
             };
-            let mut attr = if !edited.contains(&parent)
-                && let Some(base) = Self::get_base_attr_in_write_txn(tx, parent)?
+            let mut attr = if rebase.contains(&parent)
+                && !edited.contains(&parent)
+                && let Some(mut base) = Self::get_base_attr_in_write_txn(tx, parent)?
             {
+                if let Some(&ctime) = touches.get(&parent) {
+                    base.ctime = base.ctime.max(ctime);
+                }
                 base
             } else {
                 current.clone()
@@ -666,7 +714,6 @@ impl RedbMetaEngine {
     ) -> MetaResult<()> {
         use MetaEvent::*;
         let tx = self.begin_read_txn()?;
-        let base = tx.open_table(BASE_DENTRIES_TABLE).map_err(recovery_error)?;
         let inodes = tx.open_table(BASE_INODES_TABLE).map_err(recovery_error)?;
         // Recover group membership before regular-file projection hides
         // a draft's child rows and leaves a standalone parent snapshot.
@@ -676,34 +723,169 @@ impl RedbMetaEngine {
             .zip(selected)
             .collect();
         let groups = Operations::from_rows(&journal);
-        let mut directories = HashMap::<Ino, HashSet<Vec<u8>>>::new();
-        let mut links = |ino: Ino, change: Option<(&[u8], bool)>| -> MetaResult<u32> {
+        enum Change {
+            Edit,
+            Children,
+            Xattr,
+            Move,
+        }
+        let mut projected = HashMap::<Ino, InodeAttr>::new();
+        let mut correct = |attr: &mut InodeAttr, change: Change| -> MetaResult<()> {
+            if attr.kind != FileType::Directory {
+                return Ok(());
+            }
+            let prior = projected.get(&attr.ino);
+            if !matches!(change, Change::Edit) {
+                let previous = match prior {
+                    Some(prior) => Some(prior.clone()),
+                    None => Self::get_attr_from_opened_table(&inodes, attr.ino)?,
+                };
+                if let Some(mut shared) = previous {
+                    // Queued namespace changes carry times and a move
+                    // carries its destination. Neither changes ownership.
+                    if matches!(change, Change::Move) {
+                        shared.parent = attr.parent;
+                    } else if matches!(change, Change::Children) {
+                        shared.mtime = shared.mtime.max(attr.mtime);
+                    }
+                    shared.ctime = shared.ctime.max(attr.ctime);
+                    *attr = shared;
+                }
+            }
+            projected.insert(attr.ino, attr.clone());
+            Ok(())
+        };
+        for (event, seq) in events.iter_mut().zip(seqs) {
+            match event {
+                SetAttr { attr } => correct(
+                    attr,
+                    if groups.bookkeeping.contains(seq) {
+                        Change::Children
+                    } else if groups.xattr_times.contains(seq) {
+                        Change::Xattr
+                    } else {
+                        Change::Edit
+                    },
+                )?,
+                RenameEntry {
+                    old_parent_attr,
+                    new_parent_attr,
+                    moved_dir_attr,
+                    displaced_set_attr,
+                    ..
+                } => {
+                    for attr in old_parent_attr.iter_mut().chain(new_parent_attr.iter_mut()) {
+                        correct(attr, Change::Children)?;
+                    }
+                    if let Some(attr) = moved_dir_attr.as_mut() {
+                        correct(attr, Change::Move)?;
+                    }
+                    if let Some(attr) = displaced_set_attr.as_mut() {
+                        correct(attr, Change::Edit)?;
+                    }
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+
+    // Replay resolves aliases per batch. Use an aborted transaction to
+    // advance the base bindings between batches, without touching serving
+    // state or creating durable aliases. Within each batch use the actual
+    // replay decisions, including dropped merges and rewritten inodes.
+    fn projected_bindings(
+        &self,
+        events: &[MetaEvent],
+        widths: &[usize],
+    ) -> MetaResult<HashMap<usize, Option<MetaEvent>>> {
+        use MetaEvent::*;
+        let tx = self.begin_write_txn()?;
+        let mut changes = HashMap::new();
+        let mut start = 0;
+        for &width in widths {
+            let end = start + width;
+            let batch = &events[start..end];
+            let mut sources = super::namespace_merge::ReplaySources::default();
+            let canonical = Self::canonicalize_with_sources(&tx, batch, Some(&mut sources))?;
+            if end < events.len() {
+                Self::apply_replica_events_to_base_in_txn(
+                    &tx,
+                    canonical.iter().filter(|event| {
+                        matches!(
+                            event,
+                            AddEntry { .. }
+                                | RemoveEntry { .. }
+                                | RemoveAttr { .. }
+                                | RenameEntry { .. }
+                        )
+                    }),
+                    &HashSet::new(),
+                    &HashSet::new(),
+                )?;
+            }
+            if let std::borrow::Cow::Owned(rows) = canonical {
+                let mut previous = 0;
+                for (index, row) in sources.kept.into_iter().zip(rows) {
+                    changes.extend((previous..index).map(|i| (start + i, None)));
+                    if matches!(
+                        row,
+                        AddEntry { .. } | RemoveEntry { .. } | RenameEntry { .. }
+                    ) {
+                        changes.insert(start + index, Some(row));
+                    }
+                    previous = index + 1;
+                }
+                changes.extend((previous..width).map(|i| (start + i, None)));
+            }
+            start = end;
+        }
+        tx.abort()?;
+        Ok(changes)
+    }
+
+    pub(crate) fn project_directory_links(
+        &self,
+        events: &mut [MetaEvent],
+        widths: &[usize],
+    ) -> MetaResult<()> {
+        use MetaEvent::*;
+        let rewritten = self.projected_bindings(events, widths)?;
+        let tx = self.begin_read_txn()?;
+        let base = tx.open_table(BASE_DENTRIES_TABLE).map_err(recovery_error)?;
+        enum Binding<'a> {
+            Set(&'a [u8], &'a DirEntryValue),
+            Remove(&'a [u8], Option<Ino>),
+        }
+        let mut directories = HashMap::<Ino, HashMap<Vec<u8>, Ino>>::new();
+        let mut links = |ino: Ino, change: Option<Binding<'_>>| -> MetaResult<u32> {
             use std::collections::hash_map::Entry;
             let names = match directories.entry(ino) {
                 Entry::Vacant(slot) => slot.insert(
                     Self::readdir_from_opened_dentry_table(&base, ino)?
                         .into_iter()
                         .filter(|e| e.kind == FileType::Directory)
-                        .map(|e| e.name)
+                        .map(|e| (e.name, e.ino))
                         .collect(),
                 ),
                 Entry::Occupied(slot) => slot.into_mut(),
             };
-            if let Some((name, is_directory)) = change {
-                if is_directory {
-                    names.insert(name.to_vec());
-                } else {
+            match change {
+                Some(Binding::Set(name, entry)) if entry.kind == FileType::Directory => {
+                    names.insert(name.to_vec(), entry.ino);
+                }
+                Some(Binding::Remove(name, Some(ino))) if names.get(name) != Some(&ino) => {
+                    // A stale or differently spelled source is removed by
+                    // inode. Never remove an unrelated case sibling.
+                    names.retain(|_, child| *child != ino);
+                }
+                Some(Binding::Remove(name, _) | Binding::Set(name, _)) => {
                     names.remove(name);
                 }
+                None => (),
             }
             Ok(directory_links(names.len()))
         };
-        enum Change {
-            Edit,
-            Children,
-            Move,
-        }
-        let mut projected = HashMap::<Ino, InodeAttr>::new();
         // Apply only this operation's namespace changes before projecting
         // its attributes. A peer can stop after any complete operation.
         let mut start = 0;
@@ -712,17 +894,24 @@ impl RedbMetaEngine {
                 + crate::shared_metadata::replication::batching::directory_group_len(
                     &events[start..],
                 );
-            for event in &events[start..end] {
+            let mut removed = None;
+            for (offset, raw) in events[start..end].iter().enumerate() {
+                let event = match rewritten.get(&(start + offset)) {
+                    Some(None) => continue,
+                    Some(Some(event)) => event,
+                    None => raw,
+                };
                 match event {
                     AddEntry {
                         parent,
                         name,
                         entry,
                     } => {
-                        links(*parent, Some((name, entry.kind == FileType::Directory)))?;
+                        links(*parent, Some(Binding::Set(name, entry)))?;
                     }
+                    RemoveAttr { ino } => removed = Some(*ino),
                     RemoveEntry { parent, name } => {
-                        links(*parent, Some((name, false)))?;
+                        links(*parent, Some(Binding::Remove(name, removed)))?;
                     }
                     RenameEntry {
                         parent,
@@ -732,51 +921,21 @@ impl RedbMetaEngine {
                         entry,
                         ..
                     } => {
-                        links(*parent, Some((name, false)))?;
-                        links(
-                            *new_parent,
-                            Some((new_name, entry.kind == FileType::Directory)),
-                        )?;
+                        links(*parent, Some(Binding::Remove(name, Some(entry.ino))))?;
+                        links(*new_parent, Some(Binding::Set(new_name, entry)))?;
                     }
                     _ => (),
                 }
             }
-            let mut correct = |attr: &mut InodeAttr, change: Change| -> MetaResult<()> {
-                if attr.kind != FileType::Directory {
-                    return Ok(());
+            let mut correct = |attr: &mut InodeAttr| -> MetaResult<()> {
+                if attr.kind == FileType::Directory {
+                    attr.nlink = links(attr.ino, None)?;
                 }
-                let prior = projected.get(&attr.ino);
-                if !matches!(change, Change::Edit) {
-                    let previous = match prior {
-                        Some(prior) => Some(prior.clone()),
-                        None => Self::get_attr_from_opened_table(&inodes, attr.ino)?,
-                    };
-                    if let Some(mut shared) = previous {
-                        // Queued namespace changes carry times and a move
-                        // carries its destination. Neither changes ownership.
-                        if matches!(change, Change::Move) {
-                            shared.parent = attr.parent;
-                        } else {
-                            shared.mtime = shared.mtime.max(attr.mtime);
-                        }
-                        shared.ctime = shared.ctime.max(attr.ctime);
-                        *attr = shared;
-                    }
-                }
-                attr.nlink = links(attr.ino, None)?;
-                projected.insert(attr.ino, attr.clone());
                 Ok(())
             };
-            for (event, seq) in events[start..end].iter_mut().zip(&seqs[start..end]) {
+            for event in &mut events[start..end] {
                 match event {
-                    SetAttr { attr } => correct(
-                        attr,
-                        if groups.bookkeeping.contains(seq) {
-                            Change::Children
-                        } else {
-                            Change::Edit
-                        },
-                    )?,
+                    SetAttr { attr } => correct(attr)?,
                     RenameEntry {
                         old_parent_attr,
                         new_parent_attr,
@@ -784,14 +943,15 @@ impl RedbMetaEngine {
                         displaced_set_attr,
                         ..
                     } => {
-                        for attr in old_parent_attr.iter_mut().chain(new_parent_attr.iter_mut()) {
-                            correct(attr, Change::Children)?;
-                        }
-                        if let Some(attr) = moved_dir_attr.as_mut() {
-                            correct(attr, Change::Move)?;
-                        }
-                        if let Some(attr) = displaced_set_attr.as_mut() {
-                            correct(attr, Change::Edit)?;
+                        for attr in [
+                            old_parent_attr,
+                            new_parent_attr,
+                            moved_dir_attr,
+                            displaced_set_attr,
+                        ] {
+                            if let Some(attr) = attr.as_mut() {
+                                correct(attr)?;
+                            }
                         }
                     }
                     _ => (),

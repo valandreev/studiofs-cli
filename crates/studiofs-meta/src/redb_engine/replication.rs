@@ -1813,7 +1813,7 @@ impl RedbMetaEngine {
     pub(crate) fn apply_pending_serving_state(
         &self,
         events: &[crate::events::MetaEvent],
-        parents: &[(u64, Ino)],
+        held: &[crate::shared_metadata::replication::local_state::LocalEventRange],
         completed: &[crate::shared_metadata::replication::local_state::LocalEventRange],
     ) -> MetaResult<()> {
         if events.is_empty() {
@@ -1844,7 +1844,7 @@ impl RedbMetaEngine {
             live_events
         };
         Self::apply_replica_serving_state_in_txn_with(&txn, &live_events, true, true)?;
-        Self::reconcile_held_parents(&txn, parents, completed)?;
+        Self::reconcile_held_parents(&txn, held, completed)?;
         Self::sync_replayed_inode_lifecycles_in_txn(&txn, &live_events)?;
         let scratch_outcome =
             self.reconcile_scratch_after_tracked_mutations_in_txn(&txn, &pre_scratch)?;
