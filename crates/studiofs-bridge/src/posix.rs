@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use studiofs_meta::FileType;
 use studiofs_vfs::{
-    BridgeVfsErrorKind, OpenFlags, VfsError, classify_vfs_error, normalize_attr_times,
+    BridgeVfsErrorKind, OpenFlags, StudioVfs, VfsError, classify_vfs_error, normalize_attr_times,
 };
 
 const POSIX_STAT_BLOCK_SIZE: u64 = 512;
@@ -123,6 +123,12 @@ pub fn to_bridge_attr(
     let times = normalize_attr_times(attr);
     let uid = if attr.uid == 0 { mount_uid } else { attr.uid };
     let gid = if attr.gid == 0 { mount_gid } else { attr.gid };
+    // S3 has no POSIX mode. Copy tools preserve the presented bits, so give
+    // regular copies owner write. The VFS still rejects all source mutations.
+    let mut perm = attr.mode & 0o7777;
+    if attr.kind == FileType::RegularFile && StudioVfs::is_external_inode(attr.ino) {
+        perm |= 0o200;
+    }
     BridgeFileAttr {
         ino: attr.ino,
         size: attr.size,
@@ -136,7 +142,7 @@ pub fn to_bridge_attr(
             FileType::Directory => BridgeFileType::Directory,
             FileType::Symlink => BridgeFileType::Symlink,
         },
-        perm: attr.mode & 0o7777,
+        perm,
         nlink: attr.nlink,
         uid,
         gid,
@@ -270,6 +276,15 @@ mod tests {
 
         assert!(sync.contains(OpenFlags::SYNC));
         assert!(dsync.contains(OpenFlags::SYNC));
+    }
+
+    #[test]
+    fn byos_file_mode_allows_editing_preserved_copies_only() {
+        let projected = 6 << 61;
+        let perm = |attr: InodeAttr| to_bridge_attr(&attr, 501, 20, 512).perm;
+        assert_eq!(perm(InodeAttr::new_file(projected, 1, 0, 0, 0o444)), 0o644);
+        assert_eq!(perm(InodeAttr::new_dir(projected, 1, 0, 0, 0o555)), 0o555);
+        assert_eq!(perm(InodeAttr::new_file(9, 1, 0, 0, 0o444)), 0o444);
     }
 
     #[test]
