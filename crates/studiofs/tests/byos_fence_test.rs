@@ -307,8 +307,42 @@ fn contract(version: &str, server: &str) {
     assert!(!a.path().join("sibling").exists());
     assert_eq!(fs::read(b.path().join("pending/local")).unwrap(), bytes);
     b.stop();
-    let refusal = b.mount_attempt();
+    // A detached launcher hides the child diagnostic. Run the old
+    // mount in the foreground and bound the wait in case it is admitted.
+    let mut child = b
+        .cmd()
+        .args([
+            "mount",
+            b.name,
+            b.path().to_str().unwrap(),
+            "--cache-dir",
+            b.root.join("cache").to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= until {
+            let _ = b.run(&["umount", b.path().to_str().unwrap()]);
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("incompatible mount did not refuse admission");
+        }
+        std::thread::park_timeout(Duration::from_millis(100));
+    }
+    let refusal = child.wait_with_output().unwrap();
     assert!(!refusal.status.success(), "old client admitted");
+    let refusal_text = [refusal.stdout, refusal.stderr].concat();
+    let reason = String::from_utf8_lossy(&refusal_text).to_ascii_lowercase();
+    let refused = reason.contains("upgrade")
+        || reason.contains("capabilit")
+        || reason.contains("byos.namespace");
+    assert!(
+        refused,
+        "old client failed without an upgrade or capability refusal"
+    );
     assert_eq!(before, head(&mut admin));
     b.exe = current;
     b.mount();
@@ -318,6 +352,56 @@ fn contract(version: &str, server: &str) {
         fs::read(a.path().join("sibling")).is_ok_and(|v| v == b"recover")
     });
     assert!(!a.path().join("pending/local").exists());
+    let barrier = |file: &str| {
+        b.run(&[
+            "wait-synced",
+            b.path().join(file).to_str().unwrap(),
+            "--timeout",
+            "4s",
+            "--json",
+        ])
+    };
+    let independent = barrier("sibling");
+    let held = barrier("pending/local");
+    assert!(
+        independent.status.success(),
+        "published sibling blocked by quarantine"
+    );
+    assert!(
+        !held.status.success() && String::from_utf8_lossy(&held.stdout).contains("byos_quarantine"),
+        "held path missing explicit reason"
+    );
+    let root = barrier(".");
+    assert!(
+        !root.status.success() && String::from_utf8_lossy(&root.stdout).contains("byos_quarantine"),
+        "root barrier lost the held work"
+    );
+    wait("volume safety shows quarantine", || {
+        let report = b.run(&["doctor", b.name, "--local-only", "--json"]);
+        let Ok(report) = serde_json::from_slice::<serde_json::Value>(&report.stdout) else {
+            return false;
+        };
+        report["checks"].as_array().is_some_and(|checks| {
+            checks.iter().any(|check| {
+                let health = &check["sync_health"];
+                health["verdict"] != "safe"
+                    && health["outbound"] != "synchronized"
+                    && health["reasons"]
+                        .as_array()
+                        .is_some_and(|reasons| reasons.iter().any(|r| r == "byos_quarantine"))
+            })
+        })
+    });
+    let text = b.run(&[
+        "wait-synced",
+        b.path().join("pending/local").to_str().unwrap(),
+        "--timeout",
+        "4s",
+    ]);
+    assert!(
+        String::from_utf8_lossy(&text.stderr).contains("BYOS"),
+        "human diagnostic did not name the conflict"
+    );
     b.stop();
     a.stop();
     runtime.block_on(admin.backend.abort());

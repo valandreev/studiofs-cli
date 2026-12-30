@@ -88,6 +88,7 @@ struct Snapshot {
     progress: Arc<PublicationProgress>,
     watch: Arc<PublicationWatch>,
     targets: HashMap<Ino, Target>,
+    captured: std::collections::HashSet<Ino>,
     incomplete: bool,
     skipped: usize,
     unflushed: usize,
@@ -229,11 +230,13 @@ impl StudioVfs {
                     .contains(&(ino, *epoch));
         }
         let mut targets = HashMap::new();
+        let mut captured = std::collections::HashSet::new();
         let mut unflushed = 0;
         let mut incomplete = false;
         let mut failed = false;
         let (walk, initial) = self
             .walk_status(root, budget, cancel, false, |ino, obs| {
+                captured.insert(ino);
                 failed |= obs.status().state == PathSyncState::Error;
                 let Some(sample) = &obs.sample else {
                     incomplete = true;
@@ -293,6 +296,7 @@ impl StudioVfs {
             progress,
             watch,
             targets,
+            captured,
             incomplete,
             skipped: walk.skipped,
             unflushed,
@@ -393,7 +397,7 @@ impl Snapshot {
                 .deferred
                 .degraded
                 .load(Ordering::Acquire);
-        let cursor = ack
+        let mut cursor = ack
             .filter(|a| {
                 a.durable_cursor > 0
                     && a.durable_cursor <= a.local_event_end
@@ -401,6 +405,25 @@ impl Snapshot {
             })
             .map(|a| a.durable_cursor);
         unavailable |= cursor.is_none();
+        if cursor.is_some_and(|c| c < self.initial) {
+            use studiofs_meta::engine::PathPublication;
+            let boundary = self
+                .targets
+                .iter()
+                .filter(|(_, target)| !target.published)
+                .filter_map(|(&ino, _)| self.watch.finalization_end(ino))
+                .fold(self.initial, u64::max);
+            match vfs.sync_meta().path_publication(&self.captured, boundary) {
+                Ok(PathPublication::Quarantined) => {
+                    step.outcome = BarrierOutcome::Error;
+                    step.reasons.push(Reason::ByosQuarantine);
+                    return step;
+                }
+                Ok(PathPublication::Completed) => cursor = Some(boundary),
+                Ok(PathPublication::Cursor) => (),
+                Err(_) => unavailable = true,
+            }
+        }
         let mut uploading = false;
         let mut publishing = false;
         if vfs
