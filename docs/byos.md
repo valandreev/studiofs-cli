@@ -1,15 +1,15 @@
 # External attachments (BYOS)
 
-**BYOS is unreleased.** Shipping builds refuse activation on both PostgreSQL
-and Valkey. On a live mount, the feature check refuses `byos-connect`,
-`byos-refresh` and `byos-disconnect` with `feature_unavailable` before reading
-attachment credentials. See [ADR 0024](adr/0024-byos-attachment-contract.md) for the
-remaining release requirements.
-
-The test build can show an S3-compatible bucket or prefix as a shared
-read-only directory. StudioFS reads objects on demand and leaves the
-originals at the source. External writes, offline access or connection,
+BYOS lets you mount an S3-compatible bucket or prefix as a shared read-only
+directory inside a StudioFS volume. StudioFS reads objects on demand and leaves
+the originals at the source. External writes, offline access or connection,
 Dropbox and Google Drive are outside the scope of BYOS v1.
+
+BYOS is opt-in per volume. Ordinary volumes refuse `byos-connect`,
+`byos-refresh` and `byos-disconnect` with `feature_unavailable` before reading
+attachment credentials until an operator explicitly enables BYOS on that volume
+with `studiofs mupdate`. See [ADR 0024](adr/0024-byos-attachment-contract.md)
+for the activation contract and mixed-client safeguards.
 
 Under the [BYOS exception](adr/0024-byos-attachment-contract.md), only a volume explicitly
 enabled for BYOS requires BYOS-capable StudioFS 0.3.6 or later on every
@@ -43,8 +43,26 @@ Mutable bucket contents are never captured. `studiofs smount` shows the
 attachment roots recorded at snapshot creation as unavailable placeholders.
 It never follows a later connection or reads live external objects.
 
-The following command, status and limit descriptions cover the unreleased
-design. Native macOS and Windows behavior still needs qualification.
+## Enable BYOS on a volume
+
+Upgrade every client of the target volume to StudioFS 0.3.6 or later, ensure all
+mounts are cleanly unmounted with no pending local work, and run the explicit
+Expand–Migrate–Activate sequence with `studiofs mupdate` from a stopped client
+cache. Pass `--cache-dir` if the last writable mount used a custom cache path,
+and run `--dry-run` first to inspect readiness and the current policy epoch.
+
+```bash
+studiofs mupdate <volume> --feature byos.namespace.v1 --phase expand --expected-epoch 1
+studiofs mupdate <volume> --feature byos.namespace.v1 --phase migrate --expected-epoch 2
+studiofs mupdate <volume> --feature byos.history.v1 --phase expand --expected-epoch 3
+studiofs mupdate <volume> --feature byos.history.v1 --phase migrate --expected-epoch 4
+studiofs mupdate <volume> --feature byos.namespace.v1 --phase activate \
+  --role read --role write --role maintain --accept-offline-clients --expected-epoch 5
+```
+
+Activation is irreversible and raises the volume's write requirement to 2. Once
+activated, older clients are fenced from mounting, publishing, or running
+maintenance on that volume.
 
 ## Connect, refresh and disconnect
 
@@ -142,7 +160,7 @@ Bytes outside ASCII letters, digits and `-._/` use `%HH` escapes. For example,
 `bad%3F` ends in a question mark. Long examples end in `...` and take at most
 160 bytes including the reason.
 
-## Reading and copying in test builds
+## Reading and copying
 
 A seek changes the next read offset. Reading fetches only the needed 4 MiB
 chunks, including a shorter final chunk. A request that crosses a chunk
@@ -229,8 +247,7 @@ delay rediscovery for up to five seconds.
 
 Projected handles request direct I/O without `keep_cache` on Linux and
 macFUSE and set `DisableCache` on WinFSP. Ordinary files keep the mount's
-usual file-data cache policy. The Windows and macOS paths still need native
-qualification.
+usual file-data cache policy.
 
 For an editable copy, copy the file to an ordinary directory on the volume.
 That destination uses normal local writes, upload and peer publication. You can
@@ -260,7 +277,7 @@ when creating the mapping succeeded. Unmap and reopen
 after a change. Bytes already faulted into an application's mapping cannot be
 treated as a fresh read or recalled by disconnect.
 
-## Disconnect and maintenance in test builds
+## Disconnect and maintenance
 
 Once a mount applies disconnect, fresh opens fail. Even a warm read through
 an existing handle must pass the check for its original attachment ID and
