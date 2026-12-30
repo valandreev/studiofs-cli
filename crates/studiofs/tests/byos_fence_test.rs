@@ -127,12 +127,12 @@ impl<'a> Client<'a> {
         String::from_utf8_lossy(&self.run(&["status", self.name, "--verbose"]).stdout)
             .to_lowercase()
     }
-    fn attach(&self, endpoint: &str, bucket: &str) {
+    fn attach(&self, name: &str, endpoint: &str, bucket: &str) {
         let mut child = self
             .cmd()
             .args([
                 "byos-connect",
-                self.path().join("pending").to_str().unwrap(),
+                self.path().join(name).to_str().unwrap(),
                 "--endpoint",
                 endpoint,
                 "--bucket",
@@ -273,6 +273,19 @@ fn contract(version: &str, server: &str) {
     wait("old peer delete after remount", || {
         !a.path().join("moved").exists()
     });
+    // Both namespace operations are journalled by the published client.
+    // The future attachment reservations are invisible to this writer.
+    fs::write(a.path().join(".studiofsignore"), b"sink.tmp/\n").unwrap();
+    for dir in ["photos", "src"] {
+        fs::create_dir(a.path().join(dir)).unwrap();
+        fs::write(a.path().join(dir).join("file"), b"preserve").unwrap();
+    }
+    wait("peer observes tracked payloads", || {
+        ["photos/file", "src/file"]
+            .iter()
+            .all(|file| fs::read(b.path().join(file)).is_ok_and(|bytes| bytes == b"preserve"))
+            && fs::read(b.path().join(".studiofsignore")).is_ok_and(|bytes| bytes == b"sink.tmp/\n")
+    });
     a.stop();
     online.send(false).unwrap();
     wait("expired writer lease", || {
@@ -283,6 +296,13 @@ fn contract(version: &str, server: &str) {
             .all(|s| !s.active)
     });
     let before = head(&mut admin);
+    fs::create_dir(b.path().join("sink.tmp")).unwrap();
+    fs::rename(b.path().join("photos"), b.path().join("sink.tmp/photos")).unwrap();
+    fs::rename(b.path().join("src"), b.path().join("held")).unwrap();
+    assert_eq!(
+        fs::read(b.path().join("sink.tmp/photos/file")).unwrap(),
+        b"preserve"
+    );
     fs::create_dir(b.path().join("pending")).unwrap();
     let bytes = vec![0x5a_u8; 131072];
     fs::write(b.path().join("pending/local"), &bytes).unwrap();
@@ -292,7 +312,9 @@ fn contract(version: &str, server: &str) {
         .block_on(attachments::activate_attachments(&dsn, &format))
         .unwrap();
     a.mount();
-    a.attach(&endpoint, &bucket);
+    for name in ["photos/reserved", "held", "pending"] {
+        a.attach(name, &endpoint, &bucket);
+    }
     assert_eq!(before, head(&mut admin));
     online.send(true).unwrap();
     wait("legacy publication fence", || {
@@ -351,6 +373,15 @@ fn contract(version: &str, server: &str) {
     wait("independent recovery", || {
         fs::read(a.path().join("sibling")).is_ok_and(|v| v == b"recover")
     });
+    a.stop();
+    a.mount();
+    assert_eq!(fs::read(a.path().join("photos/file")).unwrap(), b"preserve");
+    assert_eq!(fs::read(a.path().join("src/file")).unwrap(), b"preserve");
+    assert_eq!(
+        fs::read(b.path().join("sink.tmp/photos/file")).unwrap(),
+        b"preserve"
+    );
+    assert!(!a.path().join("sink.tmp").exists());
     assert!(!a.path().join("pending/local").exists());
     let barrier = |file: &str| {
         b.run(&[
@@ -371,6 +402,11 @@ fn contract(version: &str, server: &str) {
         !held.status.success() && String::from_utf8_lossy(&held.stdout).contains("byos_quarantine"),
         "held path missing explicit reason"
     );
+    for result in [held, barrier("held/file")] {
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert!(!result.status.success() && report.to_string().contains("byos_quarantine"));
+        assert_eq!(report["remaining_inodes"], 1);
+    }
     let root = barrier(".");
     assert!(
         !root.status.success() && String::from_utf8_lossy(&root.stdout).contains("byos_quarantine"),

@@ -335,7 +335,10 @@ impl StudioVfs {
             let changed = snapshot.progress.notified();
             let cleanup = self.barriers.cleanup.notified();
             let mut awaiting_cleanup = false;
-            let step = snapshot.evaluate(self, ack(), &mut awaiting_cleanup);
+            let step = snapshot.evaluate(self, ack(), &mut awaiting_cleanup, |boundary| {
+                self.sync_meta()
+                    .path_publication(&snapshot.captured, boundary)
+            });
             if step.outcome != BarrierOutcome::Progress {
                 self.barriers.snapshots.lock().remove(&token);
                 return Ok(step);
@@ -361,12 +364,34 @@ impl StudioVfs {
     }
 }
 
+#[cfg(test)]
+impl StudioVfs {
+    pub(super) fn evaluate_with_proof(
+        &self,
+        token: BarrierToken,
+        ack: Option<LocalOutboundAckSnapshot>,
+        proof: impl FnOnce(
+            u64,
+        )
+            -> studiofs_meta::engine::MetaResult<studiofs_meta::engine::PathPublication>,
+    ) -> BarrierProgress {
+        self.barriers
+            .resume(token)
+            .unwrap()
+            .evaluate(self, ack, &mut false, proof)
+    }
+}
+
 impl Snapshot {
     fn evaluate(
         &self,
         vfs: &StudioVfs,
         ack: Option<LocalOutboundAckSnapshot>,
         awaiting_cleanup: &mut bool,
+        proof: impl FnOnce(
+            u64,
+        )
+            -> studiofs_meta::engine::MetaResult<studiofs_meta::engine::PathPublication>,
     ) -> BarrierProgress {
         let mut step = BarrierProgress {
             outcome: BarrierOutcome::Progress,
@@ -405,20 +430,17 @@ impl Snapshot {
             })
             .map(|a| a.durable_cursor);
         unavailable |= cursor.is_none();
-        if cursor.is_some_and(|c| c < self.initial) {
+        let mut quarantined = false;
+        let boundary = self
+            .targets
+            .iter()
+            .filter(|(_, target)| !target.published)
+            .filter_map(|(&ino, _)| self.watch.finalization_end(ino))
+            .fold(self.initial, u64::max);
+        if cursor.is_some_and(|c| c < boundary) {
             use studiofs_meta::engine::PathPublication;
-            let boundary = self
-                .targets
-                .iter()
-                .filter(|(_, target)| !target.published)
-                .filter_map(|(&ino, _)| self.watch.finalization_end(ino))
-                .fold(self.initial, u64::max);
-            match vfs.sync_meta().path_publication(&self.captured, boundary) {
-                Ok(PathPublication::Quarantined) => {
-                    step.outcome = BarrierOutcome::Error;
-                    step.reasons.push(Reason::ByosQuarantine);
-                    return step;
-                }
+            match proof(boundary) {
+                Ok(PathPublication::Quarantined) => quarantined = true,
                 Ok(PathPublication::Completed) => cursor = Some(boundary),
                 Ok(PathPublication::Cursor) => (),
                 Err(_) => unavailable = true,
@@ -492,7 +514,10 @@ impl Snapshot {
                 .and_then(|n| n.checked_add(target.bytes));
         }
         step.metadata_gap = cursor.map(|c| required.saturating_sub(c));
-        if self.failed.load(Ordering::Acquire) {
+        if quarantined {
+            step.outcome = BarrierOutcome::Error;
+            step.reasons.push(Reason::ByosQuarantine);
+        } else if self.failed.load(Ordering::Acquire) {
             step.outcome = BarrierOutcome::Error;
             step.reasons.push(Reason::SyncFailed);
         } else {
