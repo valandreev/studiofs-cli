@@ -2,7 +2,10 @@
 
 The per-volume compatibility exception for [SFS-1178](https://linear.app/valandreev/issue/SFS-1178)
 was approved on 2026-12-29. **Public activation and connect remain blocked
-on both backends.** The rest of this attachment design is proposed.
+on both backends.** The debug-only implementation includes policy,
+online attachment transitions, ordinary publication checks, local conflict
+recovery and snapshot root manifests. Native qualification and the public
+operator workflow remain open.
 
 ## Explicit, irreversible volume activation
 
@@ -52,18 +55,16 @@ Use [ADR 0018](0018-version-identities-and-capability-model.md) and the
    validate both histories and reconcile pending work against active and
    retired identities before publishing. Quarantine conflicts for explicit
    recovery. Never clear a cache, acknowledge discarded work, or replay a
-   stale name claim blindly. Block publication until this recovery exists.
+   stale name claim blindly.
 
-The internal proof exercises policy and backend fences only. Before public
-use, independently resolve the foundation review, implement capable session
-and writer stamps, require the activated policy inside every binding mutation
-and restore, prove pending-work recovery, and pass native isolation gates.
-No provider access or user-facing connect is authorized by the policy proof.
+The debug client advertises both capabilities and writer level 2. The
+existing session and maintenance fences remain in force. The fixture
+activation helper takes a disposable volume, with no operator cache selection.
+It is unsuitable for user volumes.
 
 ## Binding and authority
 
-SFS-1179 owns one shared_metadata state machine and contract suite. SFS-1180
-implements the same port. A volume maps canonical `(parent_ino, name)` to
+Both backends implement the [same transitions](../../crates/studiofs-meta/src/shared_metadata/byos.rs). A volume maps canonical `(parent_ino, name)` to
 one active descriptor with fresh attachment UUID, dedicated root UUID,
 monotonically allocated volume generation, S3 configuration reference (bucket
 or bounded prefix) and opaque credential reference. Never reuse identities or
@@ -103,15 +104,26 @@ Do not install a speculative local binding.
    record (H, R+1), retry receipt and sealed credential install/removal.
    Script isolation alone cannot roll back a partial write. Prove failure
    atomicity before enabling either adapter.
-3. Every ordinary publisher must serialize against that same state. Evaluate
-   the complete namespace effect including aliases, replacement, links,
-   recursive removal, directory merges and moves into excluded trees. If
-   create wins, attach fails occupied. If attach wins, reject the conflicting
-   claim or destructive ancestor operation without losing dependent edits,
-   blocking independent writes or exposing a second owner. Preserve a valid
-   tracked ancestor move. A new-client head comparison like the
-   [tier check](../../crates/studiofs-meta/src/pg_engine/shared_adapter.rs)
-   solves only the attach side of this race.
+3. The [journal](../../crates/studiofs-meta/src/shared_metadata/replication/journal.rs)
+   checks pending events before projection. The [namespace simulation](../../crates/studiofs-meta/src/redb_engine/byos_publication.rs)
+   uses ordinary replay's directory merge rules in an aborted local transaction.
+   It checks equivalent names, link and rename targets, displaced inodes,
+   removals and ancestor moves. A tracked rename carries the slot by parent
+   inode. A winning ordinary publication changes H and forces connect to
+   reauthorize. A winning attach changes R even when H is unchanged.
+4. The [PostgreSQL adapter](../../crates/studiofs-meta/src/pg_engine/shared_adapter.rs)
+   checks the prior H and reads R after locking the metadata row. A mismatch
+   rolls back the bump. The [Valkey adapter](../../crates/studiofs-meta/src/redis_engine/lua_library.rs)
+   uses a separate EVAL on activated volumes. It reuses the frozen v1
+   validation and commit functions, resolving duplicate acknowledgements
+   before comparing H and the extension header, including initial absence.
+   A stale check requires a new selection. Do not stamp an unchecked retry
+   at level 2 after lease refresh.
+5. The losing client retains its local overlay. Quarantine the conflicting
+   journal ranges and dependent names and inodes, then project independent
+   work through the normal upload and publication barriers. Never advance
+   the contiguous acknowledgement past a held event. Status reports a count
+   even after detach. No automatic rename, deletion or resolution is safe.
 
 ## Encoding, replay and recovery
 
@@ -119,31 +131,35 @@ Do not install a speculative local binding.
   unchanged. [Unknown event tags fail decode](../../crates/studiofs-meta/src/events.rs).
   Use a separate volume-scoped v1 stream of length-delimited attach and
   retire records with explicit kind, H, R and descriptor or retired identity.
-  Reuse the event codec machinery behind a separate decoder. Never emit
-  these tags, a dentry or a synthetic inode into baseline replay. Negotiate
-  v1 by probing the extension header (volume UUID, schema, revision, floor)
-  during existing background sync. Absent on an unexpanded volume means
-  disabled. Unknown, missing previously observed state, gaps or mismatched
-  cuts suspend projection and control operations pending verified resync.
-* Sample both heads consistently on catch-up, including when H is unchanged.
-  Apply records at H in revision order before ordinary H+1. On reconnect
-  recheck authority and catch up before serving cached external data. Use
-  existing replay wakeups and periodic reconciliation. No foreground remote
-  dependency for ordinary IO. Preserve newer local edits on collision.
-* Pair the unchanged [serving checkpoint](../../crates/studiofs-meta/src/snapshot.rs)
-  with a separately versioned extension image at the same volume and cut
-  (H,R), containing active descriptors, retired identities and generation
-  high-water mark. Retain a reconstructible image and ordered tail across
-  pruning. A legacy checkpoint cannot erase the extension. For an unpaired
-  bootstrap require a consistent current full extension image and ordinary
-  replay to its H before projection. Never infer detach from absence.
-* Optional redb tables `byos_v1_roots` (slot to identity), `byos_v1_records`
-  (identity to descriptor or tombstone) and `byos_v1_state` (volume, cut,
-  generation floor) update together with replay progress. Rebuild from a
-  verified cut on mismatch. No layout bump or table creation on ordinary
-  volumes. Preserve existing local rollback there. Disable new connects
-  first, retain disconnect and protection until all roots retire, preserve
-  receipts and retirement history through recovery. Never strip active state.
+  The [extension codec](../../crates/studiofs-meta/src/shared_metadata/byos/codec.rs)
+  frames canonical Postcard records with `BYO1`, kind, big-endian length
+  and SHA-256. Baseline replay sees no attachment tags, dentries or synthetic
+  inodes. Policy gates access. Before the first connect the extension may
+  be absent. Missing previously observed state, gaps, unknown encodings or
+  mismatched cuts suspend projection and publication pending verified resync.
+* Background refresh catches up ordinary replay and accepts an extension
+  image only when its H matches the local cursor. PostgreSQL stores a
+  checkpoint and ordered tail in separate volume-keyed tables. Valkey stores
+  a bounded string with a fixed-width revision header, checkpoint and tail.
+  Each image contains active descriptors, retired identities, generation
+  high-water mark and retry receipts. Compaction folds the tail independently
+  of ordinary event pruning. No baseline checkpoint can clear a binding.
+* The [optional projection](../../crates/studiofs-meta/src/shared_metadata/byos/local.rs)
+  installs redb tables together at verified (volume, H, R). `byos_v1_roots`
+  maps slots to attachment IDs, `byos_v1_records` stores descriptors or retired
+  identities, and `byos_v1_state` carries the cut, generation, receipts and
+  checksum. `byos_v1_retirements` records the exclusive local journal end
+  when a retirement first becomes visible. Earlier claims require recovery
+  even if both transitions happened offline. Later work may reuse the slot.
+  Check a stale create even when normal directory merging would drop it and
+  redirect private children to a new owner. If an old parent has disappeared,
+  hold its pending edits without blocking unrelated work.
+  `byos_v1_recovery` retains held ranges and disjoint completed ranges across
+  reopen. These are local records. Ordinary volumes create none of these
+  tables and keep their existing redb layout.
+* Disable new connects first if necessary. Keep disconnect available to
+  authorized capable clients, retain all receipts and retired identities,
+  and never deactivate either required capability after activation.
 * Portable dump/load must pair the same cut across backends and require a
   BYOS-aware importer for extension-bearing dumps. Refuse lossy export,
   unsupported target or overwrite. Restore protected roots without credentials.
@@ -177,8 +193,10 @@ asynchronously. Reattach never redirects handles. Partitioned peers cannot
 observe retirement until replay. Returned bytes and provider keys are outside
 detach's control.
 
-Capture only root placeholders at the snapshot cut. On aware `smount` they
-remain unavailable even after detach or reattach. Legacy views omit them.
+The [snapshot manifest](../../crates/studiofs-meta/src/snapshot/root_manifest.rs)
+binds volume, snapshot ID, H and R to parent, name, attachment UUID, root UUID
+and generation. On `studiofs smount` these names remain unavailable placeholders
+even after detach or reattach. External mutable objects are never snapshotted.
 No live provider lookup or bytes. Exclude external content from logical and
 hot quota, tiering, backup, snapshot creation/cleanup, fsck, Janitor, GC and
 destroy. No source copy, write or delete, including during disconnect.
@@ -186,7 +204,14 @@ destroy. No source copy, write or delete, including during disconnect.
 ## Evidence required before activation
 
 Start each change with a failing focused test, then rerun it and regression
-controls. These are future gates. No runtime behavior is claimed here.
+controls. The [validation matrix](../local-first-validation-matrix.md#external-attachment-gate-adr-0024)
+records focused evidence. The [Linux client test](../../crates/studiofs/tests/byos_fence_test.rs)
+checks published 0.3.0 and 0.3.5 binaries on each backend. It verifies ordinary
+read, write, rename and remount, then disconnects one peer from metadata,
+waits for lease expiry and activates a disposable volume. After reconnect
+the old client cannot advance H or remount. The capable client recovers
+a sibling while keeping the conflicting bytes and reporting quarantine.
+The following broader release gates still apply.
 
 1. Run published 0.3.0 and 0.3.5 peers on PostgreSQL and Valkey before,
    during and after attach, including remount, stale offline create, rename

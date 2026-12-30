@@ -884,6 +884,10 @@ tests is in the [tests guide](tests.md#external-attachments-byos).
 | Disconnect works while the source is unreachable or the keys are gone | `live_peers_follow_connect_offline_disconnect_and_reconnect`, `live_credential_loss_and_rotation_are_reported_without_blocking_removal` |
 | A stalled source blocks at most four callbacks for a bounded time and no ordinary file | `live_stalled_source_is_bounded_and_isolated` |
 | Keys never reach replies, status, errors or logs | `byos_gate_authenticates_and_never_echoes_input`, `byos_credentials_come_from_one_source_and_never_reach_errors`, `byos_mounted_test` |
+| PostgreSQL and Valkey recheck lease, effective access, duplicate receipts, retirement and unchanged ordinary head | `pg_engine::byos::tests::postgres_contract`, `redis_engine::byos::tests::valkey_contract` |
+| A change between authorization and commit forces new evidence. Ordinary create and attach have a single winner | `attachments_converge_on_*`, `protected_publication_on_*` in [attachments_live](../crates/studiofs-meta/tests/attachments_live.rs) |
+| The losing peer retains dependent edits after reopen and retirement while independent work publishes | `protected_publication_on_postgresql`, `protected_publication_on_valkey` |
+| Published Linux clients retain ordinary access, then fail admission and publication after explicit activation | [byos_fence_test](../crates/studiofs/tests/byos_fence_test.rs) with verified releases and disposable loopback services |
 | The CLI drives the same contract through two FUSE mounts | `byos_mounted_test` |
 
 ## Tier policy gate (ADR 0023)

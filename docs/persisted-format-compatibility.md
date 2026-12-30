@@ -1326,7 +1326,14 @@ Local writer state can be newer than shared state. A compatibility refusal
 never deletes, resets or rewrites the local journal, the redb metadata, or
 dirty payload index entries. Refused publication leaves the work unpublished
 and reports `UpgradeRequired`. Upgrade the binary and reconcile the journal
-before publication. BYOS conflicts require explicit recovery.
+before publication. On a volume explicitly activated for BYOS, compare the
+ordinary head and attachment revision in the same publication transaction or
+script. Check active slots and the retirement history. A winning attachment
+leaves the losing claim and dependent edits in the client's local journal.
+The optional [redb projection and recovery tables](adr/0024-byos-attachment-contract.md#encoding-replay-and-recovery)
+preserve the acknowledgement barrier while independent writes proceed.
+BYOS conflicts require explicit recovery. Keep the stopped client's complete
+metadata and payload caches together.
 `studiofs mupdate` refuses to run while a mount holds the
 cache (`crates/studiofs/src/cli/mupdate.rs:16`) and owns the redb lock across
 both commits. A successor's Activate must not invalidate pending 0.2.5 work
@@ -1388,6 +1395,13 @@ Operators drive per-volume Expand–Migrate–Activate–Contract transitions th
   `--accept-offline-clients`) as the actor.
 
 ### Rollback limits
+
+BYOS is irreversible once activated. Detach retires the identity and frees
+the name. It does not lower the writer floor or relax any role. Keep the
+extension checkpoint, ordered tail and receipts. The generic deactivation
+procedure below cannot remove these requirements. Serving checkpoint 4
+remains unchanged. Snapshot mounts expose only unavailable placeholders
+from their immutable root manifest and never contact external storage.
 
 - **Before Activate.** Additive Expand/Migrate work leaves the baseline
   serving format in place. A feature can return from `compatible` to

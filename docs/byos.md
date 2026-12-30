@@ -6,17 +6,35 @@ and Valkey. On a live mount, the feature check refuses `byos-connect` and
 credentials. See [ADR 0024](adr/0024-byos-attachment-contract.md) for the
 remaining release requirements.
 
-The planned feature would show an S3-compatible bucket or prefix as a shared
-read-only directory. StudioFS would read objects on demand and leave the
+The test build can show an S3-compatible bucket or prefix as a shared
+read-only directory. StudioFS reads objects on demand and leaves the
 originals at the source. External writes, offline access or connection,
 Dropbox and Google Drive are outside the scope of BYOS v1.
 
-Under the [planned compatibility policy](roadmap.md), only a volume explicitly
-enabled for BYOS would require BYOS-capable StudioFS 0.3.6 or later on every
+Under the [BYOS exception](adr/0024-byos-attachment-contract.md), only a volume explicitly
+enabled for BYOS requires BYOS-capable StudioFS 0.3.6 or later on every
 client. Ordinary volumes keep the [rolling compatibility window](persisted-format-compatibility.md).
 
-The following command, status and limit descriptions cover the unreleased
-design. Provider and platform support remain unverified.
+Activation is irreversible. Disconnect retires the attachment permanently.
+Connecting again at the same name creates a new identity and generation.
+Even after the last disconnect, all clients still need both BYOS capabilities.
+
+## Conflicts and recovery
+
+An offline client can create the same name another mount connects. The first
+shared commit wins. A losing ordinary entry stays local with its dependent
+edits. Independent writes can publish. Check `studiofs status <volume> --verbose`
+for quarantined journal events, including after disconnect. Stop an incompatible
+client, preserve its entire local metadata directory and payload cache together,
+and reopen with a capable build. Recover the local files explicitly before
+retiring the cache. There is no automatic conflict resolution or command to
+clear this quarantine.
+
+## Snapshots
+
+Mutable bucket contents are never captured. `studiofs smount` shows the
+attachment roots recorded at snapshot creation as unavailable placeholders.
+It never follows a later connection or reads live external objects.
 
 ## Connect and disconnect
 
