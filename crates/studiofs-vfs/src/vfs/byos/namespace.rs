@@ -33,6 +33,13 @@ pub(in crate::vfs) struct Files {
 }
 
 pub(in crate::vfs) trait Dispatch: Send + Sync {
+    #[cfg(feature = "test-utils")]
+    fn notification(
+        self: Arc<Self>,
+        vfs: &StudioVfs,
+        ino: Ino,
+        change: ProjectedChange,
+    ) -> VfsResult<ProjectedInvalidation>;
     fn check_access(
         self: Arc<Self>,
         vfs: &StudioVfs,
@@ -161,6 +168,18 @@ impl Registry<'_, super::tests::Fake> {
 }
 
 impl<P: Provider + 'static> Dispatch for Index<P> {
+    #[cfg(feature = "test-utils")]
+    fn notification(
+        self: Arc<Self>,
+        vfs: &StudioVfs,
+        ino: Ino,
+        change: ProjectedChange,
+    ) -> VfsResult<ProjectedInvalidation> {
+        Ok(Registry { vfs, index: self }
+            .owner(ino)?
+            .notification(change))
+    }
+
     fn check_access(
         self: Arc<Self>,
         vfs: &StudioVfs,
@@ -312,6 +331,23 @@ mod bridge_fixture {
     }
 
     impl StudioVfs {
+        /// Capture the same provider-free cursor used for a native notification.
+        ///
+        /// # Errors
+        /// Returns an error when the fixture does not own the inode.
+        pub fn external_notification_for_test(
+            &self,
+            ino: Ino,
+            change: ProjectedChange,
+        ) -> VfsResult<ProjectedInvalidation> {
+            self.byos
+                .metadata
+                .get()
+                .ok_or_else(hidden)?
+                .clone()
+                .notification(self, ino, change)
+        }
+
         /// Install a metadata-only `media` binding for native bridge tests.
         ///
         /// # Errors

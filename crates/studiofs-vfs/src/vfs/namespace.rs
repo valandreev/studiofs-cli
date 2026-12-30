@@ -1231,6 +1231,30 @@ impl<'a> NamespaceResolver<'a> {
         })
     }
 
+    /// Resolve a tracked parent before sending path-based virtual notifications.
+    /// A parent that is no longer visible needs no purge.
+    ///
+    /// # Errors
+    /// Returns an error if a visible parent cannot be resolved.
+    pub fn projected_parent_path(&self, ino: Ino) -> VfsResult<Option<String>> {
+        if let Some(path) = self.path_for_inode(ino) {
+            return Ok(Some(path));
+        }
+        match self.vfs.getattr(ino) {
+            Err(error)
+                if matches!(
+                    crate::classify_vfs_error(&error),
+                    crate::BridgeVfsErrorKind::NotFound
+                        | crate::BridgeVfsErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+            Ok(_) => Err(Self::lightweight_not_found()),
+        }
+    }
+
     /// Builds a best-effort absolute path for an inode by walking parent links.
     ///
     /// Each level confirms an indexed child name with one lookup and scans the
@@ -1570,9 +1594,10 @@ pub trait KernelInvalidator: Send + Sync {
 
     /// A virtual directory has no tracked inode for path-based adapters to
     /// look up. Preserve its parent and spelling even after retirement.
-    fn inval_projected_directory(&self, parent: u64, name: &[u8], root: u64, _removed: bool) {
+    fn inval_projected_directory(&self, parent: u64, name: &[u8], tree: ProjectedInvalidation) {
+        self.inval_inode_attrs(parent);
         self.inval_entry(parent, name);
-        self.inval_inode_attrs(root);
+        self.inval_inode_attrs(tree.root);
     }
 
     /// Invalidate only kernel attribute cache state associated with the given inode.

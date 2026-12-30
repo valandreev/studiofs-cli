@@ -24,6 +24,8 @@ mod live;
 pub use live::{ExternalAttachment, ExternalCredential, ExternalError, ExternalHealth};
 mod namespace;
 pub(super) use namespace::Namespace;
+mod notifications;
+pub use notifications::{ProjectedChange, ProjectedInvalidation};
 mod policy;
 mod read;
 mod registry;
@@ -88,7 +90,7 @@ struct Node {
 struct Nodes {
     membership: Option<registry::Membership>,
     by_path: HashMap<(String, bool), Ino>,
-    by_ino: HashMap<Ino, Node>,
+    by_ino: std::collections::BTreeMap<Ino, Node>,
 }
 impl Nodes {
     fn intern(&mut self, parent: Ino, path: String, dir: bool) -> VfsResult<Node> {
@@ -225,7 +227,7 @@ struct Binding<P: Provider> {
     root: Ino,
     provider: P,
     gate: studiofs_cache::byos::Attachment,
-    nodes: Mutex<Nodes>,
+    nodes: Arc<Mutex<Nodes>>,
     active: Mutex<Lifecycle<P::Identity>>,
     report: Report,
 }
@@ -257,7 +259,7 @@ impl<P: Provider> Binding<P> {
                     .try_into()
                     .map_err(|_| io(ErrorKind::InvalidInput))?,
             ),
-            nodes: Mutex::new(nodes),
+            nodes: Arc::new(Mutex::new(nodes)),
             active: Mutex::new(active),
             report: Report::new(Contact::Unverified),
         })
@@ -281,7 +283,7 @@ impl<'a, P: Provider> Projection<'a, P> {
             binding: Arc::new(binding),
             immediate: false,
         };
-        view.invalidate_slot();
+        view.invalidate_slot(ProjectedChange::Added);
         Ok(view)
     }
 
@@ -378,16 +380,15 @@ impl<'a, P: Provider> Projection<'a, P> {
         Ok(())
     }
 
-    fn invalidate_slot(&self) {
+    fn invalidate_slot(&self, change: ProjectedChange) {
         let name = self.name.as_bytes();
         self.vfs
             .bump_namespace_for_parents([self.parent, self.root]);
         self.vfs.dentry_cache_invalidate(self.parent, name);
         self.vfs
             .invalidate_attr_read_cache([self.parent, self.root]);
-        self.vfs.invalidate_kernel_inode_attrs([self.parent]);
         if let Some(adapter) = self.vfs.kernel_invalidator() {
-            adapter.inval_projected_directory(self.parent, name, self.root, self.retired());
+            adapter.inval_projected_directory(self.parent, name, self.notification(change));
         }
     }
 
@@ -402,7 +403,7 @@ impl<'a, P: Provider> Projection<'a, P> {
         }
         drop(state);
         if was_live {
-            self.invalidate_slot();
+            self.invalidate_slot(ProjectedChange::Removed);
         }
         ticket
     }
@@ -417,7 +418,7 @@ impl<'a, P: Provider> Projection<'a, P> {
         }
         *state = Lifecycle::Live(Epoch::new(ticket.clone()));
         drop(state);
-        self.invalidate_slot();
+        self.invalidate_slot(ProjectedChange::Added);
         true
     }
 
@@ -435,7 +436,7 @@ impl<'a, P: Provider> Projection<'a, P> {
         let mut state = self.active.lock();
         *state = Lifecycle::Live(Epoch::new(state.live()?.connection.clone()));
         drop(state);
-        self.invalidate_slot();
+        self.invalidate_slot(ProjectedChange::Modified);
         Ok(())
     }
 
@@ -448,7 +449,7 @@ impl<'a, P: Provider> Projection<'a, P> {
         *state = Lifecycle::Retired;
         drop(state);
         self.gate.retire();
-        self.invalidate_slot();
+        self.invalidate_slot(ProjectedChange::Removed);
         true
     }
 

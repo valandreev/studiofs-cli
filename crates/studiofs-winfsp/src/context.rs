@@ -7,6 +7,10 @@ mod directory_cache;
 mod handle_drain;
 mod invalidation;
 mod plans;
+mod projected;
+use projected::{
+    FILE_OVERWRITE_DISPOSITION, FILE_OVERWRITE_IF_DISPOSITION, FILE_SUPERSEDE_DISPOSITION,
+};
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -68,6 +72,7 @@ const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0020;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const FILE_DIRECTORY_FILE_OPTION: u32 = 0x0000_0001;
+#[cfg(test)]
 const DELETE_ACCESS: FILE_ACCESS_RIGHTS = 0x0001_0000;
 const FILE_READ_DATA_ACCESS: FILE_ACCESS_RIGHTS = 0x0001;
 const FILE_WRITE_DATA_ACCESS: FILE_ACCESS_RIGHTS = 0x0002;
@@ -412,11 +417,8 @@ const FILE_NO_INTERMEDIATE_BUFFERING_CREATE_OPTION: u32 = 0x0000_0008;
 const FILE_FLAG_NO_BUFFERING_ATTRIBUTE: u32 = 0x2000_0000;
 const FILE_FLAG_WRITE_THROUGH_ATTRIBUTE: u32 = 0x8000_0000;
 const CREATE_DISPOSITION_SHIFT: u32 = 24;
-const FILE_SUPERSEDE_DISPOSITION: u32 = 0;
 const FILE_CREATE_DISPOSITION: u32 = 2;
 const FILE_OPEN_IF_DISPOSITION: u32 = 3;
-const FILE_OVERWRITE_DISPOSITION: u32 = 4;
-const FILE_OVERWRITE_IF_DISPOSITION: u32 = 5;
 
 fn create_disposition_from_create_options(create_options: u32) -> u32 {
     create_options >> CREATE_DISPOSITION_SHIFT
@@ -1846,13 +1848,8 @@ impl FileSystemContext for StudioFsContext {
         // WinFSP skips SetDelete for delete-on-close. Cleanup cannot
         // report a failure. DELETE alone is also used for ordinary opens.
         let delete_on_close = raw_create_options & FILE_DELETE_ON_CLOSE_OPTION != 0;
-        let destructive = match create_disposition_from_create_options(raw_create_options) {
-            FILE_SUPERSEDE_DISPOSITION => {
-                granted_access & DELETE_ACCESS != 0 || open_flags.write_access_requested()
-            }
-            FILE_OVERWRITE_DISPOSITION | FILE_OVERWRITE_IF_DISPOSITION => true,
-            _ => false,
-        };
+        let destructive =
+            projected::destructive(create_disposition_from_create_options(raw_create_options));
         let attr = if (delete_on_close || destructive || open_flags.write_access_requested())
             && !is_runtime_stats_windows_path(file_name)
         {
@@ -5251,27 +5248,109 @@ mod tests {
 
     #[test]
     fn byos_notify_preserves_virtual_directory_path_and_parent() {
-        for removed in [false, true] {
+        use studiofs_vfs::ProjectedChange::{Added, Modified, Removed};
+        for (change, action) in [
+            (Added, super::invalidation::FILE_ACTION_ADDED),
+            (Modified, FILE_ACTION_MODIFIED),
+            (Removed, FILE_ACTION_REMOVED),
+        ] {
             let (_tmp, vfs, ctx, queue) = make_test_context("byos-notify");
             let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
             let root = vfs.install_external_fixture_for_test(parent).unwrap();
+            let day = vfs.lookup(root, b"day").unwrap().ino;
+            let file = vfs.lookup(day, b"clip").unwrap().ino;
             let invalidator = WinfspKernelInvalidator::new(queue);
-            invalidator.inval_inode_attrs(parent);
-            invalidator.inval_projected_directory(parent, b"media", root, removed);
-            let prepared = ctx.should_notify().unwrap();
-            assert_eq!(prepared.len(), 2);
+            invalidator.inval_projected_directory(
+                parent,
+                b"media",
+                vfs.external_notification_for_test(root, change).unwrap(),
+            );
+            let mut prepared = ctx.should_notify().unwrap();
+            assert_eq!(prepared.len(), 4);
             assert_eq!(prepared[0].path, r"\parent");
             assert_eq!(prepared[1].path, r"\parent\media");
             assert_eq!(prepared[1].ino, root);
+            assert_eq!(prepared[1].info.action, action);
+            assert_eq!(prepared[2].path, r"\parent\media\day");
+            assert_eq!(prepared[2].ino, day);
+            assert_eq!(prepared[3].path, r"\parent\media\day\clip");
+            assert_eq!(prepared[3].ino, file);
             assert_eq!(
-                prepared[1].info.action,
-                if removed {
-                    FILE_ACTION_REMOVED
-                } else {
-                    FILE_ACTION_MODIFIED
-                }
+                prepared[3].info.filter,
+                notify_filter_for_kind(FileType::RegularFile)
             );
+            prepared.mark_published();
         }
+    }
+
+    #[test]
+    fn byos_notification_overflow_retries_retired_paths_before_replacement() {
+        use studiofs_vfs::ProjectedChange::{Added, Removed};
+        let (_tmp, vfs, ctx, queue) = make_test_context("byos-overflow");
+        let root = vfs.install_external_fixture_for_test(ROOT_INO).unwrap();
+        let day = vfs.lookup(root, b"day").unwrap().ino;
+        let invalidator = WinfspKernelInvalidator::new(queue.clone());
+        let notify = |change| {
+            invalidator.inval_projected_directory(
+                ROOT_INO,
+                b"media",
+                vfs.external_notification_for_test(root, change).unwrap(),
+            )
+        };
+        let capacity = super::invalidation::WINFSP_INVALIDATION_QUEUE_CAPACITY as u64;
+        queue.extend(10_000..=10_000 + capacity);
+        assert!(invalidator.invalidation_recovery_pending());
+        notify(Removed);
+        let rejected = ctx.should_notify().unwrap();
+        assert!(
+            rejected
+                .iter()
+                .any(|n| n.ino == day && n.info.action == FILE_ACTION_REMOVED)
+        );
+        notify(Added);
+        drop(rejected);
+        let mut retry = ctx.should_notify().unwrap();
+        assert!(
+            retry
+                .iter()
+                .any(|n| n.ino == day && n.info.action == FILE_ACTION_REMOVED)
+        );
+        assert!(
+            !retry
+                .iter()
+                .any(|n| n.info.action == super::invalidation::FILE_ACTION_ADDED)
+        );
+        retry.mark_published();
+        drop(retry);
+        let mut added = ctx.should_notify().unwrap();
+        assert!(
+            added
+                .iter()
+                .any(|n| n.ino == root && n.info.action == super::invalidation::FILE_ACTION_ADDED)
+        );
+        added.mark_published();
+        drop(added);
+        assert!(!invalidator.invalidation_recovery_pending());
+    }
+
+    #[test]
+    fn byos_deleted_parent_is_benign_but_bad_paths_still_count() {
+        let (_tmp, vfs, _ctx, queue) = make_test_context("byos-gone");
+        let deleted = vfs.mkdir(ROOT_INO, b"gone", 0, 0, 0o755).unwrap().ino;
+        vfs.rmdir(ROOT_INO, b"gone").unwrap();
+        let root = vfs.install_external_fixture_for_test(ROOT_INO).unwrap();
+        let tree = vfs
+            .external_notification_for_test(root, studiofs_vfs::ProjectedChange::Removed)
+            .unwrap();
+        let invalidator = WinfspKernelInvalidator::new(queue);
+        let before = invalidator.invalidation_delivery_failure_count();
+        invalidator.inval_projected_directory(deleted, b"media", tree.clone());
+        assert_eq!(invalidator.invalidation_delivery_failure_count(), before);
+        invalidator.inval_projected_directory(ROOT_INO, b"bad/name", tree);
+        assert_eq!(
+            invalidator.invalidation_delivery_failure_count(),
+            before + 1
+        );
     }
 
     #[test]
@@ -5289,6 +5368,31 @@ mod tests {
                 &mut empty_open_file_info(),
             )
         };
+        vfs.create(parent, b"local", 0, 0, 0o644).unwrap();
+        for access in [super::FILE_READ_DATA_ACCESS, FILE_READ_ATTRIBUTES_ACCESS] {
+            let supersede = |path: &str| {
+                let name = U16CString::from_str(path).unwrap();
+                FileSystemContext::open(
+                    &ctx,
+                    name.as_ucstr(),
+                    0,
+                    access,
+                    &mut empty_open_file_info(),
+                )
+            };
+            for path in [
+                r"\parent\media",
+                r"\parent\media\day",
+                r"\parent\media\day\clip",
+            ] {
+                assert_eq!(
+                    supersede(path).err().unwrap().to_ntstatus(),
+                    super::STATUS_MEDIA_WRITE_PROTECTED.0
+                );
+            }
+            let ordinary = supersede(r"\parent\local").unwrap();
+            FileSystemContext::close(&ctx, ordinary);
+        }
         let existing = 1 << CREATE_DISPOSITION_SHIFT;
         let delete = existing | super::FILE_DELETE_ON_CLOSE_OPTION;
         for path in [

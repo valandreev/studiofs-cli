@@ -76,7 +76,10 @@ mod writer_stack;
 
 pub use bootstrap::scratch_promote_entry_limit_from_env;
 /// Public VFS configuration types used by clients and tests.
-pub use byos::{ExternalAttachment, ExternalCredential, ExternalError, ExternalHealth};
+pub use byos::{
+    ExternalAttachment, ExternalCredential, ExternalError, ExternalHealth, ProjectedChange,
+    ProjectedInvalidation,
+};
 pub use config::{
     ExplicitFlushOutcome, LocalSyncPolicy, ReleaseFhOutcome, VfsConfig, VfsConfigRaw,
     VfsConfigValidated,

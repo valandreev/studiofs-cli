@@ -14,8 +14,9 @@ use tracing::{debug, trace, warn};
 use winfsp::filesystem::WideNameInfo;
 use winfsp::notify::{Notifier, NotifyInfo, NotifyingFileSystemContext};
 
-use super::StudioFsContext;
+use super::{StudioFsContext, projected::Pending};
 use crate::ensure_winfsp_runtime_loaded;
+use studiofs_vfs::{ProjectedChange, ProjectedInvalidation};
 
 #[cfg(test)]
 mod overflow_mount_test;
@@ -25,6 +26,7 @@ pub(super) const FILE_NOTIFY_CHANGE_DIR_NAME: u32 = 0x0000_0002;
 pub(super) const FILE_NOTIFY_CHANGE_ATTRIBUTES: u32 = 0x0000_0004;
 pub(super) const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0000_0008;
 pub(super) const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0000_0010;
+pub(super) const FILE_ACTION_ADDED: u32 = 1;
 pub(super) const FILE_ACTION_MODIFIED: u32 = 0x0000_0003;
 pub(super) const FILE_ACTION_REMOVED: u32 = 0x0000_0002;
 /// Maximum number of distinct notification targets retained by WinFSP.
@@ -78,23 +80,27 @@ pub(crate) struct PreparedWinfspNotify {
     kind: FileType,
     action: u32,
     pub(super) info: NotifyInfo<512>,
+    projected: bool,
 }
 
 pub(crate) struct PreparedWinfspNotifications {
     notifications: Vec<PreparedWinfspNotify>,
     completion_queue: Option<Arc<WinfspInvalidationQueue>>,
     published: bool,
+    projected: Option<ProjectedJob>,
 }
 
 impl PreparedWinfspNotifications {
     fn new(
         notifications: Vec<PreparedWinfspNotify>,
         completion_queue: Arc<WinfspInvalidationQueue>,
+        projected: Option<ProjectedJob>,
     ) -> Self {
         Self {
             notifications,
             completion_queue: Some(completion_queue),
             published: false,
+            projected,
         }
     }
 
@@ -124,7 +130,8 @@ impl Drop for PreparedWinfspNotifications {
                     state.delivery.retried_batches =
                         state.delivery.retried_batches.saturating_add(1);
                 }
-                for notification in &self.notifications {
+                // The projected cursor remains at the head until accepted.
+                for notification in self.notifications.iter().filter(|n| !n.projected) {
                     queue.push_path_preserving_deferred_age(
                         notification.ino,
                         notification.path.clone(),
@@ -134,7 +141,7 @@ impl Drop for PreparedWinfspNotifications {
                     );
                 }
             }
-            queue.finish_notification_batch();
+            queue.finish_notification_batch(self.projected.take(), self.published);
         }
     }
 }
@@ -179,9 +186,57 @@ struct WinfspInvalidationOverride {
     filter: u32,
 }
 
+// A redb reconciliation cannot recover virtual inodes or a detached name.
+// Keep a bounded FIFO of lightweight cursors independent of ordinary pressure.
+// A timer tick reserves at most 256 of its 8192 targets for one cursor.
+const PROJECTED_PAGE: usize = 256;
+
+#[derive(Debug, Clone)]
+struct ProjectedJob {
+    parent: Option<(Ino, String)>,
+    path: String,
+    tree: ProjectedInvalidation,
+}
+
+type Target = (Ino, Option<WinfspInvalidationOverride>);
+
+impl ProjectedJob {
+    fn append_page(&mut self, targets: &mut Vec<Target>) {
+        let mut push = |ino, path, kind, action| {
+            targets.push((
+                ino,
+                Some(WinfspInvalidationOverride {
+                    path,
+                    kind,
+                    action,
+                    filter: notify_filter_for_kind(kind),
+                }),
+            ));
+        };
+        let limit = PROJECTED_PAGE - usize::from(self.parent.is_some());
+        if let Some((parent, path)) = self.parent.take() {
+            push(parent, path, FileType::Directory, FILE_ACTION_MODIFIED);
+        }
+        for (ino, relative, kind) in self.tree.next_page(limit) {
+            let path = if relative.is_empty() {
+                self.path.clone()
+            } else {
+                format!("{}\\{}", self.path, relative.replace('/', "\\"))
+            };
+            let action = match self.tree.change {
+                ProjectedChange::Removed => FILE_ACTION_REMOVED,
+                ProjectedChange::Added if ino == self.tree.root => FILE_ACTION_ADDED,
+                _ => FILE_ACTION_MODIFIED,
+            };
+            push(ino, path, kind, action);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct WinfspInvalidationQueueState {
     closed: bool,
+    projected: Pending<ProjectedJob>,
     overflow_since: Option<Instant>,
     reconciliation_after: Option<Ino>,
     overflow_epoch: u64,
@@ -305,6 +360,7 @@ impl WinfspInvalidationQueue {
             state.pending_since,
             state.deferred_since,
             state.overflow_since,
+            state.projected.since(),
         ]
         .into_iter()
         .flatten()
@@ -654,6 +710,7 @@ impl WinfspInvalidationQueue {
     pub(crate) fn drain(&self) -> Vec<Ino> {
         let mut inodes: Vec<_> = self
             .drain_targets(false)
+            .0
             .into_iter()
             .map(|(ino, _)| ino)
             .collect();
@@ -661,28 +718,47 @@ impl WinfspInvalidationQueue {
         inodes
     }
 
-    fn drain_for_notify(&self) -> Vec<(Ino, Option<WinfspInvalidationOverride>)> {
-        self.drain_targets(true)
-    }
-
     fn drain_targets(
         &self,
         mark_notification_in_flight: bool,
-    ) -> Vec<(Ino, Option<WinfspInvalidationOverride>)> {
+    ) -> (Vec<Target>, Option<ProjectedJob>) {
         // Refill before draining so deferred writers can reuse the freed slots.
         self.refill_overflow();
         let mut state = self.state.lock();
-        let mut targets = Vec::with_capacity(state.order.len());
-        state.pending.clear();
-        let drained_since = state.pending_since.take();
-        while let Some(key) = state.order.pop_front() {
+        let projected = if mark_notification_in_flight {
+            state.projected.begin()
+        } else {
+            None
+        };
+        let reserved = if projected.is_some() {
+            PROJECTED_PAGE
+        } else {
+            0
+        };
+        let count = state
+            .order
+            .len()
+            .min(WINFSP_INVALIDATION_QUEUE_CAPACITY - reserved);
+        let mut targets = Vec::with_capacity(count + reserved);
+        let drained_since = state.pending_since;
+        if count == state.order.len() {
+            state.pending.clear();
+            state.pending_since = None;
+        }
+        for _ in 0..count {
+            let Some(key) = state.order.pop_front() else {
+                break;
+            };
+            if !state.pending.is_empty() {
+                state.pending.remove(&key);
+            }
             let ino = match &key {
                 NotificationKey::Inode(ino) | NotificationKey::Path { ino, .. } => *ino,
             };
             let path_override = state.path_overrides.remove(&key);
             targets.push((ino, path_override));
         }
-        if mark_notification_in_flight && !targets.is_empty() {
+        if mark_notification_in_flight && (!targets.is_empty() || projected.is_some()) {
             state.deferred_since = match (state.deferred_since, drained_since) {
                 (Some(existing), Some(drained)) => Some(existing.min(drained)),
                 (existing, drained) => existing.or(drained),
@@ -693,7 +769,10 @@ impl WinfspInvalidationQueue {
             state.deferred_since = None;
         }
         // An empty terminal reconciliation page leaves no batch to finish recovery.
-        if state.overflow_since.is_none() && state.notification_batches_in_flight == 0 {
+        if state.overflow_since.is_none()
+            && state.notification_batches_in_flight == 0
+            && state.projected.since().is_none()
+        {
             state.recovering_overflow = false;
         }
         self.quiescent.notify_all();
@@ -703,7 +782,7 @@ impl WinfspInvalidationQueue {
         if let Some(snapshot) = snapshot {
             self.record_metrics(snapshot);
         }
-        targets
+        (targets, projected)
     }
 
     #[cfg(test)]
@@ -723,7 +802,9 @@ impl WinfspInvalidationQueue {
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         let state = self.state.lock();
-        state.pending.is_empty() && state.overflow_since.is_none()
+        state.pending.is_empty()
+            && state.overflow_since.is_none()
+            && state.projected.since().is_none()
     }
 
     #[cfg(test)]
@@ -734,6 +815,7 @@ impl WinfspInvalidationQueue {
     pub(crate) fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
+        state.projected = Pending::default();
         state.overflow_since = None;
         state.recovering_overflow = false;
         self.quiescent.notify_all();
@@ -754,6 +836,7 @@ impl WinfspInvalidationQueue {
         let mut state = self.state.lock();
         while (!state.pending.is_empty()
             || state.overflow_since.is_some()
+            || state.projected.since().is_some()
             || state.notification_batches_in_flight != 0)
             && !state.closed
         {
@@ -763,18 +846,23 @@ impl WinfspInvalidationQueue {
         }
         state.pending.is_empty()
             && state.overflow_since.is_none()
+            && state.projected.since().is_none()
             && state.notification_batches_in_flight == 0
     }
 
-    fn finish_notification_batch(&self) {
+    fn finish_notification_batch(&self, projected: Option<ProjectedJob>, published: bool) {
         let mut state = self.state.lock();
+        if let Some(job) = projected {
+            let more = job.tree.has_more();
+            state.projected.finish(published, more.then_some(job));
+        }
         state.notification_batches_in_flight =
             state.notification_batches_in_flight.saturating_sub(1);
         if state.notification_batches_in_flight == 0 {
             state.deferred_since = None;
             if state.pending.is_empty() {
                 state.pending_since = None;
-                if state.overflow_since.is_none() {
+                if state.overflow_since.is_none() && state.projected.since().is_none() {
                     state.recovering_overflow = false;
                 }
             }
@@ -901,28 +989,43 @@ impl WinfspKernelInvalidator {
 }
 
 impl KernelInvalidator for WinfspKernelInvalidator {
-    fn inval_projected_directory(&self, parent: u64, name: &[u8], root: u64, removed: bool) {
+    fn inval_projected_directory(&self, parent: u64, name: &[u8], tree: ProjectedInvalidation) {
         let Some(vfs) = self.queue.metrics_vfs.upgrade() else {
             return;
         };
-        // Only walk the tracked parent. The root may already be detached.
-        let Some(path) =
-            ino_to_windows_path(&vfs, parent).and_then(|path| append_entry_path(&path, name))
-        else {
+        let resolver = vfs.namespace_resolver(NamespacePathStyle::Windows);
+        let parent_path = match resolver.projected_parent_path(parent) {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(_) => {
+                self.queue.record_failed_notification();
+                return;
+            }
+        };
+        let Some(path) = append_entry_path(&parent_path, name) else {
             self.queue.record_failed_notification();
             return;
         };
-        self.queue.push_path(
-            root,
+        let job = ProjectedJob {
+            parent: Some((parent, parent_path)),
             path,
-            FileType::Directory,
-            if removed {
-                FILE_ACTION_REMOVED
-            } else {
-                FILE_ACTION_MODIFIED
-            },
-            notify_filter_for_kind(FileType::Directory),
-        );
+            tree,
+        };
+        let mut state = self.queue.state.lock();
+        if state.closed
+            || !state
+                .projected
+                .push(job, WINFSP_INVALIDATION_QUEUE_CAPACITY, |old, new| {
+                    old.tree.root == new.tree.root
+                        && old.tree.change == new.tree.change
+                        && old.path == new.path
+                })
+        {
+            // Do not silently claim coherence after exhausting even the
+            // separate cursor budget. The adaptive policy sees this failure.
+            state.delivery.failed_notifications =
+                state.delivery.failed_notifications.saturating_add(1);
+        }
     }
 
     fn invalidate_batch(
@@ -962,14 +1065,19 @@ impl KernelInvalidator for WinfspKernelInvalidator {
 
 impl NotifyingFileSystemContext<PreparedWinfspNotifications> for StudioFsContext {
     fn should_notify(&self) -> Option<PreparedWinfspNotifications> {
-        let targets = self.invalidation_queue.drain_for_notify();
+        let (mut targets, mut projected) = self.invalidation_queue.drain_targets(true);
+        let ordinary = targets.len();
+        // Copy a bounded page only after releasing the producer queue lock.
+        if let Some(job) = &mut projected {
+            job.append_page(&mut targets);
+        }
         if targets.is_empty() {
             return None;
         }
 
         let meta = self.vfs.meta();
         let mut notifications = Vec::with_capacity(targets.len());
-        for (ino, path_override) in targets {
+        for (index, (ino, path_override)) in targets.into_iter().enumerate() {
             let (path, kind, action, filter) = if let Some(path_override) = path_override {
                 (
                     path_override.path,
@@ -1028,15 +1136,18 @@ impl NotifyingFileSystemContext<PreparedWinfspNotifications> for StudioFsContext
                 kind,
                 action,
                 info,
+                projected: index >= ordinary,
             });
         }
         if notifications.is_empty() {
-            self.invalidation_queue.finish_notification_batch();
+            self.invalidation_queue
+                .finish_notification_batch(projected, true);
             None
         } else {
             Some(PreparedWinfspNotifications::new(
                 notifications,
                 self.invalidation_queue.clone(),
+                projected,
             ))
         }
     }

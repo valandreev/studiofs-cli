@@ -2074,3 +2074,108 @@ fn repeated_refresh_is_retryable_but_reconnect_fences_pending_lookup() {
         assert_eq!(view.provider.calls.load(Ordering::Relaxed), 3);
     });
 }
+
+#[derive(Default)]
+struct Changes(Mutex<Vec<ProjectedInvalidation>>);
+impl crate::KernelInvalidator for Changes {
+    fn inval_inode(&self, _: Ino) {}
+    fn inval_projected_directory(&self, _: Ino, _: &[u8], tree: ProjectedInvalidation) {
+        self.0.lock().push(tree);
+    }
+}
+
+#[test]
+fn byos_projected_actions_follow_visibility() {
+    fixture(async |vfs, parent| {
+        let changes = Arc::new(Changes::default());
+        vfs.set_kernel_invalidator(changes.clone());
+        let p = view(vfs, parent);
+        p.refresh().unwrap();
+        let ticket = p.suspend();
+        assert!(p.resume_verified(&ticket, p.identity));
+        assert!(p.retire(p.identity));
+        use ProjectedChange::*;
+        assert_eq!(
+            changes
+                .0
+                .lock()
+                .iter()
+                .map(|t| t.change)
+                .collect::<Vec<_>>(),
+            [Added, Modified, Removed, Added, Removed]
+        );
+    });
+}
+
+#[test]
+fn byos_projected_pages_survive_detach_without_provider_or_newer_nodes() {
+    fixture(async |vfs, parent| {
+        let changes = Arc::new(Changes::default());
+        vfs.set_kernel_invalidator(changes.clone());
+        let p = view(vfs, parent);
+        let dir = p.lookup(p.root, b"dir").await.unwrap();
+        let file = p.lookup(dir.ino, b"x").await.unwrap();
+        let calls = || {
+            (
+                p.provider.calls.load(Ordering::Relaxed),
+                p.provider.stats.load(Ordering::Relaxed),
+            )
+        };
+        let before = calls();
+        p.refresh().unwrap();
+        let mut refresh = changes.0.lock().pop().unwrap();
+        let root = p.node(p.root).unwrap();
+        for i in 0..8193 {
+            p.child(&root, &format!("child-{i}"), false).unwrap();
+        }
+        let _ = p.suspend();
+        assert!(p.retire(p.identity));
+        let mut retired = changes.0.lock().pop().unwrap();
+        assert_eq!(before, calls());
+        drop(p);
+        let mut first = refresh.next_page(1);
+        assert_eq!(first.len(), 1);
+        first.extend(refresh.next_page(16));
+        assert_eq!(
+            first[1..],
+            [
+                (dir.ino, "dir".into(), FileType::Directory),
+                (file.ino, "dir/x".into(), file.kind)
+            ]
+        );
+        assert!(refresh.next_page(1).is_empty());
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let page = retired.next_page(usize::MAX);
+            if page.is_empty() {
+                break;
+            }
+            assert!(page.len() <= 256);
+            for (ino, _, _) in page {
+                assert!(seen.insert(ino));
+            }
+        }
+        assert_eq!(seen.len(), 8196);
+    });
+}
+
+#[test]
+fn byos_projected_parent_already_deleted_is_not_a_failure() {
+    fixture(async |vfs, parent| {
+        let resolver = vfs.namespace_resolver(crate::NamespacePathStyle::Windows);
+        let child = vfs.mkdir(parent, b"temporary", 0, 0, 0o755).unwrap().ino;
+        assert!(resolver.projected_parent_path(child).unwrap().is_some());
+        vfs.rmdir(parent, b"temporary").unwrap();
+        assert_eq!(resolver.projected_parent_path(child).unwrap(), None);
+    });
+}
+
+#[test]
+fn byos_projected_inaccessible_parent_is_not_a_delivery_failure() {
+    fixture(async |vfs, parent| {
+        vfs.set_acl_rule(parent, "*", AccessLevel::NoAccess)
+            .unwrap();
+        let resolver = vfs.namespace_resolver(crate::NamespacePathStyle::Windows);
+        assert_eq!(resolver.projected_parent_path(parent).unwrap(), None);
+    });
+}

@@ -602,7 +602,7 @@ impl StudioVfs {
         let view = self.external_view(binding.clone());
         view.retire(entry.identity());
         let _ = self.change_external_index(|index| Ok(index.without(attachment.generation)));
-        view.invalidate_slot();
+        view.invalidate_slot(super::ProjectedChange::Removed);
         let vfs = Arc::downgrade(self);
         self.spawn_background_task(reclaim(vfs, binding));
     }
