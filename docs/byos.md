@@ -70,7 +70,7 @@ Run `studiofs byos-refresh` on the attachment root to clear this mount's
 listings, file metadata and omission report immediately. The next access
 contacts the provider. The attachment name accepts the same case and
 canonical Unicode equivalents as disconnect. A listing or metadata request
-that crosses refresh can retry once within its original deadline.
+that crosses refresh retries within its original five-second deadline.
 A refresh preserves attachment identity and leaves the source and other
 clients unchanged. Reopen or rewind an existing directory stream to start a
 fresh listing.
@@ -107,13 +107,13 @@ path, ID, generation, bucket and prefix, and these fields:
 
 | Field | Value | Meaning |
 | --- | --- | --- |
-| `credentials` | `present` | The keys were read and the provider has not refused them. |
+| `credentials` | `present` | The keys were read and the provider has not refused access to the prefix. |
 | | `pending` | The keys have not been read yet. |
 | | `missing` | No stored keys, for example after a restore. Disconnect and connect again. |
 | | `rejected` | The provider refused the keys, or they could not be decrypted. |
-| `health` | `healthy` | The last request succeeded. |
+| `health` | `healthy` | The last source health check succeeded. |
 | | `unverified` | No request was needed since the mount started. |
-| | `unavailable` | The last request failed. |
+| | `unavailable` | The last source health check failed. |
 | | `conflict` | An ordinary entry has the same name. The entry stays visible, not the attachment. |
 | | `suspended` | The attachment could not be checked against shared metadata recently. |
 
@@ -142,6 +142,81 @@ cache without another payload request. It still checks access, the attachment
 generation and the current cached object identity. The mount can reuse a
 successful object stat for five seconds, so an overwrite at the source can
 take time to appear. Reading or closing a file does not upload it.
+
+### When the source changes
+
+An open descriptor follows the same key within its original attachment.
+A read uses one object size, strong ETag and optional version ID. A cold
+range carries `If-Match` and must return a matching partial response. A
+full-body response to that request fails even if the length looks right.
+
+On a failed condition (HTTP 412) or a changed response validator, StudioFS
+discards the entire staged read. It checks the path and requests fresh
+metadata with HEAD. It retries the original offset and count against the
+new size, including a short read or zero bytes at EOF. It never sends an
+unconditional payload GET. Old chunks have separate cache keys and age
+out under the same size and entry limits.
+
+A completely warm read, including a read beyond the previous EOF, may
+see the old version until the successful stat expires. Hits do not extend
+its five-second lifetime. The next read rechecks the source. There is no
+background polling of idle files. Linux can also cache the size shown by
+`fstat` for one second after the mount learns of a change.
+
+The unit of consistency is **one VFS read**. Linux may split one large
+`read(2)` into several FUSE requests. A replacement between them can
+leave an old prefix and a new suffix in the application buffer. Completed
+requests and earlier reads cannot be recalled. Applications needing a
+snapshot should use an immutable source key.
+
+Two restarts share one five-second deadline with the first attempt.
+A lagging HEAD that repeats a rejected validator consumes a restart
+without reading those bytes. After a rejection, even a later call needs
+a successful conditional GET before it can use warm chunks again. If a
+later call starts at or beyond the reported end of a nonempty object
+while that check is pending, the mount conditionally fetches the final
+chunk to confirm EOF. If HEAD reports zero bytes during revalidation,
+the mount sends a GET with `If-Match` and no `Range`. Only a 200 response
+with matching validators and `Content-Length: 0` confirms EOF. A 412
+uses the same retry budget. Ordinary empty files need no GET.
+
+Rejection applies to one file. A missing key also drops its parent listing.
+A refresh on the same connection or cancellation of a shared fetch can
+restart a waiter within its own deadline without spending a replacement
+retry. Waiters share the next fetch. If the mount suspends, reconnects
+or detaches the binding during a read, that attempt fails.
+Reattaching at the same path never redirects the old descriptor.
+
+The mount keeps a per-file revalidation flag in memory until a
+conditional GET succeeds or the mount closes. After either event, if
+HEAD returns an older size and validators again, matching old chunks
+can be served from disk for up to five seconds per successful HEAD.
+A provider that continues to return stale metadata can extend that interval.
+
+| Read failure | POSIX | WinFSP mapping |
+| --- | --- | --- |
+| Missing object (404) | `ENOENT` | `STATUS_OBJECT_NAME_NOT_FOUND` |
+| Provider denial (401 or 403) | `EACCES` | `STATUS_ACCESS_DENIED` |
+| Transport failure | `EHOSTUNREACH` | `STATUS_BAD_NETWORK_PATH` |
+| Read deadline | `ETIMEDOUT` | `STATUS_IO_TIMEOUT` |
+| Throttling (429 or 503) | `EIO` | `STATUS_UNSUCCESSFUL` |
+| Repeated changes | `EIO` | `STATUS_UNSUCCESSFUL` |
+| Invalid range response (such as 200) | `EIO` | `STATUS_DATA_ERROR` |
+
+An individual HEAD or GET can fail because a key is missing, archived
+or restricted. A 404, 401 or 403 on that key leaves attachment health and
+credential status unchanged. A denied listing reports
+`credentials=rejected` and `health=unavailable`. A missing prefix,
+throttling, transport failure or timeout during provider IO also reports
+`health=unavailable`. Timing out on local storage or another reader
+leaves health unchanged. A successful provider operation restores healthy
+status.
+
+After a 404 the descriptor can read a re-upload when the
+same unambiguous path is visible again. A cached directory listing can
+delay rediscovery for up to five seconds.
+
+### Platform caching and copies
 
 Projected handles request direct I/O without `keep_cache` on Linux and
 macFUSE and set `DisableCache` on WinFSP. Ordinary files keep the mount's
@@ -198,7 +273,9 @@ treated as a fresh read or recalled by disconnect.
   64 cached file stats, with at most 65,536 stable inodes and 1,024 bytes
   per relative path.
 - The first listing of a directory waits up to six seconds for the source. A
-  mount runs four such waits at once and returns "try again" for more.
+  mount runs four such waits at once. When all four waits or all 64
+  metadata slots are busy, excess requests fail with `EIO` or
+  `STATUS_UNSUCCESSFUL`. A later call can try again.
 - After a disconnect Linux may still list the name for up to a second. Opening
   anything inside it already fails.
 - Attached file ranges use a separate local cache of 5% of the cache size,

@@ -601,7 +601,7 @@ async fn saturated_cache_rejects_new_work_and_retries_transient_errors() {
     }
     assert!(matches!(
         cache.get(64, async { Ok(1) }).await,
-        Err(VfsError::WouldBlock)
+        Err(VfsError::Io(error)) if error.kind() == ErrorKind::Other
     ));
     drop(pending);
     assert!(
@@ -2047,7 +2047,7 @@ fn refresh_restarts_lookup_getattr_and_enumeration_on_one_new_flight() {
 }
 
 #[test]
-fn repeated_refresh_is_retryable_but_reconnect_fences_pending_lookup() {
+fn repeated_refresh_restarts_lookup_but_reconnect_fences_pending_lookup() {
     fixture(async |vfs, parent| {
         let view = view(vfs, parent);
         view.provider.hold.store(true, Ordering::Relaxed);
@@ -2057,7 +2057,11 @@ fn repeated_refresh_is_retryable_but_reconnect_fences_pending_lookup() {
             view.refresh().unwrap();
             view.provider.release.notify_one();
         }
-        assert!(matches!(lookup.await, Err(VfsError::WouldBlock)));
+        view.provider.hold.store(false, Ordering::Relaxed);
+        assert_eq!(lookup.await.unwrap().size, 5);
+        assert_eq!(view.provider.calls.load(Ordering::Relaxed), 5);
+        view.refresh().unwrap();
+        view.provider.hold.store(true, Ordering::Relaxed);
         let mut pending = std::pin::pin!(view.lookup(view.root, b"z"));
         assert!(futures::poll!(&mut pending).is_pending());
         let ticket = view.suspend();
@@ -2065,6 +2069,6 @@ fn repeated_refresh_is_retryable_but_reconnect_fences_pending_lookup() {
         view.provider.hold.store(false, Ordering::Relaxed);
         view.provider.release.notify_one();
         assert!(matches!(pending.await, Err(VfsError::Io(e)) if e.kind()==ErrorKind::NotFound));
-        assert_eq!(view.provider.calls.load(Ordering::Relaxed), 3);
+        assert_eq!(view.provider.calls.load(Ordering::Relaxed), 6);
     });
 }

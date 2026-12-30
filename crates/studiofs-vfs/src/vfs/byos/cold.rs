@@ -43,7 +43,7 @@ impl Loader {
                 (count < MAX_WAITING).then_some(count + 1)
             })
             .map(|_| Waiting(self.waiting.clone()))
-            .map_err(|_| VfsError::WouldBlock)
+            .map_err(|_| io(ErrorKind::Other))
     }
 
     fn load<P: Provider + 'static, T: Send + 'static>(
