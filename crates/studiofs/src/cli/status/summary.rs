@@ -153,6 +153,9 @@ pub(super) fn render(
                 row.path, row.attachment_id, row.generation, row.bucket, row.prefix,
                 row.credential_state.as_str(), row.health.as_str(), row.skipped_incompatible_names
             ));
+            if row.omissions_partial {
+                report.push_str(" (partial, first 64 visited directories in path order)");
+            }
             for example in &row.omission_examples {
                 report.push_str(&format!("\n  omitted {example:?}"));
             }

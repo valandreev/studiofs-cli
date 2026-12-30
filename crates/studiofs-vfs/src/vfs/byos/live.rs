@@ -127,6 +127,8 @@ pub struct ExternalAttachment {
     pub skipped: u64,
     /// Bounded, escaped examples relative to this attachment, with reasons.
     pub omission_examples: Vec<String>,
+    /// Counts and examples cover only the first directories in path order.
+    pub omissions_partial: bool,
 }
 
 struct Entry {
@@ -233,7 +235,10 @@ async fn probe(source: &S3) -> Result<(), ExternalError> {
     .await
     .map_err(|_| {
         let reported = *failure.lock();
-        reported.map_or(ExternalError::SourceTooLarge, ExternalError::Source)
+        match reported {
+            Some(error) if error != Error::ListingTooLarge => ExternalError::Source(error),
+            _ => ExternalError::SourceTooLarge,
+        }
     })?;
     let file = root.children.iter().find(|(_, size)| size.is_some());
     if let Some((name, _)) = file {
@@ -735,6 +740,7 @@ impl StudioVfs {
             health: ExternalHealth::Healthy,
             skipped: 0,
             omission_examples: Vec::new(),
+            omissions_partial: false,
         };
         let generation = attached.generation;
         self.install_external(
@@ -896,7 +902,7 @@ impl StudioVfs {
                 let occupied = binding
                     .clone()
                     .is_some_and(|binding| self.external_view(binding).occupied().unwrap_or(false));
-                let (skipped, omission_examples) = binding
+                let (skipped, omission_examples, omissions_partial) = binding
                     .and_then(|b| b.active.lock().live().ok().cloned())
                     .map(|epoch| epoch.omissions.lock().status())
                     .unwrap_or_default();
@@ -924,6 +930,7 @@ impl StudioVfs {
                     },
                     skipped,
                     omission_examples,
+                    omissions_partial,
                 })
             })
             .collect();

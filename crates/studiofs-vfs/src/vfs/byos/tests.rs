@@ -26,6 +26,13 @@ impl Provider for Fake {
         }
         use Entry::{Directory as D, File as F};
         let (mut entries, next) = match (directory, cursor) {
+            ("large_key", _) => (vec![F("x".repeat(1025), 1)], None),
+            ("large_bytes", _) => (
+                (0..2200)
+                    .map(|i| F(format!("{i:04}{}", "x".repeat(996)), 1))
+                    .collect(),
+                None,
+            ),
             ("endless", _) => (vec![], Some(1)),
             ("oversized", _) => ((0..8193).map(|i| F(i.to_string(), 1)).collect(), None),
             ("over_with_omissions", _) => ((0..8192).map(|i| F(i.to_string(), 1)).collect(), None),
@@ -1996,4 +2003,18 @@ fn shared_namespace_unrelated_trash_and_scratch_moves_still_succeed() {
             .await
             .unwrap();
     });
+}
+
+#[tokio::test]
+async fn inventory_key_and_scan_byte_limits() {
+    let fake = Fake::default();
+    for name in ["large_key", "large_bytes"] {
+        assert!(
+            matches!(
+                inventory::scan(&fake, name, || Ok(()), |_| ()).await,
+                Err(ErrorKind::FileTooLarge)
+            ),
+            "{name}"
+        );
+    }
 }

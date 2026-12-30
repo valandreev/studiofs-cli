@@ -1,10 +1,11 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use studiofs_data::store::byos::Entry;
+use studiofs_data::store::byos::{Entry, MAX_KEY_BYTES, MAX_LIST_NAME_BYTES};
 
 const MAX_PAGES: usize = 256;
 const MAX_ENTRIES: usize = 8192;
+const REPORT_DIRECTORIES: usize = 64;
 const EXAMPLES: usize = 8;
 const DISPLAY_BYTES: usize = 160;
 
@@ -12,23 +13,26 @@ const DISPLAY_BYTES: usize = 160;
 // directories and samples makes status independent of request and page order.
 #[derive(Default)]
 pub(super) struct Diagnostics {
+    partial: bool,
     directories: BTreeMap<String, (usize, BTreeSet<String>)>,
 }
 
 impl Diagnostics {
     pub(super) fn record(&mut self, path: &str, listing: &mut Inventory) {
         let count = listing.omitted.total();
-        if count == 0 {
-            self.directories.remove(path);
-        } else {
-            self.directories.insert(
-                path.to_owned(),
-                (count, std::mem::take(&mut listing.examples)),
-            );
+        // Include clean directories so a rescan cannot free a slot and
+        // make the retained set depend on arrival order after overflow.
+        self.directories.insert(
+            path.to_owned(),
+            (count, std::mem::take(&mut listing.examples)),
+        );
+        if self.directories.len() > REPORT_DIRECTORIES {
+            self.directories.pop_last();
+            self.partial = true;
         }
     }
 
-    pub(super) fn status(&self) -> (u64, Vec<String>) {
+    pub(super) fn status(&self) -> (u64, Vec<String>, bool) {
         let total = self
             .directories
             .values()
@@ -41,7 +45,7 @@ impl Diagnostics {
             .take(EXAMPLES)
             .cloned()
             .collect();
-        (total, examples)
+        (total, examples, self.partial)
     }
 }
 
@@ -102,6 +106,14 @@ pub(super) async fn scan(
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     let mut inventory = Inventory::default();
     let mut remaining = MAX_ENTRIES;
+    let mut bytes = MAX_LIST_NAME_BYTES;
+    let mut charge = |len: usize| {
+        if path.len() + usize::from(!path.is_empty()) + len > MAX_KEY_BYTES {
+            return Err(ErrorKind::FileTooLarge);
+        }
+        bytes = bytes.checked_sub(len).ok_or(ErrorKind::FileTooLarge)?;
+        Ok(())
+    };
     for _ in 0..MAX_PAGES {
         authorize()?;
         let page = provider.list_page(path, cursor).await;
@@ -113,6 +125,7 @@ pub(super) async fn scan(
             .ok_or(ErrorKind::FileTooLarge)?;
         inventory.omitted.invalid += page.omitted_invalid;
         for name in page.invalid_names {
+            charge(name.len())?;
             inventory.example("invalid name", path, &name, false);
         }
         for entry in page.entries {
@@ -120,6 +133,7 @@ pub(super) async fn scan(
                 Entry::Directory(name) => (name, None),
                 Entry::File(name, size) => (name, Some(size)),
             };
+            charge(name.len() + usize::from(size.is_none()))?;
             // An overlong NFD spelling can still collide with a short NFC
             // spelling. Resolve ambiguity before validating singleton names.
             groups
@@ -156,4 +170,21 @@ pub(super) async fn scan(
         }
     }
     Err(ErrorKind::FileTooLarge)
+}
+
+#[cfg(test)]
+#[test]
+fn omission_report_limits_directories_independent_of_visit_order() {
+    for reverse in [false, true] {
+        let mut report = Diagnostics::default();
+        for i in 0..65 {
+            let i = if reverse { 64 - i } else { i };
+            let mut listing = Inventory::default();
+            listing.omitted.invalid = i + 1;
+            report.record(&format!("{i:02}"), &mut listing);
+        }
+        assert_eq!(report.status().0, (1..=64).sum::<u64>());
+        assert_eq!(report.directories.len(), 64);
+        assert!(report.status().2);
+    }
 }

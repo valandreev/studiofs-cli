@@ -54,6 +54,7 @@ fn hidden() -> VfsError {
 }
 fn provider_error(error: Error) -> ErrorKind {
     match error {
+        Error::ListingTooLarge => ErrorKind::FileTooLarge,
         Error::NotFound => ErrorKind::NotFound,
         Error::AccessDenied => ErrorKind::PermissionDenied,
         Error::RateLimited | Error::Transport => ErrorKind::WouldBlock,

@@ -917,6 +917,8 @@ pub(crate) struct ByosAttachmentStatus {
     pub skipped_incompatible_names: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omission_examples: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omissions_partial: bool,
 }
 
 impl From<studiofs_vfs::ExternalAttachment> for ByosAttachmentStatus {
@@ -943,6 +945,7 @@ impl From<studiofs_vfs::ExternalAttachment> for ByosAttachmentStatus {
             },
             skipped_incompatible_names: row.skipped,
             omission_examples: row.omission_examples,
+            omissions_partial: row.omissions_partial,
         }
     }
 }

@@ -11,6 +11,12 @@ use reqsign_core::Context;
 use serde::Deserialize;
 use std::{collections::HashSet, ops::Range, sync::Arc, time::Duration};
 
+/// Includes the source prefix and any trailing delimiter.
+pub const MAX_KEY_BYTES: usize = 1024;
+/// Enough for 8192 legal 255-byte names, each with a directory delimiter.
+pub const MAX_LIST_NAME_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TOKEN_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("invalid external storage configuration or path")]
@@ -29,6 +35,8 @@ pub enum Error {
     Transport,
     #[error("unexpected provider response")]
     Protocol,
+    #[error("external directory exceeds the listing budget")]
+    ListingTooLarge,
 }
 impl Error {
     pub fn is_retryable(&self) -> bool {
@@ -109,6 +117,8 @@ pub struct Cursor {
     prefix: String,
     token: String,
     tokens: HashSet<String>,
+    remaining_names: usize,
+    remaining_tokens: usize,
     // Preserve the trailing slash. Nonempty slash objects are invalid and
     // must not suppress a separate common prefix with the same bytes.
     seen: HashSet<(Vec<u8>, bool)>,
@@ -307,6 +317,8 @@ impl Provider for S3 {
             prefix: prefix.clone(),
             token: String::new(),
             tokens: HashSet::new(),
+            remaining_names: MAX_LIST_NAME_BYTES,
+            remaining_tokens: MAX_LIST_NAME_BYTES,
             seen: HashSet::new(),
         });
         if !Arc::ptr_eq(&self.scope, &cursor.scope) || cursor.prefix != prefix {
@@ -398,6 +410,9 @@ impl Cursor {
                 Item::CommonPrefixes { prefix } => (decode(&prefix)?, None),
                 Item::Other => continue,
             };
+            if key.len() > MAX_KEY_BYTES {
+                return Err(Error::ListingTooLarge);
+            }
             let relative = key
                 .strip_prefix(self.prefix.as_bytes())
                 .ok_or(Error::Protocol)?;
@@ -410,9 +425,15 @@ impl Cursor {
                 return Err(Error::Protocol);
             }
             let invalid_marker = directory && size.is_some_and(|len| len != 0);
-            if !self.seen.insert((relative.to_vec(), invalid_marker)) {
+            let child = (relative.to_vec(), invalid_marker);
+            if self.seen.contains(&child) {
                 continue;
             }
+            self.remaining_names = self
+                .remaining_names
+                .checked_sub(relative.len())
+                .ok_or(Error::ListingTooLarge)?;
+            self.seen.insert(child);
             let Some(name) = std::str::from_utf8(name)
                 .ok()
                 .filter(|name| !invalid_marker && canonical(name))
@@ -427,6 +448,13 @@ impl Cursor {
             });
         }
         if let Some(token) = next {
+            if token.len() > MAX_TOKEN_BYTES {
+                return Err(Error::ListingTooLarge);
+            }
+            self.remaining_tokens = self
+                .remaining_tokens
+                .checked_sub(token.len())
+                .ok_or(Error::ListingTooLarge)?;
             if token.is_empty() || !self.tokens.insert(token.clone()) {
                 return Err(Error::Protocol);
             }

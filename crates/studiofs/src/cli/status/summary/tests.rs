@@ -303,6 +303,7 @@ fn byos_status_exposes_only_attachment_metadata() {
     });
     let mut row = row;
     row["omission_examples"] = serde_json::json!(["invalid name: dir/bad%3F"]);
+    row["omissions_partial"] = serde_json::json!(true);
     value["byos"] = serde_json::json!([row]);
     value["byos"][0]["private"] = serde_json::json!("fixture-marker");
     let health: DiagnosticsHealthSnapshot = serde_json::from_value(value).unwrap();
@@ -314,6 +315,7 @@ fn byos_status_exposes_only_attachment_metadata() {
         "00000000-0000-0000-0000-000000000001",
         "42",
         "invalid name: dir/bad%3F",
+        "partial",
         "fixture-bucket",
         "frames/",
         "missing",
