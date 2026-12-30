@@ -581,6 +581,10 @@ enum PublicationCase {
     QueuedXattr,
     ReplaceSinglePage,
     ReplacePages,
+    CanonicalEdit,
+    CanonicalCreate,
+    CanonicalEditSplit,
+    CanonicalCreateSplit,
     StaleRmdir,
     StaleRename,
     AliasMove,
@@ -612,6 +616,10 @@ fn publication_case(server: &str, case: PublicationCase) {
             | PublicationCase::SplitParent
             | PublicationCase::ReplaceSinglePage
             | PublicationCase::ReplacePages
+            | PublicationCase::CanonicalEdit
+            | PublicationCase::CanonicalCreate
+            | PublicationCase::CanonicalEditSplit
+            | PublicationCase::CanonicalCreateSplit
             | PublicationCase::StaleRmdir
             | PublicationCase::StaleRename
             | PublicationCase::AliasMove
@@ -981,6 +989,137 @@ fn publication_case(server: &str, case: PublicationCase) {
             a.sync_metadata().unwrap();
             assert_eq!(a.get_attr(parent).unwrap().nlink, 3);
             assert_eq!(b.get_attr(parent).unwrap().nlink, 4);
+        }
+        PublicationCase::CanonicalEdit
+        | PublicationCase::CanonicalCreate
+        | PublicationCase::CanonicalEditSplit
+        | PublicationCase::CanonicalCreateSplit => {
+            let create = matches!(
+                case,
+                PublicationCase::CanonicalCreate | PublicationCase::CanonicalCreateSplit
+            );
+            let split = matches!(
+                case,
+                PublicationCase::CanonicalEditSplit | PublicationCase::CanonicalCreateSplit
+            );
+            store
+                .attach(&request(parent, b"reserved"), &free, sealer())
+                .unwrap();
+            b.create_dir(parent, b"reserved", 0, 0, 0o755).unwrap();
+            b.flush_metadata().unwrap();
+            assert!(b.pg_sync_diagnostics().byos_quarantined_events > 0);
+            let alias = b.create_dir(parent, b"box", 0, 0, 0o755).unwrap().ino;
+            let owner = a.create_dir(parent, b"Box", 0, 0, 0o755).unwrap().ino;
+            let existing =
+                (!create).then(|| a.create_dir(owner, b"item", 11, 12, 0o711).unwrap().ino);
+            a.flush_metadata().unwrap();
+            b.sync_metadata().unwrap();
+            assert_eq!(b.lookup(parent, b"Box").unwrap().ino, owner);
+            assert_eq!(b.lookup(parent, b"box").unwrap().ino, alias);
+            let canonical = existing
+                .unwrap_or_else(|| b.create_dir(owner, b"item", 21, 22, 0o720).unwrap().ino);
+            let child = b.create_dir(canonical, b"child", 0, 0, 0o755).unwrap().ino;
+            let mut edited = b.get_attr(canonical).unwrap();
+            edited.mode = 0o750;
+            edited.uid = 51;
+            edited.gid = 52;
+            edited.mtime = 1_830_000_000_000_000_000;
+            edited.ctime = 1_930_000_000_000_000_000;
+            b.set_attr(&edited).unwrap();
+            let pad = |i| {
+                for j in 0..2 {
+                    b.set_xattr(
+                        ROOT_INO,
+                        format!("user.pad{i}{j}").as_bytes(),
+                        &vec![42; 36000],
+                        0,
+                    )
+                    .unwrap();
+                }
+            };
+            if split {
+                pad(0);
+            }
+            let other = b.create_dir(alias, b"item", 31, 32, 0o731).unwrap().ino;
+            assert_ne!(canonical, other);
+            // Replay drops edits to the losing identity.
+            let mut discarded = b.get_attr(other).unwrap();
+            discarded.uid = 91;
+            discarded.ctime = 1_940_000_000_000_000_000;
+            b.set_attr(&discarded).unwrap();
+            b.rename(alias, b"item", ROOT_INO, b"moved").unwrap();
+            pad(1);
+            // This edit must reach only the second move.
+            let mut later = edited.clone();
+            if split {
+                later.uid = 61;
+                later.mtime += 7;
+                later.ctime += 7;
+                b.set_attr(&later).unwrap();
+            }
+            b.rename(ROOT_INO, b"moved", parent, b"again").unwrap();
+            interrupt_publication(false);
+            assert!(
+                b.flush_metadata()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixture stopped")
+            );
+            let check = |peer: &dyn MetaEngine, dst, name: &[u8]| {
+                assert_eq!(peer.lookup(dst, name).unwrap().ino, canonical);
+                let at = peer.get_attr(canonical).unwrap();
+                assert_eq!(at.parent, dst);
+                let edited = if name == b"again" { &later } else { &edited };
+                assert_eq!(
+                    (at.uid, at.gid, at.mode, at.mtime, at.ctime),
+                    (
+                        edited.uid,
+                        edited.gid,
+                        edited.mode,
+                        edited.mtime,
+                        edited.ctime
+                    )
+                );
+                assert_eq!(at.nlink, 3);
+                assert_eq!(peer.lookup(canonical, b"child").unwrap().ino, child);
+            };
+            let head = || a.pg_sync_diagnostics().local_applied_version.unwrap();
+            let mut phases = vec![];
+            for _ in 0..8 {
+                let prev = head();
+                a.sync_metadata_for_invalidation_poll().unwrap();
+                if head() == prev {
+                    break;
+                }
+                assert_eq!(head(), prev + 1);
+                if a.lookup(parent, b"again").is_ok() {
+                    check(&*a, parent, b"again");
+                    phases.push(2);
+                } else if a.lookup(ROOT_INO, b"moved").is_ok() {
+                    check(&*a, ROOT_INO, b"moved");
+                    phases.push(1);
+                } else {
+                    check(&*a, owner, b"item");
+                    phases.push(0);
+                }
+            }
+            phases.dedup();
+            assert_eq!(phases, if split { vec![0, 1, 2] } else { vec![1, 2] });
+            b.sync_metadata().unwrap();
+            b.flush_metadata().unwrap();
+            check(&*b, parent, b"again");
+            b.prepare_for_close().unwrap();
+            drop(b);
+            let b = client(&path, &fmt, &checkpoint);
+            b.sync_metadata().unwrap();
+            check(&*b, parent, b"again");
+            let c = client(&tmp.path().join("c"), &fmt, &checkpoint);
+            c.sync_metadata().unwrap();
+            check(&*c, parent, b"again");
+            b.prepare_for_close().unwrap();
+            c.prepare_for_close().unwrap();
+            a.prepare_for_close().unwrap();
+            return;
         }
         PublicationCase::StaleRmdir
         | PublicationCase::StaleRename
@@ -1657,6 +1796,46 @@ publication!(
     publication_valkey_replace_single_page,
     "ATTACHMENTS_VALKEY_URL",
     ReplaceSinglePage
+);
+publication!(
+    publication_pg_canonical_edit,
+    "ATTACHMENTS_PG_URL",
+    CanonicalEdit
+);
+publication!(
+    publication_pg_canonical_create,
+    "ATTACHMENTS_PG_URL",
+    CanonicalCreate
+);
+publication!(
+    publication_pg_canonical_edit_split,
+    "ATTACHMENTS_PG_URL",
+    CanonicalEditSplit
+);
+publication!(
+    publication_pg_canonical_create_split,
+    "ATTACHMENTS_PG_URL",
+    CanonicalCreateSplit
+);
+publication!(
+    publication_valkey_canonical_edit,
+    "ATTACHMENTS_VALKEY_URL",
+    CanonicalEdit
+);
+publication!(
+    publication_valkey_canonical_create,
+    "ATTACHMENTS_VALKEY_URL",
+    CanonicalCreate
+);
+publication!(
+    publication_valkey_canonical_edit_split,
+    "ATTACHMENTS_VALKEY_URL",
+    CanonicalEditSplit
+);
+publication!(
+    publication_valkey_canonical_create_split,
+    "ATTACHMENTS_VALKEY_URL",
+    CanonicalCreateSplit
 );
 publication!(publication_pg_fold_create, "ATTACHMENTS_PG_URL", FoldCreate);
 publication!(publication_pg_fold_delete, "ATTACHMENTS_PG_URL", FoldDelete);

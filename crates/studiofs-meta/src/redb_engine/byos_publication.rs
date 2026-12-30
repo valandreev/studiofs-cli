@@ -778,7 +778,11 @@ impl RedbMetaEngine {
                         correct(attr, Change::Children)?;
                     }
                     if let Some(attr) = moved_dir_attr.as_mut() {
+                        // Keep the move's own time until replay resolves
+                        // its identity. The raw inode may be a losing alias.
+                        let moved_at = attr.ctime;
                         correct(attr, Change::Move)?;
+                        attr.ctime = moved_at;
                     }
                     if let Some(attr) = displaced_set_attr.as_mut() {
                         correct(attr, Change::Edit)?;
@@ -851,6 +855,8 @@ impl RedbMetaEngine {
     ) -> MetaResult<()> {
         use MetaEvent::*;
         let rewritten = self.projected_bindings(events, widths)?;
+        // Carry only preceding, surviving attributes across batch cuts.
+        let mut canonical = HashMap::<Ino, InodeAttr>::new();
         let tx = self.begin_read_txn()?;
         let base = tx.open_table(BASE_DENTRIES_TABLE).map_err(recovery_error)?;
         enum Binding<'a> {
@@ -934,14 +940,22 @@ impl RedbMetaEngine {
                     _ => (),
                 }
             }
-            let mut correct = |attr: &mut InodeAttr, ino: Ino| -> MetaResult<()> {
+            let mut correct = |attr: &mut InodeAttr, moved: Option<Ino>| -> MetaResult<()> {
                 if attr.kind == FileType::Directory {
-                    if ino != attr.ino {
+                    let ino = moved.unwrap_or(attr.ino);
+                    if moved.is_some() {
                         // Replay rewrites only a moved directory's identity.
                         // Keep the raw journal keys, but move the canonical
                         // owner's directory, including its existing children.
-                        let inodes = tx.open_table(BASE_INODES_TABLE).map_err(recovery_error)?;
-                        if let Some(mut shared) = Self::get_attr_from_opened_table(&inodes, ino)? {
+                        let previous = match canonical.get(&ino) {
+                            Some(prior) => Some(prior.clone()),
+                            _ => {
+                                let inodes =
+                                    tx.open_table(BASE_INODES_TABLE).map_err(recovery_error)?;
+                                Self::get_attr_from_opened_table(&inodes, ino)?
+                            }
+                        };
+                        if let Some(mut shared) = previous {
                             shared.ino = attr.ino;
                             shared.parent = attr.parent;
                             shared.ctime = shared.ctime.max(attr.ctime);
@@ -949,12 +963,16 @@ impl RedbMetaEngine {
                         }
                     }
                     attr.nlink = links(ino, None)?;
+                    canonical.insert(ino, attr.clone());
                 }
                 Ok(())
             };
             for (offset, event) in events[start..end].iter_mut().enumerate() {
+                if matches!(rewritten.get(&(start + offset)), Some(None)) {
+                    continue;
+                }
                 match event {
-                    SetAttr { attr } => correct(attr, attr.ino)?,
+                    SetAttr { attr } => correct(attr, None)?,
                     RenameEntry {
                         old_parent_attr,
                         new_parent_attr,
@@ -966,7 +984,7 @@ impl RedbMetaEngine {
                         // Only moved_dir_attr can be retargeted to another ino.
                         for attr in [old_parent_attr, new_parent_attr, displaced_set_attr] {
                             if let Some(attr) = attr.as_mut() {
-                                correct(attr, attr.ino)?;
+                                correct(attr, None)?;
                             }
                         }
                         if let Some(attr) = moved_dir_attr.as_mut() {
@@ -977,7 +995,7 @@ impl RedbMetaEngine {
                                 })) => resolved.as_ref().as_ref().map_or(attr.ino, |dir| dir.ino),
                                 _ => attr.ino,
                             };
-                            correct(attr, ino)?;
+                            correct(attr, Some(ino))?;
                         }
                     }
                     _ => (),

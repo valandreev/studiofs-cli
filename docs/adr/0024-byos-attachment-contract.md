@@ -192,7 +192,12 @@ Do not install a speculative local binding.
   Unicode normalization. A rename destination is exact and may create a
   case sibling. Resolve the rename source by identity when its spelling
   differs. For a moved alias, count the canonical directory's children
-  and keep its owner and permissions. For rmdir, honor both the inode
+  and keep its owner and permissions. Use the latest surviving attributes
+  of that canonical inode before the move, including earlier operations
+  in the same publication. Fall back to the replicated base only when
+  there are no earlier projected attributes. Ignore the losing alias's
+  discarded edits, including their timestamps.
+  For rmdir, honor both the inode
   removal and the exact name removal that survive alias resolution. A
   stale removal may therefore unlink a replacement at the same key.
   On an activated volume, close the replay batch after a directory
