@@ -783,16 +783,23 @@ impl StudioVfs {
     ///
     /// # Errors
     ///
-    /// Requires a live, visible attachment root and an enabled writable mount.
+    /// Requires a live, visible attachment root and an enabled mount.
     pub fn refresh_external_listing(&self, path: &str) -> Result<(), ExternalError> {
-        self.check_external_control()?;
+        if !self.external_attachments_enabled() {
+            return Err(ExternalError::NotEnabled);
+        }
         let files = self.byos.files.get().ok_or(ExternalError::NotAttached)?;
         let index = files.index.read().clone();
         let registry = registry::Registry { vfs: self, index };
-        // Match only the exact local path. Resolving an arbitrary path through
+        // Match the local path and folded slot. Resolving an arbitrary path through
         // the mount could load a provider directory for a nested argument.
+        let path = path.trim_end_matches('/');
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-        for view in registry.views().filter(|view| view.name == name) {
+        let slot = key(name.as_bytes());
+        for view in registry
+            .views()
+            .filter(|view| key(view.name.as_bytes()) == slot)
+        {
             let current = self
                 .resolve_tracked_directory_path(view.parent)
                 .map_err(|_| ExternalError::Local)?;

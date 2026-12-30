@@ -84,16 +84,22 @@ impl std::fmt::Debug for ByosPathArgs {
     }
 }
 
-fn live_target(path: &Path) -> Result<(LocalDiagnosticsClient, String)> {
+#[derive(Clone, Copy)]
+enum Control {
+    Change,
+    Refresh,
+}
+
+fn live_target(path: &Path, control: Control) -> Result<(LocalDiagnosticsClient, String)> {
     let sessions = discover_local_sessions_read_only()
         .map_err(|_| anyhow!("BYOS unavailable. Check live mount discovery."))?;
-    let (session, path) = target(path, sessions)?;
+    let (session, path) = target(path, sessions, control)?;
     Ok((LocalDiagnosticsClient::new(session), path))
 }
 
 impl ByosConnectArgs {
     pub(super) fn execute(&self) -> Result<i32> {
-        let (client, path) = live_target(&self.path)?;
+        let (client, path) = live_target(&self.path, Control::Change)?;
         let row = crate::runtime_bridge::block_on(async {
             client.byos(ByosOperation::Check).await?;
             let (access_key, secret_key) = self.credentials(|name| std::env::var(name).ok())?;
@@ -159,7 +165,7 @@ fn pair(source: impl Read) -> Result<(String, String)> {
 
 impl ByosPathArgs {
     pub(super) fn refresh(&self) -> Result<i32> {
-        let (client, path) = live_target(&self.path)?;
+        let (client, path) = live_target(&self.path, Control::Refresh)?;
         crate::runtime_bridge::block_on(client.byos(ByosOperation::Refresh { path }))?;
         println!(
             "Cleared this mount's cached listings and file metadata. Reopen the directory to see changes."
@@ -168,7 +174,7 @@ impl ByosPathArgs {
     }
 
     pub(super) fn disconnect(&self) -> Result<i32> {
-        let (client, path) = live_target(&self.path)?;
+        let (client, path) = live_target(&self.path, Control::Change)?;
         let row = crate::runtime_bridge::block_on(client.byos(ByosOperation::Disconnect { path }))?;
         println!("{}", report("Disconnected", &row.ok_or_else(unanswered)?));
         println!(
@@ -200,9 +206,9 @@ fn report(action: &str, row: &ByosAttachmentStatus) -> String {
 fn target(
     path: &Path,
     sessions: Vec<LocalDiagnosticsDiscovery>,
+    control: Control,
 ) -> Result<(LocalDiagnosticsDiscovery, String)> {
-    let invalid =
-        || anyhow!("BYOS unavailable. Specify an absolute path inside a writable live mount.");
+    let invalid = || anyhow!("BYOS unavailable. Specify an absolute path inside a live mount.");
     ensure!(
         path.is_absolute() && !path.components().any(|c| c == Component::ParentDir),
         invalid()
@@ -220,9 +226,10 @@ fn target(
             (*depth, utils::is_live_session(session), !session.read_only)
         })
         .ok_or_else(invalid)?;
+    ensure!(utils::is_live_session(&session), invalid());
     ensure!(
-        utils::is_live_session(&session) && !session.read_only,
-        invalid()
+        matches!(control, Control::Refresh) || !session.read_only,
+        "Changing attachments requires a writable live mount."
     );
     let original = utils::normalize_mount_point(path.to_str().ok_or_else(invalid)?);
     let components: Vec<_> = Path::new(&original)
@@ -333,7 +340,7 @@ mod tests {
             auth_token: "fixture".into(),
         };
         for path in ["slot", "/mount", "/mount2/slot", "/mount/../slot"] {
-            assert!(target(Path::new(path), vec![session.clone()]).is_err());
+            assert!(target(Path::new(path), vec![session.clone()], Control::Change).is_err());
         }
         // Same-depth tie prefers the live writable session over a stale or read-only duplicate.
         let mut stale_same_depth = session.clone();
@@ -342,6 +349,7 @@ mod tests {
         let (picked, rel) = target(
             Path::new("/mount/slot"),
             vec![session.clone(), stale_same_depth],
+            Control::Change,
         )
         .unwrap();
         assert_eq!(
@@ -352,12 +360,14 @@ mod tests {
         let outer = session.clone();
         session.mount_point = "/mount/nested".into();
         let path = Path::new("/mount/nested/Renders/Slot ");
-        let resolve = |inner| target(path, vec![inner, outer.clone()]);
+        let resolve = |inner| target(path, vec![inner, outer.clone()], Control::Change);
         assert_eq!(resolve(session.clone()).unwrap().1, "Renders/Slot ");
         session.read_only = true;
+        assert!(target(path, vec![session.clone()], Control::Refresh).is_ok());
         assert!(resolve(session.clone()).is_err());
         session.read_only = false;
         session.cache_path = "/cache/snapshot-v2/mount-runtime/smount-test".into();
+        assert!(target(path, vec![session.clone()], Control::Refresh).is_err());
         assert!(resolve(session).is_err());
     }
 }

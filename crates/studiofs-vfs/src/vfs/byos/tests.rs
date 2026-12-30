@@ -385,8 +385,8 @@ fn pending_list_is_shared_and_does_not_block_ordinary_io() {
         view.refresh().unwrap();
         view.provider.hold.store(false, Ordering::Relaxed);
         view.provider.release.notify_one();
-        assert!(a.await.is_err());
-        assert!(b.await.is_err());
+        assert!(a.await.is_ok());
+        assert!(b.await.is_ok());
         assert!(view.page(view.root, None, 1).await.is_ok());
         assert_eq!(view.provider.calls.load(Ordering::Relaxed), 4);
     });
@@ -2017,4 +2017,54 @@ async fn inventory_key_and_scan_byte_limits() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn refresh_restarts_lookup_getattr_and_enumeration_on_one_new_flight() {
+    fixture(async |vfs, parent| {
+        let view = view(vfs, parent);
+        let file = view.lookup(view.root, b"z").await.unwrap();
+        view.refresh().unwrap();
+        view.provider.hold.store(true, Ordering::Relaxed);
+        let before = view.provider.calls.load(Ordering::Relaxed);
+        let mut lookup = std::pin::pin!(view.lookup(view.root, b"new"));
+        let mut attr = std::pin::pin!(view.getattr(file.ino));
+        let mut list = std::pin::pin!(view.entries(view.root, true));
+        assert!(futures::poll!(&mut lookup).is_pending());
+        assert!(futures::poll!(&mut attr).is_pending());
+        assert!(futures::poll!(&mut list).is_pending());
+        view.refresh().unwrap();
+        view.provider.uploaded.store(true, Ordering::Relaxed);
+        view.provider.hold.store(false, Ordering::Relaxed);
+        view.provider.release.notify_one();
+        let (lookup, attr, list) = tokio::join!(lookup, attr, list);
+        assert_eq!(file.ino, attr.unwrap().ino);
+        let new = lookup.unwrap().ino;
+        assert!(list.unwrap().0.iter().any(|e| e.ino == new));
+        // One interrupted page, then the full three-page scan.
+        assert_eq!(view.provider.calls.load(Ordering::Relaxed) - before, 4);
+    });
+}
+
+#[test]
+fn repeated_refresh_is_retryable_but_reconnect_fences_pending_lookup() {
+    fixture(async |vfs, parent| {
+        let view = view(vfs, parent);
+        view.provider.hold.store(true, Ordering::Relaxed);
+        let mut lookup = std::pin::pin!(view.lookup(view.root, b"z"));
+        for _ in 0..2 {
+            assert!(futures::poll!(&mut lookup).is_pending());
+            view.refresh().unwrap();
+            view.provider.release.notify_one();
+        }
+        assert!(matches!(lookup.await, Err(VfsError::WouldBlock)));
+        let mut pending = std::pin::pin!(view.lookup(view.root, b"z"));
+        assert!(futures::poll!(&mut pending).is_pending());
+        let ticket = view.suspend();
+        assert!(view.resume_verified(&ticket, view.identity));
+        view.provider.hold.store(false, Ordering::Relaxed);
+        view.provider.release.notify_one();
+        assert!(matches!(pending.await, Err(VfsError::Io(e)) if e.kind()==ErrorKind::NotFound));
+        assert_eq!(view.provider.calls.load(Ordering::Relaxed), 3);
+    });
 }

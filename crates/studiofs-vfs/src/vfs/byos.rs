@@ -455,25 +455,37 @@ impl<'a, P: Provider> Projection<'a, P> {
         cache.reclaim_retired(&self.gate).await
     }
 
-    async fn run<T>(
-        &self,
-        op: impl AsyncFnOnce(&Epoch<P::Identity>) -> VfsResult<T>,
-    ) -> VfsResult<T> {
-        let epoch = self.epoch()?;
-        let result = if self.immediate {
-            // The synchronous caller polls once and never needs a Tokio timer.
-            op(&epoch).await
-        } else {
-            tokio::time::timeout(super::REMOTE_OBJECT_IO_TIMEOUT, op(&epoch))
-                .await
-                .unwrap_or_else(|_| Err(io(ErrorKind::TimedOut)))
+    async fn run<T>(&self, op: impl AsyncFn(&Epoch<P::Identity>) -> VfsResult<T>) -> VfsResult<T> {
+        let mut epoch = self.epoch()?;
+        let request = async {
+            let mut retried = false;
+            loop {
+                let result = op(&epoch).await;
+                self.access()?;
+                let state = self.active.lock();
+                let live = state.live()?;
+                if Arc::ptr_eq(&epoch, live) {
+                    return result;
+                }
+                if !Arc::ptr_eq(&epoch.connection, &live.connection) {
+                    return Err(hidden());
+                }
+                if retried {
+                    return Err(VfsError::WouldBlock);
+                }
+                epoch = live.clone();
+                retried = true;
+            }
         };
-        self.access()?;
-        let state = self.active.lock();
-        if !Arc::ptr_eq(&epoch, state.live()?) {
-            return Err(hidden());
+        if self.immediate {
+            // Synchronous callers poll once, sometimes outside a runtime.
+            request.await
+        } else {
+            // A local refresh cannot extend the provider deadline.
+            tokio::time::timeout(super::REMOTE_OBJECT_IO_TIMEOUT, request)
+                .await
+                .map_err(|_| io(ErrorKind::TimedOut))?
         }
-        result
     }
 
     fn node(&self, ino: Ino) -> VfsResult<Node> {

@@ -814,6 +814,7 @@ fn live_read_only_mount_serves_attachments_and_refuses_changes() {
             // ...but still projects and reads the shared read-only attachment.
             eventually(async || root(&ro_vfs, shared).await.is_ok()).await;
             let media = root(&ro_vfs, shared).await.unwrap().ino;
+            ro_vfs.refresh_external_listing("shared/media").unwrap();
             let clip = callback(&ro_vfs, move |vfs| vfs.lookup(media, b"clip.mov"))
                 .await
                 .unwrap();
@@ -1297,5 +1298,17 @@ fn live_projection_acl_changes_refuse_before_metadata() {
             ),
             "{results:?}"
         );
+    });
+}
+
+#[test]
+fn live_projection_refresh_folds_slot_without_provider_io() {
+    run(async |a, _, _, _, source| {
+        a.connect_external("shared/Média".into(), source.at("camera"), keys())
+            .await
+            .unwrap();
+        let before = source.requests.load(Ordering::SeqCst);
+        a.refresh_external_listing("shared/ME\u{301}DIA").unwrap();
+        assert_eq!(source.requests.load(Ordering::SeqCst), before);
     });
 }
