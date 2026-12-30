@@ -190,7 +190,17 @@ Do not install a speculative local binding.
   Use ordinary replay semantics to count shared children. A concurrent
   mkdir can merge with a peer directory through lowercase lookup without
   Unicode normalization. A rename destination is exact and may create a
-  case sibling. Resolve the source by identity when its spelling differs.
+  case sibling. Resolve the rename source by identity when its spelling
+  differs. For a moved alias, count the canonical directory's children
+  and keep its owner and permissions. For rmdir, honor both the inode
+  removal and the exact name removal that survive alias resolution. A
+  stale removal may therefore unlink a replacement at the same key.
+  On an activated volume, close the replay batch after a directory
+  replaces another directory. Replay resolves each rename against the
+  batch's final namespace. Finishing the replacement first lets serving
+  retire the displaced entry before the new directory moves again.
+  Consecutive batches can still be applied in one page and one local
+  transaction.
   The attachment reservation key is unsuitable for counting these names.
   A held range pins the volume acknowledgement. Already published siblings
   can complete and their rows can be pruned. Ordinary volumes create none
