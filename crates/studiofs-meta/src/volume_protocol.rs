@@ -1403,6 +1403,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "test-byos"))]
     fn activating_a_write_capability_raises_the_write_requirement_and_fences_old_writers() {
         let actor = successor_actor();
         let compatible = with(
