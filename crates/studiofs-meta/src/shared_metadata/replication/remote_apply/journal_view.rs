@@ -47,6 +47,15 @@ impl ReplayJournal {
             [seqs.partition_point(|seq| *seq < start)..seqs.partition_point(|seq| *seq < end)])
     }
 
+    // range() initializes the same keyed page before these keys are used.
+    pub(super) fn keys(&self, start: u64, end: u64) -> &[u64] {
+        if start >= end {
+            return &[];
+        }
+        let (seqs, _) = self.rows.get().expect("range initialized journal");
+        &seqs[seqs.partition_point(|seq| *seq < start)..seqs.partition_point(|seq| *seq < end)]
+    }
+
     pub(super) fn into_suffix(
         self,
         txn: &RedbWriteTransaction<'_>,

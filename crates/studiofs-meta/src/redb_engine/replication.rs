@@ -1,4 +1,5 @@
 use super::*;
+use crate::shared_metadata::replication::local_state::LocalEventRange;
 
 pub(crate) struct PendingLocalNamespaceState {
     pub(crate) bindings: HashMap<Vec<u8>, Option<DirEntryValue>>,
@@ -1182,6 +1183,18 @@ impl RedbMetaEngine {
         &self,
         start_seq: u64,
         end_seq: u64,
+        check: impl FnMut() -> MetaResult<()>,
+    ) -> MetaResult<Vec<crate::events::MetaEvent>> {
+        self.read_journal_rows(start_seq, end_seq, &mut Vec::new(), check)
+    }
+
+    // Dense logs use implicit offsets. Materialize keys only on encountering
+    // a gap, e.g. after pruning completed intervals behind a quarantine.
+    pub(crate) fn read_journal_rows(
+        &self,
+        start_seq: u64,
+        end_seq: u64,
+        keys: &mut Vec<u64>,
         mut check: impl FnMut() -> MetaResult<()>,
     ) -> MetaResult<Vec<crate::events::MetaEvent>> {
         if end_seq <= start_seq {
@@ -1197,7 +1210,14 @@ impl RedbMetaEngine {
             .map_err(|e| MetaError::Storage(e.to_string()))?
         {
             check()?;
-            let (_seq, bytes) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
+            let (seq, bytes) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
+            let expected = start_seq.max(1).saturating_add(out.len() as u64);
+            if keys.is_empty() && seq.value() != expected {
+                keys.extend(start_seq.max(1)..expected);
+            }
+            if !keys.is_empty() || seq.value() != expected {
+                keys.push(seq.value());
+            }
             let ev = crate::events::decode_event(bytes.value())?;
             out.push(ev);
         }
@@ -1782,9 +1802,19 @@ impl RedbMetaEngine {
     /// resurrect the removed inode through the base row, or leave a row the removal
     /// cannot clear. A rename keeps its dentry move when its entry and parents are live,
     /// but drops attr payloads for tombstoned inodes.
+    #[cfg(test)]
     pub(crate) fn apply_replica_serving_state_for_pending_replay(
         &self,
         events: &[crate::events::MetaEvent],
+    ) -> MetaResult<()> {
+        self.apply_pending_serving_state(events, &[], &[])
+    }
+
+    pub(crate) fn apply_pending_serving_state(
+        &self,
+        events: &[crate::events::MetaEvent],
+        held: &[crate::shared_metadata::replication::local_state::LocalEventRange],
+        completed: &[crate::shared_metadata::replication::local_state::LocalEventRange],
     ) -> MetaResult<()> {
         if events.is_empty() {
             return Ok(());
@@ -1814,6 +1844,7 @@ impl RedbMetaEngine {
             live_events
         };
         Self::apply_replica_serving_state_in_txn_with(&txn, &live_events, true, true)?;
+        Self::reconcile_held_parents(&txn, held, completed)?;
         Self::sync_replayed_inode_lifecycles_in_txn(&txn, &live_events)?;
         let scratch_outcome =
             self.reconcile_scratch_after_tracked_mutations_in_txn(&txn, &pre_scratch)?;
@@ -3490,7 +3521,7 @@ impl RedbMetaEngine {
     /// of the completed `ranges`, inside an existing write transaction.
     pub(crate) fn clear_base_replacements_in_ranges_in_txn(
         txn: &redb::WriteTransaction,
-        ranges: &[crate::shared_metadata::replication::local_state::LocalEventRange],
+        ranges: &[LocalEventRange],
     ) -> MetaResult<()> {
         if ranges.is_empty() {
             return Ok(());
@@ -3527,10 +3558,11 @@ impl RedbMetaEngine {
     pub(crate) fn persist_flushed_and_clear_base_replacements(
         &self,
         flushed_event_seq: Option<u64>,
-        ranges: &[crate::shared_metadata::replication::local_state::LocalEventRange],
+        ranges: &[LocalEventRange],
+        recovery: Option<[&[LocalEventRange]; 3]>,
     ) -> MetaResult<()> {
         let prune_below = flushed_event_seq.unwrap_or(0);
-        if flushed_event_seq.is_none() {
+        if flushed_event_seq.is_none() && recovery.is_none() {
             let applies = self
                 .pending_base_replacement_seqs()?
                 .iter()
@@ -3553,9 +3585,12 @@ impl RedbMetaEngine {
         }
         Self::prune_acknowledged_base_replacements_in_txn(&txn, prune_below)?;
         Self::clear_base_replacements_in_ranges_in_txn(&txn, ranges)?;
+        if let Some([held, completed, local_only]) = recovery {
+            Self::save_attachment_progress(&txn, held, completed, local_only)?;
+        }
         txn.commit()
             .map_err(|e| MetaError::Storage(e.to_string()))?;
-        if flushed_event_seq.is_some() {
+        if flushed_event_seq.is_some() || recovery.is_some() {
             self.publication_progress.notify_waiters();
         }
         Ok(())

@@ -630,6 +630,7 @@ fn request(
         fence,
         batches,
         retained_publication_digest: None,
+        attachment_cut: None,
         payload_watermark: None,
     }
 }

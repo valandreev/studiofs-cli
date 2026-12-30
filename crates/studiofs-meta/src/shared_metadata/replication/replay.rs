@@ -13,7 +13,7 @@ use super::coordinator::elapsed_micros;
 #[cfg(test)]
 use super::journal::CatchUpFaultPoint;
 use super::journal::LocalJournal;
-use super::local_state::write_replay_position_in_txn;
+use super::local_state::{merge_local_event_ranges, write_replay_position_in_txn};
 use super::remote_apply::{
     DecodedReplayBatch, OverlayConflictSets, RecentFlush, RemoteApplyCoordinator,
     RemoteReplayApplyContext, RemoteReplayApplyOutcome, RemoteReplayExecution,
@@ -311,7 +311,13 @@ impl LocalJournal<'_> {
                 scratch_reconciliation: Default::default(),
             });
         }
-        let (local_event_ack_barrier, published_prefixes, published_ranges, local_only_completed) = {
+        let (
+            local_event_ack_barrier,
+            mut published_prefixes,
+            mut published_ranges,
+            local_only_completed,
+            sparse,
+        ) = {
             let progress = self.local_event_progress.lock().map_err(|_| {
                 MetaError::Storage("pg local event progress lock poisoned".to_string())
             })?;
@@ -320,10 +326,40 @@ impl LocalJournal<'_> {
                 progress.published_prefixes.clone(),
                 progress.published.clone(),
                 progress.local_only_completed.clone(),
+                !progress.quarantined.is_empty(),
             )
         };
-        let local_event_overlay_exclusions = self.local_event_overlay_exclusions()?;
+        let mut local_event_overlay_exclusions = self.local_event_overlay_exclusions()?;
         let txn = self.local.begin_write_txn()?;
+        // An identical later ACL edit is not evidence of publication.
+        // Only the pre-dispatch journal keys are recoverable after a crash.
+        let mut recovered = Vec::new();
+        if sparse {
+            let proof = crate::RedbMetaEngine::sparse_dispatch(
+                &txn,
+                batches.last().expect("nonempty page").batch_version,
+            )?;
+            for batch in &batches {
+                if !batch.is_self_batch {
+                    continue;
+                }
+                if let Some(record) = proof.iter().find(|p| p.version == batch.batch_version)
+                    && record.matches(&batch.events)?
+                {
+                    recovered.extend_from_slice(&record.ranges);
+                    if !published_prefixes
+                        .iter()
+                        .any(|(v, _)| *v == batch.batch_version)
+                    {
+                        published_prefixes.push((batch.batch_version, record.ranges.clone()));
+                    }
+                }
+            }
+            published_ranges.extend_from_slice(&recovered);
+            merge_local_event_ranges(&mut published_ranges);
+            local_event_overlay_exclusions.extend_from_slice(&recovered);
+            merge_local_event_ranges(&mut local_event_overlay_exclusions);
+        }
         let result = RemoteApplyCoordinator::new(self.local)
             .with_local_event_ack_barrier(local_event_ack_barrier)
             .with_local_event_overlay_exclusions(local_event_overlay_exclusions)
@@ -352,6 +388,33 @@ impl LocalJournal<'_> {
         )?;
         if outcome.flushed_event_seq.is_some() || completed_seq > flushed_event_seq {
             outcome.flushed_event_seq = Some(completed_seq);
+        }
+        if local_event_ack_barrier.is_some() {
+            let progress = self
+                .local_event_progress
+                .lock()
+                .map_err(|_| MetaError::Storage("local journal progress poisoned".into()))?;
+            if !progress.quarantined.is_empty() {
+                let mut completed = progress.completed.clone();
+                completed.extend_from_slice(&recovered);
+                for (version, ranges) in &progress.published_prefixes {
+                    if *version <= outcome.max_version {
+                        completed.extend_from_slice(ranges);
+                    }
+                }
+                super::local_state::merge_local_event_ranges(&mut completed);
+                crate::RedbMetaEngine::reconcile_held_parents(
+                    &txn,
+                    &progress.quarantined,
+                    &completed,
+                )?;
+                crate::RedbMetaEngine::save_attachment_progress(
+                    &txn,
+                    &progress.quarantined,
+                    &completed,
+                    &progress.local_only_completed,
+                )?;
+            }
         }
         if let Err(error) = write_replay_position_in_txn(&txn, &outcome) {
             if let Err(abort_error) = txn.abort() {
@@ -395,11 +458,22 @@ impl LocalJournal<'_> {
         })?;
         self.local
             .finish_scratch_reconciliation(outcome.scratch_reconciliation)?;
+        if !recovered.is_empty() {
+            let mut progress = self
+                .local_event_progress
+                .lock()
+                .map_err(|_| MetaError::Storage("progress lock poisoned".into()))?;
+            progress.completed.extend(recovered);
+            merge_local_event_ranges(&mut progress.completed);
+        }
         self.publish_replay_position(&outcome);
         self.trim_local_event_progress_before_locked(
             self.flushed_event_seq.load(Ordering::SeqCst),
             outcome.max_version,
         )?;
+        if sparse {
+            self.local.publication_progress.notify_waiters();
+        }
         Ok(outcome)
     }
 }

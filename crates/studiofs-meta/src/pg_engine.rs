@@ -1309,6 +1309,9 @@ impl PgMetaEngine {
     }
 
     fn record_remote_operation_result<T>(&self, result: MetaResult<T>) -> MetaResult<T> {
+        if matches!(result, Err(MetaError::TargetChanged)) {
+            return result;
+        }
         // Cancellation supplies no new evidence about remote reachability or identity.
         if let Err(error @ MetaError::WorkerShutdownCancelled) = &result {
             self.record_pg_sync_failure(error);
@@ -1690,6 +1693,7 @@ impl PgMetaEngine {
             };
         let backend_kind = backend.backend_kind();
         let metadata_invalidation_notify = Arc::clone(&local.invalidation_notify);
+        let local_event_progress = local.attachment_progress()?;
         let engine = Arc::new(Self {
             local,
             backend,
@@ -1712,7 +1716,7 @@ impl PgMetaEngine {
             // after a lost-reply publication whose events are still in the
             // restored journal, so the first publication replays to head.
             replay_before_publish: AtomicBool::new(true),
-            local_event_progress: Mutex::new(LocalEventProgress::default()),
+            local_event_progress: Mutex::new(local_event_progress),
             local_position_lock: Mutex::new(()),
             replication_lock: Mutex::new(()),
             poll_interval: Duration::from_secs(poll_secs),

@@ -88,6 +88,7 @@ struct Snapshot {
     progress: Arc<PublicationProgress>,
     watch: Arc<PublicationWatch>,
     targets: HashMap<Ino, Target>,
+    captured: std::collections::HashSet<Ino>,
     incomplete: bool,
     skipped: usize,
     unflushed: usize,
@@ -229,11 +230,13 @@ impl StudioVfs {
                     .contains(&(ino, *epoch));
         }
         let mut targets = HashMap::new();
+        let mut captured = std::collections::HashSet::new();
         let mut unflushed = 0;
         let mut incomplete = false;
         let mut failed = false;
         let (walk, initial) = self
             .walk_status(root, budget, cancel, false, |ino, obs| {
+                captured.insert(ino);
                 failed |= obs.status().state == PathSyncState::Error;
                 let Some(sample) = &obs.sample else {
                     incomplete = true;
@@ -293,6 +296,7 @@ impl StudioVfs {
             progress,
             watch,
             targets,
+            captured,
             incomplete,
             skipped: walk.skipped,
             unflushed,
@@ -331,7 +335,10 @@ impl StudioVfs {
             let changed = snapshot.progress.notified();
             let cleanup = self.barriers.cleanup.notified();
             let mut awaiting_cleanup = false;
-            let step = snapshot.evaluate(self, ack(), &mut awaiting_cleanup);
+            let step = snapshot.evaluate(self, ack(), &mut awaiting_cleanup, |boundary| {
+                self.sync_meta()
+                    .path_publication(&snapshot.captured, boundary)
+            });
             if step.outcome != BarrierOutcome::Progress {
                 self.barriers.snapshots.lock().remove(&token);
                 return Ok(step);
@@ -357,12 +364,34 @@ impl StudioVfs {
     }
 }
 
+#[cfg(test)]
+impl StudioVfs {
+    pub(super) fn evaluate_with_proof(
+        &self,
+        token: BarrierToken,
+        ack: Option<LocalOutboundAckSnapshot>,
+        proof: impl FnOnce(
+            u64,
+        )
+            -> studiofs_meta::engine::MetaResult<studiofs_meta::engine::PathPublication>,
+    ) -> BarrierProgress {
+        self.barriers
+            .resume(token)
+            .unwrap()
+            .evaluate(self, ack, &mut false, proof)
+    }
+}
+
 impl Snapshot {
     fn evaluate(
         &self,
         vfs: &StudioVfs,
         ack: Option<LocalOutboundAckSnapshot>,
         awaiting_cleanup: &mut bool,
+        proof: impl FnOnce(
+            u64,
+        )
+            -> studiofs_meta::engine::MetaResult<studiofs_meta::engine::PathPublication>,
     ) -> BarrierProgress {
         let mut step = BarrierProgress {
             outcome: BarrierOutcome::Progress,
@@ -393,7 +422,7 @@ impl Snapshot {
                 .deferred
                 .degraded
                 .load(Ordering::Acquire);
-        let cursor = ack
+        let mut cursor = ack
             .filter(|a| {
                 a.durable_cursor > 0
                     && a.durable_cursor <= a.local_event_end
@@ -401,6 +430,22 @@ impl Snapshot {
             })
             .map(|a| a.durable_cursor);
         unavailable |= cursor.is_none();
+        let mut quarantined = false;
+        let boundary = self
+            .targets
+            .iter()
+            .filter(|(_, target)| !target.published)
+            .filter_map(|(&ino, _)| self.watch.finalization_end(ino))
+            .fold(self.initial, u64::max);
+        if cursor.is_some_and(|c| c < boundary) {
+            use studiofs_meta::engine::PathPublication;
+            match proof(boundary) {
+                Ok(PathPublication::Quarantined) => quarantined = true,
+                Ok(PathPublication::Completed) => cursor = Some(boundary),
+                Ok(PathPublication::Cursor) => (),
+                Err(_) => unavailable = true,
+            }
+        }
         let mut uploading = false;
         let mut publishing = false;
         if vfs
@@ -469,7 +514,10 @@ impl Snapshot {
                 .and_then(|n| n.checked_add(target.bytes));
         }
         step.metadata_gap = cursor.map(|c| required.saturating_sub(c));
-        if self.failed.load(Ordering::Acquire) {
+        if quarantined {
+            step.outcome = BarrierOutcome::Error;
+            step.reasons.push(Reason::ByosQuarantine);
+        } else if self.failed.load(Ordering::Acquire) {
             step.outcome = BarrierOutcome::Error;
             step.reasons.push(Reason::SyncFailed);
         } else {

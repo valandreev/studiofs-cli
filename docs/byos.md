@@ -6,14 +6,42 @@ and Valkey. On a live mount, the feature check refuses `byos-connect`,
 attachment credentials. See [ADR 0024](adr/0024-byos-attachment-contract.md) for the
 remaining release requirements.
 
-The planned feature would show an S3-compatible bucket or prefix as a shared
-read-only directory. StudioFS would read objects on demand and leave the
+The test build can show an S3-compatible bucket or prefix as a shared
+read-only directory. StudioFS reads objects on demand and leaves the
 originals at the source. External writes, offline access or connection,
 Dropbox and Google Drive are outside the scope of BYOS v1.
 
-Under the [planned compatibility policy](roadmap.md), only a volume explicitly
-enabled for BYOS would require BYOS-capable StudioFS 0.3.6 or later on every
+Under the [BYOS exception](adr/0024-byos-attachment-contract.md), only a volume explicitly
+enabled for BYOS requires BYOS-capable StudioFS 0.3.6 or later on every
 client. Ordinary volumes keep the [rolling compatibility window](persisted-format-compatibility.md).
+
+Activation is irreversible. Disconnect retires the attachment permanently.
+Connecting again at the same name creates a new identity and generation.
+Even after the last disconnect, all clients still need both BYOS capabilities.
+
+## Conflicts and recovery
+
+An offline client can create the same name another mount connects. The first
+shared commit wins. A losing ordinary entry stays local with its dependent
+edits. Independent writes can publish. Check `studiofs status <volume> --verbose`
+for quarantined journal events, including after disconnect. Stop an incompatible
+client, preserve its entire local metadata directory and payload cache together,
+and reopen with a capable build. Recover the local files explicitly before
+retiring the cache. There is no automatic conflict resolution or command to
+clear this quarantine.
+
+While any edits are held, the volume remains unsafe to discard. The sync
+safety report includes `byos_quarantine`. A `studiofs wait-synced <path>`
+request for a held file, a path below a held rename or its containing
+directory fails with this reason in JSON. A completed sibling can report synced even while the volume needs
+recovery. Pruning may reclaim completed journal entries. It leaves the held
+entries and their local data available after restart.
+
+## Snapshots
+
+Mutable bucket contents are never captured. `studiofs smount` shows the
+attachment roots recorded at snapshot creation as unavailable placeholders.
+It never follows a later connection or reads live external objects.
 
 The following command, status and limit descriptions cover the unreleased
 design. Native macOS and Windows behavior still needs qualification.

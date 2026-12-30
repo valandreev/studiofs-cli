@@ -617,6 +617,7 @@ pub(crate) fn publish_projected_event_batches_via_port<A, F, R, M>(
     events: Vec<MetaEvent>,
     event_seqs: Option<&[u64]>,
     payload_watermark: Option<PayloadUploadWatermark>,
+    attachment_cut: Option<crate::shared_metadata::types::AttachmentCut>,
     oversized_event_span: &mut Option<std::ops::Range<usize>>,
     acquire_session: A,
     force_refresh_session: F,
@@ -672,9 +673,55 @@ where
         })
         .unwrap_or_default();
 
-    let retained_publication_digest = publication_digest(client_id, &events)?;
-    let batches: Vec<EncodedEventBatch> =
-        split_projected_event_batches(events, client_id, max_response_bytes, oversized_event_span)?;
+    // Sparse publication can merge or move a peer directory in one
+    // batch and reuse its name in the next. A corrected postcard integer
+    // can itself change a split. Recheck the cuts before sealing the
+    // digest and dispatch record. Each pass must settle another prefix.
+    let mut widths = if cfg!(feature = "test-byos")
+        && attachment_cut.is_some()
+        && event_seqs.is_some()
+        && !local.attachment_progress()?.quarantined.is_empty()
+    {
+        Some(vec![events.len()])
+    } else {
+        None
+    };
+    let mut settled = 0;
+    let mut events = events;
+    let (batches, retained_publication_digest) = loop {
+        if let Some(widths) = &widths {
+            local.project_directory_links(&mut events, widths)?;
+        }
+        let digest = publication_digest(client_id, &events)?;
+        let batches = split_projected_event_batches(
+            events,
+            client_id,
+            max_response_bytes,
+            oversized_event_span,
+            attachment_cut.is_some(),
+        )?;
+        let Some(previous) = &mut widths else {
+            break (batches, digest);
+        };
+        let actual: Vec<_> = batches.iter().map(|batch| batch.events.len()).collect();
+        if *previous == actual {
+            break (batches, digest);
+        }
+        let prefix = previous
+            .iter()
+            .zip(&actual)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if prefix < settled {
+            return Err(MetaError::TargetChanged);
+        }
+        settled = prefix + 1;
+        *previous = actual;
+        events = batches
+            .into_iter()
+            .flat_map(|batch| batch.events.into_iter().map(|e| e.event))
+            .collect();
+    };
 
     // Publication fence: an unclean shutdown keeps only durable commits, so
     // make the published journal durable first. A recovered image then
@@ -687,6 +734,10 @@ where
 
         let mut attempt = 0_u8;
         loop {
+            // A lease refresh across activation must rebuild the journal selection.
+            if session.protocol().byos_activated() != attachment_cut.is_some() {
+                return Err(MetaError::TargetChanged);
+            }
             // Encodings are chosen per attempt: a refreshed session may carry a new policy.
             let batches = batches_for_protocol(&batches, &upgrade_indices, session.protocol())?;
             let publishable = crate::events::ensure_publishable(
@@ -712,6 +763,9 @@ where
                         .map(|()| PublishRemoteOutcome::NegotiationRejected(negotiation_error)))
                 }))?,
                 Ok(()) => {
+                    if let (Some(cut), Some(seqs)) = (attachment_cut, event_seqs) {
+                        local.prepare_sparse_dispatch(cut.head, &batches, seqs)?;
+                    }
                     let request = PublishEventBatchRequest {
                         volume_id,
                         client_id: client_id.to_owned(),
@@ -719,6 +773,7 @@ where
                         fence,
                         batches: batches.clone(),
                         retained_publication_digest,
+                        attachment_cut,
                         payload_watermark,
                     };
                     run_async(Box::pin(async move {

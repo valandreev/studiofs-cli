@@ -25,7 +25,7 @@ pub(super) async fn capture(
     checkpoint: ServingCheckpoint,
 ) -> MetaResult<Option<Pin>> {
     let expanded: bool = tx
-        .query_one("SELECT to_regclass('byos_v1_state') IS NOT NULL", &[])
+        .query_one(crate::pg_engine::byos::HAS_STATE, &[])
         .await
         .map_err(|_| invalid())?
         .get(0);

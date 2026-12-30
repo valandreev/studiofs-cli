@@ -180,11 +180,34 @@ impl Slot {
             && !self.name.iter().any(|c| matches!(c, 0 | b'/' | b'\\'))
     }
 }
-fn fold_slot_name(name: &[u8]) -> Vec<u8> {
+pub(crate) fn fold_slot_name(name: &[u8]) -> Vec<u8> {
     use unicode_normalization::UnicodeNormalization;
     let normalized = String::from_utf8_lossy(name).nfc().collect::<String>();
     crate::fold_dentry_name(normalized.as_bytes()).into_owned()
 }
+/// One validated projection per mounted engine. The ordinary namespace
+/// is always read at the new H. Only the attachment history depends on R.
+#[derive(Default)]
+pub(crate) struct PublicationCache(std::sync::Mutex<Option<std::sync::Arc<Image>>>);
+impl PublicationCache {
+    pub(crate) fn get(&self, revision: u64) -> Option<std::sync::Arc<Image>> {
+        self.0
+            .lock()
+            .ok()?
+            .as_ref()
+            .filter(|image| image.cut.revision == revision)
+            .cloned()
+    }
+
+    pub(crate) fn install(&self, image: Image) -> std::sync::Arc<Image> {
+        let image = std::sync::Arc::new(image);
+        if let Ok(mut cache) = self.0.lock() {
+            *cache = Some(image.clone());
+        }
+        image
+    }
+}
+
 impl Image {
     pub(crate) fn empty(cut: Cut) -> Self {
         Self {

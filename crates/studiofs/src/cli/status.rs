@@ -494,6 +494,12 @@ fn format_sync_progress(diagnostics: &PgSyncDiagnostics) -> String {
 }
 
 fn print_pg_sync_diagnostics(diagnostics: &PgSyncDiagnostics) {
+    if diagnostics.byos_quarantined_events != 0 {
+        println!(
+            "  BYOS conflict:          {} unpublished journal events quarantined. Preserve this cache for explicit recovery.",
+            diagnostics.byos_quarantined_events
+        );
+    }
     let refresh_state = if diagnostics.checkpoint.refresh_needed {
         "needed"
     } else {

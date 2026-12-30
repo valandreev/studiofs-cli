@@ -165,6 +165,35 @@ pub(crate) fn projected_event_group_len(events: &[MetaEvent], start: usize) -> u
     }
 }
 
+/// Directory creation and removal each journal three rows. The parent
+/// snapshot can precede the binding. Projection and batching must use
+/// the same cut, or a replay page can expose a count without its child.
+pub(crate) fn directory_group_len(events: &[MetaEvent]) -> usize {
+    use crate::FileType;
+    use MetaEvent::*;
+    match events {
+        [
+            SetAttr { attr: child },
+            SetAttr { attr: p },
+            AddEntry { parent, entry, .. },
+            ..,
+        ]
+        | [
+            SetAttr { attr: child },
+            AddEntry { parent, entry, .. },
+            SetAttr { attr: p },
+            ..,
+        ] if entry.kind == FileType::Directory && child.ino == entry.ino && p.ino == *parent => 3,
+        [
+            SetAttr { attr: p },
+            RemoveAttr { ino },
+            RemoveEntry { parent, .. },
+            ..,
+        ] if p.kind == FileType::Directory && p.ino == *parent && *ino != *parent => 3,
+        _ => 1,
+    }
+}
+
 /// Splits projected events into replay-bounded [`EncodedEventBatch`]es while
 /// keeping every retained child-purge group atomic within a single batch.
 ///
@@ -175,6 +204,7 @@ pub(crate) fn split_projected_event_batches(
     client_id: &str,
     max_response_bytes: i64,
     oversized_event_span: &mut Option<Range<usize>>,
+    protect_directories: bool,
 ) -> MetaResult<Vec<EncodedEventBatch>> {
     let mut batches = Vec::new();
     let batch_capacity = events.len().min(EVENT_INSERT_CHUNK_SIZE);
@@ -184,7 +214,10 @@ pub(crate) fn split_projected_event_batches(
 
     let mut event_index = 0usize;
     while event_index < events.len() {
-        let group_len = projected_event_group_len(&events, event_index);
+        let mut group_len = projected_event_group_len(&events, event_index);
+        if protect_directories && group_len == 1 {
+            group_len = directory_group_len(&events[event_index..]);
+        }
         let mut group_encoded = Vec::with_capacity(group_len);
         let mut group_response_bytes = 0_i64;
         let mut group_payload_bytes = 0_i64;
@@ -229,7 +262,17 @@ pub(crate) fn split_projected_event_batches(
         let would_exceed = batch_response_bytes
             .checked_add(group_response_bytes)
             .is_none_or(|bytes| bytes > max_response_bytes);
-        if !batch_events.is_empty() && would_exceed {
+        // Replay reconciles serving renames against the final base of
+        // each batch. If a replacement moves again in the same batch,
+        // the displaced mirror can survive until after the parent count
+        // is refreshed. Finish the replacement first, even when the
+        // next batch fits in the same replay page.
+        let replaced_directory = protect_directories
+            && matches!(batch_events.last(), Some(EncodedEvent {
+                event: MetaEvent::RenameEntry { entry, displaced_remove_attr_ino: Some(_), .. },
+                ..
+            }) if entry.kind == crate::FileType::Directory);
+        if !batch_events.is_empty() && (would_exceed || replaced_directory) {
             batches.push(EncodedEventBatch {
                 events: std::mem::take(&mut batch_events),
                 payload_bytes: batch_payload_bytes,
@@ -311,6 +354,65 @@ pub(crate) fn lost_terminal_records_in_txn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quarantine_directory_groups_do_not_straddle_the_replay_limit() {
+        use crate::schema::{DirEntryValue, InodeAttr};
+        use crate::types::FileType;
+        use MetaEvent::*;
+        let parent = SetAttr {
+            attr: InodeAttr::new_dir(2, 1, 0, 0, 0o700),
+        };
+        let mkdir = vec![
+            SetAttr {
+                attr: InodeAttr::new_dir(3, 2, 0, 0, 0o700),
+            },
+            parent.clone(),
+            AddEntry {
+                parent: 2,
+                name: b"child".to_vec(),
+                entry: DirEntryValue {
+                    ino: 3,
+                    kind: FileType::Directory,
+                },
+            },
+        ];
+        let rmdir = vec![
+            parent,
+            RemoveAttr { ino: 3 },
+            RemoveEntry {
+                parent: 2,
+                name: b"child".to_vec(),
+            },
+        ];
+        for group in [mkdir, rmdir] {
+            let limit = group
+                .iter()
+                .map(|e| {
+                    encoded_event_response_bytes(e.kind(), encode_event(e).unwrap().len(), "x")
+                        .unwrap()
+                })
+                .sum::<i64>();
+            let mut events = vec![RemoveAttr { ino: 9 }];
+            events.extend(group);
+            let ordinary =
+                split_projected_event_batches(events.clone(), "x", limit, &mut None, false)
+                    .unwrap();
+            assert!(ordinary[0].events.len() > 1);
+            let batches =
+                split_projected_event_batches(events.clone(), "x", limit, &mut None, true).unwrap();
+            assert_eq!(
+                batches.iter().map(|b| b.events.len()).collect::<Vec<_>>(),
+                [1, 3]
+            );
+            let mut span = None;
+            assert!(matches!(
+                split_projected_event_batches(events, "x", limit - 1, &mut span, true),
+                Err(MetaError::EventTooLarge { .. })
+            ));
+            assert_eq!(span, Some(1..4));
+        }
+    }
 
     #[test]
     fn rustcrypto_retained_publication_digest() {

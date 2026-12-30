@@ -128,6 +128,15 @@ pub(super) fn finish(
         }
         Ok(()) => match step.map(|s| &s.outcome) {
             Some(WaitOutcome::Synced) => ("synced", 0, "synced"),
+            Some(WaitOutcome::Error)
+                if reasons.iter().any(|reason| reason == "byos_quarantine") =>
+            {
+                (
+                    "error",
+                    4,
+                    "BYOS conflict holds unpublished work. Preserve the local metadata and payload cache for recovery.",
+                )
+            }
             Some(WaitOutcome::Error) => ("error", 4, "sticky upload error"),
             Some(WaitOutcome::Truncated) => ("truncated", 5, "node budget exceeded"),
             _ => return Err(io::Error::other("missing final wait result")),

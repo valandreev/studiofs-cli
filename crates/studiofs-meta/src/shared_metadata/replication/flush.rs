@@ -54,17 +54,20 @@ impl LocalJournal<'_> {
         let event_start = batch
             .event_start
             .max(self.flushed_event_seq.load(Ordering::SeqCst));
-        let events = self.local.read_events_range(event_start, batch.event_end)?;
+        let mut keys = Vec::new();
+        let events =
+            self.local
+                .read_journal_rows(event_start, batch.event_end, &mut keys, || Ok(()))?;
         if events.is_empty() {
             return Ok(None);
         }
-        let selected = self.select_unprocessed_local_events(event_start, &events)?;
+        let selected = self.select_unprocessed_local_events(event_start, &keys, &events)?;
         if selected.events.is_empty() {
             self.recompute_pending_state_from_local_log()?;
             return Ok(None);
         }
         let mut projected_source_event_indices = Vec::with_capacity(selected.events.len());
-        let projected = RemoteApplyCoordinator::project_local_batch_with_event_sources(
+        let mut projected = RemoteApplyCoordinator::project_local_batch_with_event_sources(
             selected.events.as_ref(),
             &mut projected_source_event_indices,
         );
@@ -105,6 +108,21 @@ impl LocalJournal<'_> {
                 })
             })
             .collect::<MetaResult<Vec<_>>>()?;
+        if cfg!(feature = "test-byos")
+            && !self
+                .local_event_progress
+                .lock()
+                .map_err(|_| MetaError::Storage("progress lock poisoned".into()))?
+                .quarantined
+                .is_empty()
+        {
+            self.local.project_directory_attributes(
+                &mut projected.events,
+                &projected_event_seqs,
+                selected.events.as_ref(),
+                &selected.ranges,
+            )?;
+        }
         let mut oversized_projected_event_span = None;
         let batch_version = match publish(
             projected.events,
@@ -146,6 +164,7 @@ impl LocalJournal<'_> {
                 self.reject_local_event_ranges(&rejected)?;
                 return Err(error);
             }
+            Err(MetaError::TargetChanged) => return Err(MetaError::TargetChanged),
             Err(error) => {
                 // A losing offline terminal receipt record is final. Retire only
                 // that record so the durable cursor can pass it once the rest of
@@ -187,6 +206,8 @@ impl LocalJournal<'_> {
         };
         // A hidden suffix after the projected prefix was not published. Leave it
         // selectable so the next batch starts at the self-ack boundary.
+        #[cfg(feature = "test-byos")]
+        crate::contract_harness::attachments::interrupted(true)?;
         let published_ranges = published_prefix.as_deref().unwrap_or(&selected.ranges);
         self.mark_local_event_ranges_published_with_prefix(
             published_ranges,
@@ -194,6 +215,8 @@ impl LocalJournal<'_> {
                 .clone()
                 .map(|ranges| (batch_version, ranges)),
         )?;
+        #[cfg(feature = "test-byos")]
+        crate::contract_harness::attachments::interrupted(false)?;
         // The replay pass acknowledges only the local prefix represented by the
         // projected batch. The remaining local-only suffix must stay replayable.
         self.recompute_pending_state_from_local_log()?;
@@ -233,6 +256,10 @@ impl LocalJournal<'_> {
             Ok(recent_flush) => {
                 self.finish_claimed_batch(batch);
                 Ok(recent_flush)
+            }
+            Err(MetaError::TargetChanged) => {
+                self.restore_pending_batch(batch);
+                Err(MetaError::TargetChanged)
             }
             Err(err @ MetaError::EventTooLarge { .. }) => {
                 self.finish_claimed_batch(batch);

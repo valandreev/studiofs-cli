@@ -10252,9 +10252,14 @@ fn production_batch_matches_each_publish_to_its_ready_size() {
         .expect("read publisher journal events");
     let projected = RemoteApplyCoordinator::project_local_batch(&journal_events);
     let mut oversized_span = None;
-    let batches =
-        split_projected_event_batches(projected.events, "publisher", i64::MAX, &mut oversized_span)
-            .expect("form production event batches");
+    let batches = split_projected_event_batches(
+        projected.events,
+        "publisher",
+        i64::MAX,
+        &mut oversized_span,
+        false,
+    )
+    .expect("form production event batches");
     assert_eq!(batches.len(), 1, "both publications must share one batch");
     let batch = batches[0]
         .events

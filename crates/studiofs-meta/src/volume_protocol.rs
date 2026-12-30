@@ -1403,6 +1403,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "test-byos"))]
     fn activating_a_write_capability_raises_the_write_requirement_and_fences_old_writers() {
         let actor = successor_actor();
         let compatible = with(
@@ -1896,6 +1897,30 @@ pub(crate) mod byos_policy {
             offline_client_policy: OfflineClientPolicy::AcceptFence,
         });
         (actor, steps)
+    }
+
+    #[cfg(feature = "test-byos")]
+    #[test]
+    fn capable_test_client_can_evaluate_the_full_activation_sequence() {
+        for backend in [MetadataBackend::Postgres, MetadataBackend::RedisCompatible] {
+            let actor = ClientCapabilities::for_backend(backend);
+            let (_, steps) = fixture(backend);
+            let mut policy = VolumeProtocol::baseline_for(backend);
+            for step in steps {
+                let report = evaluate_cutover_readiness(
+                    &policy,
+                    &step,
+                    &actor,
+                    &[],
+                    &CutoverLocalState::default(),
+                    &tests::ready_shared_state(),
+                );
+                assert!(report.is_ready(), "{:?}", report.blockers);
+                policy = report.proposed.unwrap();
+                policy.epoch = report.next_epoch;
+            }
+            assert!(policy.byos_activated());
+        }
     }
 
     #[test]

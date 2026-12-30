@@ -92,6 +92,25 @@ impl Valkey {
         })
     }
 
+    pub(crate) async fn revision(&mut self, ctx: &RemoteCallContext) -> Result<u64> {
+        let mut cmd = redis::cmd("GETRANGE");
+        cmd.arg(&self.state).arg(0).arg(19);
+        let redis::Value::BulkString(bytes) = self.link.send(cmd, false, ctx).await? else {
+            return Err(Error::Corrupt);
+        };
+        if bytes.is_empty() {
+            return Err(Error::Absent);
+        }
+        let digits = bytes.strip_prefix(b"BYV1").ok_or(Error::Corrupt)?;
+        if digits.len() != 16 || !digits.iter().all(u8::is_ascii_digit) {
+            return Err(Error::Corrupt);
+        }
+        std::str::from_utf8(digits)
+            .map_err(|_| Error::Corrupt)?
+            .parse()
+            .map_err(|_| Error::Corrupt)
+    }
+
     /// Current ordinary head, for the first empty image of a volume.
     pub(crate) async fn head(&mut self, ctx: &RemoteCallContext) -> Result<u64> {
         Ok(self.eval(self.script("read"), false, ctx).await?.0)

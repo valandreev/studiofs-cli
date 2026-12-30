@@ -329,6 +329,7 @@ struct SelfBatchPrepareInput<'a> {
     batch_events: &'a [MetaEvent],
     pending_self_batches: &'a [Vec<MetaEvent>],
     local_events: &'a [MetaEvent],
+    keys: &'a [u64],
     flushed_event_seq: u64,
     next_event_seq: u64,
 }
@@ -739,13 +740,14 @@ impl<'a> RemoteApplyCoordinator<'a> {
     fn overlay_conflicts_for_local_events(
         events: &[MetaEvent],
         event_start: u64,
+        keys: &[u64],
         excluded_ranges: &[LocalEventRange],
         execution: Option<&RemoteReplayExecution<'_>>,
     ) -> MetaResult<OverlayConflictSets> {
         if excluded_ranges.is_empty() && execution.is_none() {
             return Ok(Self::overlay_conflicts_for_events(events));
         }
-        let mut included = Self::local_event_inclusion(event_start, excluded_ranges);
+        let mut included = Self::local_event_inclusion(event_start, keys, excluded_ranges);
         let mut overlay = OverlayConflictSets::default();
         for (index, event) in events.iter().enumerate() {
             if let Some(execution) = execution {
@@ -760,14 +762,18 @@ impl<'a> RemoteApplyCoordinator<'a> {
 
     /// Returns a predicate for ascending event indexes from `event_start`
     /// (event seqs start at 1) that is true outside sorted `excluded_ranges`.
-    fn local_event_inclusion(
+    fn local_event_inclusion<'keys>(
         event_start: u64,
-        excluded_ranges: &[LocalEventRange],
-    ) -> impl FnMut(usize) -> bool + '_ {
+        keys: &'keys [u64],
+        excluded_ranges: &'keys [LocalEventRange],
+    ) -> impl FnMut(usize) -> bool + 'keys {
         let first_seq = event_start.max(1);
         let mut excluded_index = excluded_ranges.partition_point(|range| range.end <= first_seq);
         move |index| {
-            let seq = first_seq.saturating_add(index as u64);
+            let seq = keys
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| first_seq.saturating_add(index as u64));
             while excluded_ranges
                 .get(excluded_index)
                 .is_some_and(|range| range.end <= seq)
@@ -2430,10 +2436,11 @@ impl<'a> RemoteApplyCoordinator<'a> {
             return Ok(OverlayConflictSets::default());
         }
 
-        let events = local.read_events_range_with_check(start, end, || {
+        let mut keys = Vec::new();
+        let events = local.read_journal_rows(start, end, &mut keys, || {
             execution.map_or(Ok(()), RemoteReplayExecution::check)
         })?;
-        Self::overlay_conflicts_for_local_events(&events, start, excluded_ranges, execution)
+        Self::overlay_conflicts_for_local_events(&events, start, &keys, excluded_ranges, execution)
     }
 
     #[cfg(test)]
@@ -2487,6 +2494,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             pending_events,
             pending_start,
             &[],
+            &[],
             execution,
         )?;
         keys.retain(|key| !pending.xattr_keys.contains(key));
@@ -2494,26 +2502,14 @@ impl<'a> RemoteApplyCoordinator<'a> {
         RedbMetaEngine::retire_xattr_tombstones_in_txn(txn, &keys, &inodes)
     }
 
-    /// Match the local prefix before replay changes its graph, reusing the journal scan
-    /// to identify later local publications that still own the current base.
-    fn prepare_self_batch_in_txn(
-        &self,
+    /// Match split publications the same way for dense and sparse journals.
+    pub(super) fn matching_self_batch(
         txn: &RedbWriteTransaction<'_>,
-        input: &SelfBatchPrepareInput<'_>,
+        local_events: &[MetaEvent],
+        pending_self_batches: &[Vec<MetaEvent>],
+        batch_events: &[MetaEvent],
         execution: Option<&RemoteReplayExecution<'_>>,
-    ) -> MetaResult<(Option<u64>, HashSet<Ino>)> {
-        let SelfBatchPrepareInput {
-            batch_version,
-            batch_events,
-            pending_self_batches,
-            local_events,
-            flushed_event_seq,
-            next_event_seq,
-        } = *input;
-        if batch_events.is_empty() || next_event_seq <= flushed_event_seq {
-            return Ok((None, HashSet::new()));
-        }
-        let start = flushed_event_seq.max(1);
+    ) -> MetaResult<Option<usize>> {
         // After a restart the in-memory retirement is gone; only base proves a loss.
         let lost = super::batching::lost_terminal_records_in_txn(txn, local_events)?;
         let consumed = if pending_self_batches.is_empty() {
@@ -2558,7 +2554,39 @@ impl<'a> RemoteApplyCoordinator<'a> {
             }
             matched
         };
-        let acknowledged = consumed.map(|consumed| start.saturating_add(consumed as u64));
+        Ok(consumed)
+    }
+
+    /// Match the local prefix before replay changes its graph, reusing the journal scan
+    /// to identify later local publications that still own the current base.
+    fn prepare_self_batch_in_txn(
+        &self,
+        txn: &RedbWriteTransaction<'_>,
+        input: &SelfBatchPrepareInput<'_>,
+        execution: Option<&RemoteReplayExecution<'_>>,
+    ) -> MetaResult<(Option<u64>, HashSet<Ino>)> {
+        let SelfBatchPrepareInput {
+            batch_version,
+            batch_events,
+            pending_self_batches,
+            local_events,
+            keys,
+            flushed_event_seq,
+            next_event_seq,
+        } = *input;
+        if batch_events.is_empty() || next_event_seq <= flushed_event_seq {
+            return Ok((None, HashSet::new()));
+        }
+        let consumed = Self::matching_self_batch(
+            txn,
+            local_events,
+            pending_self_batches,
+            batch_events,
+            execution,
+        )?;
+        let acknowledged = consumed
+            .and_then(|n| keys.get(n - 1))
+            .map(|key| key.saturating_add(1));
         let boundary = acknowledged.or_else(|| {
             self.published_prefixes
                 .iter()
@@ -2577,7 +2605,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
             if let Some(execution) = execution {
                 execution.check()?;
             }
-            if boundary.is_none_or(|boundary| start.saturating_add(index as u64) >= boundary)
+            if boundary.is_none_or(|boundary| keys[index] >= boundary)
                 && let Some((ino, chunk_slices)) = event.base_slices()
                 && incoming.contains_key(&ino)
             {
@@ -2821,6 +2849,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 execution,
             )?,
             context.next_event_seq,
+            journal.keys(context.next_event_seq, replay_next_event_seq),
             &self.local_event_overlay_exclusions,
             execution,
         )?;
@@ -2948,6 +2977,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 let mut refreshed = Self::overlay_conflicts_for_local_events(
                     journal.range(txn, start, replay_next_event_seq, execution)?,
                     start,
+                    journal.keys(start, replay_next_event_seq),
                     &self.local_event_overlay_exclusions,
                     execution,
                 )?;
@@ -2978,6 +3008,7 @@ impl<'a> RemoteApplyCoordinator<'a> {
                                 replay_next_event_seq,
                                 execution,
                             )?,
+                            keys: journal.keys(context.flushed_event_seq, replay_next_event_seq),
                             flushed_event_seq: context.flushed_event_seq,
                             next_event_seq: context.next_event_seq,
                         },
@@ -3054,6 +3085,17 @@ impl<'a> RemoteApplyCoordinator<'a> {
                 }
             }
             let mut batch_acknowledged = false;
+            if batch.is_self_batch
+                && self.local_event_ack_barrier.is_some()
+                && self
+                    .published_prefixes
+                    .iter()
+                    .any(|(v, _)| *v == batch.batch_version)
+            {
+                pending_self.batches.clear();
+                overlay_is_dirty = true;
+                batch_acknowledged = true;
+            }
             if let Some((Some(next_flushed_event_seq), _)) = prepared_self_batch
                 && self
                     .local_event_ack_barrier
@@ -3134,7 +3176,21 @@ impl<'a> RemoteApplyCoordinator<'a> {
             merge_local_event_ranges(&mut unreplayed);
             let exclusions =
                 subtract_local_event_ranges(&self.local_event_overlay_exclusions, &unreplayed);
-            let mut included = Self::local_event_inclusion(context.flushed_event_seq, &exclusions);
+            let keys = if exclusions.is_empty() {
+                Vec::new()
+            } else {
+                journal.range(
+                    txn,
+                    context.flushed_event_seq,
+                    replay_next_event_seq,
+                    execution,
+                )?;
+                journal
+                    .keys(context.flushed_event_seq, replay_next_event_seq)
+                    .to_vec()
+            };
+            let mut included =
+                Self::local_event_inclusion(context.flushed_event_seq, &keys, &exclusions);
             let events = journal
                 .into_suffix(txn, context.flushed_event_seq, execution)?
                 .into_iter()

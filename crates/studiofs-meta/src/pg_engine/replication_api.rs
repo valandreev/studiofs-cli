@@ -35,14 +35,7 @@ impl MetaReplication for PgMetaEngine {
     }
 
     fn flush_metadata(&self) -> MetaResult<()> {
-        {
-            let _guard = self
-                .replication_lock
-                .lock()
-                .map_err(|_| MetaError::Storage("pg replication lock poisoned".to_string()))?;
-            self.flush_local_replication(true)?;
-            self.retire_abandoned_uploads_or_warn();
-        }
+        self.flush_with_retry(true)?;
         self.write_checkpoint_with_lease()?;
         self.local.flush_local_metadata()
     }
@@ -190,6 +183,39 @@ impl MetaReplication for PgMetaEngine {
         }
     }
 
+    fn path_publication(
+        &self,
+        inos: &std::collections::HashSet<Ino>,
+        end: u64,
+    ) -> MetaResult<crate::engine::PathPublication> {
+        use crate::engine::PathPublication;
+        use crate::shared_metadata::replication::local_state::merge_local_event_ranges;
+        let progress = self
+            .local_event_progress
+            .lock()
+            .map_err(|_| MetaError::Storage("progress lock poisoned".into()))?;
+        if progress.quarantined.is_empty() {
+            return Ok(PathPublication::Cursor);
+        }
+        if inos.is_empty() || inos.contains(&crate::schema::ROOT_INO) {
+            return Ok(PathPublication::Quarantined);
+        }
+        let mut covered = progress.completed.clone();
+        let held = progress.quarantined.clone();
+        let cursor = self.flushed_event_seq.load(Ordering::SeqCst).max(1);
+        drop(progress);
+        if self.local.quarantine_touches(&held, inos)? {
+            return Ok(PathPublication::Quarantined);
+        }
+        covered.extend(held);
+        merge_local_event_ranges(&mut covered);
+        if covered.iter().any(|r| r.start <= cursor && r.end >= end) {
+            Ok(PathPublication::Completed)
+        } else {
+            Ok(PathPublication::Cursor)
+        }
+    }
+
     fn local_outbound_ack_snapshot(&self) -> Option<LocalOutboundAckSnapshot> {
         let (_position_guard, pending_state) = self
             .local_journal()
@@ -248,6 +274,14 @@ impl MetaReplication for PgMetaEngine {
             (last_successful_sync_unix_ms > 0).then_some(last_successful_sync_unix_ms);
 
         PgSyncDiagnostics {
+            byos_quarantined_events: self
+                .local_event_progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .quarantined
+                .iter()
+                .map(|r| r.end - r.start)
+                .sum(),
             backend: Some(self.backend.backend_kind()),
             local_applied_version,
             startup_target_version,

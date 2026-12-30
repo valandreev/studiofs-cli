@@ -2395,6 +2395,8 @@ pub enum VfsSyncSafetyReason {
     PublishingMetadata,
     /// Local metadata has not crossed the durable remote-acknowledgement cursor.
     MetadataSyncPending,
+    /// A BYOS namespace conflict requires explicit recovery of local work.
+    ByosQuarantine,
     /// The VFS could not obtain trustworthy local synchronization evidence.
     StatusUnavailable,
     /// A retained local upload or publication error prevents completion proof.

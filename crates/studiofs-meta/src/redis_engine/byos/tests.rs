@@ -3,6 +3,14 @@ use crate::shared_metadata::byos::tests::*;
 use redis::AsyncCommands;
 
 async fn connect() -> MultiplexedConnection {
+    if let Ok(url) = std::env::var("ATTACHMENTS_VALKEY_URL") {
+        assert_eq!(url::Url::parse(&url).unwrap().host_str(), Some("127.0.0.1"));
+        return redis::Client::open(url)
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+    }
     let port = std::env::var("SFS1180_PORT")
         .unwrap()
         .parse::<u16>()
@@ -64,8 +72,7 @@ async fn valkey_contract() {
     let mut first = fixture().await;
     let mut peer = peer(&first).await;
     contract(&mut first, &mut peer).await;
-    let ctx = context();
-    let end = read(&mut peer, &ctx).await;
+    let end = read(&mut peer).await;
     let r = Request {
         id: [18; 16],
         expected: end.cut,
@@ -73,12 +80,12 @@ async fn valkey_contract() {
     };
     let mut a = authority(&r);
     a.fence.session_fencing_token = 2;
-    assert_eq!(submit(&mut first, &ctx, &r, &a).await, Err(Error::Denied));
-    assert_eq!(read(&mut peer, &ctx).await, end);
+    assert_eq!(submit(&mut first, &r, &a).await, Err(Error::Denied));
+    assert_eq!(read(&mut peer).await, end);
     let valid = authority(&r);
     let (one, two) = tokio::join!(
-        submit(&mut first, &ctx, &r, &valid),
-        submit(&mut peer, &ctx, &r, &valid)
+        submit(&mut first, &r, &valid),
+        submit(&mut peer, &r, &valid)
     );
     let identity = one.unwrap();
     assert!(
@@ -98,61 +105,61 @@ async fn valkey_contract() {
         .hset::<_, _, _, ()>(&peer.keys.meta, "version", 5)
         .await
         .unwrap();
-    assert_eq!(submit(&mut first, &ctx, &r, &a).await, Ok(identity));
-    assert_eq!(read(&mut peer, &ctx).await.cut.head, 5);
+    assert_eq!(submit(&mut first, &r, &a).await, Ok(identity));
+    assert_eq!(read(&mut peer).await.cut.head, 5);
 }
 
 #[cfg(feature = "postgres")]
 pub(crate) async fn round_trip(pg: &mut dyn Backend) {
-    let ctx = context();
     let mut source = fixture().await;
     let mut destination = fixture().await;
     let mut peer = peer(&source).await;
     contract(&mut source, &mut peer).await;
     let r = Request {
         id: [22; 16],
-        expected: read(&mut source, &ctx).await.cut,
+        expected: read(&mut source).await.cut,
         ..attach()
     };
-    let id = submit(&mut source, &ctx, &r, &authority(&r)).await.unwrap();
-    let image = read(&mut source, &ctx).await;
+    let id = submit(&mut source, &r, &authority(&r)).await.unwrap();
+    let image = read(&mut source).await;
     let bytes = image.portable(b"ordinary").unwrap();
     assert!(matches!(
-        pg.execute(&ctx, Command::Restore(image.cut, b"wrong", &bytes))
+        pg.execute(&context(), Command::Restore(image.cut, b"wrong", &bytes))
             .await,
         Err(Error::Corrupt)
     ));
-    pg.execute(&ctx, Command::Restore(image.cut, b"ordinary", &bytes))
+    pg.execute(&context(), Command::Restore(image.cut, b"ordinary", &bytes))
         .await
         .unwrap();
-    let restored = read(pg, &ctx).await;
+    let restored = read(pg).await;
     assert_eq!(restored, image);
     let mut active_copy = fixture().await;
     let bytes = restored.portable(b"ordinary").unwrap();
     active_copy
-        .execute(&ctx, Command::Restore(restored.cut, b"ordinary", &bytes))
+        .execute(
+            &context(),
+            Command::Restore(restored.cut, b"ordinary", &bytes),
+        )
         .await
         .unwrap();
-    assert_eq!(read(&mut active_copy, &ctx).await, image);
-    assert_eq!(submit(pg, &ctx, &r, &authority(&r)).await, Ok(id));
+    assert_eq!(read(&mut active_copy).await, image);
+    assert_eq!(submit(pg, &r, &authority(&r)).await, Ok(id));
     let retire = Request {
         id: [23; 16],
         expected: image.cut,
         op: Operation::Retire(id),
         ..attach()
     };
-    submit(pg, &ctx, &retire, &authority(&retire))
-        .await
-        .unwrap();
-    let end = read(pg, &ctx).await;
+    submit(pg, &retire, &authority(&retire)).await.unwrap();
+    let end = read(pg).await;
     let bytes = end.portable(b"ordinary").unwrap();
     destination
-        .execute(&ctx, Command::Restore(end.cut, b"ordinary", &bytes))
+        .execute(&context(), Command::Restore(end.cut, b"ordinary", &bytes))
         .await
         .unwrap();
-    assert_eq!(read(&mut destination, &ctx).await, end);
+    assert_eq!(read(&mut destination).await, end);
     assert_eq!(
-        submit(&mut destination, &ctx, &retire, &authority(&retire)).await,
+        submit(&mut destination, &retire, &authority(&retire)).await,
         Ok(id)
     );
 }
@@ -161,14 +168,13 @@ pub(crate) async fn round_trip(pg: &mut dyn Backend) {
 #[ignore = "requires disposable Valkey on SFS1180_PORT"]
 async fn atomic_refusal() {
     let mut db = fixture().await;
-    let ctx = context();
 
     db.conn()
         .lpush::<_, _, ()>(&db.state, "wrong")
         .await
         .unwrap();
     assert!(matches!(
-        db.execute(&ctx, Command::Read).await,
+        db.execute(&context(), Command::Read).await,
         Err(Error::Corrupt)
     ));
     assert_eq!(
@@ -183,14 +189,14 @@ async fn atomic_refusal() {
     contract(&mut db, &mut peer).await;
     let r = Request {
         id: [25; 16],
-        expected: read(&mut db, &ctx).await.cut,
+        expected: read(&mut db).await.cut,
         ..attach()
     };
     let a = authority(&r);
     let before: Vec<u8> = db.conn().get(&db.state).await.unwrap();
     // Interleave an ordinary publish after staging a checkpoint at H.
     let mut stale = db.script("checkpoint");
-    let image = read(&mut db, &ctx).await;
+    let image = read(&mut db).await;
     let compact = encode(&Stream {
         head: image.cut,
         checkpoint: image,
@@ -225,7 +231,7 @@ async fn atomic_refusal() {
             .hset::<_, _, _, ()>(&db.keys.meta, field, bad)
             .await
             .unwrap();
-        assert!(submit(&mut db, &ctx, &r, &a).await.is_err());
+        assert!(submit(&mut db, &r, &a).await.is_err());
         assert_eq!(
             db.conn().get::<_, Vec<u8>>(&db.state).await.unwrap(),
             before
@@ -239,7 +245,7 @@ async fn atomic_refusal() {
         .hset::<_, _, _, ()>(&db.keys.proto, "policy_epoch", 2)
         .await
         .unwrap();
-    assert_eq!(submit(&mut db, &ctx, &r, &a).await, Err(Error::Denied));
+    assert_eq!(submit(&mut db, &r, &a).await, Err(Error::Denied));
     assert_eq!(
         db.conn().get::<_, Vec<u8>>(&db.state).await.unwrap(),
         before
@@ -252,7 +258,7 @@ async fn atomic_refusal() {
         .set::<_, _, ()>(&db.keys.sess_data, "wrong")
         .await
         .unwrap();
-    assert_eq!(submit(&mut db, &ctx, &r, &a).await, Err(Error::Corrupt));
+    assert_eq!(submit(&mut db, &r, &a).await, Err(Error::Corrupt));
     assert_eq!(
         db.conn().get::<_, Vec<u8>>(&db.state).await.unwrap(),
         before
@@ -262,7 +268,7 @@ async fn atomic_refusal() {
         .await
         .unwrap();
     assert!(matches!(
-        db.execute(&ctx, Command::Checkpoint).await,
+        db.execute(&context(), Command::Checkpoint).await,
         Err(Error::Corrupt)
     ));
     assert_eq!(
@@ -276,11 +282,10 @@ async fn atomic_refusal() {
 async fn credential_atomicity_and_replay() {
     use crate::schema::AccessLevel::{NoAccess, ReadOnly};
     use studiofs_data::crypto::{VolumeMasterKey, byos::Sealed};
-    let ctx = context();
     let mut db = fixture().await;
     let mut other = peer(&db).await;
     let initial = Image::empty(start()).portable(b"base").unwrap();
-    db.execute(&ctx, Command::Restore(start(), b"base", &initial))
+    db.execute(&context(), Command::Restore(start(), b"base", &initial))
         .await
         .unwrap();
     let request = attach();
@@ -288,7 +293,7 @@ async fn credential_atomicity_and_replay() {
     let before: Vec<u8> = db.conn().get(&db.state).await.unwrap();
     db.seal = Box::new(|_| Err(Error::MissingCredential));
     assert_eq!(
-        submit(&mut db, &ctx, &request, &a).await,
+        submit(&mut db, &request, &a).await,
         Err(Error::MissingCredential)
     );
     assert_eq!(
@@ -296,17 +301,17 @@ async fn credential_atomicity_and_replay() {
         before
     );
     db.seal = Box::new(seal);
-    let id = submit(&mut db, &ctx, &request, &a).await.unwrap();
+    let id = submit(&mut db, &request, &a).await.unwrap();
     db.seal = Box::new(|_| panic!("retry or retire called sealer"));
-    assert_eq!(submit(&mut db, &ctx, &request, &a).await, Ok(id));
-    let live = read(&mut other, &ctx).await;
+    assert_eq!(submit(&mut db, &request, &a).await, Ok(id));
+    let live = read(&mut other).await;
     let slot = &request.slot;
     assert!(matches!(
-        other.fetch(&ctx, live.cut, slot, id, NoAccess).await,
+        other.fetch(&context(), live.cut, slot, id, NoAccess).await,
         Err(Error::Denied)
     ));
     let envelope = other
-        .fetch(&ctx, live.cut, slot, id, ReadOnly)
+        .fetch(&context(), live.cut, slot, id, ReadOnly)
         .await
         .unwrap();
     let key = format!(
@@ -352,41 +357,40 @@ async fn credential_atomicity_and_replay() {
     };
     let mut denied = authority(&retire);
     denied.fence.session_fencing_token = 2;
-    assert_eq!(
-        submit(&mut db, &ctx, &retire, &denied).await,
-        Err(Error::Denied)
-    );
+    assert_eq!(submit(&mut db, &retire, &denied).await, Err(Error::Denied));
     assert!(db.conn().get::<_, Vec<u8>>(&key).await.unwrap() == row);
     let mut corrupt = row.clone();
     corrupt[40] ^= 1;
     db.conn().set::<_, _, ()>(&key, &corrupt).await.unwrap();
     assert_eq!(
-        submit(&mut db, &ctx, &retire, &authority(&retire)).await,
+        submit(&mut db, &retire, &authority(&retire)).await,
         Err(Error::Corrupt)
     );
     assert!(db.conn().get::<_, Vec<u8>>(&key).await.unwrap() == corrupt);
     assert_eq!(db.conn().get::<_, Vec<u8>>(&db.state).await.unwrap(), state);
     db.conn().set::<_, _, ()>(&key, row).await.unwrap();
-    submit(&mut db, &ctx, &retire, &authority(&retire))
-        .await
-        .unwrap();
+    submit(&mut db, &retire, &authority(&retire)).await.unwrap();
     assert!(db.conn().get::<_, Vec<u8>>(&key).await.unwrap().is_empty());
-    let retired = read(&mut other, &ctx).await;
+    let retired = read(&mut other).await;
     assert!(matches!(
-        other.fetch(&ctx, retired.cut, slot, id, ReadOnly).await,
+        other
+            .fetch(&context(), retired.cut, slot, id, ReadOnly)
+            .await,
         Err(Error::Stale)
     ));
     let mut restored = fixture().await;
     restored
-        .execute(&ctx, Command::Restore(live.cut, b"base", &portable))
+        .execute(&context(), Command::Restore(live.cut, b"base", &portable))
         .await
         .unwrap();
     assert!(matches!(
-        restored.fetch(&ctx, live.cut, slot, id, ReadOnly).await,
+        restored
+            .fetch(&context(), live.cut, slot, id, ReadOnly)
+            .await,
         Err(Error::MissingCredential)
     ));
-    submit(&mut restored, &ctx, &retire, &authority(&retire))
+    submit(&mut restored, &retire, &authority(&retire))
         .await
         .unwrap();
-    assert_eq!(read(&mut restored, &ctx).await, retired);
+    assert_eq!(read(&mut restored).await, retired);
 }

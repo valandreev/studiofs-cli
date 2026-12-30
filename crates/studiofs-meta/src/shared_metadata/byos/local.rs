@@ -4,6 +4,7 @@ use codec::{decode, encode};
 use redb::ReadableDatabase;
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 
+const RETIREMENTS: TableDefinition<u64, u64> = TableDefinition::new("byos_v1_retirements");
 const STATE: TableDefinition<u8, &[u8]> = TableDefinition::new("byos_v1_state");
 const ROOTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("byos_v1_roots");
 const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("byos_v1_records");
@@ -33,6 +34,33 @@ pub(crate) fn installed(tx: &redb::ReadTransaction) -> Result<bool> {
 }
 
 impl Image {
+    pub(crate) fn publication_slots(
+        &self,
+        tx: &redb::WriteTransaction,
+    ) -> crate::MetaResult<Vec<(Slot, u64)>> {
+        let table = tx
+            .open_table(RETIREMENTS)
+            .map_err(|e| crate::MetaError::Storage(e.to_string()))?;
+        let mut slots = Vec::new();
+        for receipt in self.receipts.values() {
+            let until = match receipt.op {
+                Operation::Retire(_) => {
+                    table.get(receipt.revision)?.map_or(u64::MAX, |v| v.value())
+                }
+                Operation::Attach { .. } if self.active.contains_key(&receipt.slot) => u64::MAX,
+                _ => continue,
+            };
+            slots.push((
+                Slot {
+                    parent: receipt.slot.parent,
+                    name: fold_slot_name(&receipt.slot.name),
+                },
+                until,
+            ));
+        }
+        Ok(slots)
+    }
+
     pub(super) fn install(&self, db: &Database, previous: Option<Cut>) -> Result<()> {
         self.validate()?;
         let tx = db.begin_write().map_err(storage)?;
@@ -78,6 +106,18 @@ impl Image {
             for (key, id) in &self.retired {
                 records
                     .insert(key.as_slice(), encode(&Entry::Retired(*id))?.as_slice())
+                    .map_err(storage)?;
+            }
+            // The same write transaction separates work predating the first
+            // observation of a retirement from legitimate later slot reuse.
+            for receipt in self.receipts.values().filter(|r| {
+                matches!(r.op, Operation::Retire(_))
+                    && previous.is_none_or(|cut| r.revision > cut.revision)
+            }) {
+                let end = crate::RedbMetaEngine::next_attachment_event(&tx).map_err(storage)?;
+                tx.open_table(RETIREMENTS)
+                    .map_err(storage)?
+                    .insert(receipt.revision, end)
                     .map_err(storage)?;
             }
             let header = State {

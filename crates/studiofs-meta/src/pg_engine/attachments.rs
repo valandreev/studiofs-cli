@@ -30,6 +30,7 @@ pub(super) struct State {
     changes: Arc<tokio::sync::Notify>,
     // Serializes projection and control inside one mount, never ordinary IO.
     control: Mutex<()>,
+    publication: crate::shared_metadata::byos::PublicationCache,
 }
 
 impl State {
@@ -54,6 +55,7 @@ impl State {
 }
 
 enum Task {
+    Revision,
     Read,
     Compact,
     Apply(Box<(Request, Authority)>),
@@ -68,6 +70,7 @@ enum Task {
 }
 
 enum Outcome {
+    Revision(u64),
     Reply(Reply),
     Credential(SealedCredential),
 }
@@ -106,10 +109,6 @@ fn initialized(result: Result<Reply>) -> Result<Outcome> {
     }
 }
 
-#[cfg_attr(
-    not(feature = "redis"),
-    expect(unused_variables, reason = "PostgreSQL resolves the volume by UUID")
-)]
 async fn run(
     backend: SharedBackendHandle,
     volume_id: i64,
@@ -155,6 +154,9 @@ async fn run(
                                 seal: &mut *seal,
                             };
                             match task {
+                                Task::Revision => super::byos::revision(pg.client, volume_id)
+                                    .await
+                                    .map(Outcome::Revision),
                                 Task::Read => {
                                     pg.execute(&ctx, Command::Read).await.map(Outcome::Reply)
                                 }
@@ -198,6 +200,7 @@ async fn run(
                 seal,
             )?;
             match task {
+                Task::Revision => valkey.revision(&ctx).await.map(Outcome::Revision),
                 Task::Read => valkey
                     .execute(&ctx, Command::Read)
                     .await
@@ -274,6 +277,54 @@ impl PgMetaEngine {
             .map_err(|_| Error::Unavailable)?
     }
 
+    // Caller owns replication_lock, so do not enter attachment_image (which
+    // takes it again). A remote advance after this sample fails the commit CAS.
+    pub(super) fn publication_image(
+        &self,
+    ) -> crate::MetaResult<
+        Option<(
+            crate::shared_metadata::types::AttachmentCut,
+            Option<Arc<Image>>,
+        )>,
+    > {
+        use crate::shared_metadata::types::AttachmentCut;
+        if !self.activated() {
+            return Ok(None);
+        }
+        self.catch_up_to_remote_head_locked()?;
+        let failure = |e: Error| match e {
+            Error::Stale => crate::MetaError::TargetChanged,
+            _ => crate::MetaError::Storage(e.to_string()),
+        };
+        // The same revision can span many ordinary commits. Check the
+        // remote revision before using cached reservations, even if the
+        // entire pending batch will be quarantined and no CAS will run.
+        let image = match self.attachment_task(None, Task::Revision) {
+            Ok(Outcome::Revision(revision)) => {
+                Some(match self.attachments.publication.get(revision) {
+                    Some(image) => image,
+                    None => {
+                        let stream = self.attachment_stream().map_err(failure)?;
+                        let image = self.local.project_attachments(&stream).map_err(failure)?;
+                        self.attachments.publication.install(image)
+                    }
+                })
+            }
+            Ok(_) => return Err(failure(Error::Corrupt)),
+            Err(Error::Absent) if !self.local.attachments_observed().map_err(failure)? => None,
+            Err(e) => return Err(failure(e)),
+        };
+        let head = u64::try_from(self.local_version.load(Ordering::SeqCst))
+            .map_err(|_| crate::MetaError::TargetChanged)?;
+        Ok(Some((
+            AttachmentCut {
+                head,
+                revision: image.as_ref().map(|i| i.cut.revision),
+            },
+            image,
+        )))
+    }
+
     fn attachment_stream(&self) -> Result<Stream> {
         match self.attachment_task(None, Task::Read)? {
             Outcome::Reply(Reply::Stream(stream)) => Ok(stream),
@@ -302,11 +353,9 @@ impl PgMetaEngine {
     }
 
     // Unpublished local work can hide or claim the parent or the slot. Drain
-    // it once; a volume that cannot publish cannot change attachments either.
+    // it with the same bounded head-race retry as a normal flush.
     fn publish_before_attachment(&self) -> Result<()> {
-        let _guard = self.replication_lock.lock().map_err(|_| Error::Storage)?;
-        self.flush_local_replication(true)
-            .map_err(|_| Error::Unpublished)
+        self.flush_with_retry(true).map_err(|_| Error::Unpublished)
     }
 
     fn commit_attachment(
@@ -346,6 +395,14 @@ impl PgMetaEngine {
             if published.is_none() {
                 return Err(Error::Unpublished);
             }
+            if matches!(op, Operation::Attach { .. })
+                && !self
+                    .local
+                    .tracked_attachment_path(slot.parent, &slot.name)
+                    .map_err(|_| Error::Storage)?
+            {
+                return Err(Error::Denied);
+            }
             let request = Request {
                 id,
                 expected: image.cut,
@@ -384,15 +441,19 @@ impl PgMetaEngine {
         Err(Error::Conflict)
     }
 
-    // The change is already durable. Compaction only bounds later reads, so a
-    // failure here is left for the next commit.
+    // The change is already durable. Install the observed retirement before
+    // returning so the next local edit can reuse the name. If H moved, the
+    // worker will catch up and retry. Until then publication stays conservative.
     fn settle_attachment_commit(&self) {
-        if self
-            .attachment_stream()
-            .is_ok_and(|stream| stream.tail.len() >= TAIL_LIMIT)
-            && let Err(error) = self.attachment_task(None, Task::Compact)
-        {
-            tracing::debug!(%error, "attachment history compaction deferred");
+        if let Ok(stream) = self.attachment_stream() {
+            if let Err(error) = self.local.project_attachments(&stream) {
+                tracing::debug!(%error, "external attachment projection deferred");
+            }
+            if stream.tail.len() >= TAIL_LIMIT
+                && let Err(error) = self.attachment_task(None, Task::Compact)
+            {
+                tracing::debug!(%error, "attachment history compaction deferred");
+            }
         }
         self.attachments.wake();
     }

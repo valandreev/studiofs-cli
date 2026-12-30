@@ -191,8 +191,49 @@ impl<'a> LocalJournal<'a> {
             return Ok(());
         }
         self.local
-            .persist_flushed_and_clear_base_replacements(Some(seq), &[])?;
+            .persist_flushed_and_clear_base_replacements(Some(seq), &[], None)?;
         self.flushed_event_seq.store(seq, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub(crate) fn quarantine_attachment_conflicts(
+        &self,
+        image: &crate::shared_metadata::byos::Image,
+        end: u64,
+    ) -> MetaResult<()> {
+        let (_position, _pending) = self.lock_local_position_and_pending_state()?;
+        let start = self.flushed_event_seq.load(Ordering::SeqCst).max(1);
+        // Conflict selection must still see all rows of held operations.
+        let excluded = self.local_event_exclusions(false)?;
+        let mut progress = self
+            .local_event_progress
+            .lock()
+            .map_err(|_| MetaError::Storage("local journal progress poisoned".into()))?;
+        let blocked =
+            self.local
+                .attachment_conflicts(image, start, end, &excluded, &progress.quarantined)?;
+        if blocked.is_empty() || blocked == progress.quarantined {
+            return Ok(());
+        }
+        let parents = self.local.held_parent_rows(&blocked)?;
+        let tx = self.local.begin_write_txn()?;
+        RedbMetaEngine::reconcile_held_parents(&tx, &blocked, &progress.completed)?;
+        RedbMetaEngine::save_attachment_progress(
+            &tx,
+            &blocked,
+            &progress.completed,
+            &progress.local_only_completed,
+        )?;
+        tx.commit()?;
+        progress.rejected.extend_from_slice(&blocked);
+        merge_local_event_ranges(&mut progress.rejected);
+        progress.held_parent_rows = parents;
+        progress.quarantined = blocked;
+        self.local.publication_progress.notify_waiters();
+        warn!(
+            volume_id = self.volume_id,
+            "BYOS conflict: unpublished local work quarantined for explicit recovery"
+        );
         Ok(())
     }
 
@@ -251,8 +292,22 @@ impl<'a> LocalJournal<'a> {
             }
         }
         merge_local_event_ranges(&mut progress.published);
-        if let Some(prefix) = prefix {
-            progress.published_prefixes.push(prefix);
+        if let Some((last, mut prefix)) = prefix {
+            if !progress.quarantined.is_empty() {
+                // A successful reply covers the whole request. Gate each
+                // projected row by its own version and any hidden local
+                // bookkeeping by the final version of this same request.
+                let proof = self.local.dispatched_versions()?;
+                if proof.last().is_some_and(|p| p.version == last) {
+                    for part in proof.into_iter().take_while(|p| p.version < last) {
+                        prefix = subtract_local_event_ranges(&prefix, &part.ranges);
+                        progress
+                            .published_prefixes
+                            .push((part.version, part.ranges));
+                    }
+                }
+            }
+            progress.published_prefixes.push((last, prefix));
         }
         Ok(())
     }
@@ -302,8 +357,15 @@ impl<'a> LocalJournal<'a> {
         );
         // One write transaction covers the cursor and the marker prune; none opens when neither changes.
         let advanced = (next > cursor).then_some(next);
-        self.local
-            .persist_flushed_and_clear_base_replacements(advanced, ranges)?;
+        self.local.persist_flushed_and_clear_base_replacements(
+            advanced,
+            ranges,
+            (!progress.quarantined.is_empty()).then_some([
+                &progress.quarantined,
+                &completed_ranges,
+                &local_only_completed,
+            ]),
+        )?;
         if let Some(next) = advanced {
             self.flushed_event_seq.store(next, Ordering::SeqCst);
             trim_local_event_ranges_before(&mut completed_ranges, next);
@@ -378,9 +440,13 @@ impl<'a> LocalJournal<'a> {
             .map_err(|_| MetaError::Storage("pg local event progress lock poisoned".to_string()))
     }
 
-    /// Return published and completed ranges that no longer reserve local
-    /// overlay conflicts. Rejected ranges intentionally remain local authority.
+    /// A held name and genuine edits remain private authority. Parent time
+    /// snapshots must neither mask a peer's chmod nor replay on restart.
     pub(crate) fn local_event_overlay_exclusions(&self) -> MetaResult<Vec<LocalEventRange>> {
+        self.local_event_exclusions(true)
+    }
+
+    fn local_event_exclusions(&self, overlay: bool) -> MetaResult<Vec<LocalEventRange>> {
         let progress = self
             .local_event_progress
             .lock()
@@ -391,6 +457,17 @@ impl<'a> LocalJournal<'a> {
             .chain(progress.completed.iter())
             .copied()
             .collect::<Vec<_>>();
+        if overlay {
+            ranges.extend(
+                progress
+                    .held_parent_rows
+                    .iter()
+                    .map(|&(start, _)| LocalEventRange {
+                        start,
+                        end: start + 1,
+                    }),
+            );
+        }
         merge_local_event_ranges(&mut ranges);
         Ok(ranges)
     }
@@ -447,6 +524,7 @@ impl<'a> LocalJournal<'a> {
     pub(super) fn select_unprocessed_local_events<'events>(
         &self,
         event_start: u64,
+        keys: &[u64],
         events: &'events [MetaEvent],
     ) -> MetaResult<SelectedLocalEvents<'events>> {
         let progress = self
@@ -461,7 +539,7 @@ impl<'a> LocalJournal<'a> {
             .chain(progress.completed.iter())
             .chain(progress.published.iter())
             .any(|range| range.start < event_end && first_seq < range.end);
-        if !has_processed_ranges {
+        if !has_processed_ranges && keys.is_empty() {
             let ranges = (first_seq < event_end)
                 .then_some(LocalEventRange {
                     start: first_seq,
@@ -478,7 +556,10 @@ impl<'a> LocalJournal<'a> {
         let mut selected_events = Vec::with_capacity(events.len());
         let mut ranges: Vec<LocalEventRange> = Vec::new();
         for (index, event) in events.iter().enumerate() {
-            let seq = first_seq.saturating_add(index as u64);
+            let seq = keys
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| first_seq.saturating_add(index as u64));
             let already_processed = local_event_range_contains(&progress.rejected, seq)
                 || local_event_range_contains(&progress.completed, seq)
                 || local_event_range_contains(&progress.published, seq);
@@ -778,7 +859,10 @@ impl<'a> LocalJournal<'a> {
             return Ok(());
         }
 
-        let pending_events = self.local.read_events_range(event_start, event_end)?;
+        let mut keys = Vec::new();
+        let pending_events =
+            self.local
+                .read_journal_rows(event_start, event_end, &mut keys, || Ok(()))?;
         // `studiofs init` publishes the initial root in the serving checkpoint,
         // while the local redb journal still contains the root setup event.
         // Treat that one event as acknowledged so every later local mutation
@@ -796,7 +880,17 @@ impl<'a> LocalJournal<'a> {
             }])?;
         }
         let pending_events = &pending_events[initial_root_prefix_len..];
-        let stale_setup_prefix_len = self.stale_published_setup_prefix_len(pending_events)?;
+        let stale_setup_prefix_len = if self
+            .local_event_progress
+            .lock()
+            .map_err(|_| MetaError::Storage("progress lock poisoned".into()))?
+            .quarantined
+            .is_empty()
+        {
+            self.stale_published_setup_prefix_len(pending_events)?
+        } else {
+            0
+        };
         if stale_setup_prefix_len > 0 {
             let prefix_start = event_start.max(1);
             event_start = event_start
@@ -813,7 +907,10 @@ impl<'a> LocalJournal<'a> {
             return Ok(());
         }
         let serving_replay = mode.resolve(pending_events);
-        let selected = self.select_unprocessed_local_events(event_start, pending_events)?;
+        let keys = keys
+            .get(initial_root_prefix_len + stale_setup_prefix_len..)
+            .unwrap_or_default();
+        let selected = self.select_unprocessed_local_events(event_start, keys, pending_events)?;
         let projected = RemoteApplyCoordinator::project_local_batch(selected.events.as_ref());
         // Retire local-only completion snapshots before replay can resurrect their overlays.
         if !selected.events.is_empty()
@@ -823,7 +920,7 @@ impl<'a> LocalJournal<'a> {
             self.complete_local_event_ranges_locked(&selected.ranges)?;
         }
         if serving_replay == PendingServingReplay::Replay {
-            self.replay_pending_serving_state(event_start, event_end, pending_events)?;
+            self.replay_pending_serving_state(event_start, event_end, keys, pending_events)?;
         }
         if selected.events.is_empty() {
             Self::clear_pending_state(state);
@@ -859,6 +956,7 @@ impl<'a> LocalJournal<'a> {
         &self,
         event_start: u64,
         event_end: u64,
+        keys: &[u64],
         pending_events: &[MetaEvent],
     ) -> MetaResult<()> {
         let replay_start = self.flushed_event_seq.load(Ordering::SeqCst).max(1);
@@ -872,15 +970,27 @@ impl<'a> LocalJournal<'a> {
                     .iter()
                     .enumerate()
                     .filter(|(index, _)| {
-                        let seq = event_start.max(1).saturating_add(*index as u64);
+                        let seq = keys
+                            .get(*index)
+                            .copied()
+                            .unwrap_or_else(|| event_start.max(1).saturating_add(*index as u64));
                         seq >= replay_start && !local_event_range_contains(&replay_exclusions, seq)
                     })
                     .map(|(_, event)| event.clone())
                     .collect::<Vec<_>>(),
             )
         };
+        let held = if cfg!(feature = "test-byos") {
+            self.local_event_progress
+                .lock()
+                .map_err(|_| MetaError::Storage("local journal progress poisoned".into()))?
+                .quarantined
+                .clone()
+        } else {
+            Vec::new()
+        };
         self.local
-            .apply_replica_serving_state_for_pending_replay(&serving_events)
+            .apply_pending_serving_state(&serving_events, &held, &replay_exclusions)
             .map_err(|source| MetaError::LocalReplayFailed {
                 operation: "restoring pending serving state",
                 start_seq: replay_start,

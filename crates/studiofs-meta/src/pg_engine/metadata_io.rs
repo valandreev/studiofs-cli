@@ -895,6 +895,7 @@ impl PgMetaEngine {
         self.push_projected_event_log_batch_locked(
             projected.events,
             None,
+            None,
             &mut oversized_event_span,
         )
     }
@@ -903,6 +904,7 @@ impl PgMetaEngine {
         &self,
         events: Vec<MetaEvent>,
         event_seqs: Option<&[u64]>,
+        attachment_cut: Option<crate::shared_metadata::types::AttachmentCut>,
         oversized_event_span: &mut Option<std::ops::Range<usize>>,
     ) -> MetaResult<i64> {
         if events.is_empty() {
@@ -932,6 +934,7 @@ impl PgMetaEngine {
                 events,
                 event_seqs,
                 None,
+                attachment_cut,
                 oversized_event_span,
                 || self.acquire_publication_session(),
                 |stale| self.force_refresh_publication_session(stale),
@@ -964,7 +967,13 @@ impl PgMetaEngine {
         max_response_bytes: i64,
         oversized_event_span: &mut Option<std::ops::Range<usize>>,
     ) -> MetaResult<Vec<crate::shared_metadata::EncodedEventBatch>> {
-        split_projected_event_batches(events, client_id, max_response_bytes, oversized_event_span)
+        split_projected_event_batches(
+            events,
+            client_id,
+            max_response_bytes,
+            oversized_event_span,
+            false,
+        )
     }
 
     fn validate_foreign_event_page_continuity(

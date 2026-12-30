@@ -1326,12 +1326,40 @@ Local writer state can be newer than shared state. A compatibility refusal
 never deletes, resets or rewrites the local journal, the redb metadata, or
 dirty payload index entries. Refused publication leaves the work unpublished
 and reports `UpgradeRequired`. Upgrade the binary and reconcile the journal
-before publication. BYOS conflicts require explicit recovery.
+before publication. On a volume explicitly activated for BYOS, compare the
+ordinary head and attachment revision in the same publication transaction or
+script. Check active slots and the retirement history. A winning attachment
+leaves the losing claim and dependent edits in the client's local journal.
+The optional [redb projection and recovery tables](adr/0024-byos-attachment-contract.md#encoding-replay-and-recovery)
+preserve the acknowledgement barrier while independent writes proceed.
+On an activated volume with held work, the client durably records the
+source ranges of each publication version before dispatch. Replay cannot
+acknowledge a later edit solely because it has the same encoded value.
+Local-only draft bindings retain their journal rows during sparse pruning.
+BYOS conflicts require explicit recovery. Keep the stopped client's complete
+metadata and payload caches together.
 `studiofs mupdate` refuses to run while a mount holds the
 cache (`crates/studiofs/src/cli/mupdate.rs:16`) and owns the redb lock across
 both commits. A successor's Activate must not invalidate pending 0.2.5 work
 that it can still apply; if it cannot, the operator documentation must say so
 before Activate.
+
+### Rust consumers of the BYOS additions
+
+The rolling client guarantee concerns persisted and wire formats. Two
+public Rust structures also changed. Exhaustive literals from the earlier
+source tree require changes when recompiling against this version.
+
+- For `studiofs_meta::PgSyncDiagnostics`, use `byos_quarantined_events: 0`
+  when there is no held work, or use `..Default::default()` for omitted
+  fields. Old JSON without the field decodes to zero. Zero is omitted on
+  serialization. A nonzero count is part of the recovery status.
+- For `studiofs_meta::shared_metadata::PublishEventBatchRequest`, use
+  `attachment_cut: None` for ordinary publication. This request is an
+  in-process transport argument. The journal coordinator supplies the
+  checked head and revision for activated publication. Omitting proof
+  there fails closed. External callers cannot mint it by filling public
+  version fields.
 
 ### Snapshot and GC
 
@@ -1388,6 +1416,13 @@ Operators drive per-volume Expand–Migrate–Activate–Contract transitions th
   `--accept-offline-clients`) as the actor.
 
 ### Rollback limits
+
+BYOS is irreversible once activated. Detach retires the identity and frees
+the name. It does not lower the writer floor or relax any role. Keep the
+extension checkpoint, ordered tail and receipts. The generic deactivation
+procedure below cannot remove these requirements. Serving checkpoint 4
+remains unchanged. Snapshot mounts expose only unavailable placeholders
+from their immutable root manifest and never contact external storage.
 
 - **Before Activate.** Additive Expand/Migrate work leaves the baseline
   serving format in place. A feature can return from `compatible` to

@@ -4716,12 +4716,20 @@ impl StudioVfs {
             // An unreadable payload index cannot prove there is nothing to upload.
             None => reasons.push(VfsSyncSafetyReason::StatusUnavailable),
         }
-        let (lifecycle_after, ack_after) = self.meta.run_sync_maintenance(|meta| {
+        let (lifecycle_after, ack_after, quarantine) = self.meta.run_sync_maintenance(|meta| {
             (
                 meta.pg_sync_status().lifecycle,
                 meta.local_outbound_ack_snapshot(),
+                meta.path_publication(&Default::default(), 0),
             )
         });
+        match quarantine {
+            Ok(studiofs_meta::engine::PathPublication::Quarantined) => {
+                reasons.push(VfsSyncSafetyReason::ByosQuarantine)
+            }
+            Err(_) => reasons.push(VfsSyncSafetyReason::StatusUnavailable),
+            _ => (),
+        }
         let generation_after = self
             .state
             .sync_safety_activity

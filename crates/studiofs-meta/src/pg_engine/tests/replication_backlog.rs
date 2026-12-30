@@ -5121,3 +5121,199 @@ fn path_snapshot_wakes_on_lifecycle_change_and_rename() {
     pg.local.rename(ROOT_INO, b"a", ROOT_INO, b"b").unwrap();
     assert!(futures::FutureExt::now_or_never(wake).is_some());
 }
+
+#[cfg(feature = "test-byos")]
+#[test]
+fn quarantine_sparse_completion_is_durable_and_prunable() {
+    let (_dir, pg) = temp_pg_engine_for_unit();
+    let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap().max(1);
+    pg.local_journal().persist_flushed_event_seq(start).unwrap();
+    pg.create_dir(ROOT_INO, b"held", 0, 0, 0o755).unwrap();
+    let after = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let held = LocalEventRange { start, end: after };
+    {
+        let mut progress = pg.local_event_progress.lock().unwrap();
+        progress.quarantined.push(held);
+        progress.rejected.push(held);
+    }
+    let mut end = after;
+    for index in 0..6 {
+        pg.create_dir(ROOT_INO, format!("done-{index}").as_bytes(), 0, 0, 0o755)
+            .unwrap();
+        let next = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+        pg.local_journal()
+            .mark_local_event_ranges_published(&[LocalEventRange {
+                start: end,
+                end: next,
+            }])
+            .unwrap();
+        pg.local_journal()
+            .complete_local_event_ranges(&[LocalEventRange {
+                start: end,
+                end: next,
+            }])
+            .unwrap();
+        end = next;
+    }
+    let done = LocalEventRange { start: after, end };
+    assert_eq!(pg.local.attachment_progress().unwrap().completed, [done]);
+    pg.create_dir(ROOT_INO, b"pending", 0, 0, 0o755).unwrap();
+    let batch = pg.prune_local_event_log_once().unwrap();
+    let diag = pg.local.local_storage_diagnostics().unwrap().unwrap();
+    assert_eq!(
+        diag.last_local_event_log_prune_rows,
+        Some(batch.rows as u64)
+    );
+    assert_eq!(
+        diag.last_local_event_log_prune_payload_bytes,
+        Some(batch.payload_bytes)
+    );
+    let writer = pg.local.begin_write_txn().unwrap();
+    assert!(
+        !pg.prune_local_event_log_once().unwrap().skipped_busy,
+        "idle sparse pruning tried to acquire the writer"
+    );
+    writer.abort().unwrap();
+    assert!(pg.local.read_events_range(after, end).unwrap().is_empty());
+    assert_eq!(
+        pg.local.read_events_range(start, after).unwrap().len() as u64,
+        after - start
+    );
+    pg.local_journal()
+        .restore_pending_state_from_local_log()
+        .unwrap();
+    let batch = pg.local_journal().claim_pending_batch(true).unwrap();
+    assert_eq!(batch.event_start, end);
+    let recovered = pg.local.attachment_progress().unwrap();
+    assert_eq!(recovered.quarantined, [held]);
+    assert_eq!(recovered.held_parent_rows, [(start + 1, ROOT_INO)]);
+}
+
+#[cfg(feature = "test-byos")]
+#[test]
+fn quarantine_replay_acknowledges_only_the_first_identical_copy() {
+    for known in [false, true] {
+        let (_dir, pg) = temp_pg_engine_for_unit();
+        let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap().max(1);
+        pg.local_journal().persist_flushed_event_seq(start).unwrap();
+        let event = MetaEvent::SetXattr {
+            ino: ROOT_INO,
+            name: b"user.repeat".to_vec(),
+            value: b"copy".to_vec(),
+            flags: 0,
+        };
+        let bytes = crate::events::encode_event(&event).unwrap();
+        let tx = pg.local.begin_write_txn().unwrap();
+        {
+            let mut log = tx
+                .open_table(redb::TableDefinition::<u64, &[u8]>::new("event_log"))
+                .unwrap();
+            for seq in start..start + 4 {
+                log.insert(seq, bytes.as_slice()).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        pg.local.set_counter(NEXT_EVENT_SEQ, start + 4).unwrap();
+        let interval = |n| LocalEventRange {
+            start: start + n,
+            end: start + n + 1,
+        };
+        {
+            let mut progress = pg.local_event_progress.lock().unwrap();
+            progress.quarantined.push(interval(0));
+            progress.rejected.push(interval(0));
+            progress.completed.push(interval(1));
+            if known {
+                progress.published.push(interval(2));
+                progress.published_prefixes.push((1, vec![interval(2)]));
+            }
+        }
+        pg.local_journal()
+            .apply_replay_page_atomically(
+                vec![DecodedReplayBatch {
+                    batch_version: 1,
+                    events: vec![event],
+                    is_self_batch: true,
+                }],
+                None,
+                RemoteReplayApplyContext {
+                    last_seq: 0,
+                    current_namespace_version: 0,
+                    flushed_event_seq: start,
+                    next_event_seq: start + 4,
+                    initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            pg.local.attachment_progress().unwrap().completed,
+            [LocalEventRange {
+                start: start + 1,
+                end: start + if known { 3 } else { 2 }
+            }]
+        );
+    }
+}
+
+#[cfg(feature = "test-byos")]
+#[test]
+fn quarantine_local_only_draft_survives_prune_restart_and_foreign_apply() {
+    let (dir, pg) = temp_pg_engine_for_unit();
+    let start = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap().max(1);
+    pg.local_journal().persist_flushed_event_seq(start).unwrap();
+    pg.create_dir(ROOT_INO, b"held", 0, 0, 0o755).unwrap();
+    let after = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let held = LocalEventRange { start, end: after };
+    {
+        let mut progress = pg.local_event_progress.lock().unwrap();
+        progress.quarantined.push(held);
+        progress.rejected.push(held);
+    }
+    let file = pg
+        .local
+        .create_file(ROOT_INO, b"draft", 0, 0, 0o644)
+        .unwrap();
+    let end = pg.local.get_counter(NEXT_EVENT_SEQ).unwrap();
+    let draft = LocalEventRange { start: after, end };
+    pg.local_journal()
+        .complete_local_event_ranges(&[draft])
+        .unwrap();
+    pg.prune_local_event_log_once().unwrap();
+    pg.prepare_for_close().unwrap();
+    drop(pg);
+    let pg = reopen_unit_pg_engine_for_test(&dir.path().join("meta.redb"));
+    *pg.local_event_progress.lock().unwrap() = pg.local.attachment_progress().unwrap();
+    let peer = InodeAttr::new_dir(300000, ROOT_INO, 0, 0, 0o755);
+    pg.local_journal()
+        .apply_replay_page_atomically(
+            vec![DecodedReplayBatch {
+                batch_version: 1,
+                is_self_batch: false,
+                events: vec![
+                    MetaEvent::SetAttr { attr: peer.clone() },
+                    MetaEvent::AddEntry {
+                        parent: ROOT_INO,
+                        name: b"draft".to_vec(),
+                        entry: DirEntryValue {
+                            ino: peer.ino,
+                            kind: FileType::Directory,
+                        },
+                    },
+                ],
+            }],
+            None,
+            RemoteReplayApplyContext {
+                last_seq: 0,
+                current_namespace_version: 0,
+                flushed_event_seq: start,
+                next_event_seq: end,
+                initial_overlay: pg.local_journal().local_overlay_conflicts().unwrap(),
+            },
+        )
+        .unwrap();
+    assert_eq!(pg.local.lookup(ROOT_INO, b"draft").unwrap().ino, file.ino);
+    assert_eq!(
+        pg.local.attachment_progress().unwrap().local_only_completed,
+        [draft]
+    );
+}

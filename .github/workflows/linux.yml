@@ -325,6 +325,12 @@ jobs:
           run_ignored_tests "studiofs-meta pg_engine" checkpoint_scalability false -p studiofs-meta pg_engine::tests:: --lib
           # Debug-only activation on this disposable server.
           export ATTACHMENTS_PG_URL="postgres://postgres@127.0.0.1:${postgres_port}/postgres"
+          export SFS1179_PORT="${postgres_port}"
+          cargo test -p studiofs-meta --features test-byos,redis --lib -- quarantine_ attachment_revision_checks_type optional_attachment_probes capable_test_client_can_evaluate
+          cargo test -p studiofs-meta --features test-byos,redis --test byos_policy
+          run_ignored_tests "studiofs-meta PostgreSQL attachment contract" "" true -p studiofs-meta --features test-byos,redis --lib pg_engine::byos::tests::postgres_contract
+          run_ignored_tests "studiofs-meta PostgreSQL publication" "" true -p studiofs-meta --features test-byos,redis --test attachments_live protected_publication_on_postgresql
+          run_ignored_tests "studiofs-meta PostgreSQL publication recovery" "" false -p studiofs-meta --features test-byos,redis --test attachments_live publication_pg_
           run_ignored_tests "studiofs-meta external attachments" "" true -p studiofs-meta --features test-byos,redis --test attachments_live attachments_converge_on_postgresql
           run_ignored_tests "studiofs-vfs external attachment peers" "" true -p studiofs-vfs --features test-byos --lib vfs::byos::live::tests::replicated_peers_converge_on_postgresql
           run_ignored_tests "studiofs-data S3 put/get object" "" true -p studiofs-data --test integration_test put_and_get_object
@@ -363,6 +369,11 @@ jobs:
             "$fixture" --name "$stand" --env-file "$fixture_env"
             STUDIOFS_TEST_REDIS_URL="$(sed -n 's/^STUDIOFS_TEST_REDIS_URL=//p' "$fixture_env")"
             export STUDIOFS_TEST_REDIS_URL
+            export ATTACHMENTS_VALKEY_URL="$STUDIOFS_TEST_REDIS_URL"
+            run_ignored_tests "studiofs-meta Valkey attachment contract" "" true -p studiofs-meta --features test-byos,redis --lib redis_engine::byos::tests::valkey_contract
+            run_ignored_tests "studiofs-meta Valkey publication" "" true -p studiofs-meta --features test-byos,redis --test attachments_live protected_publication_on_valkey
+            run_ignored_tests "studiofs-meta Valkey publication recovery" "" false -p studiofs-meta --features test-byos,redis --test attachments_live publication_valkey_
+            run_ignored_tests "studiofs-meta Valkey attachments" "" true -p studiofs-meta --features test-byos,redis --test attachments_live attachments_converge_on_valkey
             run_ignored_tests "studiofs-meta Valkey snapshot roots" "" true -p studiofs-meta --features redis --lib redis_engine::snapshots::root_tests::valkey_snapshot_roots
           )
 

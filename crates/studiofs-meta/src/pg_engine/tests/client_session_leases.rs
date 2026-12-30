@@ -1087,6 +1087,7 @@ fn client_session_leases_prune_skips_row_renewed_concurrently() {
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL instance"]
+#[cfg(not(feature = "test-byos"))]
 fn event_publication_fence_requires_current_stamp_per_volume() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);

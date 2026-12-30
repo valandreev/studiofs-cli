@@ -1340,6 +1340,9 @@ impl std::fmt::Display for PgSyncWriteAuthorityReason {
 /// Structured, low-cost PostgreSQL synchronization diagnostics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PgSyncDiagnostics {
+    /// Local journal events held for explicit BYOS recovery.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub byos_quarantined_events: u64,
     /// Shared metadata backend serving this mount. `None` when the diagnostics
     /// came from a peer that predates the field.
     #[serde(default)]
@@ -1378,6 +1381,9 @@ pub struct PgSyncDiagnostics {
     pub last_successful_sync_unix_ms: Option<i64>,
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
 impl PgSyncDiagnostics {
     /// Build a backend-neutral diagnostic snapshot from the lifecycle gate.
     pub fn from_status(status: PgSyncStatus) -> Self {
@@ -2905,6 +2911,17 @@ pub trait MetaAcl: Send + Sync {
     }
 }
 
+/// Extra evidence for a captured subtree when a BYOS conflict pins the journal cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathPublication {
+    /// Use the ordinary contiguous cursor.
+    Cursor,
+    /// Only durably completed work and unrelated quarantines precede the boundary.
+    Completed,
+    /// A captured inode has unpublished work held for manual recovery.
+    Quarantined,
+}
+
 /// Capability trait for replication, flushing, and remote consistency hooks.
 pub trait MetaReplication: Send + Sync {
     /// Verify that the local metadata matches the remote state (e.g. UUID check).
@@ -2992,6 +3009,16 @@ pub trait MetaReplication: Send + Sync {
 
     /// Best-effort count of local metadata mutations not yet durably pushed to remote.
     fn replication_backlog(&self) -> MetadataReplicationBacklog;
+
+    /// Check durable sparse progress for a captured path. An empty inode set
+    /// asks only whether any quarantine prevents volume-wide sync safety.
+    fn path_publication(
+        &self,
+        _inos: &std::collections::HashSet<Ino>,
+        _end: u64,
+    ) -> MetaResult<PathPublication> {
+        Ok(PathPublication::Cursor)
+    }
 
     /// Snapshot the durable acknowledgment boundary for this engine's local
     /// outbound journal. `None` means this backend cannot report the state.
@@ -3242,6 +3269,7 @@ mod tests {
         })
         .expect("diagnostics serialize");
         assert_eq!(payload["backend"], "redis_compatible");
+        assert!(payload.get("byos_quarantined_events").is_none());
         payload
             .as_object_mut()
             .expect("diagnostics serialize as an object")
@@ -3251,6 +3279,16 @@ mod tests {
             serde_json::from_value(payload).expect("pre-backend payload deserializes");
         assert_eq!(decoded.backend, None);
         assert_eq!(decoded, PgSyncDiagnostics::default());
+        let held = PgSyncDiagnostics {
+            byos_quarantined_events: 2,
+            ..decoded
+        };
+        let value = serde_json::to_value(&held).unwrap();
+        assert_eq!(value["byos_quarantined_events"], 2);
+        assert_eq!(
+            serde_json::from_value::<PgSyncDiagnostics>(value).unwrap(),
+            held
+        );
     }
 
     #[test]

@@ -148,6 +148,12 @@ fn barrier_requires_later_finalize_even_if_initial_cursor_passed() {
     crate::vfs::tests::publish_current_file_graph(&meta, ino, epoch, &ids);
     let final_end = meta.get_counter(NEXT_EVENT_SEQ).unwrap();
     assert!(final_end > initial);
+    use studiofs_meta::engine::PathPublication;
+    let confirmed = vfs.evaluate_with_proof(token, ack(&meta, initial), |boundary| {
+        assert_eq!(boundary, final_end);
+        Ok(PathPublication::Completed)
+    });
+    assert_eq!(confirmed.outcome, BarrierOutcome::Synced);
     rt.block_on(vfs.write_fh(fh, ino, 0, b"later")).unwrap();
     rt.block_on(vfs.fsync(ino, false)).unwrap();
     meta.create_file(ROOT_INO, b"new", 0, 0, 0o644).unwrap();
@@ -829,4 +835,20 @@ fn barrier_vfs_uploaded_orphan_wakes_only_after_last_gc_ack() {
             assert_eq!(step.outcome, BarrierOutcome::Synced);
         });
     }
+}
+
+#[test]
+fn barrier_quarantine_reports_captured_file_and_bytes() {
+    let (_tmp, rt, vfs, meta) = fixture();
+    let ino = published(&meta);
+    let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+    rt.block_on(vfs.write_fh(fh, ino, 0, b"data")).unwrap();
+    rt.block_on(vfs.fsync(ino, false)).unwrap();
+    let token = capture(&rt, &vfs, ino);
+    let step = vfs.evaluate_with_proof(token, ack(&meta, 1), |_| {
+        Ok(studiofs_meta::engine::PathPublication::Quarantined)
+    });
+    assert_eq!(step.reasons, [Reason::ByosQuarantine]);
+    assert_eq!(step.remaining_inodes, 1);
+    assert_eq!(step.remaining_bytes, Some(4));
 }

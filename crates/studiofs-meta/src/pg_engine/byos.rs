@@ -83,6 +83,47 @@ CREATE TABLE IF NOT EXISTS byos_v1_stream (
     Ok(())
 }
 
+pub(super) async fn check_publication(
+    tx: &Transaction<'_>,
+    vol: i64,
+    version: i64,
+    cut: crate::shared_metadata::types::AttachmentCut,
+) -> crate::MetaResult<Option<crate::shared_metadata::SharedMetadataError>> {
+    use crate::MetaError;
+    use crate::shared_metadata::SharedMetadataError::CasConflict;
+    let found = u64::try_from(version.saturating_sub(1))
+        .map_err(|_| MetaError::Storage("invalid publication head".into()))?;
+    if found != cut.head {
+        return Ok(Some(CasConflict {
+            resource: "attachment_head",
+            expected: cut.head,
+            found,
+        }));
+    }
+    let failure = |_| MetaError::Storage("cannot verify attachment revision".into());
+    let expanded: bool = tx.query_one(HAS_STATE, &[]).await.map_err(failure)?.get(0);
+    let revision = if expanded {
+        tx.query_opt(
+            "SELECT revision FROM byos_v1_state WHERE vol=$1 FOR SHARE",
+            &[&vol],
+        )
+        .await
+        .map_err(failure)?
+        .map(|row| {
+            u64::try_from(row.get::<_, i64>(0))
+                .map_err(|_| MetaError::Storage("invalid attachment revision".into()))
+        })
+        .transpose()?
+    } else {
+        None
+    };
+    Ok((revision != cut.revision).then_some(CasConflict {
+        resource: "attachment_revision",
+        expected: cut.revision.unwrap_or_default(),
+        found: revision.unwrap_or_default(),
+    }))
+}
+
 pub(super) struct Pg<'a> {
     pub(super) client: &'a mut Client,
     pub(super) volume: Id,
@@ -109,6 +150,27 @@ fn counter(n: i64) -> Result<u64> {
     n.try_into().map_err(|_| Error::Corrupt)
 }
 
+pub(super) const HAS_STATE: &str =
+    "SELECT to_regclass(quote_ident(current_schema()) || '.byos_v1_state') IS NOT NULL";
+
+pub(super) async fn revision(client: &Client, vol: i64) -> Result<u64> {
+    if !client
+        .query_one(HAS_STATE, &[])
+        .await?
+        .try_get::<_, bool>(0)?
+    {
+        return Err(Error::Absent);
+    }
+    let row = client
+        .query_opt(
+            "SELECT revision FROM byos_v1_state WHERE vol=$1 AND schema_version=1",
+            &[&vol],
+        )
+        .await?
+        .ok_or(Error::Absent)?;
+    counter(row.try_get(0)?)
+}
+
 pub(super) async fn load(
     tx: &Transaction<'_>,
     vol: i64,
@@ -116,10 +178,7 @@ pub(super) async fn load(
     head: u64,
     lock: bool,
 ) -> Result<Stream> {
-    let expanded: bool = tx
-        .query_one("SELECT to_regclass('byos_v1_state') IS NOT NULL", &[])
-        .await?
-        .try_get(0)?;
+    let expanded: bool = tx.query_one(HAS_STATE, &[]).await?.try_get(0)?;
     if !expanded {
         return Err(Error::Absent);
     }
@@ -348,7 +407,6 @@ pub(super) mod tests {
         vol: i64,
         r: &Request,
     ) -> Image {
-        let ctx = context();
         let a = authority(r);
         client.execute("INSERT INTO client_sessions(vol,session_id,owner,build,capabilities,policy_epoch,fencing_token,heartbeat_at,lease_expires_at)
            VALUES ($1,$2,$3,'fixture','{}',1,1,now(),now()+interval '1 hour')", &[&vol,&a.fence.session_id.to_string(),&a.fence.session_owner]).await.unwrap();
@@ -361,7 +419,7 @@ pub(super) mod tests {
             assert!(matches!(
                 credentials::fetch(
                     &mut pg,
-                    &ctx,
+                    &context(),
                     r.expected,
                     &r.slot,
                     id,
@@ -371,8 +429,8 @@ pub(super) mod tests {
                 Err(Error::MissingCredential)
             ));
         }
-        submit(&mut pg, &ctx, r, &a).await.unwrap();
-        read(&mut pg, &ctx).await
+        submit(&mut pg, r, &a).await.unwrap();
+        read(&mut pg).await
     }
     #[tokio::test]
     #[ignore = "requires isolated loopback PG port in SFS1179_PORT"]
@@ -401,6 +459,28 @@ CREATE TABLE client_sessions(vol bigint,session_id text,owner text,fencing_token
 INSERT INTO client_sessions VALUES (1,'02020202-0202-0202-0202-020202020202','fixture',1,1,now()+interval '1 hour');
 CREATE TABLE volume_protocol(vol bigint,policy_epoch bigint);
 INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
+        // Another tenant later on search_path cannot supply our optional table.
+        let probe = client.transaction().await.unwrap();
+        probe.batch_execute(&format!("CREATE SCHEMA {schema}_other; CREATE TABLE {schema}_other.byos_v1_state(fake int); SET LOCAL search_path TO {schema}, {schema}_other")).await.unwrap();
+        assert!(matches!(
+            load(&probe, 1, start().volume, 4, false).await,
+            Err(Error::Absent)
+        ));
+        assert!(
+            check_publication(
+                &probe,
+                1,
+                5,
+                crate::shared_metadata::types::AttachmentCut {
+                    head: 4,
+                    revision: None,
+                },
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        probe.rollback().await.unwrap();
         let (mut second, connection) = tokio_postgres::Config::new()
             .host("127.0.0.1")
             .port(port)
@@ -525,8 +605,7 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
             seal: &mut seal,
         };
         contract(&mut first, &mut peer).await;
-        let ctx = context();
-        let s = read(&mut first, &ctx).await;
+        let s = read(&mut first).await;
         let r = Request {
             id: [18; 16],
             expected: s.cut,
@@ -537,7 +616,7 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
             .await
             .unwrap();
         assert_eq!(
-            submit(&mut first, &ctx, &r, &authority(&r)).await,
+            submit(&mut first, &r, &authority(&r)).await,
             Err(Error::Conflict)
         );
         let r = Request {
@@ -549,10 +628,10 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
             .await
             .unwrap();
         assert_eq!(
-            submit(&mut first, &ctx, &r, &authority(&r)).await,
+            submit(&mut first, &r, &authority(&r)).await,
             Err(Error::Denied)
         );
-        assert_eq!(read(&mut peer, &ctx).await.cut, r.expected);
+        assert_eq!(read(&mut peer).await.cut, r.expected);
         peer.client
             .batch_execute("UPDATE client_sessions SET fencing_token=1")
             .await
@@ -564,13 +643,13 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
             .unwrap()
             .get(0);
         assert_eq!(rows, 0);
-        let id = submit(&mut first, &ctx, &r, &authority(&r)).await.unwrap();
-        let active = read(&mut peer, &ctx).await;
+        let id = submit(&mut first, &r, &authority(&r)).await.unwrap();
+        let active = read(&mut peer).await;
         use crate::schema::AccessLevel;
         assert!(matches!(
             credentials::fetch(
                 &mut peer,
-                &ctx,
+                &context(),
                 active.cut,
                 &r.slot,
                 id,
@@ -581,7 +660,7 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
         ));
         let encrypted = credentials::fetch(
             &mut peer,
-            &ctx,
+            &context(),
             active.cut,
             &r.slot,
             id,
@@ -591,7 +670,7 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
         .unwrap();
         let dump = active.portable(b"base").unwrap();
         let checkpoint = active.export().unwrap();
-        let Reply::Stream(stream) = peer.execute(&ctx, Command::Read).await.unwrap() else {
+        let Reply::Stream(stream) = peer.execute(&context(), Command::Read).await.unwrap() else {
             panic!()
         };
         for bytes in stream.tail.iter().chain([&dump, &checkpoint]) {
@@ -622,7 +701,7 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
             )
             .unwrap();
         assert!(opened.parts() == (&[31; 19][..], &[93; 37][..]));
-        let retry = submit(&mut first, &ctx, &r, &authority(&r)).await.unwrap();
+        let retry = submit(&mut first, &r, &authority(&r)).await.unwrap();
         assert_eq!(retry, id);
         let retire = Request {
             id: [19; 16],
@@ -633,12 +712,12 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
         let mut denied = authority(&retire);
         denied.fence.session_fencing_token = 99;
         assert_eq!(
-            submit(&mut first, &ctx, &retire, &denied).await,
+            submit(&mut first, &retire, &denied).await,
             Err(Error::Denied)
         );
         credentials::fetch(
             &mut peer,
-            &ctx,
+            &context(),
             active.cut,
             &r.slot,
             id,
@@ -646,7 +725,7 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
         )
         .await
         .unwrap();
-        submit(&mut first, &ctx, &retire, &authority(&retire))
+        submit(&mut first, &retire, &authority(&retire))
             .await
             .unwrap();
         assert_eq!(
@@ -662,7 +741,7 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
             .await
             .unwrap();
         assert!(matches!(
-            first.execute(&ctx, Command::Read).await,
+            first.execute(&context(), Command::Read).await,
             Err(Error::Corrupt)
         ));
         drop(second);
@@ -675,3 +754,13 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
 #[cfg(all(test, feature = "redis"))]
 #[path = "../redis_engine/byos/portable.rs"]
 mod portable;
+
+#[test]
+fn optional_attachment_probes_are_schema_scoped() {
+    for source in [
+        include_str!("admin/attachments.rs"),
+        include_str!("snapshot_control/roots.rs"),
+    ] {
+        assert!(!source.contains("to_regclass('byos_v1_state')"));
+    }
+}
