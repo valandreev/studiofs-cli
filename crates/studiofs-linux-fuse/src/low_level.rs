@@ -3513,6 +3513,9 @@ impl SessionState {
             self.vfs
                 .reject_snapshot_root(ino)
                 .map_err(|error| vfs_err_to_errno(&error))?;
+            self.vfs
+                .reject_external_mutation(ino)
+                .map_err(|error| vfs_err_to_errno(&error))?;
             return Err(libc::EOPNOTSUPP);
         }
         self.vfs
@@ -7128,6 +7131,17 @@ mod tests {
         assert_eq!(state.get_xattr(1, logical), Ok(Some(b"0".to_vec())));
         assert_eq!(state.get_xattr(1, b"user.studiofs.future"), Ok(None));
         assert_eq!(state.list_xattrs(1), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn byos_acl_mutation_checks_the_projection_before_acl_support() {
+        let (_fixture, state) = reply_fixture("byos-acl");
+        // A stale projected inode must fail the owner check, even when
+        // ordinary ACL writes are unsupported on this bridge.
+        assert_eq!(
+            state.set_xattr(6 << 61, b"system.posix_acl_access", b"acl", 0),
+            Err(libc::ENOENT)
+        );
     }
 
     #[test]

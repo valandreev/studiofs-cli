@@ -11,6 +11,12 @@ use reqsign_core::Context;
 use serde::Deserialize;
 use std::{collections::HashSet, ops::Range, sync::Arc, time::Duration};
 
+/// Includes the source prefix and any trailing delimiter.
+pub const MAX_KEY_BYTES: usize = 1024;
+/// Enough for 8192 legal 255-byte names, each with a directory delimiter.
+pub const MAX_LIST_NAME_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TOKEN_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("invalid external storage configuration or path")]
@@ -29,6 +35,8 @@ pub enum Error {
     Transport,
     #[error("unexpected provider response")]
     Protocol,
+    #[error("external directory exceeds the listing budget")]
+    ListingTooLarge,
 }
 impl Error {
     pub fn is_retryable(&self) -> bool {
@@ -47,6 +55,8 @@ pub struct Page<C> {
     pub entries: Vec<Entry>,
     /// Scoped children that could not be represented as relative names.
     pub omitted_invalid: usize,
+    /// Raw scoped names for escaped diagnostics only. Never issue requests for them.
+    pub invalid_names: Vec<Vec<u8>>,
     pub next: Option<C>,
 }
 pub struct Object<I> {
@@ -107,8 +117,11 @@ pub struct Cursor {
     prefix: String,
     token: String,
     tokens: HashSet<String>,
-    // Markers and common prefixes can straddle pages.
-    seen: HashSet<(String, bool)>,
+    remaining_names: usize,
+    remaining_tokens: usize,
+    // Preserve the trailing slash. Nonempty slash objects are invalid and
+    // must not suppress a separate common prefix with the same bytes.
+    seen: HashSet<(Vec<u8>, bool)>,
 }
 
 fn canonical(path: &str) -> bool {
@@ -304,6 +317,8 @@ impl Provider for S3 {
             prefix: prefix.clone(),
             token: String::new(),
             tokens: HashSet::new(),
+            remaining_names: MAX_LIST_NAME_BYTES,
+            remaining_tokens: MAX_LIST_NAME_BYTES,
             seen: HashSet::new(),
         });
         if !Arc::ptr_eq(&self.scope, &cursor.scope) || cursor.prefix != prefix {
@@ -314,13 +329,23 @@ impl Provider for S3 {
             self.base,
             encode(&prefix)
         );
+        const CONTINUATION: &str = "&continuation-token=";
+        let base_len = uri.len();
         if !cursor.token.is_empty() {
-            uri.push_str("&continuation-token=");
+            uri.push_str(CONTINUATION);
             uri.push_str(&encode(&cursor.token));
         }
         let response = self.send(Request::get(uri), StatusCode::OK).await?;
         let xml = body(response, 8 * 1024 * 1024).await?;
-        cursor.parse(&xml)
+        let page = cursor.parse(&xml)?;
+        // http::Uri uses 16-bit offsets and reserves u16::MAX. Check the
+        // actual next request, including percent expansion and the prefix.
+        if let Some(next) = &page.next
+            && base_len + CONTINUATION.len() + encode(&next.token).len() >= usize::from(u16::MAX)
+        {
+            return Err(Error::ListingTooLarge);
+        }
+        Ok(page)
     }
 }
 
@@ -388,13 +413,16 @@ impl Cursor {
             return Err(Error::Protocol);
         }
         let mut entries = Vec::new();
-        let mut omitted_invalid = 0;
+        let mut invalid_names = Vec::new();
         for item in items {
             let (key, size) = match item {
                 Item::Contents { key, size } => (decode(&key)?, Some(size)),
                 Item::CommonPrefixes { prefix } => (decode(&prefix)?, None),
                 Item::Other => continue,
             };
+            if key.len() > MAX_KEY_BYTES {
+                return Err(Error::ListingTooLarge);
+            }
             let relative = key
                 .strip_prefix(self.prefix.as_bytes())
                 .ok_or(Error::Protocol)?;
@@ -406,23 +434,37 @@ impl Cursor {
             if name.contains(&b'/') || (!directory && size.is_none()) {
                 return Err(Error::Protocol);
             }
-            let Ok(name) = std::str::from_utf8(name) else {
-                omitted_invalid += 1;
+            let invalid_marker = directory && size.is_some_and(|len| len != 0);
+            let child = (relative.to_vec(), invalid_marker);
+            if self.seen.contains(&child) {
+                continue;
+            }
+            self.remaining_names = self
+                .remaining_names
+                .checked_sub(relative.len())
+                .ok_or(Error::ListingTooLarge)?;
+            self.seen.insert(child);
+            let Some(name) = std::str::from_utf8(name)
+                .ok()
+                .filter(|name| !invalid_marker && canonical(name))
+            else {
+                invalid_names.push(relative.to_vec());
                 continue;
             };
-            if !canonical(name) || (directory && size.is_some_and(|len| len != 0)) {
-                omitted_invalid += 1;
-                continue;
-            }
-            if self.seen.insert((name.into(), directory)) {
-                entries.push(if directory {
-                    Entry::Directory(name.into())
-                } else {
-                    Entry::File(name.into(), size.ok_or(Error::Protocol)?)
-                });
-            }
+            entries.push(if directory {
+                Entry::Directory(name.into())
+            } else {
+                Entry::File(name.into(), size.ok_or(Error::Protocol)?)
+            });
         }
         if let Some(token) = next {
+            if token.len() > MAX_TOKEN_BYTES {
+                return Err(Error::ListingTooLarge);
+            }
+            self.remaining_tokens = self
+                .remaining_tokens
+                .checked_sub(token.len())
+                .ok_or(Error::ListingTooLarge)?;
             if token.is_empty() || !self.tokens.insert(token.clone()) {
                 return Err(Error::Protocol);
             }
@@ -430,7 +472,8 @@ impl Cursor {
         }
         Ok(Page {
             entries,
-            omitted_invalid,
+            omitted_invalid: invalid_names.len(),
+            invalid_names,
             next: truncated.then_some(self),
         })
     }

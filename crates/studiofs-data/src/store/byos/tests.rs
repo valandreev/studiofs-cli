@@ -372,6 +372,8 @@ fn fixture_cursor() -> Cursor {
         prefix: "safe/".into(),
         token: String::new(),
         tokens: Default::default(),
+        remaining_names: MAX_LIST_NAME_BYTES,
+        remaining_tokens: MAX_LIST_NAME_BYTES,
         seen: Default::default(),
     }
 }
@@ -530,5 +532,78 @@ fn reject_non_origin_endpoints_and_invalid_buckets() {
             ),
             Err(Error::InvalidInput)
         ));
+    }
+}
+
+#[test]
+fn invalid_names_count_once_across_provider_pages() {
+    let item = item("safe/%FF", 1);
+    let first = parse_fixture(
+        fixture_cursor(),
+        &item,
+        "<NextContinuationToken>next</NextContinuationToken>",
+    )
+    .unwrap();
+    let second = parse_fixture(first.next.unwrap(), &item, "").unwrap();
+    assert_eq!(first.omitted_invalid + second.omitted_invalid, 1);
+}
+
+#[test]
+fn cursor_bounds_full_key_before_retaining_malformed_children() {
+    for prefix in ["", "%FF"] {
+        let key = format!("safe/{prefix}{}", "x".repeat(1020));
+        assert!(parse_fixture(fixture_cursor(), &item(&key, 1), "").is_err());
+    }
+}
+
+#[test]
+fn cursor_bounds_names_across_pages() {
+    let mut cursor = fixture_cursor();
+    for page in 0..3 {
+        let names: String = (0..1000)
+            .map(|i| item(&format!("safe/%FF{page}{i:03}{}", "x".repeat(995)), 1))
+            .collect();
+        let result = parse_fixture(
+            cursor,
+            &names,
+            &format!("<NextContinuationToken>page{page}</NextContinuationToken>"),
+        );
+        if page == 2 {
+            assert!(matches!(result, Err(Error::ListingTooLarge)));
+            return;
+        }
+        cursor = result.unwrap().next.unwrap();
+    }
+}
+
+#[test]
+fn cursor_bounds_opaque_continuations() {
+    let token = format!(
+        "<NextContinuationToken>{}</NextContinuationToken>",
+        "x".repeat(65537)
+    );
+    assert!(parse_fixture(fixture_cursor(), "", &token).is_err());
+}
+
+#[tokio::test]
+async fn encoded_continuation_must_fit_the_next_request_uri() {
+    for (token, fits) in [
+        ("?".repeat(22000), false),
+        ("a".repeat(65500), false),
+        ("a".repeat(20000), true),
+    ] {
+        let first = list(
+            "",
+            &format!("<NextContinuationToken>{token}</NextContinuationToken>"),
+        );
+        exchange("safe", &[&first], async |s| {
+            let page = s.list_page("", None).await;
+            if fits {
+                assert!(page.unwrap().next.is_some());
+            } else {
+                assert!(matches!(page, Err(Error::ListingTooLarge)));
+            }
+        })
+        .await;
     }
 }

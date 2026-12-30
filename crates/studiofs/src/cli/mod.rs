@@ -163,7 +163,7 @@ pub(crate) fn argument_error_exit() -> Option<i32> {
     while let Some(arg) = args.next() {
         if arg == "--log-level" {
             args.next();
-        } else if arg == "byos-connect" || arg == "byos-disconnect" {
+        } else if arg == "byos-connect" || arg == "byos-disconnect" || arg == "byos-refresh" {
             let _ = writeln!(
                 std::io::stderr(),
                 "Invalid {arg} arguments. See studiofs {arg} --help",
@@ -209,7 +209,8 @@ impl Cli {
     pub(crate) fn read_only_exit(&self) -> anyhow::Result<Option<i32>> {
         match &self.command {
             Commands::ByosConnect(args) => args.execute().map(Some),
-            Commands::ByosDisconnect(args) => args.execute().map(Some),
+            Commands::ByosDisconnect(args) => args.disconnect().map(Some),
+            Commands::ByosRefresh(args) => args.refresh().map(Some),
             Commands::Tier(args) => args.execute().map(Some),
             Commands::Find(args) => args.execute().map(Some),
             Commands::Status(args) => args.execute().map(Some),
@@ -289,7 +290,9 @@ enum Commands {
     /// Show an external S3 prefix read-only at a new path of a live mount
     ByosConnect(byos::ByosConnectArgs),
     /// Remove an external attachment; external objects stay unchanged
-    ByosDisconnect(byos::ByosDisconnectArgs),
+    ByosDisconnect(byos::ByosPathArgs),
+    /// Clear cached listings and file metadata for one attachment on this mount
+    ByosRefresh(byos::ByosPathArgs),
     Dashboard(dashboard::DashboardArgs),
     /// Diagnose a volume without mounting or repairing it
     Doctor(doctor::DoctorArgs),
@@ -333,7 +336,7 @@ impl Commands {
             Self::Doctor(_) => anyhow::bail!("doctor requires read-only startup"),
             Self::Tier(_) => anyhow::bail!("tier requires diagnostics startup"),
             Self::Find(_) => anyhow::bail!("find requires read-only startup"),
-            Self::ByosConnect(_) | Self::ByosDisconnect(_) => {
+            Self::ByosConnect(_) | Self::ByosDisconnect(_) | Self::ByosRefresh(_) => {
                 anyhow::bail!("BYOS requires diagnostics startup")
             }
             Self::Status(_) | Self::WaitSynced(_) => {
@@ -378,6 +381,13 @@ fn assert_no_direct_io_in_command(cmd: &clap::Command) {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn byos_refresh_takes_only_a_mounted_path() {
+        assert!(parse_for_test(&["byos-refresh", "/m/slot"]).is_ok());
+        assert!(parse_for_test(&["byos-refresh"]).is_err());
+        assert!(parse_for_test(&["byos-refresh", "/m/slot", "--secret-key", "s"]).is_err());
+    }
 
     #[test]
     fn byos_arguments_match_init_and_keep_disconnect_credential_free() {
