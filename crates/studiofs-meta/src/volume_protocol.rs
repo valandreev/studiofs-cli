@@ -1866,7 +1866,6 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod byos_policy {
     use super::*;
-    #[cfg(not(feature = "test-byos"))]
     use crate::compat::Operation;
 
     pub(crate) fn fixture(backend: MetadataBackend) -> (ClientCapabilities, Vec<CutoverRequest>) {
@@ -1924,9 +1923,6 @@ pub(crate) mod byos_policy {
         }
     }
 
-    // These checks use the running binary as a legacy writer. The
-    // test-only build already advertises both capabilities.
-    #[cfg(not(feature = "test-byos"))]
     #[test]
     fn byos_session_evidence_requires_current_epoch_and_compatible_bounds() {
         use crate::shared_metadata::replication::sessions::current_session_capabilities;
@@ -2016,7 +2012,6 @@ pub(crate) mod byos_policy {
         }
     }
 
-    #[cfg(not(feature = "test-byos"))]
     #[test]
     fn explicit_activation_only_and_no_rollback() {
         for backend in [MetadataBackend::Postgres, MetadataBackend::RedisCompatible] {
