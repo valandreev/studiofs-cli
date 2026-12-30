@@ -155,7 +155,10 @@ Do not install a speculative local binding.
   redirect private children to a new owner. If an old parent has disappeared,
   hold its pending edits without blocking unrelated work.
   `byos_v1_recovery` retains held ranges and disjoint completed ranges across
-  reopen. These are local records. Ordinary volumes create none of these
+  reopen. Self replay matches the earliest eligible prefix by journal key
+  and saves disjoint completions with the replay position. A held range
+  prevents volume-wide acknowledgement. It does not block completed paths
+  or pruning of durably completed rows. These are local records. Ordinary volumes create none of these
   tables and keep their existing redb layout.
 * Disable new connects first if necessary. Keep disconnect available to
   authorized capable clients, retain all receipts and retired identities,
@@ -211,6 +214,10 @@ read, write, rename and remount, then disconnects one peer from metadata,
 waits for lease expiry and activates a disposable volume. After reconnect
 the old client cannot advance H or remount. The capable client recovers
 a sibling while keeping the conflicting bytes and reporting quarantine.
+A publisher may reuse its verified image after a fresh revision check.
+The backend still compares H and R atomically. Only a definite rejection
+allows a bounded retry after releasing the replication lock. A lost reply
+requires catch-up before sending another batch.
 The following broader release gates still apply.
 
 1. Run published 0.3.0 and 0.3.5 peers on PostgreSQL and Valkey before,

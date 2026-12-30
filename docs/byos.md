@@ -30,6 +30,13 @@ and reopen with a capable build. Recover the local files explicitly before
 retiring the cache. There is no automatic conflict resolution or command to
 clear this quarantine.
 
+While any edits are held, the volume remains unsafe to discard. The sync
+safety report includes `byos_quarantine`. A `studiofs wait-synced <path>`
+request for a held file or its containing directory fails with this reason
+in JSON. A completed sibling can report synced even while the volume needs
+recovery. Pruning may reclaim completed journal entries. It leaves the held
+entries and their local data available after restart.
+
 ## Snapshots
 
 Mutable bucket contents are never captured. `studiofs smount` shows the
