@@ -895,16 +895,20 @@ tests is in the [tests guide](tests.md#external-attachments-byos).
 | The CLI drives the same contract through two FUSE mounts | `byos_mounted_test` |
 | Seeking across chunks or to EOF fetches only bounded ranges. Warm hits issue no payload GET. After a peer reads an ordinary marker, only its keys have been added to the primary inventory | `reads_and_copies_over_postgres`, `reads_and_copies_over_valkey` |
 | Every hit checks access and generation. Concurrent readers share a fetch within one mount and the dedicated disk budget is bounded | `shared_projected_sync_open_and_warm_permissions`, `shared_projected_retire_and_replace`, `overlapping_flight_and_retirement`, `live_range_budget_is_five_percent_with_floor_and_ceiling`, `restart_evict_and_shrink` |
+| Destructive opens stop at the root, even on a cold path. Delete disposition protects tracked ancestors during suspension | `live_mutating_windows_paths_stop_at_the_attachment`, `live_unverified_metadata_suspends_and_recovers_the_same_root`, `byos_open_refuses_destructive_dispositions_but_allows_delete_access` (Windows) |
+| External writes, allocation and reparse changes fail before WinFSP shortcuts. Repeated enumerations bypass directory snapshots | `byos_live_binding_refuses_shortcuts_and_bypasses_directory_snapshots` (Windows) |
+| Rename bookkeeping checks both operands before lookup. Every nonempty Darwin setattr_x mask requires write authority | `live_rename_bookkeeping_never_looks_up_external_targets`, `byos_writable_mount_refuses_rename_and_both_setattr_callbacks` and `setattr_x_unparsed_bits_require_write_authority` (macOS) |
+| A page cannot yield a continuation that would overflow the next encoded request URI | `encoded_continuation_must_fit_the_next_request_uri` |
 | Projected opens bypass file-data caching even under forced kernel policy. Ordinary handles keep their policy | `byos_file_data_bypasses_even_forced_kernel_cache`, `kernel_cache_policy_keeps_read_only_open_cache`, `byos_file_data_forces_direct_io_even_without_keep_cache` (macOS), `byos_file_data_bypasses_healthy_read_only_cache` (Windows) |
 | Read-only append opens allow reads and reject writes. Write-capable opens fail. Ordinary copies, including preserved modes, and nearby proxy files publish to a second mount and survive disconnect. Moves in either direction fail | `shared_projected_open_errors`, `byos_file_mode_allows_editing_preserved_copies_only`, `reads_and_copies_over_postgres`, `reads_and_copies_over_valkey` |
 
 The two `reads_and_copies` cases use Linux FUSE, a counting S3 fixture and a
 separate real primary object store. They need GNU cp and mv, rsync and Python
 3.10+ with splice support. They check private read-only mappings and expect
-shared mapping to return ENODEV by default. Repeat with
-`STUDIOFS_FUSE_DIRECT_IO_MMAP=1` on a supporting kernel to require both
-mapping types to return current bytes. Native macFUSE and WinFSP behavior needs separate
-qualification on those platforms.
+shared mapping to return ENODEV by default. With libfuse 3.13 or later and a
+supporting kernel, repeat with `STUDIOFS_FUSE_DIRECT_IO_MMAP=1` to require
+both mapping types to return current bytes. Native macFUSE and WinFSP
+behavior needs separate qualification on those platforms.
 
 ## Tier policy gate (ADR 0023)
 

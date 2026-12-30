@@ -162,7 +162,9 @@ treated as a fresh read or recalled by disconnect.
   omissions. A decoded S3 key including its prefix may use at most 1,024
   bytes. Each scan allows 2 MiB of child names including invalid names and
   directory slashes, plus 2 MiB of continuation tokens with at most 64 KiB
-  per token. A larger root fails connect with `source_too_large`. An oversized
+  per token. The complete next request URI, including the encoded prefix
+  and token, must also fit in 65,534 bytes. A larger root fails connect
+  with `source_too_large`. An oversized
   mounted listing fails with `EFBIG` or `STATUS_FILE_TOO_LARGE` and returns
   no partial inventory. Each attachment holds up to 64 cached listings and
   64 cached file stats, with at most 65,536 stable inodes and 1,024 bytes
