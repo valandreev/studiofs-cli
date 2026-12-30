@@ -326,6 +326,8 @@ jobs:
           # Debug-only activation on this disposable server.
           export ATTACHMENTS_PG_URL="postgres://postgres@127.0.0.1:${postgres_port}/postgres"
           export SFS1179_PORT="${postgres_port}"
+          cargo test -p studiofs-meta --features test-byos,redis --lib -- quarantine_ attachment_revision_checks_type optional_attachment_probes capable_test_client_can_evaluate
+          cargo test -p studiofs-meta --features test-byos,redis --test byos_policy
           run_ignored_tests "studiofs-meta PostgreSQL attachment contract" "" true -p studiofs-meta --features test-byos,redis --lib pg_engine::byos::tests::postgres_contract
           run_ignored_tests "studiofs-meta PostgreSQL publication" "" true -p studiofs-meta --features test-byos,redis --test attachments_live protected_publication_on_postgresql
           run_ignored_tests "studiofs-meta PostgreSQL publication recovery" "" false -p studiofs-meta --features test-byos,redis --test attachments_live publication_pg_

@@ -1865,6 +1865,7 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod byos_policy {
     use super::*;
+    #[cfg(not(feature = "test-byos"))]
     use crate::compat::Operation;
 
     pub(crate) fn fixture(backend: MetadataBackend) -> (ClientCapabilities, Vec<CutoverRequest>) {
@@ -1898,6 +1899,33 @@ pub(crate) mod byos_policy {
         (actor, steps)
     }
 
+    #[cfg(feature = "test-byos")]
+    #[test]
+    fn capable_test_client_can_evaluate_the_full_activation_sequence() {
+        for backend in [MetadataBackend::Postgres, MetadataBackend::RedisCompatible] {
+            let actor = ClientCapabilities::for_backend(backend);
+            let (_, steps) = fixture(backend);
+            let mut policy = VolumeProtocol::baseline_for(backend);
+            for step in steps {
+                let report = evaluate_cutover_readiness(
+                    &policy,
+                    &step,
+                    &actor,
+                    &[],
+                    &CutoverLocalState::default(),
+                    &tests::ready_shared_state(),
+                );
+                assert!(report.is_ready(), "{:?}", report.blockers);
+                policy = report.proposed.unwrap();
+                policy.epoch = report.next_epoch;
+            }
+            assert!(policy.byos_activated());
+        }
+    }
+
+    // These checks use the running binary as a legacy writer. The
+    // test-only build already advertises both capabilities.
+    #[cfg(not(feature = "test-byos"))]
     #[test]
     fn byos_session_evidence_requires_current_epoch_and_compatible_bounds() {
         use crate::shared_metadata::replication::sessions::current_session_capabilities;
@@ -1977,6 +2005,7 @@ pub(crate) mod byos_policy {
         }
     }
 
+    #[cfg(not(feature = "test-byos"))]
     #[test]
     fn explicit_activation_only_and_no_rollback() {
         for backend in [MetadataBackend::Postgres, MetadataBackend::RedisCompatible] {

@@ -1729,6 +1729,7 @@ fn contract_ddl_step_refused_while_any_volume_needs_feature_and_allowed_once_ret
 
 #[test]
 #[ignore = "requires disposable STUDIOFS_TEST_PG_DSN"]
+#[cfg(not(feature = "test-byos"))]
 fn byos_policy_postgres() {
     use crate::volume_protocol::{CutoverLocalState, byos_policy};
     let schema = IsolatedPgSchema::new(&pg_dsn().expect("disposable PostgreSQL required"));
