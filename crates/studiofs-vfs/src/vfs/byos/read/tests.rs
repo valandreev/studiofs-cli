@@ -23,6 +23,8 @@ struct Server {
     fail: Mutex<Option<&'static str>>,
     pause_head: AtomicBool,
     same_tag: AtomicBool,
+    churn: AtomicBool,
+    full_body: AtomicBool,
     head_failure: Mutex<Option<&'static str>>,
     pause: AtomicBool,
     started: Notify,
@@ -66,7 +68,10 @@ impl Server {
             } else {
                 "v1"
             };
-            let tag = if version == "v2" && !self.same_tag.load(Ordering::SeqCst) {
+            let next_tag = format!("tag-{}", self.heads.load(Ordering::SeqCst));
+            let tag = if self.churn.load(Ordering::SeqCst) {
+                &next_tag
+            } else if version == "v2" && !self.same_tag.load(Ordering::SeqCst) {
                 "new"
             } else {
                 "tag"
@@ -99,7 +104,10 @@ impl Server {
                     self.started.notify_one();
                     self.resume.notified().await;
                 }
-                if let Some(status) = *self.fail.lock() {
+                if self.full_body.load(Ordering::SeqCst) {
+                    body = vec![b'!'; size as usize];
+                    format!("200 OK\r\nContent-Length: {size}\r\n{headers}")
+                } else if let Some(status) = *self.fail.lock() {
                     format!("{status}\r\nContent-Length: 0")
                 } else if condition.unwrap() != format!("\"{tag}\"") {
                     "412 Precondition Failed\r\nContent-Length: 0".into()
@@ -243,8 +251,226 @@ fn changed_mixed_read_cannot_fall_back_to_warm_bytes() {
 }
 
 #[test]
+fn replacement_discards_both_cold_and_warm_chunks() {
+    replace_between_ranges(false);
+}
+
+#[test]
+fn refresh_between_ranges_restarts_without_a_spurious_missing_object() {
+    replace_between_ranges(true);
+}
+
+fn replace_between_ranges(refresh: bool) {
+    shared(async |vfs, view, server, ino| {
+        let fh = vfs.open_file(ino, OpenFlags::RDONLY, false).unwrap();
+        // The warm middle chunk separates two GETs within one VFS request.
+        vfs.read(ino, CHUNK, 1).await.unwrap();
+        let mut bytes = vec![0; CHUNK as usize + 2];
+        server.pause.store(true, Ordering::SeqCst);
+        let (read, ()) = tokio::join!(vfs.read_into_fh(fh, ino, CHUNK - 1, &mut bytes), async {
+            server.started.notified().await;
+            // The first response has already selected its old version.
+            server.changed.store(true, Ordering::SeqCst);
+            if refresh {
+                view.refresh().unwrap();
+            }
+            server.pause.store(false, Ordering::SeqCst);
+            server.resume.notify_one();
+        });
+        assert_eq!(read.unwrap() as usize, bytes.len());
+        assert!(bytes.iter().all(|&b| b == b'Z'));
+        let mut expected = vec![CHUNK..2 * CHUNK, 0..CHUNK];
+        if !refresh {
+            expected.push(2 * CHUNK..3 * CHUNK);
+        }
+        expected.push(0..3 * CHUNK);
+        assert_eq!(*server.reads.lock(), expected);
+        vfs.release_fh(fh).await.unwrap();
+    });
+}
+
+#[test]
+fn replacement_shares_refresh_and_payload_among_readers() {
+    shared(async |vfs, _, server, ino| {
+        server.changed.store(true, Ordering::SeqCst);
+        server.pause.store(true, Ordering::SeqCst);
+        let (first, others) = tokio::join!(vfs.read(ino, 0, 1), async {
+            server.started.notified().await;
+            let others = async {
+                tokio::join!(
+                    vfs.read(ino, 1, 1),
+                    vfs.read(ino, CHUNK, 1),
+                    vfs.read(ino, CHUNK + 1, 1)
+                )
+            };
+            tokio::pin!(others);
+            assert!(futures::poll!(&mut others).is_pending());
+            server.pause.store(false, Ordering::SeqCst);
+            server.resume.notify_one();
+            others.await
+        });
+        for result in [first, others.0, others.1, others.2] {
+            assert_eq!(result.unwrap(), &b"Z"[..]);
+        }
+        assert_eq!(server.heads.load(Ordering::SeqCst), 2);
+        // The second cold chunk may reach the provider before or after
+        // the first 412. Each chunk needs exactly one replacement GET.
+        assert!((3..=4).contains(&server.reads.lock().len()));
+    });
+}
+
+#[test]
+fn replacement_survives_one_lagging_head() {
+    shared(async |vfs, _, server, ino| {
+        // Force 412 and hold the first HEAD after it has selected v1.
+        *server.fail.lock() = Some("412 Precondition Failed");
+        server.pause_head.store(true, Ordering::SeqCst);
+        let (result, ()) = tokio::join!(vfs.read(ino, 0, 1), async {
+            server.started.notified().await;
+            *server.fail.lock() = None;
+            server.changed.store(true, Ordering::SeqCst);
+            server.pause_head.store(false, Ordering::SeqCst);
+            server.resume.notify_one();
+        });
+        assert_eq!(result.unwrap(), &b"Z"[..]);
+        assert_eq!(server.reads.lock().len(), 2);
+        assert_eq!(server.heads.load(Ordering::SeqCst), 3);
+    });
+}
+
+#[test]
+fn replacement_fences_refresh_and_reconnect_during_head() {
+    for reconnect in [false, true] {
+        shared(async |vfs, view, server, ino| {
+            server.changed.store(true, Ordering::SeqCst);
+            server.pause_head.store(true, Ordering::SeqCst);
+            let (result, ()) = tokio::join!(vfs.read(ino, 0, 1), async {
+                server.started.notified().await;
+                if reconnect {
+                    let ticket = view.suspend();
+                    assert!(view.resume_verified(&ticket, view.identity));
+                } else {
+                    view.refresh().unwrap();
+                }
+                server.pause_head.store(false, Ordering::SeqCst);
+                server.resume.notify_one();
+            });
+            if reconnect {
+                assert!(matches!(result, Err(VfsError::Io(e)) if e.kind() == ErrorKind::NotFound));
+                assert_eq!(server.reads.lock().len(), 1);
+            } else {
+                assert_eq!(result.unwrap(), &b"Z"[..]);
+            }
+        });
+    }
+}
+
+#[test]
+fn replacement_rejects_full_body_without_cache_admission() {
+    fixture(async |view, cache, server, ino| {
+        *server.size.lock() = Some(32);
+        view.refresh().unwrap();
+        let file = view
+            .open(cache, ino, OpenFlags::RDONLY, false)
+            .await
+            .unwrap()
+            .unwrap();
+        server.full_body.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            file.read(1, 2).await,
+            Err(ReadError::Cache(ranges::Error::Provider(Error::Protocol)))
+        ));
+        assert_eq!(cache.usage(), 0);
+        server.full_body.store(false, Ordering::SeqCst);
+        assert_eq!(file.read(1, 2).await.unwrap(), &b"bc"[..]);
+        assert_eq!(server.reads.lock().len(), 2);
+    });
+}
+
+#[test]
+fn replacement_exhaustion_is_a_blocking_io_error() {
+    shared(async |vfs, _, server, ino| {
+        server.churn.store(true, Ordering::SeqCst);
+        let mut buf = [42; 1];
+        let err = vfs.read_into(ino, 0, &mut buf).await.unwrap_err();
+        assert_eq!(
+            crate::classify_vfs_error(&err),
+            crate::BridgeVfsErrorKind::GenericFailure
+        );
+        assert_eq!(buf, [42]);
+        assert_eq!(server.reads.lock().len(), 3);
+        assert_eq!(server.heads.load(Ordering::SeqCst), 3);
+    });
+}
+
+#[test]
+fn replacement_missing_invalidates_warm_bytes_and_allows_reupload() {
+    shared(async |vfs, view, server, ino| {
+        let fh = vfs.open_file(ino, OpenFlags::RDONLY, false).unwrap();
+        let mut buf = [0];
+        vfs.read_into_fh(fh, ino, 0, &mut buf).await.unwrap();
+        *server.fail.lock() = Some("404 Missing");
+        *server.head_failure.lock() = Some("404 Missing");
+        for offset in [CHUNK, 0] {
+            let err = vfs
+                .read_into_fh(fh, ino, offset, &mut buf)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                crate::classify_vfs_error(&err),
+                crate::BridgeVfsErrorKind::NotFound
+            );
+            assert_eq!(buf, [b'a']);
+        }
+        assert_eq!(view.report.contact(), Contact::Missing);
+        *server.head_failure.lock() = None;
+        *server.fail.lock() = None;
+        server.changed.store(true, Ordering::SeqCst);
+        vfs.read_into_fh(fh, ino, 0, &mut buf).await.unwrap();
+        assert_eq!(buf, [b'Z']);
+        assert_eq!(view.report.contact(), Contact::Ready);
+        vfs.release_fh(fh).await.unwrap();
+    });
+}
+
+#[test]
+fn replacement_deadline_includes_first_get_and_refresh() {
+    shared(async |vfs, view, server, ino| {
+        server.changed.store(true, Ordering::SeqCst);
+        server.pause.store(true, Ordering::SeqCst);
+        server.pause_head.store(true, Ordering::SeqCst);
+        let request = vfs.read(ino, 0, 1);
+        tokio::pin!(request);
+        tokio::select! {
+            _ = server.started.notified() => {}
+            result = &mut request => panic!("GET did not pause: {result:?}"),
+        }
+        // Consume part of the deadline while the first conditional GET is held.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), &mut request)
+                .await
+                .is_err()
+        );
+        server.resume.notify_one();
+        tokio::select! {
+            _ = server.started.notified() => {}
+            result = &mut request => panic!("HEAD did not pause: {result:?}"),
+        }
+        let err = tokio::time::timeout(Duration::from_secs(4), request)
+            .await
+            .expect("refresh reset the five-second deadline")
+            .unwrap_err();
+        assert_eq!(
+            crate::classify_vfs_error(&err),
+            crate::BridgeVfsErrorKind::TimedOut
+        );
+        assert_eq!(view.report.contact(), Contact::Unreachable);
+    });
+}
+
+#[test]
 fn replacement_recomputes_eof() {
-    for (size, expected) in [(SIZE + 5, 6), (SIZE - 1, 0), (SIZE, 1)] {
+    for (size, expected) in [(SIZE + 5, 6), (SIZE - 1, 0), (0, 0), (SIZE, 1)] {
         fixture(async |view, cache, server, ino| {
             let file = view
                 .open(cache, ino, OpenFlags::RDONLY, false)
@@ -277,6 +503,24 @@ fn version_id_alone_separates_warm_ranges() {
 }
 
 #[test]
+fn lagging_head_cannot_restore_warm_bytes_after_an_exhausted_read() {
+    shared(async |vfs, _, server, ino| {
+        assert_eq!(vfs.read(ino, 0, 1).await.unwrap(), &b"a"[..]);
+        *server.fail.lock() = Some("412 Precondition Failed");
+        assert!(vfs.read(ino, CHUNK, 1).await.is_err());
+        // A fresh HEAD still claims the rejected validator. A different
+        // request for a previously warm chunk cannot trust it either.
+        assert!(vfs.read(ino, 0, 1).await.is_err());
+        *server.fail.lock() = None;
+        server.changed.store(true, Ordering::SeqCst);
+        assert_eq!(vfs.read(ino, 0, 1).await.unwrap(), &b"Z"[..]);
+        let gets = server.reads.lock().len();
+        assert_eq!(vfs.read(ino, 0, 1).await.unwrap(), &b"Z"[..]);
+        assert_eq!(server.reads.lock().len(), gets);
+    });
+}
+
+#[test]
 fn rejected_validator_is_not_reused_on_lagging_head() {
     fixture(async |view, cache, server, ino| {
         let file = view
@@ -289,7 +533,7 @@ fn rejected_validator_is_not_reused_on_lagging_head() {
             file.read(0, 1).await,
             Err(ReadError::VersionChanged)
         ));
-        assert_eq!(server.heads.load(Ordering::SeqCst), 2);
+        assert_eq!(server.heads.load(Ordering::SeqCst), 3);
         assert_eq!(server.reads.lock().len(), 1);
     });
 }
@@ -300,7 +544,7 @@ fn replacement_head_failure_preserves_error_kind() {
         ("404 Missing", ErrorKind::NotFound),
         ("401 Unauthorized", ErrorKind::PermissionDenied),
         ("403 Forbidden", ErrorKind::PermissionDenied),
-        ("500 Failure", ErrorKind::WouldBlock),
+        ("500 Failure", ErrorKind::NotConnected),
     ] {
         fixture(async |view, cache, server, ino| {
             let file = view
@@ -333,7 +577,7 @@ fn replacement_retry_is_bounded() {
             Err(ReadError::VersionChanged)
         ));
         assert_eq!(server.reads.lock().len(), 2);
-        assert_eq!(server.heads.load(Ordering::SeqCst), 2);
+        assert_eq!(server.heads.load(Ordering::SeqCst), 3);
     });
 }
 
@@ -346,10 +590,10 @@ fn provider_failures_do_not_restart() {
             .unwrap()
             .unwrap();
         for (status, expected) in [
-            ("404 Missing", Error::NotFound),
+            ("500 Failure", Error::Transport),
             ("401 Unauthorized", Error::AccessDenied),
             ("403 Forbidden", Error::AccessDenied),
-            ("500 Failure", Error::Transport),
+            ("404 Missing", Error::NotFound),
         ] {
             *server.fail.lock() = Some(status);
             assert!(
@@ -357,7 +601,8 @@ fn provider_failures_do_not_restart() {
             );
         }
         assert_eq!(server.reads.lock().len(), 4);
-        assert_eq!(server.heads.load(Ordering::SeqCst), 1);
+        // Each access denial invalidates the stat for the next call.
+        assert_eq!(server.heads.load(Ordering::SeqCst), 3);
     });
 }
 

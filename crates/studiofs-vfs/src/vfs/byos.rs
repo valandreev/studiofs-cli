@@ -56,7 +56,8 @@ fn provider_error(error: Error) -> ErrorKind {
     match error {
         Error::NotFound => ErrorKind::NotFound,
         Error::AccessDenied => ErrorKind::PermissionDenied,
-        Error::RateLimited | Error::Transport => ErrorKind::WouldBlock,
+        Error::RateLimited => ErrorKind::WouldBlock,
+        Error::Transport => ErrorKind::NotConnected,
         _ => ErrorKind::InvalidData,
     }
 }
@@ -79,6 +80,8 @@ struct Identity {
 
 #[derive(Clone)]
 struct Node {
+    // Shared across stat refreshes, scoped to this inode and binding.
+    revalidation: Arc<Mutex<Option<uuid::Uuid>>>,
     path: String,
     attr: InodeAttr,
 }
@@ -106,7 +109,11 @@ impl Nodes {
         } else {
             InodeAttr::new_file(ino, parent, 0, 0, 0o444)
         };
-        let node = Node { path, attr };
+        let node = Node {
+            path,
+            attr,
+            revalidation: Arc::default(),
+        };
         self.by_path.insert(key, ino);
         self.by_ino.insert(ino, node.clone());
         if let Some(member) = &self.membership {
@@ -184,10 +191,10 @@ impl Report {
             .unwrap_or(Unsupported)
     }
 
-    // A changed or missing object says nothing about the source itself.
+    // Report missing objects without marking their credentials rejected.
     fn object(&self, error: Option<&Error>) {
         match error {
-            Some(Error::NotFound | Error::VersionChanged | Error::InvalidRange) => {}
+            Some(Error::VersionChanged | Error::InvalidRange) => {}
             other => self.listing(other),
         }
     }
