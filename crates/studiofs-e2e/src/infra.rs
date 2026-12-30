@@ -352,7 +352,7 @@ pub fn command_streams_output(command: &CommandSpec) -> bool {
         .any(|(key, value)| key == STREAM_OUTPUT_ENV && value == "1")
 }
 
-fn run_command(
+pub(crate) fn run_command(
     mut command: Command,
     timeout: Option<Duration>,
     stream_output: bool,

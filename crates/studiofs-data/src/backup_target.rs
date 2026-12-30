@@ -17,6 +17,8 @@ mod unix;
 mod windows;
 #[cfg(windows)]
 use windows as platform;
+#[cfg(all(windows, feature = "test-utils"))]
+pub use windows::private_child;
 #[cfg(windows)]
 pub use windows::{Prepared, prepare};
 #[cfg(all(test, windows))]

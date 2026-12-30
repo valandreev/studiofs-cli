@@ -2,6 +2,7 @@
 mod disk;
 use bytes::Bytes;
 use disk::Disk;
+pub use disk::Recovery;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -148,9 +149,10 @@ impl Drop for Chunk<'_> {
 }
 
 /// One owner per cache root. All files under byos are disposable. Detached
-/// generations age out through the same LRU as other external chunks.
+/// generations are reclaimed by the mount and remain subject to the LRU.
 pub struct RangeCache {
     disk: Arc<Mutex<Disk>>,
+    startup: Mutex<Option<Vec<Key>>>,
     flights: Flights,
     readers: Semaphore,
 }
@@ -169,8 +171,10 @@ impl RangeCache {
     }
     /// Open off the async executor. Budget counts content and checksum bytes.
     pub fn open(root: &Path, budget: u64, entries: usize) -> io::Result<Self> {
+        let disk = Disk::open(root, budget, entries)?;
         Ok(Self {
-            disk: Arc::new(Mutex::new(Disk::open(root, budget, entries)?)),
+            startup: Mutex::new(Some(disk.keys())),
+            disk: Arc::new(Mutex::new(disk)),
             flights: Mutex::default(),
             readers: Semaphore::new(8),
         })

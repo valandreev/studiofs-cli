@@ -161,8 +161,9 @@ pub fn prepare(client: &Path, target: &Path, volume: &str) -> io::Result<Prepare
         _pins: client_stack,
     })
 }
-#[cfg(test)]
-pub(super) fn private_child(parent: &Path, name: &str) -> io::Result<()> {
+/// Provision a test mirror with the same owner-only DACL as backup state.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn private_child(parent: &Path, name: &str) -> io::Result<()> {
     let stack = walk(parent, false)?;
     nt::open(
         stack.last().ok_or_else(conflict)?,

@@ -854,7 +854,7 @@ fn write_summary(
     Ok(())
 }
 
-fn finish_snapshot_with_cleanup(
+pub(super) fn finish_snapshot_with_cleanup(
     client: &ClientSpec,
     context: &ScenarioContext,
     config: &ClientControllerConfig,
@@ -875,7 +875,7 @@ fn finish_snapshot_with_cleanup(
     }
 }
 
-struct SnapshotMountProcess {
+pub(super) struct SnapshotMountProcess {
     child: Child,
     job: ChildJob,
 }
@@ -911,7 +911,7 @@ fn spawn_snapshot_create(
     })
 }
 
-fn spawn_snapshot_mount(
+pub(super) fn spawn_snapshot_mount(
     config: &ClientControllerConfig,
     client: &ClientSpec,
     context: &ScenarioContext,
@@ -932,7 +932,9 @@ fn spawn_snapshot_mount(
     Ok(SnapshotMountProcess { child, job })
 }
 
-fn spawn_isolated_command(mut command: Command) -> Result<(Child, ChildJob), ScenarioError> {
+pub(super) fn spawn_isolated_command(
+    mut command: Command,
+) -> Result<(Child, ChildJob), ScenarioError> {
     ChildJob::prepare_command(&mut command)?;
     let mut child = command.spawn()?;
     let job = match ChildJob::assign_to_child(&child) {
@@ -984,7 +986,10 @@ fn cleanup_snapshot_mount(
     }
 }
 
-fn kill_snapshot_process(process: &mut Child, job: &ChildJob) -> Result<(), ScenarioError> {
+pub(super) fn kill_snapshot_process(
+    process: &mut Child,
+    job: &ChildJob,
+) -> Result<(), ScenarioError> {
     let job_killed = match job.force_kill() {
         Ok(killed) => killed,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -1456,7 +1461,7 @@ fn percent_encode(value: &[u8]) -> String {
     encoded
 }
 
-fn snapshot_mount_path(
+pub(super) fn snapshot_mount_path(
     context: &ScenarioContext,
     volume_name: &str,
 ) -> Result<PathBuf, ScenarioError> {
@@ -1470,7 +1475,7 @@ fn snapshot_mount_path(
         })
 }
 
-fn wait_for_snapshot_mount(
+pub(super) fn wait_for_snapshot_mount(
     process: &mut SnapshotMountProcess,
     path: &Path,
     timeout: Duration,

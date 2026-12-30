@@ -7,6 +7,10 @@ mod directory_cache;
 mod handle_drain;
 mod invalidation;
 mod plans;
+mod projected;
+use projected::{
+    FILE_OVERWRITE_DISPOSITION, FILE_OVERWRITE_IF_DISPOSITION, FILE_SUPERSEDE_DISPOSITION,
+};
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -68,6 +72,7 @@ const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0020;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const FILE_DIRECTORY_FILE_OPTION: u32 = 0x0000_0001;
+#[cfg(test)]
 const DELETE_ACCESS: FILE_ACCESS_RIGHTS = 0x0001_0000;
 const FILE_READ_DATA_ACCESS: FILE_ACCESS_RIGHTS = 0x0001;
 const FILE_WRITE_DATA_ACCESS: FILE_ACCESS_RIGHTS = 0x0002;
@@ -412,11 +417,8 @@ const FILE_NO_INTERMEDIATE_BUFFERING_CREATE_OPTION: u32 = 0x0000_0008;
 const FILE_FLAG_NO_BUFFERING_ATTRIBUTE: u32 = 0x2000_0000;
 const FILE_FLAG_WRITE_THROUGH_ATTRIBUTE: u32 = 0x8000_0000;
 const CREATE_DISPOSITION_SHIFT: u32 = 24;
-const FILE_SUPERSEDE_DISPOSITION: u32 = 0;
 const FILE_CREATE_DISPOSITION: u32 = 2;
 const FILE_OPEN_IF_DISPOSITION: u32 = 3;
-const FILE_OVERWRITE_DISPOSITION: u32 = 4;
-const FILE_OVERWRITE_IF_DISPOSITION: u32 = 5;
 
 fn create_disposition_from_create_options(create_options: u32) -> u32 {
     create_options >> CREATE_DISPOSITION_SHIFT
@@ -1846,18 +1848,15 @@ impl FileSystemContext for StudioFsContext {
         // WinFSP skips SetDelete for delete-on-close. Cleanup cannot
         // report a failure. DELETE alone is also used for ordinary opens.
         let delete_on_close = raw_create_options & FILE_DELETE_ON_CLOSE_OPTION != 0;
-        let destructive = match create_disposition_from_create_options(raw_create_options) {
-            FILE_SUPERSEDE_DISPOSITION => granted_access & DELETE_ACCESS != 0,
-            FILE_OVERWRITE_DISPOSITION | FILE_OVERWRITE_IF_DISPOSITION => true,
-            _ => false,
-        };
+        let destructive =
+            projected::destructive(create_disposition_from_create_options(raw_create_options));
         let attr = if (delete_on_close || destructive || open_flags.write_access_requested())
             && !is_runtime_stats_windows_path(file_name)
         {
             with_lossy_utf16_path(file_name, |path| {
                 self.vfs
                     .namespace_resolver(NamespacePathStyle::Windows)
-                    .resolve_path_for_mutation(path)
+                    .resolve_path_for_write_open(path, delete_on_close || destructive)
                     .map_err(vfs_to_winfsp_err)
             })?
         } else {
@@ -5248,6 +5247,444 @@ mod tests {
     }
 
     #[test]
+    fn byos_retry_ordinary_and_retired() {
+        use studiofs_vfs::ProjectedChange::*;
+        let (_tmp, v, c, q) = make_test_context("byos-overflow");
+        let p = v.mkdir(ROOT_INO, b"shared", 0, 0, 0o755).unwrap().ino;
+        let a = WinfspKernelInvalidator::new(q.clone());
+
+        let old = v.external_tree_for_test(p, 9000, Removed);
+        let new = v.external_tree_for_test(p, 1, Added);
+        let replacement = new.root;
+        a.inval_projected_directory(p, b"media", old);
+        for n in 0..8192 {
+            q.push_deleted_path(100_000 + n, format!(r"\old{n}"), FileType::RegularFile);
+        }
+        q.push(p);
+        let rejected = c.should_notify().unwrap();
+        assert_eq!(rejected.len(), 8192);
+        a.inval_projected_directory(p, b"media", new);
+        drop(rejected);
+        let mut removed = BTreeSet::new();
+        let mut ordinary = BTreeSet::new();
+        let mut added = 0;
+        let mut rejected_middle = false;
+        for tick in 0..55 {
+            if (1..=3).contains(&tick) {
+                q.extend(300_000..308_194);
+            }
+            if let Some(mut b) = c.should_notify() {
+                assert!(b.len() <= 8192);
+                if tick == 9 {
+                    rejected_middle = true;
+                    drop(b);
+                    continue;
+                }
+                let mut count = 0;
+                for e in b.iter() {
+                    if e.path.starts_with(r"\old") {
+                        assert_eq!(e.info.action, 2);
+                        assert!(ordinary.insert(e.path.clone()));
+                    } else if e.path.starts_with(r"\shared\media") {
+                        count += 1;
+                        if e.ino == replacement {
+                            assert_eq!(removed.len(), 9005);
+                            assert_eq!(e.info.action, 1);
+                            added += 1;
+                        } else if added == 0 {
+                            assert_eq!(e.info.action, 2);
+                            assert!(removed.insert(e.path.clone()));
+                        } else {
+                            assert_eq!(e.info.action, 3);
+                        }
+                    }
+                }
+                assert!(count <= 256);
+                b.mark_published();
+            }
+            if q.is_empty() {
+                break;
+            }
+        }
+        assert!(rejected_middle);
+        assert_eq!((ordinary.len(), removed.len(), added), (8192, 9005, 1));
+        for i in 0..9000 {
+            assert!(removed.contains(&format!(r"\shared\media\day1\d{}\f{i}", i / 4096)));
+        }
+        assert!(q.is_empty() && !a.invalidation_recovery_pending());
+        assert!(q.pending_delivery_age_ms().is_none());
+    }
+
+    #[test]
+    fn byos_refresh_progress() {
+        let (_tmp, v, c, q) = make_test_context("byos-progress");
+        let a = WinfspKernelInvalidator::new(q.clone());
+        let tree = v.external_tree_for_test(ROOT_INO, 600, studiofs_vfs::ProjectedChange::Modified);
+        q.extend(10_000..18_193);
+        assert!(a.invalidation_recovery_pending());
+        let mut seen = BTreeSet::new();
+        for _ in 0..12 {
+            a.inval_projected_directory(ROOT_INO, b"media", tree.clone());
+            let mut b = c.should_notify().unwrap();
+            assert_eq!(b[0].info.action, 3);
+            for e in b.iter() {
+                seen.insert(e.path.clone());
+            }
+            b.mark_published();
+        }
+        let during = seen.len();
+        assert!(!a.invalidation_recovery_pending());
+        let mut extra = 0;
+        while let Some(mut b) = c.should_notify() {
+            extra += 1;
+            assert!(extra <= 3);
+            for e in b.iter() {
+                seen.insert(e.path.clone());
+            }
+            b.mark_published();
+        }
+
+        assert!(!a.invalidation_recovery_pending());
+        assert_eq!(seen.len(), 604);
+        assert_eq!(during, 604, "refresh starved tail despite accepted pages");
+    }
+
+    #[test]
+    fn byos_unrelated_inodes_and_paths_pass_a_large_sweep() {
+        let (_tmp, v, c, q) = make_test_context("byos-ordinary-progress");
+        let ordinary: Vec<_> = (0..100)
+            .map(|i| {
+                v.create(ROOT_INO, format!("clip{i}").as_bytes(), 0, 0, 0o644)
+                    .unwrap()
+                    .ino
+            })
+            .collect();
+        let tree =
+            v.external_tree_for_test(ROOT_INO, 65_518, studiofs_vfs::ProjectedChange::Removed);
+        let a = WinfspKernelInvalidator::new(q.clone());
+        a.inval_projected_directory(ROOT_INO, b"media", tree);
+        c.should_notify().unwrap().mark_published();
+        let dir = v.mkdir(ROOT_INO, b"MEDIA", 0, 0, 0o755).unwrap().ino;
+        let child = v.create(dir, b"new", 0, 0, 0o644).unwrap().ino;
+        q.push(dir);
+        q.push(child);
+        for _ in 0..200 {
+            q.extend(ordinary.iter().copied());
+            q.push_deleted_path(0, r"\media-old".into(), FileType::RegularFile);
+            let mut batch = c.should_notify().unwrap();
+            assert_eq!(
+                batch.iter().filter(|n| ordinary.contains(&n.ino)).count(),
+                100
+            );
+            assert!(batch.iter().any(|n| n.path == r"\media-old"));
+            assert!(!batch.iter().any(|n| n.ino == dir || n.ino == child));
+            batch.mark_published();
+        }
+        let mut replacement = Vec::new();
+        for _ in 0..60 {
+            let Some(mut batch) = c.should_notify() else {
+                break;
+            };
+            replacement.extend(
+                batch
+                    .iter()
+                    .filter(|n| n.ino == dir || n.ino == child)
+                    .map(|n| n.ino),
+            );
+            batch.mark_published();
+        }
+        assert_eq!(replacement, [dir, child]);
+        assert_eq!(q.delivery_snapshot().failed_notifications, 0);
+        assert!(!a.invalidation_recovery_pending());
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn byos_alternating_refresh_keeps_up_with_ordinary_inodes() {
+        let (_tmp, v, c, q) = make_test_context("byos-alternating");
+        let ordinary = v.create(ROOT_INO, b"clip", 0, 0, 0o644).unwrap().ino;
+        let tree = v.external_tree_for_test(ROOT_INO, 600, studiofs_vfs::ProjectedChange::Modified);
+        let a = WinfspKernelInvalidator::new(q.clone());
+        for _ in 0..300 {
+            q.push(ordinary);
+            a.inval_projected_directory(ROOT_INO, b"media", tree.clone());
+            let mut batch = c.should_notify().unwrap();
+            assert_eq!(batch.iter().filter(|n| n.ino == ordinary).count(), 1);
+            batch.mark_published();
+        }
+        for _ in 0..3 {
+            let Some(mut batch) = c.should_notify() else {
+                break;
+            };
+            batch.mark_published();
+        }
+        assert!(q.is_empty());
+        assert_eq!(q.delivery_snapshot().failed_notifications, 0);
+    }
+
+    #[test]
+    fn byos_declined_sweep_keeps_distinct_unicode_parents_independent() {
+        for (parent, sibling) in [("café", "cafe\u{301}"), ("cafe\u{301}", "café")] {
+            let (_tmp, v, c, q) = make_test_context("byos-unicode-parents");
+            let mkdir = |p, name: &str| v.mkdir(p, name.as_bytes(), 0, 0, 0o755).unwrap().ino;
+            let owner = mkdir(ROOT_INO, parent);
+            let other = mkdir(ROOT_INO, sibling);
+            assert_ne!(owner, other);
+            let resolver = v.namespace_resolver(studiofs_vfs::NamespacePathStyle::Windows);
+            for (ino, name) in [(owner, parent), (other, sibling)] {
+                let path = format!("\\{name}");
+                assert_eq!(
+                    resolver.projected_parent_path(ino).unwrap(),
+                    Some(path.clone())
+                );
+                assert_eq!(resolver.resolve_path(&path).unwrap().ino, ino);
+            }
+            let a = WinfspKernelInvalidator::new(q.clone());
+            let tree = v.external_tree_for_test(owner, 600, studiofs_vfs::ProjectedChange::Removed);
+            a.inval_projected_directory(owner, "média".as_bytes(), tree);
+            let declined = c.should_notify().unwrap();
+            let replacement = mkdir(owner, "ME\u{301}DIA");
+            let child = mkdir(replacement, "new");
+            let independent = mkdir(other, "média");
+            let nested = mkdir(independent, "child");
+            q.extend([replacement, child, independent, nested]);
+            drop(declined);
+            for page in 0..3 {
+                let mut batch = c.should_notify().unwrap();
+                let ordinary: Vec<_> = batch
+                    .iter()
+                    .filter_map(|n| {
+                        [replacement, child, independent, nested]
+                            .contains(&n.ino)
+                            .then_some(n.ino)
+                    })
+                    .collect();
+                match page {
+                    0 => assert_eq!(ordinary, [independent, nested]),
+                    1 => assert!(ordinary.is_empty()),
+                    _ => assert_eq!(ordinary, [replacement, child]),
+                }
+                batch.mark_published();
+            }
+            assert!(q.is_empty());
+            assert_eq!(q.delivery_snapshot().failed_notifications, 0);
+        }
+    }
+
+    #[test]
+    fn byos_declined_subtree_holds_replacement_but_allows_unrelated_traffic() {
+        let (_tmp, v, c, q) = make_test_context("byos-retry-descendant");
+        let tree = v.external_tree_for_test(ROOT_INO, 600, studiofs_vfs::ProjectedChange::Removed);
+        let a = WinfspKernelInvalidator::new(q.clone());
+        a.inval_projected_directory(ROOT_INO, b"media", tree);
+        let first = c.should_notify().unwrap();
+        let dir = v.mkdir(ROOT_INO, b"media", 0, 0, 0o755).unwrap().ino;
+        let child = v.create(dir, b"clip", 0, 0, 0o644).unwrap().ino;
+        let ordinary = v.create(ROOT_INO, b"other", 0, 0, 0o644).unwrap().ino;
+        q.extend([dir, child]);
+        a.inval_projected_directory(
+            ROOT_INO,
+            b"elsewhere",
+            v.external_tree_for_test(ROOT_INO, 0, studiofs_vfs::ProjectedChange::Added),
+        );
+        q.push(ordinary);
+        drop(first);
+        let mut removals = 0;
+        let mut tracked = Vec::new();
+        for tick in 0..3 {
+            drop(c.should_notify().unwrap());
+            let mut batch = c.should_notify().unwrap();
+            assert_eq!(batch.iter().any(|n| n.ino == ordinary), tick == 0);
+            for n in batch.iter() {
+                if n.info.action == 2 {
+                    removals += 1;
+                }
+                if n.ino == dir || n.ino == child {
+                    assert_eq!(removals, 603);
+                    tracked.push(n.ino);
+                }
+            }
+            batch.mark_published();
+        }
+        assert_eq!(tracked, [dir, child]);
+        let mut added = c.should_notify().unwrap();
+        assert!(
+            added
+                .iter()
+                .any(|n| n.path == r"\elsewhere" && n.info.action == 1)
+        );
+        added.mark_published();
+        drop(added);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn byos_ordinary_retry_order() {
+        for mixed in [false, true] {
+            let (_tmp, v, c, q) = make_test_context("byos-order");
+            let old = v.create(ROOT_INO, b"same", 0, 0, 0o644).unwrap().ino;
+            v.unlink(ROOT_INO, b"same").unwrap();
+            let new = v.create(ROOT_INO, b"same", 0, 0, 0o644).unwrap().ino;
+            assert_ne!(old, new);
+            q.push_deleted_path(old, r"\same".into(), FileType::RegularFile);
+            q.extend(100_000..107_935);
+            q.push(new);
+            if mixed {
+                WinfspKernelInvalidator::new(q.clone()).inval_projected_directory(
+                    ROOT_INO,
+                    b"media",
+                    v.external_tree_for_test(ROOT_INO, 0, studiofs_vfs::ProjectedChange::Added),
+                );
+            }
+            let declined = c.should_notify().unwrap();
+            assert_eq!(declined[0].path, r"\same");
+            assert_eq!(declined[0].info.action, 2);
+            drop(declined);
+            let mut actions = Vec::new();
+            for _ in 0..3 {
+                if let Some(mut b) = c.should_notify() {
+                    actions.extend(
+                        b.iter()
+                            .filter(|e| e.path == r"\same")
+                            .map(|e| (e.ino, e.info.action)),
+                    );
+                    b.mark_published();
+                }
+            }
+
+            assert!(q.is_empty());
+            assert_eq!(actions, [(old, 2), (new, 3)], "mixed={mixed}");
+        }
+    }
+
+    #[test]
+    fn byos_slot_reused_by_tracked_directory() {
+        let (_tmp, v, c, q) = make_test_context("byos-reuse");
+        let t = v.external_tree_for_test(ROOT_INO, 0, studiofs_vfs::ProjectedChange::Removed);
+        let old = t.root;
+        WinfspKernelInvalidator::new(q.clone()).inval_projected_directory(ROOT_INO, b"media", t);
+        let b = c.should_notify().unwrap();
+        let new = v.mkdir(ROOT_INO, b"media", 0, 0, 0o755).unwrap().ino;
+        q.push(new);
+        drop(b);
+        let mut retry = c.should_notify().unwrap();
+        let actions: Vec<_> = retry
+            .iter()
+            .filter(|e| e.path == r"\media")
+            .map(|e| (e.ino, e.info.action))
+            .collect();
+        retry.mark_published();
+        assert_eq!(actions, [(old, 2), (new, 3)]);
+    }
+
+    #[test]
+    fn byos_notify_preserves_virtual_directory_path_and_parent() {
+        use studiofs_vfs::ProjectedChange::{Added, Modified, Removed};
+        for (change, action) in [
+            (Added, super::invalidation::FILE_ACTION_ADDED),
+            (Modified, FILE_ACTION_MODIFIED),
+            (Removed, FILE_ACTION_REMOVED),
+        ] {
+            let (_tmp, vfs, ctx, queue) = make_test_context("byos-notify");
+            let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
+            let root = vfs.install_external_fixture_for_test(parent).unwrap();
+            let day = vfs.lookup(root, b"day").unwrap().ino;
+            let file = vfs.lookup(day, b"clip").unwrap().ino;
+            let invalidator = WinfspKernelInvalidator::new(queue);
+            invalidator.inval_projected_directory(
+                parent,
+                b"media",
+                vfs.external_notification_for_test(root, change).unwrap(),
+            );
+            let mut prepared = ctx.should_notify().unwrap();
+            assert_eq!(prepared.len(), 4);
+            assert_eq!(prepared[0].path, r"\parent");
+            assert_eq!(prepared[1].path, r"\parent\media");
+            assert_eq!(prepared[1].ino, root);
+            assert_eq!(prepared[1].info.action, action);
+            assert_eq!(prepared[2].path, r"\parent\media\day");
+            assert_eq!(prepared[2].ino, day);
+            assert_eq!(prepared[3].path, r"\parent\media\day\clip");
+            assert_eq!(prepared[3].ino, file);
+            assert_eq!(
+                prepared[3].info.filter,
+                notify_filter_for_kind(FileType::RegularFile)
+            );
+            prepared.mark_published();
+        }
+    }
+
+    #[test]
+    fn byos_notification_overflow_retries_retired_paths_before_replacement() {
+        use studiofs_vfs::ProjectedChange::{Added, Removed};
+        let (_tmp, vfs, ctx, queue) = make_test_context("byos-overflow");
+        let root = vfs.install_external_fixture_for_test(ROOT_INO).unwrap();
+        let day = vfs.lookup(root, b"day").unwrap().ino;
+        let invalidator = WinfspKernelInvalidator::new(queue.clone());
+        let notify = |change| {
+            invalidator.inval_projected_directory(
+                ROOT_INO,
+                b"media",
+                vfs.external_notification_for_test(root, change).unwrap(),
+            )
+        };
+        let capacity = super::invalidation::WINFSP_INVALIDATION_QUEUE_CAPACITY as u64;
+        queue.extend(10_000..=10_000 + capacity);
+        assert!(invalidator.invalidation_recovery_pending());
+        notify(Removed);
+        let rejected = ctx.should_notify().unwrap();
+        assert!(
+            rejected
+                .iter()
+                .any(|n| n.ino == day && n.info.action == FILE_ACTION_REMOVED)
+        );
+        notify(Added);
+        drop(rejected);
+        let mut retry = ctx.should_notify().unwrap();
+        assert!(
+            retry
+                .iter()
+                .any(|n| n.ino == day && n.info.action == FILE_ACTION_REMOVED)
+        );
+        assert!(
+            !retry
+                .iter()
+                .any(|n| n.info.action == super::invalidation::FILE_ACTION_ADDED)
+        );
+        retry.mark_published();
+        drop(retry);
+        let mut added = ctx.should_notify().unwrap();
+        assert!(
+            added
+                .iter()
+                .any(|n| n.ino == root && n.info.action == super::invalidation::FILE_ACTION_ADDED)
+        );
+        added.mark_published();
+        drop(added);
+        assert!(!invalidator.invalidation_recovery_pending());
+    }
+
+    #[test]
+    fn byos_deleted_parent_is_benign_but_bad_paths_still_count() {
+        let (_tmp, vfs, _ctx, queue) = make_test_context("byos-gone");
+        let deleted = vfs.mkdir(ROOT_INO, b"gone", 0, 0, 0o755).unwrap().ino;
+        vfs.rmdir(ROOT_INO, b"gone").unwrap();
+        let root = vfs.install_external_fixture_for_test(ROOT_INO).unwrap();
+        let tree = vfs
+            .external_notification_for_test(root, studiofs_vfs::ProjectedChange::Removed)
+            .unwrap();
+        let invalidator = WinfspKernelInvalidator::new(queue);
+        let before = invalidator.invalidation_delivery_failure_count();
+        invalidator.inval_projected_directory(deleted, b"media", tree.clone());
+        assert_eq!(invalidator.invalidation_delivery_failure_count(), before);
+        invalidator.inval_projected_directory(ROOT_INO, b"bad/name", tree);
+        assert_eq!(
+            invalidator.invalidation_delivery_failure_count(),
+            before + 1
+        );
+    }
+
+    #[test]
     fn byos_open_refuses_destructive_dispositions_but_allows_delete_access() {
         let (_tmp, vfs, ctx, _queue) = make_test_context("byos-open");
         let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
@@ -5262,6 +5699,31 @@ mod tests {
                 &mut empty_open_file_info(),
             )
         };
+        vfs.create(parent, b"local", 0, 0, 0o644).unwrap();
+        for access in [super::FILE_READ_DATA_ACCESS, FILE_READ_ATTRIBUTES_ACCESS] {
+            let supersede = |path: &str| {
+                let name = U16CString::from_str(path).unwrap();
+                FileSystemContext::open(
+                    &ctx,
+                    name.as_ucstr(),
+                    0,
+                    access,
+                    &mut empty_open_file_info(),
+                )
+            };
+            for path in [
+                r"\parent\media",
+                r"\parent\media\day",
+                r"\parent\media\day\clip",
+            ] {
+                assert_eq!(
+                    supersede(path).err().unwrap().to_ntstatus(),
+                    super::STATUS_MEDIA_WRITE_PROTECTED.0
+                );
+            }
+            let ordinary = supersede(r"\parent\local").unwrap();
+            FileSystemContext::close(&ctx, ordinary);
+        }
         let existing = 1 << CREATE_DISPOSITION_SHIFT;
         let delete = existing | super::FILE_DELETE_ON_CLOSE_OPTION;
         for path in [
@@ -5285,6 +5747,25 @@ mod tests {
             open(r"\parent", delete).err().unwrap().to_ntstatus(),
             super::STATUS_MEDIA_WRITE_PROTECTED.0
         );
+        for path in [r"\parent\media", r"\parent\media\day"] {
+            let name = U16CString::from_str(path).unwrap();
+            let handle = FileSystemContext::open(
+                &ctx,
+                name.as_ucstr(),
+                existing,
+                super::FILE_READ_DATA_ACCESS | super::FILE_WRITE_DATA_ACCESS,
+                &mut empty_open_file_info(),
+            )
+            .unwrap();
+            assert!(handle.is_dir);
+            assert_eq!(
+                FileSystemContext::set_delete(&ctx, &handle, name.as_ucstr(), true)
+                    .unwrap_err()
+                    .to_ntstatus(),
+                super::STATUS_MEDIA_WRITE_PROTECTED.0
+            );
+            FileSystemContext::close(&ctx, handle);
+        }
         let handle = open(r"\parent\media", existing).unwrap();
         assert_eq!(handle.ino, root);
         FileSystemContext::close(&ctx, handle);

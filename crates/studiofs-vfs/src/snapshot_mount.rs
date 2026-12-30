@@ -8,7 +8,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "Native snapshot placeholder routing is not integrated"
+        reason = "The tagged snapshot view is an internal test control for native inode routing"
     )
 )]
 pub(crate) mod roots;

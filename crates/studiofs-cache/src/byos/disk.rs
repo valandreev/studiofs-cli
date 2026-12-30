@@ -112,6 +112,10 @@ impl Disk {
         self.usage += len;
     }
 
+    pub(super) fn keys(&self) -> Vec<Key> {
+        self.by_owner.iter().cloned().collect()
+    }
+
     fn remove(&mut self, key: &Key) -> io::Result<()> {
         match fs::remove_file(self.path(key)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -200,5 +204,54 @@ impl Disk {
         }
         self.track(key, len);
         Ok(())
+    }
+}
+
+/// Bounded removal of disposable chunks left by an earlier mount.
+pub struct Recovery {
+    disk: std::sync::Arc<parking_lot::Mutex<Disk>>,
+    keys: Vec<Key>,
+}
+
+impl super::RangeCache {
+    /// Take the initial inventory once, after verifying the complete active
+    /// set. Later attaches can fill the cache without racing a stale sweep.
+    pub fn recover(
+        &self,
+        volume: uuid::Uuid,
+        active: impl Iterator<Item = (uuid::Uuid, std::num::NonZeroU64)>,
+    ) -> Option<Recovery> {
+        let mut keys = self.startup.lock().take()?;
+        if keys.is_empty() {
+            return None;
+        }
+        let keep: std::collections::HashSet<_> = active
+            .map(|(id, generation)| super::Attachment::new(volume, id, generation).prefix())
+            .collect();
+        // Old opaque keys can never be hits for an owner-prefixed request.
+        keys.retain(|key| key.len() != 128 || !keep.contains(&key[..64]));
+        (!keys.is_empty()).then(|| Recovery {
+            disk: self.disk.clone(),
+            keys,
+        })
+    }
+}
+
+impl Recovery {
+    /// Delete at most one batch off the executor. An interrupted sweep is
+    /// reconstructed by the next open, even after the last binding is gone.
+    pub async fn next_batch(&mut self) -> io::Result<bool> {
+        let disk = self.disk.clone();
+        let keys = self.keys.split_off(self.keys.len().saturating_sub(8));
+        tokio::task::spawn_blocking(move || {
+            let mut disk = disk.lock();
+            for key in keys {
+                disk.remove(&key)?;
+            }
+            Ok::<_, io::Error>(())
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(!self.keys.is_empty())
     }
 }

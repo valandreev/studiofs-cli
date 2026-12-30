@@ -157,6 +157,8 @@ fn run_scenario_selection_expands_release_gate() {
 /// The gate runs on Linux, while `mounted-macos-mmap-exec` covers macFUSE page-ins;
 /// `published-volume-fixture-capture` needs a published release binary.
 const FULL_E2E_OPT_IN_SCENARIOS: &[&str] = &[
+    // Requires debug builds with irreversible fixture activation.
+    "mounted-byos",
     "mounted-macos-mmap-exec",
     "janitor-live-benchmark",
     "published-volume-fixture-capture",

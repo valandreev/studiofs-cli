@@ -1287,10 +1287,9 @@ async fn pg_snapshot_roots_atomic_capture() {
         SnapshotCatalogRoots::Legacy
     ));
     crate::pg_engine::byos::expand(&mut client).await.unwrap();
-    client
-        .batch_execute(crate::pg_engine::schema::SNAPSHOT_ROOTS_SQL)
-        .await
-        .unwrap();
+    // Live initialization must install both halves under the schema lock
+    // and tolerate the next activated mount in this database.
+    crate::pg_engine::byos::expand(&mut client).await.unwrap();
     request.root_request = Some([8; 16]);
     let mut image = Image::empty(cut);
     client

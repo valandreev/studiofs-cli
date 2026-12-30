@@ -36,6 +36,15 @@ also requires a free name. It checks the source with the given keys before
 changing shared metadata. It never replaces an existing entry.
 Other mounts of the volume pick up the change without a remount.
 
+For the first activation on a PostgreSQL database, schedule a quiet
+maintenance window with snapshot operations paused. StudioFS installs
+the optional snapshot columns, checks and partial index in one transaction.
+These tables have at most one row each per snapshot. The scan can still
+take time on a database with a large history. Each lock wait is limited
+to two seconds, with no two-second guarantee for the entire installation.
+On a lock conflict the transaction rolls back. Retry connect when the
+database is quiet.
+
 After an upload completes, open a new listing or look up the name again.
 Directory and file metadata are cached for up to five seconds on each mount.
 Run `studiofs byos-refresh` on the attachment root to clear this mount's
@@ -223,13 +232,45 @@ when creating the mapping succeeded. Unmap and reopen
 after a change. Bytes already faulted into an application's mapping cannot be
 treated as a fresh read or recalled by disconnect.
 
+## Disconnect and maintenance in test builds
+
+Once a mount applies disconnect, fresh opens fail. Even a warm read through
+an existing handle must pass the check for its original attachment ID and
+generation. Reconnecting another prefix under the same name does not
+redirect that handle. A peer cut off from metadata can learn about a
+disconnect only after reconnecting. Bytes already returned to the application
+remain in its possession.
+
+The mount requests native invalidation of the parent and attachment entry
+when membership changes. Refresh also invalidates the local root listing.
+Linux refresh invalidates parent and root attributes while keeping the live
+directory name attached, so a process can keep using it as its working directory.
+On Windows, the notification includes directories and files the mount has
+already seen under that root. WinFSP processes up to 256 targets per batch
+without listing the source. The operating system and application control
+when a view is repainted.
+Removing a binding makes its ranges inaccessible immediately. A background
+worker removes disk chunks in batches. After a crash or an offline detach,
+the next mount uses a verified active set to resume cleanup.
+
+Snapshots capture an unavailable directory at the attachment name. Browsing
+it cannot reach the live provider. Only ordinary volume data, including files
+copied out of the attachment, contributes to logical quota. Snapshot cleanup,
+janitor, garbage collection, fsck and full volume destruction have no
+authority to change the source.
+
 ## Limits
 
 - The root and everything inside it are read-only. The VFS refuses changes
   with `EROFS` or `STATUS_MEDIA_WRITE_PROTECTED`. A kernel may deny a change
   earlier with `EACCES` based on mode bits. Flushing and syncing a read-only
-  handle are harmless.
+  handle are harmless. Windows may request write-capable access while
+  opening a directory for enumeration. A non-destructive write-capable
+  open can require a bounded source lookup to distinguish a directory from
+  a file. File writes remain forbidden. Supersede, overwrite and
+  delete-on-close requests are rejected before any source lookup.
 - An ordinary rename of a tracked ancestor carries the attachment with it.
+  A case-only rename of that same ancestor follows ordinary volume rules.
   Removing that ancestor or moving it to Trash, Scratch or a discard directory
   fails. A recursive delete can still remove unprotected siblings before it
   fails. Ignore rules cannot turn the attachment into scratch storage.
@@ -248,8 +289,6 @@ treated as a fresh read or recalled by disconnect.
   mount runs four such waits at once. When all four waits or all 64
   metadata slots are busy, excess requests fail with `EIO` or
   `STATUS_UNSUCCESSFUL`. A later call can try again.
-- After a disconnect Linux may still list the name for up to a second. Opening
-  anything inside it already fails.
 - Attached file ranges use a separate local cache of 5% of the cache size,
   at least 64 MiB and at most 1 GiB.
 - A file or directory created at the same path at the same moment can still
