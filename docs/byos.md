@@ -42,7 +42,7 @@ Run `studiofs byos-refresh` on the attachment root to clear this mount's
 listings, file metadata and omission report immediately. The next access
 contacts the provider. The attachment name accepts the same case and
 canonical Unicode equivalents as disconnect. A listing or metadata request
-that crosses refresh can retry once within its original deadline.
+that crosses refresh retries within its original five-second deadline.
 A refresh preserves attachment identity and leaves the source and other
 clients unchanged. Reopen or rewind an existing directory stream to start a
 fresh listing.
@@ -79,13 +79,13 @@ path, ID, generation, bucket and prefix, and these fields:
 
 | Field | Value | Meaning |
 | --- | --- | --- |
-| `credentials` | `present` | The keys were read and the provider has not refused them. |
+| `credentials` | `present` | The keys were read and the provider has not refused access to the prefix. |
 | | `pending` | The keys have not been read yet. |
 | | `missing` | No stored keys, for example after a restore. Disconnect and connect again. |
 | | `rejected` | The provider refused the keys, or they could not be decrypted. |
-| `health` | `healthy` | The last request succeeded. |
+| `health` | `healthy` | The last source health check succeeded. |
 | | `unverified` | No request was needed since the mount started. |
-| | `unavailable` | The last request failed. |
+| | `unavailable` | The last source health check failed. |
 | | `conflict` | An ordinary entry has the same name. The entry stays visible, not the attachment. |
 | | `suspended` | The attachment could not be checked against shared metadata recently. |
 
@@ -144,10 +144,23 @@ snapshot should use an immutable source key.
 Two restarts share one five-second deadline with the first attempt.
 A lagging HEAD that repeats a rejected validator consumes a restart
 without reading those bytes. After a rejection, even a later call needs
-a successful conditional GET before it can use warm chunks again. A
-refresh on the same connection uses the same budget. If the mount
-suspends, reconnects or detaches the binding during a read, that attempt
-fails. Reattaching at the same path never redirects the old descriptor.
+a successful conditional GET before it can use warm chunks again. If a
+later call starts at or beyond the reported end of a nonempty object
+while that check is pending, the mount conditionally fetches the final
+chunk to confirm EOF. A fresh HEAD reporting zero bytes needs no GET.
+
+Rejection applies to one file. A missing key also drops its parent listing.
+A refresh on the same connection or cancellation of a shared fetch can
+restart a waiter within its own deadline without spending a replacement
+retry. Waiters share the next fetch. If the mount suspends, reconnects
+or detaches the binding during a read, that attempt fails.
+Reattaching at the same path never redirects the old descriptor.
+
+The mount remembers rejected validators in memory. After a remount the
+disk cache can still contain the old chunks. If HEAD still returns the
+old size and validators, reads can use those chunks until the next stat
+check, up to five seconds per successful HEAD. A provider that continues
+to return stale metadata can extend that interval.
 
 | Read failure | POSIX | WinFSP mapping |
 | --- | --- | --- |
@@ -155,13 +168,20 @@ fails. Reattaching at the same path never redirects the old descriptor.
 | Provider denial (401 or 403) | `EACCES` | `STATUS_ACCESS_DENIED` |
 | Transport failure | `EHOSTUNREACH` | `STATUS_BAD_NETWORK_PATH` |
 | Read deadline | `ETIMEDOUT` | `STATUS_IO_TIMEOUT` |
+| Throttling (429 or 503) | `EIO` | `STATUS_UNSUCCESSFUL` |
 | Repeated changes | `EIO` | `STATUS_UNSUCCESSFUL` |
 | Invalid range response (such as 200) | `EIO` | `STATUS_DATA_ERROR` |
 
-A missing object, denied request or transport failure reports
-`health=unavailable` in `studiofs status`. Only denial marks the keys
-`credentials=rejected`. A later successful provider operation updates
-that report. After a 404 the descriptor can read a re-upload when the
+An individual HEAD or GET can fail because a key is missing, archived
+or restricted. A 404, 401 or 403 on that key leaves attachment health and
+credential status unchanged. A denied listing reports
+`credentials=rejected` and `health=unavailable`. A missing prefix,
+throttling, transport failure or timeout during provider IO also reports
+`health=unavailable`. Timing out on local storage or another reader
+leaves health unchanged. A successful provider operation restores healthy
+status.
+
+After a 404 the descriptor can read a re-upload when the
 same unambiguous path is visible again. A cached directory listing can
 delay rediscovery for up to five seconds.
 
@@ -222,7 +242,9 @@ treated as a fresh read or recalled by disconnect.
   64 cached file stats, with at most 65,536 stable inodes and 1,024 bytes
   per relative path.
 - The first listing of a directory waits up to six seconds for the source. A
-  mount runs four such waits at once and returns "try again" for more.
+  mount runs four such waits at once. When all four waits or all 64
+  metadata slots are busy, excess requests fail with `EIO` or
+  `STATUS_UNSUCCESSFUL`. A later call can try again.
 - After a disconnect Linux may still list the name for up to a second. Opening
   anything inside it already fails.
 - Attached file ranges use a separate local cache of 5% of the cache size,
