@@ -4,7 +4,7 @@
   "inputs": {
     "lockfile": {
       "path": "Cargo.lock",
-      "sha256": "46e96889687b64d8e0d33aa630cf3136ac4d852ed5eba453bd714636aa07944c",
+      "sha256": "a7713117f039437636f38f1df1136cf324b95e5b748ce765b5afc690635a2197",
       "sha256_input": "LF-normalized bytes"
     },
     "metadata_snapshot": {
@@ -2409,7 +2409,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -2576,7 +2576,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -2685,7 +2685,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -2807,7 +2807,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -2896,7 +2896,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -2966,7 +2966,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -3149,7 +3149,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -3233,7 +3233,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -7445,7 +7445,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -15461,7 +15461,7 @@
         {
           "from": {
             "name": "zvariant",
-            "version": "5.15.1",
+            "version": "5.15.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -15533,7 +15533,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -15546,7 +15546,7 @@
         {
           "from": {
             "name": "zvariant",
-            "version": "5.15.1",
+            "version": "5.15.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -16080,7 +16080,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -18572,7 +18572,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -18994,7 +18994,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -21482,7 +21482,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -27664,7 +27664,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -37506,7 +37506,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -40860,7 +40860,7 @@
         {
           "from": {
             "name": "zbus_macros",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -41426,7 +41426,7 @@
         {
           "from": {
             "name": "zbus_macros",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -41504,7 +41504,7 @@
         {
           "from": {
             "name": "zvariant_utils",
-            "version": "4.2.0",
+            "version": "4.2.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -42578,7 +42578,7 @@
         {
           "from": {
             "name": "zbus_macros",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -42656,7 +42656,7 @@
         {
           "from": {
             "name": "zvariant_utils",
-            "version": "4.2.0",
+            "version": "4.2.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -45717,7 +45717,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -48077,7 +48077,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -48116,7 +48116,7 @@
         {
           "from": {
             "name": "zvariant",
-            "version": "5.15.1",
+            "version": "5.15.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -48129,7 +48129,7 @@
         {
           "from": {
             "name": "zvariant_utils",
-            "version": "4.2.0",
+            "version": "4.2.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -48948,7 +48948,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -53463,7 +53463,7 @@
         {
           "from": {
             "name": "zbus_macros",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -53489,7 +53489,7 @@
         {
           "from": {
             "name": "zvariant_utils",
-            "version": "4.2.0",
+            "version": "4.2.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -58420,7 +58420,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -59542,7 +59542,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -60984,7 +60984,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -66363,7 +66363,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -67514,7 +67514,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -67540,7 +67540,7 @@
         {
           "from": {
             "name": "zvariant",
-            "version": "5.15.1",
+            "version": "5.15.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -67553,7 +67553,7 @@
         {
           "from": {
             "name": "zvariant_utils",
-            "version": "4.2.0",
+            "version": "4.2.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -69020,22 +69020,22 @@
     },
     {
       "name": "zbus",
-      "version": "5.19.1",
+      "version": "5.19.2",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "2da099b19fd41254aef284ef9072100ec53f8f456bad64bd819155c333253b0b",
+      "checksum": "ab2f4ff70bd33dde7eeb4f4cc8d227d919fdbb45227c26ea72e4e343fb9ffd7b",
       "package_kind": "third-party",
       "license_expression": "MIT",
       "license_expression_id": "spdx:e5dcffe836b6ec8a",
       "repository": "https://github.com/z-galaxy/zbus/",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#zbus@5.19.1/Cargo.toml",
-        "sha256": "7bba47278768b69c26d706218064586e077c56324f3a3b15ad41168491798d0f"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#zbus@5.19.2/Cargo.toml",
+        "sha256": "c25fbec7069c622bb332f015996c9e0c1f4ef71251a3e2c4c130ee871901d8ff"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "7bba47278768b69c26d706218064586e077c56324f3a3b15ad41168491798d0f",
-          "archive_member_sha256": "7bba47278768b69c26d706218064586e077c56324f3a3b15ad41168491798d0f",
+          "sha256": "c25fbec7069c622bb332f015996c9e0c1f4ef71251a3e2c4c130ee871901d8ff",
+          "archive_member_sha256": "c25fbec7069c622bb332f015996c9e0c1f4ef71251a3e2c4c130ee871901d8ff",
           "archive_member_status": "verified"
         },
         {
@@ -69047,8 +69047,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/zbus-5.19.1.crate",
-        "sha256": "2da099b19fd41254aef284ef9072100ec53f8f456bad64bd819155c333253b0b"
+        "path": "registry/cache/crates-io/zbus-5.19.2.crate",
+        "sha256": "ab2f4ff70bd33dde7eeb4f4cc8d227d919fdbb45227c26ea72e4e343fb9ffd7b"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -69090,22 +69090,22 @@
     },
     {
       "name": "zbus_macros",
-      "version": "5.19.1",
+      "version": "5.19.2",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "6dc816465340e04d4ee24d162b2884cc783a034fa2ab235a7542a6cc6250abdb",
+      "checksum": "c7c03dd632319a517712c52b4839b3ea69b4fe702dc4d695886db808dc5307bd",
       "package_kind": "third-party",
       "license_expression": "MIT",
       "license_expression_id": "spdx:e5dcffe836b6ec8a",
       "repository": "https://github.com/z-galaxy/zbus/",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#zbus_macros@5.19.1/Cargo.toml",
-        "sha256": "aaa6103847fcae46c464784e34ba5485af3130fc3a0c6dd37153c3b28cc20013"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#zbus_macros@5.19.2/Cargo.toml",
+        "sha256": "838cda6eea4aff7f649eddcc3638745cda8352bbc82b3211d005c993e9067ad6"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "aaa6103847fcae46c464784e34ba5485af3130fc3a0c6dd37153c3b28cc20013",
-          "archive_member_sha256": "aaa6103847fcae46c464784e34ba5485af3130fc3a0c6dd37153c3b28cc20013",
+          "sha256": "838cda6eea4aff7f649eddcc3638745cda8352bbc82b3211d005c993e9067ad6",
+          "archive_member_sha256": "838cda6eea4aff7f649eddcc3638745cda8352bbc82b3211d005c993e9067ad6",
           "archive_member_status": "verified"
         },
         {
@@ -69117,8 +69117,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/zbus_macros-5.19.1.crate",
-        "sha256": "6dc816465340e04d4ee24d162b2884cc783a034fa2ab235a7542a6cc6250abdb"
+        "path": "registry/cache/crates-io/zbus_macros-5.19.2.crate",
+        "sha256": "c7c03dd632319a517712c52b4839b3ea69b4fe702dc4d695886db808dc5307bd"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -69130,7 +69130,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -69194,7 +69194,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -69207,7 +69207,7 @@
         {
           "from": {
             "name": "zbus_macros",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -69270,7 +69270,7 @@
         {
           "from": {
             "name": "zvariant",
-            "version": "5.15.1",
+            "version": "5.15.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -70778,22 +70778,22 @@
     },
     {
       "name": "zvariant",
-      "version": "5.15.1",
+      "version": "5.15.2",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "80bf6d6cd6a4b601acb64cfb8284cdc643fcfa75ef26ae3c46ec8aa4e8a1fbb7",
+      "checksum": "e00fd8728c81d48b67a05acc60dae50faeefd3e22affd54593d1012f6d766346",
       "package_kind": "third-party",
       "license_expression": "MIT",
       "license_expression_id": "spdx:e5dcffe836b6ec8a",
       "repository": "https://github.com/z-galaxy/zbus/",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#zvariant@5.15.1/Cargo.toml",
-        "sha256": "3fd4b5b531bbece49d6680d624c340c64644efba5dbab92a31c0b8f8235a6cb5"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#zvariant@5.15.2/Cargo.toml",
+        "sha256": "fc17cba2564432a52f3ca93e70a47b444b79e191d2bf1721c68c6e984a5eacd6"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "3fd4b5b531bbece49d6680d624c340c64644efba5dbab92a31c0b8f8235a6cb5",
-          "archive_member_sha256": "3fd4b5b531bbece49d6680d624c340c64644efba5dbab92a31c0b8f8235a6cb5",
+          "sha256": "fc17cba2564432a52f3ca93e70a47b444b79e191d2bf1721c68c6e984a5eacd6",
+          "archive_member_sha256": "fc17cba2564432a52f3ca93e70a47b444b79e191d2bf1721c68c6e984a5eacd6",
           "archive_member_status": "verified"
         },
         {
@@ -70805,8 +70805,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/zvariant-5.15.1.crate",
-        "sha256": "80bf6d6cd6a4b601acb64cfb8284cdc643fcfa75ef26ae3c46ec8aa4e8a1fbb7"
+        "path": "registry/cache/crates-io/zvariant-5.15.2.crate",
+        "sha256": "e00fd8728c81d48b67a05acc60dae50faeefd3e22affd54593d1012f6d766346"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -70818,7 +70818,7 @@
         {
           "from": {
             "name": "zbus",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -70831,7 +70831,7 @@
         {
           "from": {
             "name": "zbus_macros",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -70910,7 +70910,7 @@
         {
           "from": {
             "name": "zvariant",
-            "version": "5.15.1",
+            "version": "5.15.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -70934,22 +70934,22 @@
     },
     {
       "name": "zvariant_utils",
-      "version": "4.2.0",
+      "version": "4.2.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "bad0294361a320b694a328460dc73add56c306150f5cb6bfafc44446120008a3",
+      "checksum": "4ffb822eb6f6c1e6270fb5b36ed350e44ac6ae864ac333f9e055d72007b507da",
       "package_kind": "third-party",
       "license_expression": "MIT",
       "license_expression_id": "spdx:e5dcffe836b6ec8a",
       "repository": "https://github.com/z-galaxy/zbus/",
       "manifest": {
-        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#zvariant_utils@4.2.0/Cargo.toml",
-        "sha256": "e07b38f4283e3531b9cb07bf27eb17d2ebbeb5cf484066de618fd9669a86a1bb"
+        "path": "registry:registry+https://github.com/rust-lang/crates.io-index#zvariant_utils@4.2.1/Cargo.toml",
+        "sha256": "3ff5aa6165b608a27160df93abd6a5be435ac504073e08bcb7f92bb644997e50"
       },
       "license_evidence": [
         {
           "path": "Cargo.toml",
-          "sha256": "e07b38f4283e3531b9cb07bf27eb17d2ebbeb5cf484066de618fd9669a86a1bb",
-          "archive_member_sha256": "e07b38f4283e3531b9cb07bf27eb17d2ebbeb5cf484066de618fd9669a86a1bb",
+          "sha256": "3ff5aa6165b608a27160df93abd6a5be435ac504073e08bcb7f92bb644997e50",
+          "archive_member_sha256": "3ff5aa6165b608a27160df93abd6a5be435ac504073e08bcb7f92bb644997e50",
           "archive_member_status": "verified"
         },
         {
@@ -70961,8 +70961,8 @@
       ],
       "cargo_cache_checksum_evidence": {
         "kind": "crate-archive",
-        "path": "registry/cache/crates-io/zvariant_utils-4.2.0.crate",
-        "sha256": "bad0294361a320b694a328460dc73add56c306150f5cb6bfafc44446120008a3"
+        "path": "registry/cache/crates-io/zvariant_utils-4.2.1.crate",
+        "sha256": "4ffb822eb6f6c1e6270fb5b36ed350e44ac6ae864ac333f9e055d72007b507da"
       },
       "source_integrity_status": "verified",
       "license_evidence_status": "present",
@@ -70974,7 +70974,7 @@
         {
           "from": {
             "name": "zbus_macros",
-            "version": "5.19.1",
+            "version": "5.19.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [
@@ -70987,7 +70987,7 @@
         {
           "from": {
             "name": "zvariant",
-            "version": "5.15.1",
+            "version": "5.15.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index"
           },
           "dependency_kinds": [

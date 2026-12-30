@@ -180,16 +180,26 @@ user default off
 user $REDIS_USER on >$PASSWORD ~* &* +@all
 EOF
 
+# Rootless Docker maps the invoking user to container 0, as in local-backend.py.
+# Start Valkey directly there so the image cannot switch away from the file owner.
+security_options="$(docker info --format '{{range .SecurityOptions}}{{println .}}{{end}}')"
+identity=(--user "$(id -u):$(id -g)")
+command_args=(valkey-server "$CONF_DIR/redis.conf")
+if grep -Fxq name=rootless <<<"$security_options"; then
+    identity=(--user 0:0 --cap-drop ALL --entrypoint valkey-server)
+    command_args=("$CONF_DIR/redis.conf")
+fi
+
 remove_container
 # Host ports bind to 127.0.0.1 only, so protected-mode off does not expose the server.
 # --user lets Redis read the owner-only files without widening their permissions.
 docker run --detach --name "$CONTAINER_NAME" \
     --label "studiofs.test-server=redis-sfs1042" \
-    --user "$(id -u):$(id -g)" \
+    "${identity[@]}" \
     --publish "127.0.0.1:${PLAIN_PORT}:6379" \
     --publish "127.0.0.1:${TLS_PORT}:6380" \
     --volume "${SERVER_DIR}:${CONF_DIR}:ro" \
-    "$IMAGE" valkey-server "$CONF_DIR/redis.conf" >/dev/null
+    "$IMAGE" "${command_args[@]}" >/dev/null
 
 wait_redis_ping plain -p 6379
 wait_redis_ping TLS --tls --cacert "$CONF_DIR/ca.crt" -h localhost -p 6380

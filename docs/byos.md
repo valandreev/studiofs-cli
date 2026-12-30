@@ -1,13 +1,22 @@
 # External attachments (BYOS)
 
-An external attachment shows an S3-compatible bucket or prefix as a read-only
-directory inside a shared volume. The objects stay where they are. StudioFS
-lists and reads them on demand and never writes, copies or deletes them.
+**BYOS is unreleased.** Shipping builds refuse activation on both PostgreSQL
+and Valkey. On a live mount, the feature check refuses `byos-connect` and
+`byos-disconnect` with `feature_unavailable` before reading attachment
+credentials. See [ADR 0024](adr/0024-byos-attachment-contract.md) for the
+remaining release requirements.
 
-**This is unreleased.** Published builds cannot enable attachments on a volume,
-so `byos-connect` ends with `feature_unavailable` there.
-[ADR 0024](adr/0024-byos-attachment-contract.md) lists the evidence required
-before that changes.
+The planned feature would show an S3-compatible bucket or prefix as a shared
+read-only directory. StudioFS would read objects on demand and leave the
+originals at the source. External writes, offline access or connection,
+Dropbox and Google Drive are outside the scope of BYOS v1.
+
+Under the [planned compatibility policy](roadmap.md), only a volume explicitly
+enabled for BYOS would require BYOS-capable StudioFS 0.3.6 or later on every
+client. Ordinary volumes keep the [rolling compatibility window](persisted-format-compatibility.md).
+
+The following command, status and limit descriptions cover the unreleased
+design. Provider and platform support remain unverified.
 
 ## Connect and disconnect
 
@@ -20,11 +29,10 @@ studiofs byos-connect <mounted-path> --endpoint <origin> --bucket <name> \
 studiofs byos-disconnect <mounted-path>
 ```
 
-Connect needs read-write access to the parent directory and a free name. It
-checks the source with the given keys before it changes shared metadata. A
-failure leaves no attachment and no stored keys. It never replaces an existing
-entry. Other mounts of the volume show the directory without a remount, usually
-within seconds.
+Both operations require read-write access to the parent directory. Connect
+also requires a free name. It checks the source with the given keys before
+changing shared metadata. It never replaces an existing entry.
+Other mounts of the volume pick up the change without a remount.
 
 Disconnect removes the shared directory and its stored keys. It does not contact
 the source, so it also works when the source is gone or the keys are revoked.
@@ -48,7 +56,7 @@ it in one of three ways:
 > standard input on shared machines.
 
 The keys travel to the mount over the existing authenticated local socket and
-are stored encrypted in shared metadata. Status, logs and errors never contain
+are stored encrypted in shared metadata. Status, logs and errors must omit
 them.
 
 ## Status
