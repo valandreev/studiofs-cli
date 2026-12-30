@@ -203,7 +203,8 @@ impl<'a> LocalJournal<'a> {
     ) -> MetaResult<()> {
         let (_position, _pending) = self.lock_local_position_and_pending_state()?;
         let start = self.flushed_event_seq.load(Ordering::SeqCst).max(1);
-        let excluded = self.local_event_overlay_exclusions()?;
+        // Conflict selection must still see all rows of held operations.
+        let excluded = self.local_event_exclusions(false)?;
         let mut progress = self
             .local_event_progress
             .lock()
@@ -214,7 +215,9 @@ impl<'a> LocalJournal<'a> {
         if blocked.is_empty() || blocked == progress.quarantined {
             return Ok(());
         }
+        let parents = self.local.held_parent_rows(&blocked)?;
         let tx = self.local.begin_write_txn()?;
+        RedbMetaEngine::reconcile_held_parents(&tx, &parents, &progress.completed)?;
         RedbMetaEngine::save_attachment_progress(
             &tx,
             &blocked,
@@ -224,6 +227,7 @@ impl<'a> LocalJournal<'a> {
         tx.commit()?;
         progress.rejected.extend_from_slice(&blocked);
         merge_local_event_ranges(&mut progress.rejected);
+        progress.held_parent_rows = parents;
         progress.quarantined = blocked;
         self.local.publication_progress.notify_waiters();
         warn!(
@@ -436,9 +440,13 @@ impl<'a> LocalJournal<'a> {
             .map_err(|_| MetaError::Storage("pg local event progress lock poisoned".to_string()))
     }
 
-    /// Return published and completed ranges that no longer reserve local
-    /// overlay conflicts. Rejected ranges intentionally remain local authority.
+    /// A held name and genuine edits remain private authority. Parent time
+    /// snapshots must neither mask a peer's chmod nor replay on restart.
     pub(crate) fn local_event_overlay_exclusions(&self) -> MetaResult<Vec<LocalEventRange>> {
+        self.local_event_exclusions(true)
+    }
+
+    fn local_event_exclusions(&self, overlay: bool) -> MetaResult<Vec<LocalEventRange>> {
         let progress = self
             .local_event_progress
             .lock()
@@ -449,6 +457,17 @@ impl<'a> LocalJournal<'a> {
             .chain(progress.completed.iter())
             .copied()
             .collect::<Vec<_>>();
+        if overlay {
+            ranges.extend(
+                progress
+                    .held_parent_rows
+                    .iter()
+                    .map(|&(start, _)| LocalEventRange {
+                        start,
+                        end: start + 1,
+                    }),
+            );
+        }
         merge_local_event_ranges(&mut ranges);
         Ok(ranges)
     }
@@ -961,8 +980,17 @@ impl<'a> LocalJournal<'a> {
                     .collect::<Vec<_>>(),
             )
         };
+        let parents = if cfg!(feature = "test-byos") {
+            self.local_event_progress
+                .lock()
+                .map_err(|_| MetaError::Storage("local journal progress poisoned".into()))?
+                .held_parent_rows
+                .clone()
+        } else {
+            Vec::new()
+        };
         self.local
-            .apply_replica_serving_state_for_pending_replay(&serving_events)
+            .apply_pending_serving_state(&serving_events, &parents, &replay_exclusions)
             .map_err(|source| MetaError::LocalReplayFailed {
                 operation: "restoring pending serving state",
                 start_seq: replay_start,

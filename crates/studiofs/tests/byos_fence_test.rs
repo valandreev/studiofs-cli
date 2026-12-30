@@ -373,8 +373,20 @@ fn contract(version: &str, server: &str) {
     wait("independent recovery", || {
         fs::read(a.path().join("sibling")).is_ok_and(|v| v == b"recover")
     });
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(a.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(a.path().join("peer-marker")).unwrap();
+    wait("peer mutation after chmod", || {
+        b.path().join("peer-marker").exists()
+    });
+    fs::create_dir(b.path().join("writer-marker")).unwrap();
+    wait("writer mutation after chmod", || {
+        a.path().join("writer-marker").exists()
+    });
     a.stop();
     a.mount();
+    assert_eq!(mode(a.path()), 0o700, "held parent reverted peer chmod");
     assert_eq!(fs::read(a.path().join("photos/file")).unwrap(), b"preserve");
     assert_eq!(fs::read(a.path().join("src/file")).unwrap(), b"preserve");
     assert_eq!(
@@ -394,10 +406,14 @@ fn contract(version: &str, server: &str) {
     };
     let independent = barrier("sibling");
     let held = barrier("pending/local");
-    assert!(
-        independent.status.success(),
-        "published sibling blocked by quarantine"
-    );
+    if !independent.status.success() {
+        let report =
+            serde_json::from_slice::<serde_json::Value>(&independent.stdout).unwrap_or_default();
+        panic!(
+            "published sibling did not sync, status {}, reasons {}, gap {}",
+            independent.status, report["reasons"], report["metadata_gap"]
+        );
+    }
     assert!(
         !held.status.success() && String::from_utf8_lossy(&held.stdout).contains("byos_quarantine"),
         "held path missing explicit reason"

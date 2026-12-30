@@ -112,6 +112,9 @@ pub(crate) struct LocalEventRange {
 pub(crate) struct LocalEventProgress {
     /// Durable attachment conflicts. Also included in rejected for cursor accounting.
     pub(crate) quarantined: Vec<LocalEventRange>,
+    /// Derived from intact held operations. These SetAttr snapshots record
+    /// child changes and carry no independent authority over their parents.
+    pub(crate) held_parent_rows: Vec<(u64, crate::types::Ino)>,
     /// Unacknowledged oversized events and attachment conflicts.
     pub(crate) rejected: Vec<LocalEventRange>,
     /// Ranges fully retired locally, including applied publication prefixes.

@@ -5,6 +5,10 @@ use crate::events::MetaEvent;
 use crate::shared_metadata::byos::{Image, Slot, fold_slot_name};
 use crate::shared_metadata::replication::local_state::{LocalEventRange, merge_local_event_ranges};
 
+fn directory_links(children: usize) -> u32 {
+    2u32.saturating_add(u32::try_from(children).unwrap_or(u32::MAX))
+}
+
 fn slot(parent: Ino, name: &[u8]) -> Slot {
     Slot {
         parent,
@@ -257,6 +261,15 @@ struct Operations {
 
 impl Operations {
     fn from_journal(journal: &[(u64, MetaEvent)]) -> Self {
+        Self::from_rows(
+            &journal
+                .iter()
+                .map(|(seq, event)| (*seq, event))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn from_rows(journal: &[(u64, &MetaEvent)]) -> Self {
         use MetaEvent::*;
         let mut groups = Self::default();
         let mut rest = journal;
@@ -552,74 +565,200 @@ impl RedbMetaEngine {
         Ok(false)
     }
 
-    // Only the transport copy is adjusted. A local directory counts both
-    // private and shared children, whereas peers see only shared bindings.
-    pub(crate) fn project_directory_links(
+    // Reconstruct the same writer groups used for conflict selection. A
+    // held operation stays intact even when pruning removes its neighbours.
+    pub(crate) fn held_parent_rows(&self, held: &[LocalEventRange]) -> MetaResult<Vec<(u64, Ino)>> {
+        let mut parents = Vec::new();
+        for range in held {
+            let events = self.read_events_range(range.start, range.end)?;
+            if events.len() as u64 != range.end - range.start {
+                return Err(MetaError::TargetChanged);
+            }
+            let journal: Vec<_> = (range.start..range.end).zip(events).collect();
+            let groups = Operations::from_journal(&journal);
+            for (seq, event) in journal {
+                if groups.bookkeeping.contains(&seq)
+                    && let MetaEvent::SetAttr { attr } = event
+                {
+                    parents.push((seq, attr.ino));
+                }
+            }
+        }
+        Ok(parents)
+    }
+
+    // The peer edit may have reached base *before* the hold was detected,
+    // or while a sibling's old parent snapshot still protected serving.
+    // Recheck the journal in this transaction, including foreground edits
+    // appended since the page was read. Never rebase a real local edit.
+    pub(crate) fn reconcile_held_parents(
+        tx: &RedbWriteTransaction<'_>,
+        parents: &[(u64, Ino)],
+        completed: &[LocalEventRange],
+    ) -> MetaResult<()> {
+        use crate::shared_metadata::replication::coordinator::local_event_range_contains;
+        if parents.is_empty() {
+            return Ok(());
+        }
+        let start = tx
+            .get_counter(crate::schema::counters::LOCAL_PG_FLUSHED_EVENT_SEQ)?
+            .max(1);
+        let (keys, events) = Self::read_events_range_in_write_txn_with_check(
+            tx,
+            start,
+            Self::next_attachment_event(tx)?,
+            || Ok(()),
+        )?;
+        let rows: Vec<_> = keys.into_iter().zip(&events).collect();
+        let groups = Operations::from_rows(&rows);
+        let mut edited = HashSet::new();
+        for (seq, event) in rows {
+            if groups.bookkeeping.contains(&seq) || local_event_range_contains(completed, seq) {
+                continue;
+            }
+            match event {
+                MetaEvent::SetAttr { attr } => {
+                    edited.insert(attr.ino);
+                }
+                MetaEvent::RenameEntry { entry, .. } => {
+                    edited.insert(entry.ino);
+                }
+                _ => (),
+            }
+        }
+        for parent in parents.iter().map(|&(_, ino)| ino).collect::<HashSet<_>>() {
+            let current = match Self::get_attr_merged_in_write_txn(tx, parent) {
+                Ok(attr) if attr.kind == FileType::Directory => attr,
+                Ok(_) | Err(MetaError::InodeNotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            let mut attr = if !edited.contains(&parent)
+                && let Some(base) = Self::get_base_attr_in_write_txn(tx, parent)?
+            {
+                base
+            } else {
+                current.clone()
+            };
+            let (children, _) = Self::merged_children_in_write_txn(tx, parent)?;
+            attr.nlink = directory_links(
+                children
+                    .iter()
+                    .filter(|child| child.kind == FileType::Directory)
+                    .count(),
+            );
+            if attr != current {
+                Self::set_inode_in_txn(tx, &attr)?;
+                Self::invalidate_replica_inode(tx, parent, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    // The private view can also be missing a shared directory (for
+    // example a held rmdir followed by a peer move). Reconstruct only
+    // the directories in this projection at the pinned shared cut.
+    pub(crate) fn project_directory_attributes(
         &self,
-        held: &[LocalEventRange],
         events: &mut [MetaEvent],
         seqs: &[u64],
+        selected: &[MetaEvent],
+        ranges: &[LocalEventRange],
     ) -> MetaResult<()> {
         use MetaEvent::*;
         let tx = self.begin_read_txn()?;
         let base = tx.open_table(BASE_DENTRIES_TABLE).map_err(recovery_error)?;
-        let mut journal = Vec::new();
-        for r in held {
-            let mut keys = Vec::new();
-            let rows = self.read_journal_rows(r.start, r.end, &mut keys, || Ok(()))?;
-            // Held ranges are contiguous and cannot have been pruned.
-            if !keys.is_empty() || rows.len() as u64 != r.end - r.start {
-                return Err(MetaError::TargetChanged);
-            }
-            journal.extend((r.start..r.end).zip(rows));
-        }
-        let mut rows = journal.into_iter().peekable();
-        let mut state = HashMap::new();
-        let mut correction = HashMap::<Ino, i64>::new();
-        for (event, &seq) in events.iter_mut().zip(seqs) {
-            while let Some((_, held_event)) = rows.next_if(|(key, _)| *key < seq) {
-                let mut update = |parent, name: Vec<u8>, directory: bool| -> MetaResult<()> {
-                    let old = match state.get(&(parent, name.clone())) {
-                        Some(&v) => v,
-                        None => Self::lookup_exact_in_opened_dentry_table(&base, parent, &name)?
-                            .is_some_and(|e| e.kind == FileType::Directory),
-                    };
-                    state.insert((parent, name), directory);
-                    *correction.entry(parent).or_default() += i64::from(old) - i64::from(directory);
-                    Ok(())
-                };
-                match held_event {
-                    AddEntry {
-                        parent,
-                        name,
-                        entry,
-                    } => update(parent, name, entry.kind == FileType::Directory)?,
-                    RemoveEntry { parent, name } => update(parent, name, false)?,
-                    RenameEntry {
-                        parent,
-                        name,
-                        new_parent,
-                        new_name,
-                        entry,
-                        ..
-                    } => {
-                        update(parent, name, false)?;
-                        update(new_parent, new_name, entry.kind == FileType::Directory)?;
-                    }
-                    _ => (),
-                }
-            }
-            let correct = |attr: &mut InodeAttr| -> MetaResult<()> {
-                if attr.kind == FileType::Directory
-                    && let Some(delta) = correction.get(&attr.ino)
-                {
-                    attr.nlink =
-                        u32::try_from(i64::from(attr.nlink) + delta).map_err(recovery_error)?;
-                }
-                Ok(())
-            };
+        let inodes = tx.open_table(BASE_INODES_TABLE).map_err(recovery_error)?;
+        // Recover group membership before regular-file projection hides
+        // a draft's child rows and leaves a standalone parent snapshot.
+        let journal: Vec<_> = ranges
+            .iter()
+            .flat_map(|r| r.start..r.end)
+            .zip(selected)
+            .collect();
+        let groups = Operations::from_rows(&journal);
+        let mut changes = HashMap::<Ino, HashMap<Vec<u8>, bool>>::new();
+        let mut update = |parent: Ino, name: &[u8], directory: bool| {
+            changes
+                .entry(parent)
+                .or_default()
+                .insert(name.to_vec(), directory);
+        };
+        for event in events.iter() {
             match event {
-                SetAttr { attr } => correct(attr)?,
+                AddEntry {
+                    parent,
+                    name,
+                    entry,
+                } => update(*parent, name, entry.kind == FileType::Directory),
+                RemoveEntry { parent, name } => update(*parent, name, false),
+                RenameEntry {
+                    parent,
+                    name,
+                    new_parent,
+                    new_name,
+                    entry,
+                    ..
+                } => {
+                    update(*parent, name, false);
+                    update(*new_parent, new_name, entry.kind == FileType::Directory);
+                }
+                _ => (),
+            }
+        }
+
+        enum Change {
+            Edit,
+            Children,
+            Move,
+        }
+        let mut projected = HashMap::<Ino, InodeAttr>::new();
+        let mut correct = |attr: &mut InodeAttr, change: Change| -> MetaResult<()> {
+            if attr.kind != FileType::Directory {
+                return Ok(());
+            }
+            let prior = projected.get(&attr.ino);
+            let links = if let Some(prior) = prior {
+                prior.nlink
+            } else {
+                let mut names = changes.remove(&attr.ino).unwrap_or_default();
+                for child in Self::readdir_from_opened_dentry_table(&base, attr.ino)? {
+                    if child.kind == FileType::Directory {
+                        names.entry(child.name).or_insert(true);
+                    }
+                }
+                directory_links(names.values().filter(|&&directory| directory).count())
+            };
+            if !matches!(change, Change::Edit) {
+                let previous = match prior {
+                    Some(prior) => Some(prior.clone()),
+                    None => Self::get_attr_from_opened_table(&inodes, attr.ino)?,
+                };
+                if let Some(mut shared) = previous {
+                    // Queued namespace changes carry times and a move
+                    // carries its destination. Neither changes ownership.
+                    if matches!(change, Change::Move) {
+                        shared.parent = attr.parent;
+                    } else {
+                        shared.mtime = shared.mtime.max(attr.mtime);
+                    }
+                    shared.ctime = shared.ctime.max(attr.ctime);
+                    *attr = shared;
+                }
+            }
+            attr.nlink = links;
+            projected.insert(attr.ino, attr.clone());
+            Ok(())
+        };
+        for (event, seq) in events.iter_mut().zip(seqs) {
+            match event {
+                SetAttr { attr } => correct(
+                    attr,
+                    if groups.bookkeeping.contains(seq) {
+                        Change::Children
+                    } else {
+                        Change::Edit
+                    },
+                )?,
                 RenameEntry {
                     old_parent_attr,
                     new_parent_attr,
@@ -627,16 +766,14 @@ impl RedbMetaEngine {
                     displaced_set_attr,
                     ..
                 } => {
-                    for attr in [
-                        old_parent_attr,
-                        new_parent_attr,
-                        moved_dir_attr,
-                        displaced_set_attr,
-                    ]
-                    .into_iter()
-                    .flat_map(|a| a.iter_mut())
-                    {
-                        correct(attr)?;
+                    for attr in old_parent_attr.iter_mut().chain(new_parent_attr.iter_mut()) {
+                        correct(attr, Change::Children)?;
+                    }
+                    if let Some(attr) = moved_dir_attr.as_mut() {
+                        correct(attr, Change::Move)?;
+                    }
+                    if let Some(attr) = displaced_set_attr.as_mut() {
+                        correct(attr, Change::Edit)?;
                     }
                 }
                 _ => (),
@@ -770,6 +907,7 @@ impl RedbMetaEngine {
         let (blocked, completed): (Vec<LocalEventRange>, Vec<LocalEventRange>) =
             postcard::from_bytes(row.value()).map_err(recovery_error)?;
         progress.rejected = blocked.clone();
+        progress.held_parent_rows = self.held_parent_rows(&blocked)?;
         progress.quarantined = blocked;
         progress.completed = completed;
         if let Some(bytes) = table.get(1)? {

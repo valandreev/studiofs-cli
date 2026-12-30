@@ -5184,7 +5184,9 @@ fn quarantine_sparse_completion_is_durable_and_prunable() {
         .unwrap();
     let batch = pg.local_journal().claim_pending_batch(true).unwrap();
     assert_eq!(batch.event_start, end);
-    assert_eq!(pg.local.attachment_progress().unwrap().quarantined, [held]);
+    let recovered = pg.local.attachment_progress().unwrap();
+    assert_eq!(recovered.quarantined, [held]);
+    assert_eq!(recovered.held_parent_rows, [(start + 1, ROOT_INO)]);
 }
 
 #[cfg(feature = "test-byos")]

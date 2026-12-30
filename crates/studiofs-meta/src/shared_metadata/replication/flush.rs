@@ -108,20 +108,20 @@ impl LocalJournal<'_> {
                 })
             })
             .collect::<MetaResult<Vec<_>>>()?;
-        if cfg!(feature = "test-byos") {
-            let held = self
+        if cfg!(feature = "test-byos")
+            && !self
                 .local_event_progress
                 .lock()
                 .map_err(|_| MetaError::Storage("progress lock poisoned".into()))?
                 .quarantined
-                .clone();
-            if !held.is_empty() {
-                self.local.project_directory_links(
-                    &held,
-                    &mut projected.events,
-                    &projected_event_seqs,
-                )?;
-            }
+                .is_empty()
+        {
+            self.local.project_directory_attributes(
+                &mut projected.events,
+                &projected_event_seqs,
+                selected.events.as_ref(),
+                &selected.ranges,
+            )?;
         }
         let mut oversized_projected_event_span = None;
         let batch_version = match publish(

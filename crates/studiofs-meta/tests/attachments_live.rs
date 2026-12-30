@@ -576,6 +576,14 @@ enum PublicationCase {
     Ancestor,
     Links,
     Split,
+    HeldEdit,
+    QueuedSibling,
+    LateHold,
+    HeldParent,
+    HeldRoot,
+    HeldLinks,
+    PendingParent,
+    ParentControl,
     AttachRace,
     Retained,
 }
@@ -584,6 +592,9 @@ fn publication_case(server: &str, case: PublicationCase) {
     use studiofs_meta::contract_harness::attachments::{before_publication, interrupt_publication};
     use studiofs_meta::tier::{TierChange, TierError, TierTarget};
     if matches!(case, PublicationCase::Split) && std::env::var_os("SFS_SPLIT_TEST").is_none() {
+        // The child has its own static mutex. Serialize it here with all
+        // in-process provisioning against the same disposable controller.
+        let _fixture = FIXTURE.lock().unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .env("SFS_SPLIT_TEST", "1")
             .env("STUDIOFS_PG_SYNC_MAX_RESPONSE_BYTES_PER_PAGE", "60000")
@@ -743,6 +754,154 @@ fn publication_case(server: &str, case: PublicationCase) {
                     PathPublication::Quarantined
                 );
             }
+        }
+        PublicationCase::HeldEdit => {
+            store
+                .attach(&request(ROOT_INO, b"occupied"), &free, sealer())
+                .unwrap();
+            b.rename(ROOT_INO, b"photos", ROOT_INO, b"occupied")
+                .unwrap();
+            b.create_dir(parent, b"private", 0, 0, 0o755).unwrap();
+            let mut mine = b.get_attr(parent).unwrap();
+            mine.mode = 0o710;
+            b.set_attr(&mine).unwrap();
+            b.flush_metadata().unwrap();
+            let mut peer = a.get_attr(parent).unwrap();
+            peer.mode = 0o700;
+            a.set_attr(&peer).unwrap();
+            a.flush_metadata().unwrap();
+            b.sync_metadata().unwrap();
+            assert_eq!(b.get_attr(parent).unwrap().mode, 0o710);
+            assert_eq!(a.get_attr(parent).unwrap().mode, 0o700);
+            assert!(a.lookup(parent, b"private").is_err());
+        }
+        PublicationCase::LateHold | PublicationCase::QueuedSibling => {
+            store
+                .attach(&request(parent, b"occupied"), &free, sealer())
+                .unwrap();
+            b.create_dir(parent, b"occupied", 0, 0, 0o755).unwrap();
+            if matches!(case, PublicationCase::QueuedSibling) {
+                b.flush_metadata().unwrap();
+            }
+            let mut peer = a.get_attr(parent).unwrap();
+            peer.mode = 0o700;
+            peer.uid = 37;
+            a.set_attr(&peer).unwrap();
+            a.flush_metadata().unwrap();
+            if matches!(case, PublicationCase::LateHold) {
+                b.flush_metadata().unwrap();
+                assert_eq!(b.get_attr(parent).unwrap().mode, 0o700);
+            }
+            // The ancestor rename and sibling can be queued before catch-up.
+            b.rename(ROOT_INO, b"photos", ROOT_INO, b"moved").unwrap();
+            b.create_dir(parent, b"queued", 0, 0, 0o755).unwrap();
+            b.flush_metadata().unwrap();
+            a.sync_metadata().unwrap();
+            for (who, peer) in [("A", &a), ("B", &b)] {
+                assert_eq!(peer.lookup(ROOT_INO, b"moved").unwrap().ino, parent);
+                let current = peer.get_attr(parent).unwrap();
+                assert_eq!((current.mode, current.uid), (0o700, 37), "{who}");
+            }
+        }
+        PublicationCase::HeldParent
+        | PublicationCase::HeldRoot
+        | PublicationCase::HeldLinks
+        | PublicationCase::PendingParent
+        | PublicationCase::ParentControl => {
+            let p = if matches!(case, PublicationCase::HeldRoot) {
+                ROOT_INO
+            } else {
+                parent
+            };
+            let hold = !matches!(case, PublicationCase::ParentControl);
+            let initial = a.get_attr(p).unwrap().nlink;
+            for i in 0..5 {
+                a.create_dir(p, format!("dir{i}").as_bytes(), 0, 0, 0o755)
+                    .unwrap();
+            }
+            a.flush_metadata().unwrap();
+            b.sync_metadata().unwrap();
+            if hold {
+                for name in [b"reserved".as_slice(), b"second"] {
+                    store.attach(&request(p, name), &free, sealer()).unwrap();
+                    b.create_dir(p, name, 0, 0, 0o755).unwrap();
+                }
+                b.flush_metadata().unwrap();
+                assert!(b.pg_sync_diagnostics().byos_quarantined_events > 0);
+                b.rmdir(p, b"second").unwrap();
+                b.flush_metadata().unwrap();
+            }
+            let private = u32::from(hold);
+            let pending = matches!(case, PublicationCase::PendingParent);
+            let mut update = a.get_attr(p).unwrap();
+            update.mode = 0o700;
+            update.uid = 77;
+            update.gid = 88;
+            update.atime += 900;
+            update.ctime += 1000;
+            a.set_attr(&update).unwrap();
+            for i in 0..5 {
+                a.rmdir(p, format!("dir{i}").as_bytes()).unwrap();
+            }
+            if pending {
+                let mut local = b.get_attr(p).unwrap();
+                local.mode = 0o750;
+                local.uid = 99;
+                local.gid = 44;
+                local.atime += 5000;
+                local.ctime += 8000;
+                b.set_attr(&local).unwrap();
+            }
+            let snapshot = |peer: &dyn MetaEngine| {
+                let attr = peer.get_attr(p).unwrap();
+                (attr.mode, attr.uid, attr.gid, attr.atime)
+            };
+            let expected = if pending {
+                snapshot(&*b)
+            } else {
+                snapshot(&*a)
+            };
+            a.flush_metadata().unwrap();
+            b.sync_metadata().unwrap();
+            assert_eq!(snapshot(&*b), expected);
+            assert_eq!(b.get_attr(p).unwrap().nlink, initial + private);
+            if pending {
+                b.flush_metadata().unwrap();
+                a.sync_metadata().unwrap();
+                assert_eq!(snapshot(&*a), expected);
+                assert_eq!(a.get_attr(p).unwrap().nlink, initial);
+            }
+            b.prepare_for_close().unwrap();
+            drop(b);
+            let b = client(&path, &fmt, &checkpoint);
+            b.sync_metadata().unwrap();
+            assert_eq!(snapshot(&*b), expected);
+            assert_eq!(b.get_attr(p).unwrap().nlink, initial + private);
+            if matches!(case, PublicationCase::HeldLinks) {
+                b.rename(ROOT_INO, b"photos", ROOT_INO, b"renamed").unwrap();
+                b.flush_metadata().unwrap();
+                a.sync_metadata().unwrap();
+                assert_eq!(a.lookup(ROOT_INO, b"renamed").unwrap().ino, p);
+                assert_eq!(a.get_attr(p).unwrap().nlink, initial);
+            }
+            b.create_dir(p, b"sibling", 0, 0, 0o755).unwrap();
+            b.flush_metadata().unwrap();
+            a.sync_metadata().unwrap();
+            let c = client(&tmp.path().join("c"), &fmt, &checkpoint);
+            c.sync_metadata().unwrap();
+            for peer in [&a, &c] {
+                assert_eq!(snapshot(&**peer), expected);
+                assert_eq!(peer.get_attr(p).unwrap().nlink, initial + 1);
+                assert!(peer.lookup(p, b"reserved").is_err());
+            }
+            assert_eq!(b.get_attr(p).unwrap().nlink, initial + private + 1);
+            if hold {
+                assert!(b.lookup(p, b"reserved").is_ok());
+            }
+            b.prepare_for_close().unwrap();
+            a.prepare_for_close().unwrap();
+            c.prepare_for_close().unwrap();
+            return;
         }
         PublicationCase::Links => {
             store
@@ -984,4 +1143,80 @@ publication!(
     publication_valkey_review_retained,
     "ATTACHMENTS_VALKEY_URL",
     Retained
+);
+publication!(
+    publication_pg_parent_peer_attributes,
+    "ATTACHMENTS_PG_URL",
+    HeldParent
+);
+publication!(publication_pg_parent_root, "ATTACHMENTS_PG_URL", HeldRoot);
+publication!(
+    publication_pg_parent_peer_removals,
+    "ATTACHMENTS_PG_URL",
+    HeldLinks
+);
+publication!(
+    publication_pg_parent_pending_edit,
+    "ATTACHMENTS_PG_URL",
+    PendingParent
+);
+publication!(
+    publication_pg_parent_control,
+    "ATTACHMENTS_PG_URL",
+    ParentControl
+);
+publication!(
+    publication_valkey_parent_peer_attributes,
+    "ATTACHMENTS_VALKEY_URL",
+    HeldParent
+);
+publication!(
+    publication_valkey_parent_root,
+    "ATTACHMENTS_VALKEY_URL",
+    HeldRoot
+);
+publication!(
+    publication_valkey_parent_peer_removals,
+    "ATTACHMENTS_VALKEY_URL",
+    HeldLinks
+);
+publication!(
+    publication_valkey_parent_pending_edit,
+    "ATTACHMENTS_VALKEY_URL",
+    PendingParent
+);
+publication!(
+    publication_valkey_parent_control,
+    "ATTACHMENTS_VALKEY_URL",
+    ParentControl
+);
+publication!(
+    publication_pg_parent_held_edit,
+    "ATTACHMENTS_PG_URL",
+    HeldEdit
+);
+publication!(
+    publication_pg_parent_queued_sibling,
+    "ATTACHMENTS_PG_URL",
+    QueuedSibling
+);
+publication!(
+    publication_pg_parent_late_hold,
+    "ATTACHMENTS_PG_URL",
+    LateHold
+);
+publication!(
+    publication_valkey_parent_held_edit,
+    "ATTACHMENTS_VALKEY_URL",
+    HeldEdit
+);
+publication!(
+    publication_valkey_parent_queued_sibling,
+    "ATTACHMENTS_VALKEY_URL",
+    QueuedSibling
+);
+publication!(
+    publication_valkey_parent_late_hold,
+    "ATTACHMENTS_VALKEY_URL",
+    LateHold
 );

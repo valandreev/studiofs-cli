@@ -1802,9 +1802,19 @@ impl RedbMetaEngine {
     /// resurrect the removed inode through the base row, or leave a row the removal
     /// cannot clear. A rename keeps its dentry move when its entry and parents are live,
     /// but drops attr payloads for tombstoned inodes.
+    #[cfg(test)]
     pub(crate) fn apply_replica_serving_state_for_pending_replay(
         &self,
         events: &[crate::events::MetaEvent],
+    ) -> MetaResult<()> {
+        self.apply_pending_serving_state(events, &[], &[])
+    }
+
+    pub(crate) fn apply_pending_serving_state(
+        &self,
+        events: &[crate::events::MetaEvent],
+        parents: &[(u64, Ino)],
+        completed: &[crate::shared_metadata::replication::local_state::LocalEventRange],
     ) -> MetaResult<()> {
         if events.is_empty() {
             return Ok(());
@@ -1834,6 +1844,7 @@ impl RedbMetaEngine {
             live_events
         };
         Self::apply_replica_serving_state_in_txn_with(&txn, &live_events, true, true)?;
+        Self::reconcile_held_parents(&txn, parents, completed)?;
         Self::sync_replayed_inode_lifecycles_in_txn(&txn, &live_events)?;
         let scratch_outcome =
             self.reconcile_scratch_after_tracked_mutations_in_txn(&txn, &pre_scratch)?;
