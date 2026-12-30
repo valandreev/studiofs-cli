@@ -26,6 +26,13 @@ impl Provider for Fake {
         }
         use Entry::{Directory as D, File as F};
         let (mut entries, next) = match (directory, cursor) {
+            ("large_key", _) => (vec![F("x".repeat(1025), 1)], None),
+            ("large_bytes", _) => (
+                (0..2200)
+                    .map(|i| F(format!("{i:04}{}", "x".repeat(996)), 1))
+                    .collect(),
+                None,
+            ),
             ("endless", _) => (vec![], Some(1)),
             ("oversized", _) => ((0..8193).map(|i| F(i.to_string(), 1)).collect(), None),
             ("over_with_omissions", _) => ((0..8192).map(|i| F(i.to_string(), 1)).collect(), None),
@@ -64,6 +71,7 @@ impl Provider for Fake {
         Ok(Page {
             entries,
             omitted_invalid,
+            invalid_names: Vec::new(),
             next,
         })
     }
@@ -82,7 +90,7 @@ impl Provider for Fake {
         unreachable!()
     }
 }
-fn fixture(test: impl AsyncFnOnce(&StudioVfs, Ino)) {
+pub(super) fn fixture(test: impl AsyncFnOnce(&StudioVfs, Ino)) {
     let temp = studiofs_test_support::workspace_target_tempdir("byos-");
     let (rt, vfs, _meta) = make_unstarted_test_vfs(&temp, "byos");
     let _guard = rt.enter();
@@ -209,7 +217,7 @@ fn ancestor_cannot_be_removed() {
     });
 }
 
-fn protected(result: VfsResult<impl std::fmt::Debug>) {
+pub(super) fn protected(result: VfsResult<impl std::fmt::Debug>) {
     assert!(
         matches!(result,Err(VfsError::Io(ref e)) if e.kind()==ErrorKind::ReadOnlyFilesystem),
         "{result:?}"
@@ -377,8 +385,8 @@ fn pending_list_is_shared_and_does_not_block_ordinary_io() {
         view.refresh().unwrap();
         view.provider.hold.store(false, Ordering::Relaxed);
         view.provider.release.notify_one();
-        assert!(a.await.is_err());
-        assert!(b.await.is_err());
+        assert!(a.await.is_ok());
+        assert!(b.await.is_ok());
         assert!(view.page(view.root, None, 1).await.is_ok());
         assert_eq!(view.provider.calls.load(Ordering::Relaxed), 4);
     });
@@ -1435,7 +1443,7 @@ fn rename_after_destination_move(destination: &[u8], excluded: bool) {
     });
 }
 
-async fn install_byos_ignore_rules(vfs: &StudioVfs, rules_bytes: &[u8]) {
+pub(super) async fn install_byos_ignore_rules(vfs: &StudioVfs, rules_bytes: &[u8]) {
     vfs.wait_for_ignore_rules_bootstrap().await;
     let rules = vfs.create(ROOT_INO, b"rules.stage", 0, 0, 0o644).unwrap();
     let fh = vfs
@@ -1994,5 +2002,69 @@ fn shared_namespace_unrelated_trash_and_scratch_moves_still_succeed() {
         vfs.shutdown(std::time::Duration::from_secs(3))
             .await
             .unwrap();
+    });
+}
+
+#[tokio::test]
+async fn inventory_key_and_scan_byte_limits() {
+    let fake = Fake::default();
+    for name in ["large_key", "large_bytes"] {
+        assert!(
+            matches!(
+                inventory::scan(&fake, name, || Ok(()), |_| ()).await,
+                Err(ErrorKind::FileTooLarge)
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn refresh_restarts_lookup_getattr_and_enumeration_on_one_new_flight() {
+    fixture(async |vfs, parent| {
+        let view = view(vfs, parent);
+        let file = view.lookup(view.root, b"z").await.unwrap();
+        view.refresh().unwrap();
+        view.provider.hold.store(true, Ordering::Relaxed);
+        let before = view.provider.calls.load(Ordering::Relaxed);
+        let mut lookup = std::pin::pin!(view.lookup(view.root, b"new"));
+        let mut attr = std::pin::pin!(view.getattr(file.ino));
+        let mut list = std::pin::pin!(view.entries(view.root, true));
+        assert!(futures::poll!(&mut lookup).is_pending());
+        assert!(futures::poll!(&mut attr).is_pending());
+        assert!(futures::poll!(&mut list).is_pending());
+        view.refresh().unwrap();
+        view.provider.uploaded.store(true, Ordering::Relaxed);
+        view.provider.hold.store(false, Ordering::Relaxed);
+        view.provider.release.notify_one();
+        let (lookup, attr, list) = tokio::join!(lookup, attr, list);
+        assert_eq!(file.ino, attr.unwrap().ino);
+        let new = lookup.unwrap().ino;
+        assert!(list.unwrap().0.iter().any(|e| e.ino == new));
+        // One interrupted page, then the full three-page scan.
+        assert_eq!(view.provider.calls.load(Ordering::Relaxed) - before, 4);
+    });
+}
+
+#[test]
+fn repeated_refresh_is_retryable_but_reconnect_fences_pending_lookup() {
+    fixture(async |vfs, parent| {
+        let view = view(vfs, parent);
+        view.provider.hold.store(true, Ordering::Relaxed);
+        let mut lookup = std::pin::pin!(view.lookup(view.root, b"z"));
+        for _ in 0..2 {
+            assert!(futures::poll!(&mut lookup).is_pending());
+            view.refresh().unwrap();
+            view.provider.release.notify_one();
+        }
+        assert!(matches!(lookup.await, Err(VfsError::WouldBlock)));
+        let mut pending = std::pin::pin!(view.lookup(view.root, b"z"));
+        assert!(futures::poll!(&mut pending).is_pending());
+        let ticket = view.suspend();
+        assert!(view.resume_verified(&ticket, view.identity));
+        view.provider.hold.store(false, Ordering::Relaxed);
+        view.provider.release.notify_one();
+        assert!(matches!(pending.await, Err(VfsError::Io(e)) if e.kind()==ErrorKind::NotFound));
+        assert_eq!(view.provider.calls.load(Ordering::Relaxed), 3);
     });
 }

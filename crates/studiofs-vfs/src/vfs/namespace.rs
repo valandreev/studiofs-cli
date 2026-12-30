@@ -1116,6 +1116,38 @@ impl<'a> NamespaceResolver<'a> {
         self.resolve_path_with_cached_negative(path, true)
     }
 
+    /// Resolve a destructive open without fetching any external descendants.
+    /// The attachment root itself is resolved entirely from local state.
+    pub fn resolve_path_for_mutation(&self, path: &str) -> VfsResult<InodeAttr> {
+        if self.vfs.projections().is_none() {
+            return self.resolve_path_for_mount(path);
+        }
+        self.resolve_mutable_components(&self.path_components(path))
+    }
+
+    /// Resolve only the parent for create and rename. The VFS checks the
+    /// final slot under its commit guard, including replacement and no-ops.
+    pub fn resolve_parent_for_mutation(&self, path: &str) -> VfsResult<NamespaceParent> {
+        if self.vfs.projections().is_none() {
+            return self.resolve_parent(path);
+        }
+        let mut components = self.path_components(path);
+        let name = components.pop().ok_or_else(|| Self::path_not_found(path))?;
+        Ok(NamespaceParent {
+            parent: self.resolve_mutable_components(&components)?.ino,
+            name: name.into_bytes(),
+        })
+    }
+
+    fn resolve_mutable_components(&self, components: &[String]) -> VfsResult<InodeAttr> {
+        let mut attr = self.vfs.getattr(ROOT_INO)?;
+        for component in components {
+            attr = self.lookup_component(attr.ino, component.as_bytes())?;
+            self.vfs.reject_external_mutation(attr.ino)?;
+        }
+        Ok(attr)
+    }
+
     fn resolve_path_with_cached_negative(
         &self,
         path: &str,

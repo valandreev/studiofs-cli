@@ -498,8 +498,8 @@ async fn client_requires_done_and_never_offers_find_to_older_servers() {
             session.clone(),
             endpoint_for(dir.path(), &Uuid::new_v4().to_string(), session.pid),
         );
-        let LocalDiagnosticsEndpoint::UnixSocket { path } = &d.endpoint;
-        let listener = UnixListener::bind(path).unwrap();
+        let path = bind_unix_listener_path(&d.endpoint).unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
         let server = async {
             let (stream, _) = listener.accept().await.unwrap();
             let mut peer = BufReader::new(stream);
@@ -637,6 +637,9 @@ fn byos_gate_authenticates_and_never_echoes_input() {
         for operation in [
             ByosOperation::Check,
             byos_connect_request("fixture-slot"),
+            ByosOperation::Refresh {
+                path: "fixture-slot".into(),
+            },
             ByosOperation::Disconnect {
                 path: "fixture-slot".into(),
             },
@@ -702,10 +705,14 @@ async fn byos_client_sends_input_only_after_negotiation_and_renders_local_text()
         session.pid = std::process::id();
         let d = discovery_from_source(
             session.clone(),
-            endpoint_for(dir.path(), &Uuid::new_v4().to_string(), session.pid),
+            endpoint_for(
+                &dir.path().join("missing"),
+                &Uuid::new_v4().to_string(),
+                session.pid,
+            ),
         );
-        let LocalDiagnosticsEndpoint::UnixSocket { path } = &d.endpoint;
-        let listener = UnixListener::bind(path).unwrap();
+        let path = bind_unix_listener_path(&d.endpoint).unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
         let server = async {
             let (stream, _) = listener.accept().await.unwrap();
             let mut peer = BufReader::new(stream);

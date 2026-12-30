@@ -797,7 +797,9 @@ impl LocalDiagnosticsClient {
         operation: ByosOperation,
     ) -> Result<Option<ByosAttachmentStatus>> {
         let (limit, unknown) = match &operation {
-            ByosOperation::Check => (collector::DEADLINE, ByosFailure::Unavailable),
+            ByosOperation::Check | ByosOperation::Refresh { .. } => {
+                (collector::DEADLINE, ByosFailure::Unavailable)
+            }
             // Bounded source validation, then the shared commit.
             ByosOperation::Connect { .. } => (Duration::from_secs(120), ByosFailure::Unknown),
             ByosOperation::Disconnect { .. } => (Duration::from_secs(60), ByosFailure::Unknown),

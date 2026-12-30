@@ -202,6 +202,14 @@ impl DirectoryReader {
     }
 
     pub(super) fn populate(&self, ino: Ino, lock: &DirBufferLock<'_>) -> winfsp::Result<()> {
+        // Provider changes do not advance the local namespace observation.
+        // Keep offsets in this DirBuffer, but rebuild on the next enumeration.
+        if self.vfs.should_bypass_bridge_entry_cache(ino) {
+            if let Some(snapshot) = self.build_directory_snapshot(ino, lock)? {
+                snapshot.write_to(lock)?;
+            }
+            return Ok(());
+        }
         let observation = self
             .vfs
             .directory_enumeration_observation(ino)

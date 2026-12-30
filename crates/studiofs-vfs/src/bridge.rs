@@ -46,6 +46,8 @@ pub enum BridgeVfsErrorKind {
     RepairRequired,
     /// The remote service or captured external root is unavailable.
     RemoteUnavailable,
+    /// A file or directory exceeds the supported size.
+    FileTooLarge,
     /// Insufficient resources are available to satisfy the request.
     InsufficientResources,
     /// Local storage capacity is exhausted.
@@ -190,6 +192,7 @@ fn classify_fetch_error(error: &FetchError) -> BridgeVfsErrorKind {
 
 fn classify_io_error(kind: ErrorKind) -> BridgeVfsErrorKind {
     match kind {
+        ErrorKind::FileTooLarge => BridgeVfsErrorKind::FileTooLarge,
         ErrorKind::ReadOnlyFilesystem => BridgeVfsErrorKind::ReadOnlyFilesystem,
         ErrorKind::StorageFull => BridgeVfsErrorKind::StorageFull,
         ErrorKind::NotFound => BridgeVfsErrorKind::NotFound,

@@ -125,6 +125,10 @@ pub struct ExternalAttachment {
     pub health: ExternalHealth,
     /// Names hidden in directories listed so far.
     pub skipped: u64,
+    /// Bounded, escaped examples relative to this attachment, with reasons.
+    pub omission_examples: Vec<String>,
+    /// Counts and examples cover only the first directories in path order.
+    pub omissions_partial: bool,
 }
 
 struct Entry {
@@ -231,7 +235,10 @@ async fn probe(source: &S3) -> Result<(), ExternalError> {
     .await
     .map_err(|_| {
         let reported = *failure.lock();
-        reported.map_or(ExternalError::SourceTooLarge, ExternalError::Source)
+        match reported {
+            Some(error) if error != Error::ListingTooLarge => ExternalError::Source(error),
+            _ => ExternalError::SourceTooLarge,
+        }
     })?;
     let file = root.children.iter().find(|(_, size)| size.is_some());
     if let Some((name, _)) = file {
@@ -732,6 +739,8 @@ impl StudioVfs {
             credential: ExternalCredential::Present,
             health: ExternalHealth::Healthy,
             skipped: 0,
+            omission_examples: Vec::new(),
+            omissions_partial: false,
         };
         let generation = attached.generation;
         self.install_external(
@@ -767,6 +776,38 @@ impl StudioVfs {
             return Err(ExternalError::InvalidPath);
         }
         Ok(())
+    }
+
+    /// Clear this mount's cached listings and stats without contacting the
+    /// provider or changing the attachment, its open handles or other mounts.
+    ///
+    /// # Errors
+    ///
+    /// Requires a live, visible attachment root and an enabled mount.
+    pub fn refresh_external_listing(&self, path: &str) -> Result<(), ExternalError> {
+        if !self.external_attachments_enabled() {
+            return Err(ExternalError::NotEnabled);
+        }
+        let files = self.byos.files.get().ok_or(ExternalError::NotAttached)?;
+        let index = files.index.read().clone();
+        let registry = registry::Registry { vfs: self, index };
+        // Match the local path and folded slot. Resolving an arbitrary path through
+        // the mount could load a provider directory for a nested argument.
+        let path = path.trim_end_matches('/');
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let slot = key(name.as_bytes());
+        for view in registry
+            .views()
+            .filter(|view| key(view.name.as_bytes()) == slot)
+        {
+            let current = self
+                .resolve_tracked_directory_path(view.parent)
+                .map_err(|_| ExternalError::Local)?;
+            if current.as_deref() == Some(parent.as_bytes()) {
+                return view.refresh().map_err(|_| ExternalError::NotAttached);
+            }
+        }
+        Err(ExternalError::NotAttached)
     }
 
     /// Retires the attachment at a path. Never contacts the external source
@@ -868,6 +909,10 @@ impl StudioVfs {
                 let occupied = binding
                     .clone()
                     .is_some_and(|binding| self.external_view(binding).occupied().unwrap_or(false));
+                let (skipped, omission_examples, omissions_partial) = binding
+                    .and_then(|b| b.active.lock().live().ok().cloned())
+                    .map(|epoch| epoch.omissions.lock().status())
+                    .unwrap_or_default();
                 Some(ExternalAttachment {
                     path: String::from_utf8_lossy(&path).into_owned(),
                     id: attachment.id,
@@ -890,10 +935,9 @@ impl StudioVfs {
                         Some(Contact::Unverified) => ExternalHealth::Unverified,
                         Some(_) => ExternalHealth::Unavailable,
                     },
-                    skipped: binding.map_or(0, |binding| {
-                        let omitted = binding.report.omitted.lock();
-                        omitted.values().map(|&count| count as u64).sum()
-                    }),
+                    skipped,
+                    omission_examples,
+                    omissions_partial,
                 })
             })
             .collect();

@@ -1,9 +1,9 @@
 # External attachments (BYOS)
 
 **BYOS is unreleased.** Shipping builds refuse activation on both PostgreSQL
-and Valkey. On a live mount, the feature check refuses `byos-connect` and
-`byos-disconnect` with `feature_unavailable` before reading attachment
-credentials. See [ADR 0024](adr/0024-byos-attachment-contract.md) for the
+and Valkey. On a live mount, the feature check refuses `byos-connect`,
+`byos-refresh` and `byos-disconnect` with `feature_unavailable` before reading
+attachment credentials. See [ADR 0024](adr/0024-byos-attachment-contract.md) for the
 remaining release requirements.
 
 The test build can show an S3-compatible bucket or prefix as a shared
@@ -32,8 +32,8 @@ clear this quarantine.
 
 While any edits are held, the volume remains unsafe to discard. The sync
 safety report includes `byos_quarantine`. A `studiofs wait-synced <path>`
-request for a held file or its containing directory fails with this reason
-in JSON. A completed sibling can report synced even while the volume needs
+request for a held file, a path below a held rename or its containing
+directory fails with this reason in JSON. A completed sibling can report synced even while the volume needs
 recovery. Pruning may reclaim completed journal entries. It leaves the held
 entries and their local data available after restart.
 
@@ -43,27 +43,43 @@ Mutable bucket contents are never captured. `studiofs smount` shows the
 attachment roots recorded at snapshot creation as unavailable placeholders.
 It never follows a later connection or reads live external objects.
 
-## Connect and disconnect
+The following command, status and limit descriptions cover the unreleased
+design. Native macOS and Windows behavior still needs qualification.
 
-Both commands act on a live, writable mount on the same machine. The path is an
-absolute path inside that mount.
+## Connect, refresh and disconnect
+
+Use an absolute path in a live mount on this machine. Connect and disconnect
+require a writable mount. Refresh also works on a read-only live mount for
+an attachment you can read. Snapshot mounts refuse all three commands.
 
 ```bash
 studiofs byos-connect <mounted-path> --endpoint <origin> --bucket <name> \
   [--prefix <prefix>] [--region <region>] [--credentials-file <file>|-]
+studiofs byos-refresh <mounted-path>
 studiofs byos-disconnect <mounted-path>
 ```
 
-Both operations require read-write access to the parent directory. Connect
+Connect and disconnect require read-write access to the parent directory. Connect
 also requires a free name. It checks the source with the given keys before
 changing shared metadata. It never replaces an existing entry.
 Other mounts of the volume pick up the change without a remount.
+
+After an upload completes, open a new listing or look up the name again.
+Directory and file metadata are cached for up to five seconds on each mount.
+Run `studiofs byos-refresh` on the attachment root to clear this mount's
+listings, file metadata and omission report immediately. The next access
+contacts the provider. The attachment name accepts the same case and
+canonical Unicode equivalents as disconnect. A listing or metadata request
+that crosses refresh can retry once within its original deadline.
+A refresh preserves attachment identity and leaves the source and other
+clients unchanged. Reopen or rewind an existing directory stream to start a
+fresh listing.
 
 Disconnect removes the shared directory and its stored keys. It does not contact
 the source, so it also works when the source is gone or the keys are revoked.
 External objects are not changed. Revoke the provider key yourself.
 
-If the reply is lost, the command says that the outcome is unknown. Check
+If a connect or disconnect reply is lost, the outcome is unknown. Check
 `studiofs status` before you repeat it.
 
 ## Credentials
@@ -101,8 +117,21 @@ path, ID, generation, bucket and prefix, and these fields:
 | | `conflict` | An ordinary entry has the same name. The entry stays visible, not the attachment. |
 | | `suspended` | The attachment could not be checked against shared metadata recently. |
 
-`skipped incompatible names` counts objects that cannot be shown as files, for
-example ambiguous or invalid names, in the directories listed so far.
+`skipped incompatible names` counts hidden children in the last complete
+listing of each directory visited since refresh or reconnection. After 64
+distinct directories, status marks this count as partial. It covers the
+first 64 visited directories in relative path order, including those with
+no omissions. Repeating a listing replaces that directory's count.
+Both sides of a file/directory conflict count separately. All spellings in
+a case or canonical Unicode collision are hidden from listing and lookup.
+A unique spelling keeps the original object key. See the
+[entry name rules](platform-bridges.md#entry-name-rules).
+
+Status includes up to eight examples per attachment in directory order.
+Each gives a reason and a relative path, with a trailing slash for a directory.
+Bytes outside ASCII letters, digits and `-._/` use `%HH` escapes. For example,
+`bad%3F` ends in a question mark. Long examples end in `...` and take at most
+160 bytes including the reason.
 
 ## Reading and copying in test builds
 
@@ -149,8 +178,25 @@ treated as a fresh read or recalled by disconnect.
 
 ## Limits
 
-- Everything inside an attachment is read-only. Changes fail with a read-only
-  file system or permission error.
+- The root and everything inside it are read-only. The VFS refuses changes
+  with `EROFS` or `STATUS_MEDIA_WRITE_PROTECTED`. A kernel may deny a change
+  earlier with `EACCES` based on mode bits. Flushing and syncing a read-only
+  handle are harmless.
+- An ordinary rename of a tracked ancestor carries the attachment with it.
+  Removing that ancestor or moving it to Trash, Scratch or a discard directory
+  fails. A recursive delete can still remove unprotected siblings before it
+  fails. Ignore rules cannot turn the attachment into scratch storage.
+- A scan must finish within 256 provider pages and 8,192 children including
+  omissions. A decoded S3 key including its prefix may use at most 1,024
+  bytes. Each scan allows 2 MiB of child names including invalid names and
+  directory slashes, plus 2 MiB of continuation tokens with at most 64 KiB
+  per token. The complete next request URI, including the encoded prefix
+  and token, must also fit in 65,534 bytes. A larger root fails connect
+  with `source_too_large`. An oversized
+  mounted listing fails with `EFBIG` or `STATUS_FILE_TOO_LARGE` and returns
+  no partial inventory. Each attachment holds up to 64 cached listings and
+  64 cached file stats, with at most 65,536 stable inodes and 1,024 bytes
+  per relative path.
 - The first listing of a directory waits up to six seconds for the source. A
   mount runs four such waits at once and returns "try again" for more.
 - After a disconnect Linux may still list the name for up to a second. Opening

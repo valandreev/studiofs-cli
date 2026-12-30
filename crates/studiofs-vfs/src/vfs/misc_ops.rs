@@ -143,6 +143,7 @@ impl StudioVfs {
     pub fn set_xattr(&self, ino: Ino, name: &[u8], value: &[u8], flags: u32) -> VfsResult<()> {
         self.reject_snapshot_root(ino)?;
         if name.starts_with(RESERVED_XATTR_PREFIX) {
+            self.reject_external_mutation(ino)?;
             return Err(VfsError::ReservedXattr);
         }
         let operation = self.try_mutating_operation_admission()?;
@@ -175,6 +176,7 @@ impl StudioVfs {
     pub fn remove_xattr(&self, ino: Ino, name: &[u8]) -> VfsResult<()> {
         self.reject_snapshot_root(ino)?;
         if name.starts_with(RESERVED_XATTR_PREFIX) {
+            self.reject_external_mutation(ino)?;
             return Err(VfsError::ReservedXattr);
         }
         let operation = self.try_mutating_operation_admission()?;
