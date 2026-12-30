@@ -1,7 +1,6 @@
 //! Observe ordinary data on the disposable volume while the second prefix
 //! remains attached. No provider settings pass through the evidence log.
 use super::*;
-use std::process::Stdio;
 use studiofs_data::{
     DataStore, DataStoreConfig,
     store::tier::{Capabilities, ExclusiveTag, RustFs},
@@ -25,53 +24,27 @@ impl Run<'_> {
         let progress = self.ctx.scenario_dir.join("backup.ndjson");
         let mut cmd =
             snapshot_v2::cli_command(self.config, admin, ["backup", &self.config.volume_name]);
-        cmd.arg(&dest)
-            .stdout(File::create(&progress)?)
-            .stderr(Stdio::null());
-        let (mut child, job) = snapshot_v2::spawn_isolated_command(cmd)?;
-        let result = (|| {
-            loop {
-                if let Some(exit) = child.try_wait()? {
-                    return Err(fail(format!("backup exited before convergence ({exit})")));
-                }
-                // The ongoing mirror emits a current receipt only after the
-                // authorized source cut and delivered cut agree.
-                for line in fs::read_to_string(&progress)?.lines() {
-                    let Ok(row) = serde_json::from_str::<Value>(line) else {
-                        continue;
-                    };
-                    if row["status"] == "current"
-                        && row["source_cut"].is_number()
-                        && row["delivered_cut"] == row["source_cut"]
-                        && row["pending_jobs"] == 0
-                    {
-                        let copy = digest(&fs::read(dest.join(COPY))?);
-                        let proxy = digest(&fs::read(dest.join(PROXY))?);
-                        if copy != digest(&source(1))
-                            || proxy != digest(&source(1)[..4096])
-                            || dest.join(SLOT).try_exists()?
-                        {
-                            return Err(fail(
-                                "backup included external data or lost ordinary files",
-                            ));
-                        }
-                        return self.record(
-                            json!({"command":"backup","delivered_cut":row["delivered_cut"],
-                            "copy":copy,"proxy":proxy,"external_absent":true}),
-                        );
-                    }
-                }
-                std::thread::park_timeout(self.remaining()?.min(self.config.poll_interval));
-            }
-        })();
-        // Backup is a continuous service, not a one-shot command.
-        if child.try_wait()?.is_none()
-            && (!job.terminate().unwrap_or(false)
-                || !crate::process_job::wait_for_child_exit(&mut child, Duration::from_secs(5))?)
+        cmd.arg(&dest);
+        let row = run_backup_process(
+            self.config,
+            &self.ctx.scenario_dir,
+            &progress,
+            cmd,
+            self.config.poll_interval,
+            || self.remaining(),
+        )?;
+        let copy = digest(&fs::read(dest.join(COPY))?);
+        let proxy = digest(&fs::read(dest.join(PROXY))?);
+        if copy != digest(&source(1))
+            || proxy != digest(&source(1)[..4096])
+            || dest.join(SLOT).try_exists()?
         {
-            snapshot_v2::kill_snapshot_process(&mut child, &job)?;
+            return Err(fail("backup included external data or lost ordinary files"));
         }
-        result
+        self.record(
+            json!({"command":"backup","delivered_cut":row["delivered_cut"],
+            "copy":copy,"proxy":proxy,"external_absent":true}),
+        )
     }
 
     pub(super) fn hot_usage(&self, encoded: u64) -> ResultOf {
@@ -160,5 +133,145 @@ impl Run<'_> {
         meta.prepare_for_close()
             .map_err(|_| fail("close tier client"))?;
         result
+    }
+}
+
+fn publish_backup_stderr(
+    config: &ClientControllerConfig,
+    scenario_dir: &std::path::Path,
+    stderr: &mut File,
+) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    stderr.rewind()?;
+    stderr.read_to_end(&mut bytes)?;
+    let redacted = snapshot_v2::redact_diagnostics(config, &String::from_utf8_lossy(&bytes));
+    fs::write(scenario_dir.join("backup.stderr.log"), &redacted)?;
+    Ok(redacted)
+}
+
+fn format_backup_exit_error(exit: std::process::ExitStatus, redacted_stderr: &str) -> String {
+    let detail = redacted_stderr.trim();
+    if detail.is_empty() {
+        format!("backup exited before convergence ({exit})")
+    } else {
+        const MAX_CHARS: usize = 512;
+        let mut chars = detail.chars();
+        let excerpt: String = chars.by_ref().take(MAX_CHARS).collect();
+        if chars.next().is_some() {
+            format!("backup exited before convergence ({exit}): {excerpt}...")
+        } else {
+            format!("backup exited before convergence ({exit}): {excerpt}")
+        }
+    }
+}
+
+fn run_backup_process(
+    config: &ClientControllerConfig,
+    scenario_dir: &std::path::Path,
+    progress: &std::path::Path,
+    mut cmd: std::process::Command,
+    poll_interval: Duration,
+    remaining: impl Fn() -> ResultOf<Duration>,
+) -> ResultOf<Value> {
+    let mut stderr = tempfile::tempfile_in(scenario_dir)?;
+    cmd.stdout(File::create(progress)?)
+        .stderr(stderr.try_clone()?);
+    let (mut child, job) = snapshot_v2::spawn_isolated_command(cmd)?;
+    let mut early_exit = None;
+    let result: ResultOf<Option<Value>> = (|| {
+        loop {
+            if let Some(exit) = child.try_wait()? {
+                early_exit = Some(exit);
+                return Ok(None);
+            }
+            // The ongoing mirror emits a current receipt only after the
+            // authorized source cut and delivered cut agree.
+            for line in fs::read_to_string(progress)?.lines() {
+                let Ok(row) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if row["status"] == "current"
+                    && row["source_cut"].is_number()
+                    && row["delivered_cut"] == row["source_cut"]
+                    && row["pending_jobs"] == 0
+                {
+                    return Ok(Some(row));
+                }
+            }
+            std::thread::park_timeout(remaining()?.min(poll_interval));
+        }
+    })();
+    // Backup is a continuous service, not a one-shot command.
+    if child.try_wait()?.is_none()
+        && (!job.terminate().unwrap_or(false)
+            || !crate::process_job::wait_for_child_exit(&mut child, Duration::from_secs(5))?)
+    {
+        snapshot_v2::kill_snapshot_process(&mut child, &job)?;
+    }
+    let published_stderr = publish_backup_stderr(config, scenario_dir, &mut stderr);
+    if let Some(exit) = early_exit {
+        let detail = published_stderr.as_deref().unwrap_or("");
+        return Err(fail(format_backup_exit_error(exit, detail)));
+    }
+    let row = result?.ok_or_else(|| fail("backup ended without convergence receipt"))?;
+    published_stderr?;
+    Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_early_exit_publishes_redacted_stderr_artifact() -> anyhow::Result<()> {
+        const CHILD_ENV: &str = "STUDIOFS_BYOS_BACKUP_STDERR_TEST_CHILD";
+        const SECRET: &str = "byos-test-secret-key";
+        const DSN_PASSWORD: &str = "byos-test-dsn-pass";
+
+        if std::env::var(CHILD_ENV).as_deref() == Ok("1") {
+            eprintln!(
+                "Error: backup requires local APFS with ownership enabled (secret={SECRET}, dsn=postgres://user:{DSN_PASSWORD}@127.0.0.1:5432/db)"
+            );
+            std::process::exit(1);
+        }
+
+        let dir = studiofs_test_support::workspace_target_tempdir("byos-backup-stderr-");
+        let mut config = super::super::super::super::tests::_test_config(dir.path());
+        config.s3.secret_key = SECRET.into();
+        config.meta_dsn = format!("postgres://user:{DSN_PASSWORD}@127.0.0.1:5432/db");
+
+        let progress = dir.path().join("backup.ndjson");
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.arg("backup_early_exit_publishes_redacted_stderr_artifact")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1");
+
+        let err = run_backup_process(
+            &config,
+            dir.path(),
+            &progress,
+            cmd,
+            Duration::from_millis(10),
+            || Ok(Duration::from_secs(5)),
+        )
+        .unwrap_err();
+
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("backup requires local APFS with ownership enabled"),
+            "error should include redacted stderr diagnostic: {rendered}"
+        );
+        assert!(
+            !rendered.contains(SECRET) && !rendered.contains(DSN_PASSWORD),
+            "error must not leak credentials: {rendered}"
+        );
+
+        let stderr_log = fs::read_to_string(dir.path().join("backup.stderr.log"))?;
+        assert!(stderr_log.contains("backup requires local APFS with ownership enabled"));
+        assert!(stderr_log.contains("<redacted-secret-key>"));
+        assert!(stderr_log.contains("<redacted-dsn>"));
+        assert!(!stderr_log.contains(SECRET));
+        assert!(!stderr_log.contains(DSN_PASSWORD));
+        Ok(())
     }
 }
