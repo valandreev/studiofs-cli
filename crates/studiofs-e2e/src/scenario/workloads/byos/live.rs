@@ -388,7 +388,7 @@ impl Run<'_> {
         }
         let copy = self.path(0, COPY)?;
         let proxy = self.path(0, PROXY)?;
-        Ok(run_bounded_mounted_io(
+        run_bounded_mounted_io(
             "read ordinary peer outputs",
             self.remaining()?,
             move || {
@@ -400,7 +400,7 @@ impl Run<'_> {
                     result => result,
                 }
             },
-        )?)
+        )
     }
 
     fn step(&mut self, step: Step) -> ResultOf<Observation> {
