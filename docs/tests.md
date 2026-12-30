@@ -2033,6 +2033,23 @@ cargo test -p studiofs-vfs --features test-byos,studiofs-meta/redis --lib replic
 cargo test -p studiofs --features test-byos --test byos_mounted_test -- --ignored
 ```
 
+For the explicit mounted acceptance run, use a fresh prefix on each pass.
+The runner provisions disposable Compose services on loopback. A native
+FUSE or WinFSP mount must be available. Both binaries must be debug builds
+with `test-byos`. Shipping binaries and missing prerequisites fail this run.
+The automatic release and backend selections exclude this scenario.
+
+```bash
+cargo build -p studiofs -p studiofs-e2e --features test-byos
+target/debug/studiofs-e2e backend-matrix --scenario mounted-byos --studiofs-bin target/debug/studiofs --run-id-prefix byos-01 --retain always --timeout 6m
+```
+
+On Windows append `.exe` to both binary paths. On macOS use the low-level
+macFUSE bridge. The two backend sandboxes retain
+`artifacts/scenarios/mounted-byos/byos.ndjson` with the peer identities,
+hash observations, stale-handle checks, quota, maintenance command results
+and external source counters. See the [qualification plan](exec-plans/sfs-1188-e2e.md).
+
 ### Shared Metadata Adapter Boundaries
 
 These source and manifest checks run without external services.
