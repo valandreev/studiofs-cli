@@ -8,7 +8,7 @@ pub(super) use crate::shared_metadata::byos::archive::{Pair, refused};
 use tokio_postgres::Transaction;
 pub(super) async fn present(tx: &Transaction<'_>, vol: i64) -> Result<bool, SharedAdminError> {
     let exists: bool = tx
-        .query_one("SELECT to_regclass('byos_v1_state') IS NOT NULL", &[])
+        .query_one(crate::pg_engine::byos::HAS_STATE, &[])
         .await
         .and_then(|row| row.try_get(0))
         .map_err(|_| refused())?;

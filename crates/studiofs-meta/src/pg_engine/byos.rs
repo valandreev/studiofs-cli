@@ -114,7 +114,7 @@ fn counter(n: i64) -> Result<u64> {
     n.try_into().map_err(|_| Error::Corrupt)
 }
 
-const HAS_STATE: &str =
+pub(super) const HAS_STATE: &str =
     "SELECT to_regclass(quote_ident(current_schema()) || '.byos_v1_state') IS NOT NULL";
 
 pub(super) async fn revision(client: &Client, vol: i64) -> Result<u64> {
@@ -673,3 +673,13 @@ INSERT INTO volume_protocol VALUES (1,1);")).await.unwrap();
 #[cfg(all(test, feature = "redis"))]
 #[path = "../redis_engine/byos/portable.rs"]
 mod portable;
+
+#[test]
+fn optional_attachment_probes_are_schema_scoped() {
+    for source in [
+        include_str!("admin/attachments.rs"),
+        include_str!("snapshot_control/roots.rs"),
+    ] {
+        assert!(!source.contains("to_regclass('byos_v1_state')"));
+    }
+}
