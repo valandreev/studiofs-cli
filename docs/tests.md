@@ -2037,13 +2037,17 @@ cargo test -p studiofs --features test-byos --test byos_mounted_test -- --ignore
 
 For the explicit mounted acceptance run, use a fresh prefix on each pass.
 The runner provisions disposable Compose services on loopback. A native
-FUSE or WinFSP mount must be available. Both binaries must be debug builds
-with `test-byos`. Shipping binaries and missing prerequisites fail this run.
-The automatic release and backend selections exclude this scenario.
+FUSE or WinFSP mount must be available. `studiofs-e2e` must be built with
+`--features test-byos` to drive the disposable fixture, while `--studiofs-bin`
+accepts either a shipping release build (`target/release/studiofs`) or a debug
+build that advertises `shared write requirement` >= 2. Missing prerequisites
+fail this run. The automatic release and backend selections exclude this
+scenario.
 
 ```bash
-cargo build -p studiofs -p studiofs-e2e --features test-byos
-target/debug/studiofs-e2e backend-matrix --scenario mounted-byos --studiofs-bin target/debug/studiofs --run-id-prefix byos-01 --retain always --timeout 6m
+cargo build -p studiofs --release
+cargo build -p studiofs-e2e --features test-byos
+target/debug/studiofs-e2e backend-matrix --scenario mounted-byos --studiofs-bin target/release/studiofs --run-id-prefix byos-01 --retain always --timeout 6m
 ```
 
 On Windows append `.exe` to both binary paths and use local NTFS for

@@ -575,12 +575,14 @@ impl<'a, P: Provider> Projection<'a, P> {
         epoch
             .listings
             .get(dir.attr.ino, async {
-                let mut inventory = read::provider_io(inventory::scan(
+                // Keep both LIST and HEAD futures out of the nested lookup
+                // state polled on native FUSE stacks. Only cache misses allocate.
+                let mut inventory = Box::pin(read::provider_io(inventory::scan(
                     &self.provider,
                     &dir.path,
                     || self.authorize_request(epoch),
                     |error| self.report.listing(error),
-                ))
+                )))
                 .await?;
                 epoch.omissions.lock().record(&dir.path, &mut inventory);
                 Ok(inventory)
@@ -624,7 +626,7 @@ impl<'a, P: Provider> Projection<'a, P> {
             .stats
             .get(node.attr.ino, async {
                 self.authorize_request(epoch)?;
-                let object = read::provider_io(self.provider.stat(&node.path)).await;
+                let object = Box::pin(read::provider_io(self.provider.stat(&node.path))).await;
                 if matches!(object, Err(Error::NotFound | Error::AccessDenied))
                     && self
                         .active

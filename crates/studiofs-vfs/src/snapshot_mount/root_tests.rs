@@ -316,7 +316,6 @@ async fn snapshot_catalog_roots_public_rejects_unpinned_manifest() {
     ));
 }
 
-#[cfg(feature = "test-byos")]
 #[tokio::test]
 async fn byos_native_snapshot_admits_only_verified_placeholders() {
     for names in [vec![], vec![b"external".as_slice()]] {
@@ -324,22 +323,6 @@ async fn byos_native_snapshot_admits_only_verified_placeholders() {
         let f = fixture(dir.path(), &names, false);
         let mount = f.session.mount(&f.pin.snapshot, "native").await.unwrap();
         assert_eq!(mount.roots.is_empty(), names.is_empty());
-    }
-}
-
-#[cfg(not(feature = "test-byos"))]
-#[tokio::test]
-async fn snapshot_catalog_roots_public_requires_native_support_even_when_empty() {
-    for names in [vec![], vec![b"external".as_slice()]] {
-        let dir = studiofs_test_support::workspace_target_tempdir("snapshot-view-");
-        let f = fixture(dir.path(), &names, false);
-        let error = f
-            .session
-            .mount(&f.pin.snapshot, "public")
-            .await
-            .err()
-            .expect("required roots must not be omitted");
-        assert!(error.to_string().contains("native snapshot root mapping"));
     }
 }
 

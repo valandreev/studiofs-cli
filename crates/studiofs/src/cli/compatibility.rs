@@ -1439,7 +1439,7 @@ mod tests {
                 && text.contains("Rolling upgrade: ready"),
             "{text}"
         );
-        policy.write_requirement += 1;
+        policy.write_requirement = studiofs_meta::version::SHARED_WRITE_REQUIREMENT.current + 1;
         shared.policy = read_policy(policy, vec![baseline_checkpoint()]);
         let text = report(&local, &shared);
         assert!(
@@ -1574,11 +1574,11 @@ mod tests {
 Client
   Build:              0.2.5
   Volume format:      7..=7
-  Write requirement:  up to 1
+  Write requirement:  up to 2
 Volume
   Local format:       7
   Shared format:      7
-  Policy:             epoch 3, write requirement 1 (publishes up to 1)
+  Policy:             epoch 3, write requirement 1 (publishes up to 2)
 Operations
   bootstrap    allowed
   replay       allowed

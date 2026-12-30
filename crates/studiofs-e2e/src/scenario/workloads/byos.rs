@@ -15,14 +15,14 @@ pub(crate) const NAME: &str = "mounted-byos";
 pub(in crate::scenario) struct MountedByos;
 
 fn prerequisite() -> ScenarioError {
-    std::io::Error::other("mounted-byos needs disposable loopback Compose services and debug studiofs and studiofs-e2e binaries built with --features test-byos").into()
+    std::io::Error::other("mounted-byos needs disposable loopback Compose services, a BYOS-capable studiofs binary, and a studiofs-e2e binary built with --features test-byos").into()
 }
 
 impl Scenario for MountedByos {
     fn definition(&self) -> ScenarioDefinition {
         ScenarioDefinition {
             name: NAME,
-            description: "mounted BYOS detach, replacement and maintenance isolation (test-byos debug builds only)",
+            description: "mounted BYOS detach, replacement and maintenance isolation (disposable loopback Compose only)",
             requires_studiofs_bin: true,
         }
     }
@@ -57,7 +57,12 @@ impl Scenario for MountedByos {
                 if output.status == 0
                     && serde_json::from_str::<serde_json::Value>(&output.stdout).is_ok_and(
                         |report| {
-                            report["byos_build"] == studiofs_meta::attachments::TEST_BUILD_MARKER
+                            report["identities"].as_array().is_some_and(|ids| {
+                                ids.iter().any(|id| {
+                                    id["name"] == "shared write requirement"
+                                        && id["current"].as_u64().is_some_and(|v| v >= 2)
+                                })
+                            })
                         },
                     )
                 {

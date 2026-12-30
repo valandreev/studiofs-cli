@@ -101,7 +101,7 @@ pub(super) fn verify(
     path: &Path,
     catalog: &SnapshotCatalogEntry,
     pin: &SnapshotCatalogRoots,
-    target: Target,
+    _target: Target,
 ) -> Result<RootIndex, SnapshotMountError> {
     let mut index = RootIndex::default();
     let expected = match pin {
@@ -126,10 +126,6 @@ pub(super) fn verify(
         .map_err(|_| SnapshotMountError::CacheIntegrity)?
     {
         validate_snapshot_roots(&db, &manifest).map_err(|_| SnapshotMountError::CacheIntegrity)?;
-        // Presence is significant even for an explicitly empty manifest.
-        if matches!(target, Target::Native) && !cfg!(feature = "test-byos") {
-            return Err(SnapshotMountError::NativeRootsUnsupported);
-        }
         for root in manifest.roots() {
             // Canonical manifest order is immutable for the lease. Never hash
             // or truncate identities, and never assume imported counters were bounded.

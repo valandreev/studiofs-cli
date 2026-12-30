@@ -1087,7 +1087,6 @@ fn client_session_leases_prune_skips_row_renewed_concurrently() {
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL instance"]
-#[cfg(not(feature = "test-byos"))]
 fn event_publication_fence_requires_current_stamp_per_volume() {
     let dsn = pg_dsn().expect("STUDIOFS_TEST_PG_DSN is required");
     let schema = IsolatedPgSchema::new(&dsn);
@@ -1138,9 +1137,11 @@ fn event_publication_fence_requires_current_stamp_per_volume() {
             .map_err(HeartbeatError::into_meta_error)?;
         assert!(policy_error.is_none());
         let tx = client.transaction().await.unwrap();
+        let future_level = i16::try_from(crate::version::SHARED_WRITE_REQUIREMENT.current + 1)
+            .expect("write requirement fits in i16");
         tx.execute(
-            "UPDATE metadata_state SET write_requirement = 2 WHERE vol = $1",
-            &[&vol],
+            "UPDATE metadata_state SET write_requirement = $2 WHERE vol = $1",
+            &[&vol, &future_level],
         )
         .await
         .unwrap();
@@ -1155,10 +1156,11 @@ fn event_publication_fence_requires_current_stamp_per_volume() {
             crate::pg_engine::volume_protocol::refused_publication(&tx, vol).await,
             MetaError::UpgradeRequired {
                 reason: UpgradeRequiredReason::WriteRequirementNewer {
-                    found: 2,
-                    supported: 1
+                    found,
+                    supported
                 }
-            }
+            } if found == crate::version::SHARED_WRITE_REQUIREMENT.current + 1
+                && supported == crate::version::SHARED_WRITE_REQUIREMENT.current
         ));
         tx.rollback().await.unwrap();
 

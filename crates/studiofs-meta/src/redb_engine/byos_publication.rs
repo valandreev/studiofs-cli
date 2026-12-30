@@ -1118,9 +1118,6 @@ impl RedbMetaEngine {
 
     pub(crate) fn attachment_progress(&self) -> MetaResult<LocalEventProgress> {
         let mut progress = LocalEventProgress::default();
-        if !cfg!(feature = "test-byos") {
-            return Ok(progress);
-        }
         let tx = self.begin_read_txn()?;
         let table = match tx.open_table(RECOVERY) {
             Ok(t) => t,

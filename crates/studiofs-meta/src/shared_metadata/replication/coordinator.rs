@@ -677,8 +677,7 @@ where
     // batch and reuse its name in the next. A corrected postcard integer
     // can itself change a split. Recheck the cuts before sealing the
     // digest and dispatch record. Each pass must settle another prefix.
-    let mut widths = if cfg!(feature = "test-byos")
-        && attachment_cut.is_some()
+    let mut widths = if attachment_cut.is_some()
         && event_seqs.is_some()
         && !local.attachment_progress()?.quarantined.is_empty()
     {

@@ -1,11 +1,13 @@
 # Read-only BYOS attachments and mixed-client safety
 
 The per-volume compatibility exception for [SFS-1178](https://linear.app/valandreev/issue/SFS-1178)
-was approved on 2026-12-29. **Public activation and connect remain blocked
-on both backends.** The debug-only implementation includes policy,
-online attachment transitions, ordinary publication checks, local conflict
-recovery and snapshot root manifests. Native qualification and the public
-operator workflow remain open.
+was approved on 2026-12-29. Shipping 0.3.6+ builds advertise both BYOS
+capabilities and support explicit, irreversible per-volume activation via
+`studiofs mupdate` on both PostgreSQL and Valkey while preserving all
+mixed-client fencing, conflict recovery, and snapshot root placeholder
+safeguards. The `test-byos` Cargo feature remains strictly test-only for
+fault-injection hooks and disposable contract harnesses; release profiles refuse
+to compile it and packaging rejects any binary carrying its marker.
 
 ## Explicit, irreversible volume activation
 
@@ -13,10 +15,12 @@ The [support window](../persisted-format-compatibility.md#scope-and-binding-deci
 continues unchanged for ordinary volumes, including other volumes on the same
 server. Only a volume explicitly selected for BYOS may require BYOS-capable
 0.3.6+ clients for all operations. No automatic activation on upgrade, mount,
-discovery, first attachment or session expiry. Shipping builds do not
-advertise these capabilities. Only test builds with the Cargo feature
-`test-byos` can perform the cutover. Release profiles refuse to compile that
-feature and packaging rejects a binary that contains its marker.
+discovery, first attachment or session expiry. Shipping 0.3.6+ builds advertise
+both BYOS capabilities and writer level 2, and require the explicit guarded
+`studiofs mupdate` cutover sequence to activate BYOS on a volume. The Cargo
+feature `test-byos` is restricted to fault-injection hooks and disposable test
+harnesses; release profiles refuse to compile that feature and packaging rejects
+a binary that contains its marker.
 
 An offline 0.3.0 or 0.3.5 writer can report local success creating a name
 that another peer has attached. Even an empty read-only directory is unsafe.

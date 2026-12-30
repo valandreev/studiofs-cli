@@ -1,8 +1,8 @@
 //! Online control of read-only external attachments (ADR 0024).
 //!
-//! Every operation requires a volume policy that both capabilities protect.
-//! Released builds cannot activate that policy, so `refresh` reports `Ok(None)`
-//! and mutating or credential operations report
+//! Every operation requires a volume policy that both BYOS capabilities protect.
+//! On ordinary (non-BYOS) volumes, `refresh` reports `Ok(None)` and mutating or
+//! credential operations report
 //! [`AttachmentError::NotEnabled`](crate::attachments::AttachmentError::NotEnabled).
 //! Provider access, credential sealing and namespace checks belong to the
 //! caller; this port owns only the shared commit, its replay and the sealed

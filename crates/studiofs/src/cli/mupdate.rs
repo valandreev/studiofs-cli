@@ -972,7 +972,8 @@ mod tests {
     fn mupdate_valkey_explains_newer_write_requirement() {
         let (local, mut shared) = valkey_facts();
         let mut policy = studiofs_meta::volume_protocol::VolumeProtocol::baseline();
-        policy.write_requirement = 2;
+        let newer = studiofs_meta::version::SHARED_WRITE_REQUIREMENT.current + 1;
+        policy.write_requirement = newer;
         shared.policy = super::compatibility::SharedPolicy::Read {
             policy,
             checkpoints: vec![],
@@ -987,7 +988,8 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                error.contains("write_requirement_newer (2)") && error.contains("upgrade"),
+                error.contains(&format!("write_requirement_newer ({newer})"))
+                    && error.contains("upgrade"),
                 "{error}"
             );
             let report = super::render_dry_run(&local, &shared, None, repair);
