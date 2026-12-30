@@ -1847,7 +1847,9 @@ impl FileSystemContext for StudioFsContext {
         // report a failure. DELETE alone is also used for ordinary opens.
         let delete_on_close = raw_create_options & FILE_DELETE_ON_CLOSE_OPTION != 0;
         let destructive = match create_disposition_from_create_options(raw_create_options) {
-            FILE_SUPERSEDE_DISPOSITION => granted_access & DELETE_ACCESS != 0,
+            FILE_SUPERSEDE_DISPOSITION => {
+                granted_access & DELETE_ACCESS != 0 || open_flags.write_access_requested()
+            }
             FILE_OVERWRITE_DISPOSITION | FILE_OVERWRITE_IF_DISPOSITION => true,
             _ => false,
         };
@@ -1857,7 +1859,7 @@ impl FileSystemContext for StudioFsContext {
             with_lossy_utf16_path(file_name, |path| {
                 self.vfs
                     .namespace_resolver(NamespacePathStyle::Windows)
-                    .resolve_path_for_mutation(path)
+                    .resolve_path_for_write_open(path, delete_on_close || destructive)
                     .map_err(vfs_to_winfsp_err)
             })?
         } else {
@@ -5248,6 +5250,31 @@ mod tests {
     }
 
     #[test]
+    fn byos_notify_preserves_virtual_directory_path_and_parent() {
+        for removed in [false, true] {
+            let (_tmp, vfs, ctx, queue) = make_test_context("byos-notify");
+            let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
+            let root = vfs.install_external_fixture_for_test(parent).unwrap();
+            let invalidator = WinfspKernelInvalidator::new(queue);
+            invalidator.inval_inode_attrs(parent);
+            invalidator.inval_projected_directory(parent, b"media", root, removed);
+            let prepared = ctx.should_notify().unwrap();
+            assert_eq!(prepared.len(), 2);
+            assert_eq!(prepared[0].path, r"\parent");
+            assert_eq!(prepared[1].path, r"\parent\media");
+            assert_eq!(prepared[1].ino, root);
+            assert_eq!(
+                prepared[1].info.action,
+                if removed {
+                    FILE_ACTION_REMOVED
+                } else {
+                    FILE_ACTION_MODIFIED
+                }
+            );
+        }
+    }
+
+    #[test]
     fn byos_open_refuses_destructive_dispositions_but_allows_delete_access() {
         let (_tmp, vfs, ctx, _queue) = make_test_context("byos-open");
         let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
@@ -5285,6 +5312,25 @@ mod tests {
             open(r"\parent", delete).err().unwrap().to_ntstatus(),
             super::STATUS_MEDIA_WRITE_PROTECTED.0
         );
+        for path in [r"\parent\media", r"\parent\media\day"] {
+            let name = U16CString::from_str(path).unwrap();
+            let handle = FileSystemContext::open(
+                &ctx,
+                name.as_ucstr(),
+                existing,
+                super::FILE_READ_DATA_ACCESS | super::FILE_WRITE_DATA_ACCESS,
+                &mut empty_open_file_info(),
+            )
+            .unwrap();
+            assert!(handle.is_dir);
+            assert_eq!(
+                FileSystemContext::set_delete(&ctx, &handle, name.as_ucstr(), true)
+                    .unwrap_err()
+                    .to_ntstatus(),
+                super::STATUS_MEDIA_WRITE_PROTECTED.0
+            );
+            FileSystemContext::close(&ctx, handle);
+        }
         let handle = open(r"\parent\media", existing).unwrap();
         assert_eq!(handle.ino, root);
         FileSystemContext::close(&ctx, handle);

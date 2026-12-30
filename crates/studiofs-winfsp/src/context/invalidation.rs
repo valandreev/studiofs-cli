@@ -901,6 +901,30 @@ impl WinfspKernelInvalidator {
 }
 
 impl KernelInvalidator for WinfspKernelInvalidator {
+    fn inval_projected_directory(&self, parent: u64, name: &[u8], root: u64, removed: bool) {
+        let Some(vfs) = self.queue.metrics_vfs.upgrade() else {
+            return;
+        };
+        // Only walk the tracked parent. The root may already be detached.
+        let Some(path) =
+            ino_to_windows_path(&vfs, parent).and_then(|path| append_entry_path(&path, name))
+        else {
+            self.queue.record_failed_notification();
+            return;
+        };
+        self.queue.push_path(
+            root,
+            path,
+            FileType::Directory,
+            if removed {
+                FILE_ACTION_REMOVED
+            } else {
+                FILE_ACTION_MODIFIED
+            },
+            notify_filter_for_kind(FileType::Directory),
+        );
+    }
+
     fn invalidate_batch(
         &self,
         batch: &InvalidationBatch,

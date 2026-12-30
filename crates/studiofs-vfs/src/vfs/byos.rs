@@ -380,12 +380,15 @@ impl<'a, P: Provider> Projection<'a, P> {
 
     fn invalidate_slot(&self) {
         let name = self.name.as_bytes();
-        self.vfs.bump_namespace_for_parents([self.parent]);
-        self.vfs.dentry_cache_invalidate(self.parent, name);
-        self.vfs.invalidate_attr_read_cache([self.parent]);
         self.vfs
-            .invalidate_kernel_entries([(self.parent, name.to_vec())]);
+            .bump_namespace_for_parents([self.parent, self.root]);
+        self.vfs.dentry_cache_invalidate(self.parent, name);
+        self.vfs
+            .invalidate_attr_read_cache([self.parent, self.root]);
         self.vfs.invalidate_kernel_inode_attrs([self.parent]);
+        if let Some(adapter) = self.vfs.kernel_invalidator() {
+            adapter.inval_projected_directory(self.parent, name, self.root, self.retired());
+        }
     }
 
     // Keep the namespace reserved while replay verifies the cut. Each resume
@@ -431,6 +434,8 @@ impl<'a, P: Provider> Projection<'a, P> {
         self.access()?;
         let mut state = self.active.lock();
         *state = Lifecycle::Live(Epoch::new(state.live()?.connection.clone()));
+        drop(state);
+        self.invalidate_slot();
         Ok(())
     }
 

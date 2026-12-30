@@ -1371,3 +1371,49 @@ fn live_rename_bookkeeping_never_looks_up_external_targets() {
         assert_eq!(source.requests.load(Ordering::SeqCst), before);
     });
 }
+
+#[test]
+fn live_case_only_rename_carries_ancestor() {
+    run(async |a, _, shared, _, source| {
+        let first = connect(a, source.at("camera")).await;
+        // No-replace still reports an existing folded target, as on an ordinary volume.
+        assert!(matches!(
+            a.rename(ROOT_INO, b"shared", ROOT_INO, b"Shared", false),
+            Err(VfsError::Meta(studiofs_meta::MetaError::EntryExists { .. }))
+        ));
+        a.rename(ROOT_INO, b"shared", ROOT_INO, b"Shared", true)
+            .unwrap();
+        assert_eq!(a.lookup(ROOT_INO, b"Shared").unwrap().ino, shared);
+        let after = a.external_attachments().pop().unwrap();
+        // redb treats a rename over the same inode as a successful no-op.
+        assert_eq!(after.path, first.path);
+        let other = a.mkdir(ROOT_INO, b"other", 0, 0, 0o755).unwrap().ino;
+        super::super::tests::protected(a.rename(ROOT_INO, b"other", ROOT_INO, b"Shared", true));
+        assert_eq!(a.lookup(ROOT_INO, b"other").unwrap().ino, other);
+        assert_eq!((first.id, first.generation), (after.id, after.generation));
+    });
+}
+
+#[test]
+fn live_windows_directory_open_with_write_rights_is_not_a_mutation() {
+    run(async |a, _, _, _, source| {
+        connect(a, source.at("camera")).await;
+        callback(a, |vfs| {
+            let resolver = vfs.namespace_resolver(crate::NamespacePathStyle::Windows);
+            for path in [r"\shared\media", r"\shared\media\day1"] {
+                super::super::tests::protected(resolver.resolve_path_for_write_open(path, true));
+                assert_eq!(
+                    resolver
+                        .resolve_path_for_write_open(path, false)
+                        .unwrap()
+                        .kind,
+                    studiofs_meta::FileType::Directory
+                );
+            }
+            super::super::tests::protected(
+                resolver.resolve_path_for_write_open(r"\shared\media\clip.mov", false),
+            );
+        })
+        .await;
+    });
+}

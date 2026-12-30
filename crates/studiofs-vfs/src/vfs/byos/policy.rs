@@ -97,6 +97,19 @@ impl<P: Provider> Projection<'_, P> {
         })
     }
 
+    // A case-only rename can resolve both spellings to one protected
+    // directory. An exact, different sibling must never get this exemption.
+    fn same_ancestor(&self, from: Slot<'_>, to: Slot<'_>) -> VfsResult<bool> {
+        if from.0 != to.0 || key(from.1) != key(to.1) {
+            return Ok(false);
+        }
+        let meta = self.vfs.sync_meta();
+        Ok(
+            matches!((meta.lookup(from.0, from.1), meta.lookup(to.0, to.1)),
+            (Ok(source), Ok(target)) if source.ino == target.ino),
+        )
+    }
+
     // Delete disposition can have only an open inode. Use the same unfiltered
     // ancestry as commit, even when a suspended root is hidden from readdir.
     pub(super) fn protects_ancestor(
@@ -174,7 +187,7 @@ impl<P: Provider> Projection<'_, P> {
             Rename(from, to) => {
                 self.check_source(from)?;
                 if self.visible_slot(to)?
-                    || self.ancestor(to)?
+                    || (self.ancestor(to)? && !self.same_ancestor(from, to)?)
                     || (self.ancestor(from)? && !self.safe_destination(to)?)
                 {
                     return Err(readonly());

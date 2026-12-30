@@ -1125,6 +1125,23 @@ impl<'a> NamespaceResolver<'a> {
         self.resolve_mutable_components(&self.path_components(path))
     }
 
+    /// Windows grants broad rights to directory enumerators. A destructive
+    /// disposition must still stop at the root before any provider lookup.
+    pub fn resolve_path_for_write_open(
+        &self,
+        path: &str,
+        destructive: bool,
+    ) -> VfsResult<InodeAttr> {
+        if destructive {
+            return self.resolve_path_for_mutation(path);
+        }
+        let attr = self.resolve_path_for_mount(path)?;
+        if attr.kind != FileType::Directory {
+            self.vfs.reject_external_mutation(attr.ino)?;
+        }
+        Ok(attr)
+    }
+
     /// Resolve only the parent for create and rename. The VFS checks the
     /// final slot under its commit guard, including replacement and no-ops.
     pub fn resolve_parent_for_mutation(&self, path: &str) -> VfsResult<NamespaceParent> {
@@ -1550,6 +1567,13 @@ pub trait KernelInvalidator: Send + Sync {
 
     /// Invalidate a cached directory entry by parent inode and name.
     fn inval_entry(&self, _parent: u64, _name: &[u8]) {}
+
+    /// A virtual directory has no tracked inode for path-based adapters to
+    /// look up. Preserve its parent and spelling even after retirement.
+    fn inval_projected_directory(&self, parent: u64, name: &[u8], root: u64, _removed: bool) {
+        self.inval_entry(parent, name);
+        self.inval_inode_attrs(root);
+    }
 
     /// Invalidate only kernel attribute cache state associated with the given inode.
     fn inval_inode_attrs(&self, ino: u64) {

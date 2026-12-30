@@ -664,15 +664,21 @@ fn binding_changes_invalidate_exact_parent_and_entry() {
         let before = vfs.directory_generation(parent);
         let p = view(vfs, parent);
         assert_eq!(vfs.directory_generation(parent), before + 1);
+        let root_before = vfs.directory_generation(p.root);
+        p.refresh().unwrap();
+        assert!(vfs.directory_generation(p.root) > root_before);
         assert!(!p.retire(Identity {
             generation: 2,
             ..p.identity
         }));
         assert!(p.retire(p.identity));
         assert!(!p.retire(p.identity));
-        assert_eq!(vfs.directory_generation(parent), before + 2);
-        assert_eq!(*events.parents.lock(), vec![parent; 2]);
-        assert_eq!(*events.entries.lock(), vec![(parent, b"Mount".to_vec()); 2]);
+        assert_eq!(vfs.directory_generation(parent), before + 3);
+        assert_eq!(
+            *events.parents.lock(),
+            vec![parent, p.root, parent, p.root, parent, p.root]
+        );
+        assert_eq!(*events.entries.lock(), vec![(parent, b"Mount".to_vec()); 3]);
     });
 }
 
