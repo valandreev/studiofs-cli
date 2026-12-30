@@ -1,340 +1,89 @@
-//! SFS-1188 workload contract only. No live adapter until ADR 0024 permits one.
-use sha2::{Digest, Sha256};
-use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+//! Explicit acceptance for activation-capable debug builds only.
+use crate::infra::MetaBackend;
+use crate::scenario::{
+    ALL_META_BACKENDS, Scenario, ScenarioContext, ScenarioDefinition, ScenarioError,
+};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
-    Seed,
-    Connect,
-    DiscoverPeer,
-    Attached,
-    Read,
-    Seek,
-    Copy,
-    Proxy,
-    Published,
-    Disconnect,
-    Detached,
-    OldHandle,
-    Copies,
-    Reconnect,
-    Reattached,
-    FreshRead,
-    Cleanup,
-}
-use Step::*;
+#[cfg(any(test, feature = "test-byos"))]
+mod contract;
+#[cfg(feature = "test-byos")]
+mod fixture;
+#[cfg(feature = "test-byos")]
+mod live;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Binding {
-    id: u128,
-    generation: u64,
+pub(crate) const NAME: &str = "mounted-byos";
+pub(in crate::scenario) struct MountedByos;
+
+fn prerequisite() -> ScenarioError {
+    std::io::Error::other("mounted-byos needs disposable loopback Compose services and debug studiofs and studiofs-e2e binaries built with --features test-byos").into()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Observation {
-    Pending,
-    Done,
-    Peers(Binding, Binding),
-    Bytes([u8; 32]),
-    Ordinary([u8; 32], [u8; 32]),
-    AbsentOnBoth,
-    Denied,
-}
-
-fn digest(bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(bytes).into()
-}
-
-fn source(version: u8) -> Vec<u8> {
-    (0..131_103u32)
-        .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8 ^ version)
-        .collect()
-}
-
-fn read_and_export(
-    input: &mut (impl std::io::Read + std::io::Seek),
-    step: Step,
-    mut output: impl std::io::Write,
-) -> std::io::Result<Observation> {
-    use std::io::{Error, SeekFrom};
-    let (offset, len) = match step {
-        Read | FreshRead | Copy => (0, 131_103),
-        Seek => (65529, 38),
-        Proxy => (0, 4096),
-        _ => return Err(Error::other("unexpected file operation")),
-    };
-    input.seek(SeekFrom::Start(offset))?;
-    let mut bytes = vec![0; len];
-    input.read_exact(&mut bytes)?;
-    if matches!(step, Read | FreshRead | Copy) && input.read(&mut [0])? != 0 {
-        return Err(Error::other("unexpected trailing bytes"));
+impl Scenario for MountedByos {
+    fn definition(&self) -> ScenarioDefinition {
+        ScenarioDefinition {
+            name: NAME,
+            description: "mounted BYOS detach, replacement and maintenance isolation (test-byos debug builds only)",
+            requires_studiofs_bin: true,
+        }
     }
-    if matches!(step, Copy | Proxy) {
-        output.write_all(&bytes)?;
-        output.flush()?;
-        Ok(Observation::Done)
-    } else {
-        Ok(Observation::Bytes(digest(&bytes)))
+    fn supported_meta_backends(&self) -> &'static [MetaBackend] {
+        ALL_META_BACKENDS
     }
-}
-
-fn exercise(
-    endpoint: SocketAddr,
-    budget: Duration,
-    mut probe: impl FnMut(Step, Instant) -> Result<Observation, &'static str>,
-) -> Result<(), String> {
-    if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
-        return Err("expected a bound loopback fixture".into());
-    }
-    let original = source(1);
-    let full = digest(&original);
-    let proxy = digest(&original[..4096]);
-    let range = digest(&original[65529..65567]);
-    let replacement = digest(&source(2));
-    let mut first = None;
-    // Only observations may be retried. The adapter must bound each child
-    // operation by the supplied deadline, including potentially blocking IO.
-    let mut run = |step| -> Result<(), String> {
-        let start = Instant::now();
-        let deadline = start.checked_add(budget).ok_or("invalid timeout")?;
-        let mut attempts = 0;
-        let observed = loop {
-            attempts += 1;
-            let result = probe(step, deadline)
-                .map_err(|_| format!("{step:?} probe failed on attempt {attempts}"))?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(format!("{step:?} timeout after {attempts} attempts"));
-            }
-            if result != Observation::Pending
-                || !matches!(step, Attached | Published | Detached | Reattached)
+    fn setup(&self, ctx: &ScenarioContext) -> Result<(), ScenarioError> {
+        std::fs::create_dir_all(&ctx.scenario_dir)?;
+        #[cfg(feature = "test-byos")]
+        {
+            let config = ctx
+                .client_controller_config
+                .as_ref()
+                .ok_or_else(prerequisite)?;
+            let manifest: crate::report::RunManifest =
+                serde_json::from_slice(&std::fs::read(ctx.sandbox.join("run.json"))?)?;
+            let loopback = |raw: &str| {
+                url::Url::parse(raw).is_ok_and(|url| url.host_str() == Some("127.0.0.1"))
+            };
+            if manifest.infra == crate::infra::InfraMode::Compose
+                && loopback(&config.meta_dsn)
+                && loopback(&config.s3.endpoint)
             {
-                break result;
-            }
-            std::thread::park_timeout(remaining.min(Duration::from_millis(50)));
-            if Instant::now() >= deadline {
-                return Err(format!("{step:?} timeout after {attempts} attempts"));
-            }
-        };
-        use Observation::*;
-        let valid = match (step, observed) {
-            (Attached, Peers(a, b)) if a == b && a.id != 0 && a.generation != 0 => {
-                first = Some(a);
-                true
-            }
-            (Reattached, Peers(a, b)) => {
-                a == b
-                    && a.id != 0
-                    && first.is_some_and(|old| old.id != a.id && old.generation < a.generation)
-            }
-            (Read, Bytes(value)) => value == full,
-            (Seek, Bytes(value)) => value == range,
-            (FreshRead, Bytes(value)) => value == replacement,
-            (Published | Copies, Ordinary(copy, preview)) => copy == full && preview == proxy,
-            (Detached, AbsentOnBoth)
-            | (OldHandle, Denied)
-            | (
-                Seed | Connect | DiscoverPeer | Copy | Proxy | Disconnect | Reconnect | Cleanup,
-                Done,
-            ) => true,
-            _ => false,
-        };
-        if valid {
-            Ok(())
-        } else {
-            Err(format!(
-                "{step:?} unexpected {observed:?} after {attempts} attempts"
-            ))
-        }
-    };
-    let result = [
-        Seed,
-        Connect,
-        DiscoverPeer,
-        Attached,
-        Read,
-        Seek,
-        Copy,
-        Proxy,
-        Published,
-        Disconnect,
-        Detached,
-        OldHandle,
-        Copies,
-        Reconnect,
-        Reattached,
-        OldHandle,
-        FreshRead,
-    ]
-    .into_iter()
-    .try_for_each(&mut run);
-    match (result, run(Cleanup)) {
-        (Err(primary), Err(cleanup)) => Err(format!("{primary}, also {cleanup}")),
-        (result, cleanup) => result.and(cleanup),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use Observation::*;
-
-    const FIRST: Binding = Binding {
-        id: 1,
-        generation: 1,
-    };
-    const NEXT: Binding = Binding {
-        id: 2,
-        generation: 2,
-    };
-
-    fn sample(step: Step) -> Observation {
-        let data = source(1);
-        match step {
-            Attached => Peers(FIRST, FIRST),
-            Read => Bytes(digest(&data)),
-            Seek => Bytes(digest(&data[65529..65567])),
-            Published | Copies => Ordinary(digest(&data), digest(&data[..4096])),
-            Detached => AbsentOnBoth,
-            OldHandle => Denied,
-            Reattached => Peers(NEXT, NEXT),
-            FreshRead => Bytes(digest(&source(2))),
-            _ => Done,
-        }
-    }
-
-    fn simulate(mut observe: impl FnMut(Step) -> Observation) -> Result<(), String> {
-        exercise(
-            "127.0.0.1:9000".parse().unwrap(),
-            Duration::from_secs(2),
-            |step, _| Ok(observe(step)),
-        )
-    }
-
-    #[test]
-    fn byos_contract_orders_actions_without_replaying_mutations() {
-        let mut steps = vec![];
-        simulate(|step| {
-            steps.push(step);
-            if step == Attached && steps.len() == 4 {
-                Pending
-            } else {
-                sample(step)
-            }
-        })
-        .unwrap();
-        assert_eq!(
-            steps,
-            [
-                Seed,
-                Connect,
-                DiscoverPeer,
-                Attached,
-                Attached,
-                Read,
-                Seek,
-                Copy,
-                Proxy,
-                Published,
-                Disconnect,
-                Detached,
-                OldHandle,
-                Copies,
-                Reconnect,
-                Reattached,
-                OldHandle,
-                FreshRead,
-                Cleanup
-            ]
-        );
-    }
-
-    #[test]
-    fn byos_contract_rejects_stale_or_incomplete_evidence() {
-        for (bad, value) in [
-            (Attached, Peers(FIRST, NEXT)),
-            (Read, Bytes([0; 32])),
-            (Seek, Bytes([0; 32])),
-            (Published, Done),
-            (Detached, Done),
-            (OldHandle, Done),
-            (Copies, Done),
-            (Reattached, Peers(FIRST, FIRST)),
-            (FreshRead, Bytes(digest(&source(1)))),
-            (Connect, Pending),
-            (Cleanup, Pending),
-        ] {
-            let mut last = None;
-            let error = simulate(|step| {
-                last = Some(step);
-                if step == bad { value } else { sample(step) }
-            })
-            .unwrap_err();
-            assert_eq!(last, Some(Cleanup));
-            assert!(error.contains(&format!("{bad:?}")), "{error}");
-        }
-    }
-
-    #[test]
-    fn byos_contract_limits_endpoint_and_waits() {
-        for address in ["192.0.2.1:9000", "127.0.0.1:0"] {
-            assert!(
-                exercise(
-                    address.parse().unwrap(),
-                    Duration::from_secs(1),
-                    |_, _| panic!()
-                )
-                .unwrap_err()
-                .contains("loopback")
-            );
-        }
-        let mut calls = vec![];
-        let error = exercise(
-            "[::1]:9000".parse().unwrap(),
-            Duration::from_millis(5),
-            |step, _| {
-                calls.push(step);
-                Ok(if step == Attached { Pending } else { Done })
-            },
-        )
-        .unwrap_err();
-        assert!(
-            error.contains("Attached") && error.contains("timeout"),
-            "{error}"
-        );
-        assert_eq!(calls.last(), Some(&Cleanup));
-    }
-
-    #[test]
-    fn byos_contract_reads_and_exports_from_same_open_file() {
-        let data = source(1);
-        let mut file = std::io::Cursor::new(&data);
-        for step in [Read, Seek, Copy, Proxy] {
-            let mut output = Vec::new();
-            assert_eq!(
-                read_and_export(&mut file, step, &mut output).unwrap(),
-                sample(step)
-            );
-            match step {
-                Copy => assert_eq!(output, data),
-                Proxy => assert_eq!(output, &data[..4096]),
-                _ => assert!(output.is_empty()),
+                use crate::infra::{CommandExecutor, CommandSpec, SystemCommandExecutor};
+                let output = SystemCommandExecutor.run(&CommandSpec {
+                    program: config.studiofs_bin.display().to_string(),
+                    args: vec!["internal".into(), "version-identities".into()],
+                    env: vec![],
+                    cwd: None,
+                    timeout: Some(std::time::Duration::from_secs(15)),
+                })?;
+                if output.status == 0
+                    && serde_json::from_str::<serde_json::Value>(&output.stdout).is_ok_and(
+                        |report| {
+                            report["byos_build"] == studiofs_meta::attachments::TEST_BUILD_MARKER
+                        },
+                    )
+                {
+                    return Ok(());
+                }
             }
         }
-        assert!(read_and_export(&mut std::io::Cursor::new([1]), Seek, std::io::sink()).is_err());
+        Err(prerequisite())
     }
-
-    #[test]
-    fn byos_contract_keeps_both_failures_without_raw_output() {
-        let error = exercise(
-            "127.0.0.1:9000".parse().unwrap(),
-            Duration::from_secs(1),
-            |_, _| Err("raw output"),
-        )
-        .unwrap_err();
-        assert!(
-            error.contains("Seed") && error.contains("Cleanup") && !error.contains("raw output")
-        );
+    #[cfg(feature = "test-byos")]
+    fn run(&self, ctx: &ScenarioContext) -> Result<(), ScenarioError> {
+        live::run(ctx)
+    }
+    #[cfg(not(feature = "test-byos"))]
+    fn run(&self, _: &ScenarioContext) -> Result<(), ScenarioError> {
+        Err(prerequisite())
+    }
+    #[cfg(feature = "test-byos")]
+    fn validate(&self, ctx: &ScenarioContext) -> Result<Vec<String>, ScenarioError> {
+        live::validate(ctx)
+    }
+    #[cfg(not(feature = "test-byos"))]
+    fn validate(&self, _: &ScenarioContext) -> Result<Vec<String>, ScenarioError> {
+        Err(prerequisite())
+    }
+    fn cleanup(&self, _: &ScenarioContext) -> Result<(), ScenarioError> {
+        Ok(())
     }
 }

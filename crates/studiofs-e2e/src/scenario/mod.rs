@@ -1,6 +1,7 @@
 //! Scenario registry and lifecycle hooks for mounted E2E runs.
 
 mod registry;
+pub(crate) use workloads::byos::NAME as MOUNTED_BYOS;
 mod types;
 mod workloads;
 

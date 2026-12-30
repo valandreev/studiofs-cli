@@ -1125,6 +1125,23 @@ impl<'a> NamespaceResolver<'a> {
         self.resolve_mutable_components(&self.path_components(path))
     }
 
+    /// Windows grants broad rights to directory enumerators. A destructive
+    /// disposition must still stop at the root before any provider lookup.
+    pub fn resolve_path_for_write_open(
+        &self,
+        path: &str,
+        destructive: bool,
+    ) -> VfsResult<InodeAttr> {
+        if destructive {
+            return self.resolve_path_for_mutation(path);
+        }
+        let attr = self.resolve_path_for_mount(path)?;
+        if attr.kind != FileType::Directory {
+            self.vfs.reject_external_mutation(attr.ino)?;
+        }
+        Ok(attr)
+    }
+
     /// Resolve only the parent for create and rename. The VFS checks the
     /// final slot under its commit guard, including replacement and no-ops.
     pub fn resolve_parent_for_mutation(&self, path: &str) -> VfsResult<NamespaceParent> {
@@ -1212,6 +1229,30 @@ impl<'a> NamespaceResolver<'a> {
             parent: current,
             name: components.last().unwrap().as_bytes().to_vec(),
         })
+    }
+
+    /// Resolve a tracked parent before sending path-based virtual notifications.
+    /// A parent that is no longer visible needs no purge.
+    ///
+    /// # Errors
+    /// Returns an error if a visible parent cannot be resolved.
+    pub fn projected_parent_path(&self, ino: Ino) -> VfsResult<Option<String>> {
+        if let Some(path) = self.path_for_inode(ino) {
+            return Ok(Some(path));
+        }
+        match self.vfs.getattr(ino) {
+            Err(error)
+                if matches!(
+                    crate::classify_vfs_error(&error),
+                    crate::BridgeVfsErrorKind::NotFound
+                        | crate::BridgeVfsErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+            Ok(_) => Err(Self::lightweight_not_found()),
+        }
     }
 
     /// Builds a best-effort absolute path for an inode by walking parent links.
@@ -1550,6 +1591,14 @@ pub trait KernelInvalidator: Send + Sync {
 
     /// Invalidate a cached directory entry by parent inode and name.
     fn inval_entry(&self, _parent: u64, _name: &[u8]) {}
+
+    /// A virtual directory has no tracked inode for path-based adapters to
+    /// look up. Preserve its parent and spelling even after retirement.
+    fn inval_projected_directory(&self, parent: u64, name: &[u8], tree: ProjectedInvalidation) {
+        self.inval_inode_attrs(parent);
+        self.inval_entry(parent, name);
+        self.inval_inode_attrs(tree.root);
+    }
 
     /// Invalidate only kernel attribute cache state associated with the given inode.
     fn inval_inode_attrs(&self, ino: u64) {

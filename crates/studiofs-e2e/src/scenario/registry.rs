@@ -114,6 +114,7 @@ pub fn available_scenarios() -> &'static [ScenarioDefinition] {
             PathSync::Publication.definition(),
             PathSync::Xattrs.definition(),
             find::MountedFind.definition(),
+            byos::MountedByos.definition(),
         ]
     })
 }
@@ -131,7 +132,8 @@ const TZDB_HANDOFF: [&str; 2] = ["snapshot-tzdb-old-first", "snapshot-tzdb-new-f
 /// Both Valkey snapshot scenarios require a debug clock and a 0.2.8 writer,
 /// so they also stay outside the release gate's Valkey step.
 /// The timezone handoffs require a separate pre-update debug CLI.
-const RELEASE_GATE_EXCLUDED: [&str; 10] = [
+const RELEASE_GATE_EXCLUDED: [&str; 11] = [
+    byos::NAME,
     TZDB_HANDOFF[0],
     TZDB_HANDOFF[1],
     "snapshot-valkey-daily",
@@ -169,7 +171,9 @@ pub fn backend_matrix_scenarios() -> Vec<&'static str> {
     available_scenarios()
         .iter()
         .filter(|scenario| {
-            scenario.name != MOUNTED_FORWARD_COMPAT_MATRIX && !TZDB_HANDOFF.contains(&scenario.name)
+            scenario.name != byos::NAME
+                && scenario.name != MOUNTED_FORWARD_COMPAT_MATRIX
+                && !TZDB_HANDOFF.contains(&scenario.name)
         })
         .map(|scenario| scenario.name)
         .filter(|name| {
@@ -197,6 +201,7 @@ pub(crate) fn resolve_scenario(name: &str) -> Option<Box<dyn Scenario>> {
     match name {
         PATH_SYNC => Some(Box::new(PathSync::Publication)),
         SYNC_XATTRS => Some(Box::new(PathSync::Xattrs)),
+        byos::NAME => Some(Box::new(byos::MountedByos)),
         find::NAME => Some(Box::new(find::MountedFind)),
         "mounted-compression" => Some(Box::new(MountedCompression)),
         MOUNTED_FORWARD_COMPAT_MATRIX | FORWARD_COMPAT_MATRIX_ALIAS => {
@@ -439,5 +444,21 @@ mod tests {
         assert!(super::release_gate_scenarios().contains(&smoke));
         let scenario = resolve_scenario(smoke).expect("smoke scenario resolves");
         assert_eq!(scenario.unsupported_platform(), None);
+    }
+
+    #[test]
+    fn byos_is_explicit_on_both_backends() {
+        let name = "mounted-byos";
+        assert!(
+            available_scenarios()
+                .iter()
+                .any(|definition| definition.name == name && definition.requires_studiofs_bin)
+        );
+        assert_eq!(
+            resolve_scenario(name).unwrap().supported_meta_backends(),
+            crate::infra::MetaBackend::ALL
+        );
+        assert!(!super::release_gate_scenarios().contains(&name));
+        assert!(!super::backend_matrix_scenarios().contains(&name));
     }
 }

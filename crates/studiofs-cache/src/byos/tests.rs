@@ -306,6 +306,35 @@ async fn range_limits_and_last_u64_chunk() {
 }
 
 #[tokio::test]
+async fn restart_finishes_interrupted_reclaim_without_retired_gate() {
+    let (root, c, a) = setup();
+    let next = attachment(2);
+    let mut s = Fake::new(8);
+    for i in 0..19 {
+        s.key = i.to_string();
+        c.read(&a, &s, 0..1, sample).await.unwrap();
+    }
+    c.read(&next, &s, 0..1, sample).await.unwrap();
+    a.retire();
+    assert!(c.reclaim_retired(&a).await.unwrap());
+    drop((c, a));
+    let c = RangeCache::open(root.path(), 64 * M, 64).unwrap();
+    let newer = attachment(3);
+    c.read(&newer, &s, 0..1, sample).await.unwrap();
+    let mut recovery = c
+        .recover(next.volume, std::iter::once((next.id, next.generation)))
+        .unwrap();
+    assert!(!recovery.next_batch().await.unwrap());
+    assert!(c.recover(next.volume, std::iter::empty()).is_none());
+    assert_eq!(c.usage(), 2 * 40);
+    s.calls();
+    for live in [&next, &newer] {
+        c.read(live, &s, 0..1, sample).await.unwrap();
+    }
+    assert!(s.calls().is_empty());
+}
+
+#[tokio::test]
 async fn retired_generation_reclaims_in_batches_after_reopen() {
     let (root, c, a) = setup();
     let next = attachment(2);

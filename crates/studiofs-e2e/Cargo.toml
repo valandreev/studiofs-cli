@@ -12,6 +12,9 @@ workspace = true
 name = "studiofs-e2e"
 path = "src/main.rs"
 
+[features]
+test-byos = ["studiofs-meta/test-byos", "studiofs-vfs/test-byos", "studiofs-data/test-utils"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

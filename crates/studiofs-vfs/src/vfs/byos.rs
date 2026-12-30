@@ -24,6 +24,8 @@ mod live;
 pub use live::{ExternalAttachment, ExternalCredential, ExternalError, ExternalHealth};
 mod namespace;
 pub(super) use namespace::Namespace;
+mod notifications;
+pub use notifications::{ProjectedChange, ProjectedInvalidation};
 mod policy;
 mod read;
 mod registry;
@@ -91,7 +93,7 @@ struct Node {
 struct Nodes {
     membership: Option<registry::Membership>,
     by_path: HashMap<(String, bool), Ino>,
-    by_ino: HashMap<Ino, Node>,
+    by_ino: std::collections::BTreeMap<Ino, Node>,
 }
 impl Nodes {
     fn intern(&mut self, parent: Ino, path: String, dir: bool) -> VfsResult<Node> {
@@ -235,7 +237,7 @@ struct Binding<P: Provider> {
     root: Ino,
     provider: P,
     gate: studiofs_cache::byos::Attachment,
-    nodes: Mutex<Nodes>,
+    nodes: Arc<Mutex<Nodes>>,
     active: Mutex<Lifecycle<P::Identity>>,
     report: Report,
 }
@@ -267,7 +269,7 @@ impl<P: Provider> Binding<P> {
                     .try_into()
                     .map_err(|_| io(ErrorKind::InvalidInput))?,
             ),
-            nodes: Mutex::new(nodes),
+            nodes: Arc::new(Mutex::new(nodes)),
             active: Mutex::new(active),
             report: Report::new(Contact::Unverified),
         })
@@ -291,7 +293,7 @@ impl<'a, P: Provider> Projection<'a, P> {
             binding: Arc::new(binding),
             immediate: false,
         };
-        view.invalidate_slot();
+        view.invalidate_slot(ProjectedChange::Added);
         Ok(view)
     }
 
@@ -388,34 +390,41 @@ impl<'a, P: Provider> Projection<'a, P> {
         Ok(())
     }
 
-    fn invalidate_slot(&self) {
+    fn invalidate_slot(&self, change: ProjectedChange) {
         let name = self.name.as_bytes();
-        self.vfs.bump_namespace_for_parents([self.parent]);
-        self.vfs.dentry_cache_invalidate(self.parent, name);
-        self.vfs.invalidate_attr_read_cache([self.parent]);
         self.vfs
-            .invalidate_kernel_entries([(self.parent, name.to_vec())]);
-        self.vfs.invalidate_kernel_inode_attrs([self.parent]);
+            .bump_namespace_for_parents([self.parent, self.root]);
+        self.vfs.dentry_cache_invalidate(self.parent, name);
+        self.vfs
+            .invalidate_attr_read_cache([self.parent, self.root]);
+        if let Some(adapter) = self.vfs.kernel_invalidator() {
+            adapter.inval_projected_directory(self.parent, name, self.notification(change));
+        }
     }
 
     // Keep the namespace reserved while replay verifies the cut. Each resume
     // starts a different connection even if the descriptor stayed identical.
-    fn suspend(&self) -> Arc<()> {
+    fn suspend_transition(&self) -> (Arc<()>, bool) {
         let ticket = Arc::new(());
         let mut state = self.active.lock();
         let was_live = matches!(*state, Lifecycle::Live(_));
         if !matches!(*state, Lifecycle::Retired) {
             *state = Lifecycle::Suspended(ticket.clone());
         }
-        drop(state);
+        (ticket, was_live)
+    }
+
+    #[cfg(test)]
+    fn suspend(&self) -> Arc<()> {
+        let (ticket, was_live) = self.suspend_transition();
         if was_live {
-            self.invalidate_slot();
+            self.invalidate_slot(ProjectedChange::Removed);
         }
         ticket
     }
 
     // Only the latest catch-up can certify the still-reserved slot.
-    fn resume_verified(&self, ticket: &Arc<()>, id: Identity) -> bool {
+    fn resume_transition(&self, ticket: &Arc<()>, id: Identity) -> bool {
         let mut state = self.active.lock();
         if self.identity != id
             || !matches!(&*state, Lifecycle::Suspended(current) if Arc::ptr_eq(current, ticket))
@@ -423,9 +432,16 @@ impl<'a, P: Provider> Projection<'a, P> {
             return false;
         }
         *state = Lifecycle::Live(Epoch::new(ticket.clone()));
-        drop(state);
-        self.invalidate_slot();
         true
+    }
+
+    #[cfg(test)]
+    fn resume_verified(&self, ticket: &Arc<()>, id: Identity) -> bool {
+        let resumed = self.resume_transition(ticket, id);
+        if resumed {
+            self.invalidate_slot(ProjectedChange::Added);
+        }
+        resumed
     }
 
     fn retired(&self) -> bool {
@@ -441,11 +457,13 @@ impl<'a, P: Provider> Projection<'a, P> {
         self.access()?;
         let mut state = self.active.lock();
         *state = Lifecycle::Live(Epoch::new(state.live()?.connection.clone()));
+        drop(state);
+        self.invalidate_slot(ProjectedChange::Modified);
         Ok(())
     }
 
     // Apply an already authorized retirement even if ACLs have since changed.
-    fn retire(&self, id: Identity) -> bool {
+    fn retire_transition(&self, id: Identity) -> bool {
         let mut state = self.active.lock();
         if self.identity != id || matches!(*state, Lifecycle::Retired) {
             return false;
@@ -453,8 +471,16 @@ impl<'a, P: Provider> Projection<'a, P> {
         *state = Lifecycle::Retired;
         drop(state);
         self.gate.retire();
-        self.invalidate_slot();
         true
+    }
+
+    #[cfg(test)]
+    fn retire(&self, id: Identity) -> bool {
+        let retired = self.retire_transition(id);
+        if retired {
+            self.invalidate_slot(ProjectedChange::Removed);
+        }
+        retired
     }
 
     #[cfg(test)]

@@ -2024,14 +2024,51 @@ cargo test -p studiofs --bin studiofs byos
 The ignored tests activate volumes irreversibly. Give them disposable loopback
 servers only. The feature `test-byos` cannot be built in a release profile. The
 last command also needs an S3 bucket (`STUDIOFS_S3_*`), `STUDIOFS_TEST_PG_DSN`,
-`STUDIOFS_TEST_REDIS_URL` and `fusermount3`; the others use
-`ATTACHMENTS_PG_URL` and `ATTACHMENTS_VALKEY_URL`:
+`STUDIOFS_TEST_REDIS_URL`, `fusermount3` and Git. Its ordinary Valkey control
+runs `git status` from a working directory held across a peer update without
+activating BYOS. The other commands use `ATTACHMENTS_PG_URL` and
+`ATTACHMENTS_VALKEY_URL`.
 
 ```bash
 cargo test -p studiofs-meta --features test-byos,redis --test attachments_live -- --ignored
 cargo test -p studiofs-vfs --features test-byos,studiofs-meta/redis --lib replicated_peers -- --ignored
 cargo test -p studiofs --features test-byos --test byos_mounted_test -- --ignored
 ```
+
+For the explicit mounted acceptance run, use a fresh prefix on each pass.
+The runner provisions disposable Compose services on loopback. A native
+FUSE or WinFSP mount must be available. Both binaries must be debug builds
+with `test-byos`. Shipping binaries and missing prerequisites fail this run.
+The automatic release and backend selections exclude this scenario.
+
+```bash
+cargo build -p studiofs -p studiofs-e2e --features test-byos
+target/debug/studiofs-e2e backend-matrix --scenario mounted-byos --studiofs-bin target/debug/studiofs --run-id-prefix byos-01 --retain always --timeout 6m
+```
+
+On Windows append `.exe` to both binary paths and use local NTFS for
+the sandbox. On macOS use low-level macFUSE and an owner-managed local
+APFS sandbox without symlinked path components. The backup command
+checks both local directories. Use a separate run ID for each pass.
+
+Each backend retains `artifacts/scenarios/mounted-byos/byos.ndjson`.
+Check both stale-handle denials and the SHA-256 observations. While the
+second prefix is attached, the runner compares source inventory, LIST,
+HEAD, GET, copy, write and delete counts before quota and after every
+maintenance step through destroy. It verifies logical bytes, observes
+ordinary payloads with `tier show --recursive --observe`, waits for
+`backup` to mirror the ordinary copy and proxy at the current cut and
+checks that the external directory is absent. The backup progress log
+is `backup.ndjson` in the same directory.
+
+After snapshot creation, placeholder inspection and cleanup, the runner
+unmounts and uses the tier worker directly to check hot bytes against the
+two observed payloads. This accounting pass uses a synthetic RustFS tier
+mapping, no cold selection and a hot target above the full payload.
+It does not qualify lifecycle transitions. Check-only fsck and a complete
+non-dry-run janitor scan follow. Janitor reads the GC candidate queue
+before the object scan. This exercises GC indirectly and requires no
+eligible deletion. See the [qualification plan](exec-plans/sfs-1188-e2e.md).
 
 ### Shared Metadata Adapter Boundaries
 

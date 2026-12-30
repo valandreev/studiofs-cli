@@ -1010,7 +1010,7 @@ impl StudioVfs {
         });
     }
 
-    fn kernel_invalidator(&self) -> Option<Arc<dyn KernelInvalidator>> {
+    pub(super) fn kernel_invalidator(&self) -> Option<Arc<dyn KernelInvalidator>> {
         self.kernel_invalidator.read().clone()
     }
 

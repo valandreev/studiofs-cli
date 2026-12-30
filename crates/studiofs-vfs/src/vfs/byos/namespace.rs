@@ -33,6 +33,13 @@ pub(in crate::vfs) struct Files {
 }
 
 pub(in crate::vfs) trait Dispatch: Send + Sync {
+    #[cfg(feature = "test-utils")]
+    fn notification(
+        self: Arc<Self>,
+        vfs: &StudioVfs,
+        ino: Ino,
+        change: ProjectedChange,
+    ) -> VfsResult<ProjectedInvalidation>;
     fn check_access(
         self: Arc<Self>,
         vfs: &StudioVfs,
@@ -161,6 +168,18 @@ impl Registry<'_, super::tests::Fake> {
 }
 
 impl<P: Provider + 'static> Dispatch for Index<P> {
+    #[cfg(feature = "test-utils")]
+    fn notification(
+        self: Arc<Self>,
+        vfs: &StudioVfs,
+        ino: Ino,
+        change: ProjectedChange,
+    ) -> VfsResult<ProjectedInvalidation> {
+        Ok(Registry { vfs, index: self }
+            .owner(ino)?
+            .notification(change))
+    }
+
     fn check_access(
         self: Arc<Self>,
         vfs: &StudioVfs,
@@ -312,6 +331,72 @@ mod bridge_fixture {
     }
 
     impl StudioVfs {
+        /// Build a synthetic tree with nested files for paged adapter tests.
+        ///
+        /// # Panics
+        /// Panics when the requested tree exceeds the projection limits.
+        pub fn external_tree_for_test(
+            &self,
+            parent: Ino,
+            n: usize,
+            change: ProjectedChange,
+        ) -> ProjectedInvalidation {
+            let b = Binding::new(
+                parent,
+                "media",
+                uuid::Uuid::nil(),
+                Identity {
+                    attachment: [7; 16],
+                    generation: 7,
+                },
+                Local,
+                Lifecycle::Live(Epoch::new(Arc::new(()))),
+            )
+            .unwrap();
+            let mut nodes = b.nodes.lock();
+            let d = nodes.intern(b.root, "day1".into(), true).unwrap().attr.ino;
+            let mut folder = d;
+            for i in 0..n {
+                if i % 4096 == 0 {
+                    folder = nodes
+                        .intern(d, format!("day1/d{}", i / 4096), true)
+                        .unwrap()
+                        .attr
+                        .ino;
+                }
+                nodes
+                    .intern(folder, format!("day1/d{}/f{i}", i / 4096), false)
+                    .unwrap();
+            }
+            drop(nodes);
+            let p = Projection {
+                vfs: self,
+                binding: Arc::new(b),
+                immediate: false,
+            };
+            if change == ProjectedChange::Removed {
+                assert!(p.retire_transition(p.identity));
+            }
+            p.notification(change)
+        }
+
+        /// Capture the same provider-free cursor used for a native notification.
+        ///
+        /// # Errors
+        /// Returns an error when the fixture does not own the inode.
+        pub fn external_notification_for_test(
+            &self,
+            ino: Ino,
+            change: ProjectedChange,
+        ) -> VfsResult<ProjectedInvalidation> {
+            self.byos
+                .metadata
+                .get()
+                .ok_or_else(hidden)?
+                .clone()
+                .notification(self, ino, change)
+        }
+
         /// Install a metadata-only `media` binding for native bridge tests.
         ///
         /// # Errors
