@@ -68,6 +68,7 @@ const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0020;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const FILE_DIRECTORY_FILE_OPTION: u32 = 0x0000_0001;
+const DELETE_ACCESS: FILE_ACCESS_RIGHTS = 0x0001_0000;
 const FILE_READ_DATA_ACCESS: FILE_ACCESS_RIGHTS = 0x0001;
 const FILE_WRITE_DATA_ACCESS: FILE_ACCESS_RIGHTS = 0x0002;
 const FILE_APPEND_DATA_ACCESS: FILE_ACCESS_RIGHTS = 0x0004;
@@ -405,6 +406,7 @@ fn open_flags_from_access(granted_access: FILE_ACCESS_RIGHTS, _create_options: u
     }
 }
 
+const FILE_DELETE_ON_CLOSE_OPTION: u32 = 0x0000_1000;
 const FILE_WRITE_THROUGH_CREATE_OPTION: u32 = 0x0000_0002;
 const FILE_NO_INTERMEDIATE_BUFFERING_CREATE_OPTION: u32 = 0x0000_0008;
 const FILE_FLAG_NO_BUFFERING_ATTRIBUTE: u32 = 0x2000_0000;
@@ -805,7 +807,7 @@ fn resolve_parent(vfs: &StudioVfs, path: &U16CStr) -> winfsp::Result<(Ino, Vec<u
     with_lossy_utf16_path(path, |path| {
         let parent = vfs
             .namespace_resolver(NamespacePathStyle::Windows)
-            .resolve_parent(path)
+            .resolve_parent_for_mutation(path)
             .map_err(vfs_to_winfsp_err)?;
         Ok((parent.parent, parent.name))
     })
@@ -1841,7 +1843,31 @@ impl FileSystemContext for StudioFsContext {
         if maybe_hide_platform_root_path(file_name) {
             return Err(winfsp::FspError::from(STATUS_OBJECT_NAME_NOT_FOUND));
         }
-        let attr = resolve_path(&self.vfs, file_name)?;
+        // WinFSP skips SetDelete for delete-on-close. Cleanup cannot
+        // report a failure. DELETE alone is also used for ordinary opens.
+        let delete_on_close = raw_create_options & FILE_DELETE_ON_CLOSE_OPTION != 0;
+        let destructive = match create_disposition_from_create_options(raw_create_options) {
+            FILE_SUPERSEDE_DISPOSITION => granted_access & DELETE_ACCESS != 0,
+            FILE_OVERWRITE_DISPOSITION | FILE_OVERWRITE_IF_DISPOSITION => true,
+            _ => false,
+        };
+        let attr = if (delete_on_close || destructive || open_flags.write_access_requested())
+            && !is_runtime_stats_windows_path(file_name)
+        {
+            with_lossy_utf16_path(file_name, |path| {
+                self.vfs
+                    .namespace_resolver(NamespacePathStyle::Windows)
+                    .resolve_path_for_mutation(path)
+                    .map_err(vfs_to_winfsp_err)
+            })?
+        } else {
+            resolve_path(&self.vfs, file_name)?
+        };
+        if delete_on_close {
+            self.vfs
+                .enforce_retained_view_delete_access(attr.ino)
+                .map_err(vfs_to_winfsp_err)?;
+        }
         // FILE_LIST_DIRECTORY shares the FILE_READ_DATA bit. OpenFlags alone
         // cannot distinguish a list request from an attributes-only stat.
         if attr.kind == FileType::Directory && granted_access & FILE_READ_DATA_ACCESS != 0 {
@@ -2279,34 +2305,45 @@ impl FileSystemContext for StudioFsContext {
 
     fn set_reparse_point(
         &self,
-        _context: &Self::FileContext,
+        context: &Self::FileContext,
         _file_name: &U16CStr,
         _buffer: &[u8],
     ) -> winfsp::Result<()> {
         self.ensure_writable()?;
+        self.vfs
+            .reject_external_mutation(context.ino)
+            .map_err(vfs_to_winfsp_err)?;
         // Symlinks are created at create() time via extra_buffer_is_reparse_point.
         Err(winfsp::FspError::from(STATUS_UNSUCCESSFUL))
     }
 
     fn delete_reparse_point(
         &self,
-        _context: &Self::FileContext,
+        context: &Self::FileContext,
         _file_name: &U16CStr,
         _buffer: &[u8],
     ) -> winfsp::Result<()> {
         self.ensure_writable()?;
+        self.vfs
+            .reject_external_mutation(context.ino)
+            .map_err(vfs_to_winfsp_err)?;
         // Reparse points (symlinks) are removed via normal unlink in cleanup.
         Err(winfsp::FspError::from(STATUS_UNSUCCESSFUL))
     }
 
     fn rename(
         &self,
-        _context: &Self::FileContext,
+        context: &Self::FileContext,
         file_name: &U16CStr,
         new_file_name: &U16CStr,
         replace_if_exists: bool,
     ) -> winfsp::Result<()> {
         self.ensure_writable()?;
+        if file_name != new_file_name {
+            self.vfs
+                .reject_external_mutation(context.ino)
+                .map_err(vfs_to_winfsp_err)?;
+        }
         tracing::debug!(
             old_path = %file_name.to_string_lossy(),
             new_path = %new_file_name.to_string_lossy(),
@@ -5207,6 +5244,88 @@ mod tests {
         assert!(
             vfs.readdir(dir.ino).expect("readdir after heal").is_empty(),
             "legacy ghost child should be removed during delete precheck healing"
+        );
+    }
+
+    #[test]
+    fn byos_open_refuses_destructive_dispositions_but_allows_delete_access() {
+        let (_tmp, vfs, ctx, _queue) = make_test_context("byos-open");
+        let parent = vfs.mkdir(ROOT_INO, b"parent", 0, 0, 0o755).unwrap().ino;
+        let root = vfs.install_external_fixture_for_test(parent).unwrap();
+        let open = |path: &str, options| {
+            let name = U16CString::from_str(path).unwrap();
+            FileSystemContext::open(
+                &ctx,
+                name.as_ucstr(),
+                options,
+                super::DELETE_ACCESS,
+                &mut empty_open_file_info(),
+            )
+        };
+        let existing = 1 << CREATE_DISPOSITION_SHIFT;
+        let delete = existing | super::FILE_DELETE_ON_CLOSE_OPTION;
+        for path in [
+            r"\parent\media",
+            r"\parent\media\clip",
+            r"\parent\media\day\clip",
+        ] {
+            for options in [
+                delete,
+                0,
+                super::FILE_OVERWRITE_DISPOSITION << CREATE_DISPOSITION_SHIFT,
+                FILE_OVERWRITE_IF_DISPOSITION << CREATE_DISPOSITION_SHIFT,
+            ] {
+                assert_eq!(
+                    open(path, options).err().unwrap().to_ntstatus(),
+                    super::STATUS_MEDIA_WRITE_PROTECTED.0
+                );
+            }
+        }
+        assert_eq!(
+            open(r"\parent", delete).err().unwrap().to_ntstatus(),
+            super::STATUS_MEDIA_WRITE_PROTECTED.0
+        );
+        let handle = open(r"\parent\media", existing).unwrap();
+        assert_eq!(handle.ino, root);
+        FileSystemContext::close(&ctx, handle);
+    }
+
+    #[test]
+    fn byos_live_binding_refuses_shortcuts_and_bypasses_directory_snapshots() {
+        let (_tmp, vfs, ctx, _queue) = make_test_context("byos-mutations");
+        let root = vfs.install_external_fixture_for_test(ROOT_INO).unwrap();
+        let ino = vfs.lookup(root, b"clip").unwrap().ino;
+        let handle = StudioFileHandle::new(ino, false, 0, OpenFlags::RDONLY);
+        let name = U16CString::from_str(r"\media\clip").unwrap();
+        let name = name.as_ucstr();
+        let mut info = winfsp::filesystem::FileInfo::default();
+        for constrained in [false, true] {
+            let err =
+                FileSystemContext::write(&ctx, &handle, b"x", 4096, false, constrained, &mut info)
+                    .unwrap_err();
+            assert_eq!(err.to_ntstatus(), super::STATUS_MEDIA_WRITE_PROTECTED.0);
+        }
+        for result in [
+            FileSystemContext::set_file_size(&ctx, &handle, 4096, true, &mut info),
+            FileSystemContext::set_delete(&ctx, &handle, name, true),
+            FileSystemContext::set_reparse_point(&ctx, &handle, name, &[]),
+            FileSystemContext::delete_reparse_point(&ctx, &handle, name, &[]),
+            rename_case(&ctx, ino, r"\media\day\clip", r"\media\day\other", true),
+        ] {
+            assert_eq!(
+                result.unwrap_err().to_ntstatus(),
+                super::STATUS_MEDIA_WRITE_PROTECTED.0
+            );
+        }
+        let directory = StudioFileHandle::new(root, true, 0, OpenFlags::RDONLY);
+        for _ in 0..2 {
+            let lock = directory.dir_buffer.acquire(true, None).unwrap();
+            ctx.populate_directory_buffer(&directory, &lock).unwrap();
+        }
+        let stats = ctx.directory_snapshot_cache.snapshot();
+        assert_eq!(
+            (stats.hits, stats.misses, stats.occupancy_entries),
+            (0, 0, 0)
         );
     }
 
