@@ -15,6 +15,23 @@ pub(super) fn destructive(disposition: u32) -> bool {
     )
 }
 
+pub(super) fn outside_slot(slot: &str, path: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    let mut parts = path.split('\\');
+    !slot.split('\\').all(|name| {
+        parts.next().is_some_and(|part| {
+            let name = name.trim_end_matches([' ', '.']);
+            let part = part.trim_end_matches([' ', '.']);
+            if name.is_ascii() && part.is_ascii() {
+                name.eq_ignore_ascii_case(part)
+            } else {
+                name.nfc().collect::<String>().to_lowercase()
+                    == part.nfc().collect::<String>().to_lowercase()
+            }
+        })
+    })
+}
+
 #[derive(Debug)]
 struct Job<T> {
     since: Instant,
@@ -89,8 +106,7 @@ impl<T: Clone> Pending<T> {
     }
 
     // Drain only the ordinary prefix that was already present at enqueue.
-    // The next ordinary interval must wait for the entire cursor, even if
-    // an earlier page was rejected or the current page has spare capacity.
+    // Later ordinary paths must be checked against the active cursor.
     pub(super) fn begin(&mut self, ordinary: usize) -> (usize, Option<T>) {
         if self.in_flight {
             return (0, None);
@@ -116,6 +132,67 @@ impl<T: Clone> Pending<T> {
         if let Some(job) = self.jobs.get_mut(1) {
             job.ahead -= count;
             self.covered -= count;
+        }
+    }
+
+    // A run of refreshes of the same slot is one ordering barrier for
+    // unrelated paths. Never cross a different binding or action.
+    pub(super) fn window(&self, available: usize, same: impl Fn(&T, &T) -> bool) -> usize {
+        let Some(first) = self.jobs.front() else {
+            return 0;
+        };
+        let mut end = 0;
+        for job in self.jobs.iter().skip(1) {
+            end += job.ahead;
+            if end >= available || !same(&first.cursor, &job.cursor) {
+                return end.min(available);
+            }
+        }
+        available
+    }
+
+    // Each bit represents one ordinary key in FIFO order. The caller has
+    // already resolved paths outside the queue lock. Keep conflicting keys
+    // in their original interval until the last page of its predecessor.
+    pub(super) fn choose(
+        &mut self,
+        outside: &mut [bool],
+        more: bool,
+        same: impl Fn(&T, &T) -> bool,
+    ) {
+        let limit = self.window(outside.len(), &same);
+        outside[limit..].fill(false);
+        let first = self.following(limit);
+        if !more {
+            outside[..first].fill(true);
+        }
+        self.took_following(outside[..first].iter().filter(|take| **take).count());
+        let mut offset = first;
+        for job in self.jobs.iter_mut().skip(2) {
+            if offset >= limit {
+                break;
+            }
+            let end = (offset + job.ahead).min(limit);
+            let count = outside[offset..end].iter().filter(|take| **take).count();
+            job.ahead -= count;
+            self.covered -= count;
+            offset = end;
+        }
+        // Removing the unrelated intervals can make two waiting refreshes
+        // adjacent. Keep the newest index, the original age and its barrier.
+        // Never replace the started cursor at the front.
+        while self.jobs.len() >= 3
+            && self.jobs[2].ahead == 0
+            && same(&self.jobs[1].cursor, &self.jobs[2].cursor)
+        {
+            let Some(old) = self.jobs.remove(1) else {
+                break;
+            };
+            self.jobs[1].ahead = old.ahead;
+            self.jobs[1].since = old.since;
+            if self.recovery_left > 2 {
+                self.recovery_left -= 1;
+            }
         }
     }
 
@@ -256,5 +333,70 @@ mod tests {
         pending.finish(true, None);
         assert_eq!(pending.begin(500), (256, Some(2)));
         assert_eq!(pending.following(244), 244);
+    }
+
+    #[test]
+    fn byos_unrelated_ordinary_work_bypasses_blocked_descendants() {
+        let mut q = Pending::default();
+        let same = |a: &u32, b: &u32| a == b;
+        assert!(q.push(1, 0, 8192, same));
+        let mut blocked = 0;
+        for _ in 0..200 {
+            assert_eq!(q.begin(blocked), (0, Some(1)));
+            let mut batch = vec![true; 102];
+            batch[..2].fill(false);
+            q.choose(&mut batch, true, same);
+            assert!(!batch[0] && !batch[1]);
+            assert_eq!(batch.iter().filter(|x| **x).count(), 100);
+            blocked = 2;
+            q.finish(true, Some(1));
+        }
+        assert!(q.push(2, blocked, 8192, same));
+        assert_eq!(q.begin(blocked), (0, Some(1)));
+        let mut batch = [false, false, true];
+        q.choose(&mut batch, false, same);
+        assert_eq!(batch, [true, true, false]);
+        q.finish(true, None);
+        assert_eq!(q.begin(1), (0, Some(2)));
+    }
+
+    #[test]
+    fn byos_alternating_ordinary_and_refresh_drain_without_backlog() {
+        let mut q = Pending::default();
+        let same = |_: &usize, _: &usize| true;
+        let mut ordinary = 0;
+        let mut delivered = 0;
+        for tick in 0..300 {
+            ordinary += 1;
+            assert!(q.push(0, ordinary, 8192, same));
+            let (before, cursor) = q.begin(ordinary);
+            ordinary -= before;
+            let page = cursor.unwrap();
+            let mut batch = vec![true; ordinary];
+            q.choose(&mut batch, page < 2, same);
+            let n = batch.iter().filter(|x| **x).count();
+            ordinary -= n;
+            delivered += before + n;
+            q.finish(true, (page < 2).then_some(page + 1));
+            assert_eq!(delivered, tick + 1);
+            assert!(q.jobs.len() <= 2);
+        }
+        for _ in 0..3 {
+            let Some(page) = q.begin(0).1 else { break };
+            q.finish(true, (page < 2).then_some(page + 1));
+        }
+        assert!(q.since().is_none());
+    }
+
+    #[test]
+    fn byos_slot_fences_only_same_path_and_descendants() {
+        let slot = r"\Média";
+        for path in [r"\MÉDIA", "\\Me\u{301}dia\\clip.mov", r"\Média\nested\file"] {
+            assert!(!outside_slot(slot, path));
+        }
+        for path in [r"\Média-local", r"\MÉDIAS\file", r"\其他", r"\"] {
+            assert!(outside_slot(slot, path));
+        }
+        assert!(outside_slot(r"\media", r"\media2"));
     }
 }

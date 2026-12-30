@@ -14,7 +14,10 @@ use tracing::{debug, trace, warn};
 use winfsp::filesystem::WideNameInfo;
 use winfsp::notify::{Notifier, NotifyInfo, NotifyingFileSystemContext};
 
-use super::{StudioFsContext, projected::Pending};
+use super::{
+    StudioFsContext,
+    projected::{Pending, outside_slot},
+};
 use crate::ensure_winfsp_runtime_loaded;
 use studiofs_vfs::{ProjectedChange, ProjectedInvalidation};
 
@@ -230,6 +233,13 @@ struct Retry {
 }
 
 impl ProjectedJob {
+    fn same_refresh(&self, other: &Self) -> bool {
+        self.tree.change == ProjectedChange::Modified
+            && other.tree.change == ProjectedChange::Modified
+            && self.tree.root == other.tree.root
+            && self.path == other.path
+    }
+
     fn append_page(&mut self, targets: &mut Vec<Target>, available: usize) {
         if available == 0 {
             return;
@@ -276,6 +286,9 @@ struct WinfspInvalidationQueueState {
     recovering_overflow: bool,
     order: VecDeque<NotificationKey>,
     pending: HashSet<NotificationKey>,
+    // Inodes being resolved outside the queue lock. A fresh enqueue during
+    // the walk cancels that selection so the newer request remains pending.
+    resolving: HashSet<Ino>,
     path_overrides: HashMap<NotificationKey, WinfspInvalidationOverride>,
     delivery: WinfspDeliverySnapshot,
     queue_peak: usize,
@@ -655,6 +668,9 @@ impl WinfspInvalidationQueue {
             *current = (*current).min(since);
         }
         if state.pending.contains(&key) {
+            if let NotificationKey::Inode(ino) = &key {
+                state.resolving.remove(ino);
+            }
             state.coalesced = state.coalesced.saturating_add(1);
             return true;
         }
@@ -820,27 +836,97 @@ impl WinfspInvalidationQueue {
         (targets, projected, retrying)
     }
 
-    // Keep submission order across both queues. During a multi-page sweep
-    // only resolved paths outside the subtree can pass its remaining pages.
-    fn following_targets(&self, job: &ProjectedJob, available: usize) -> Vec<Target> {
-        let mut state = self.state.lock();
-        let limit = state.projected.following(available.min(state.order.len()));
-        let count = if job.tree.has_more() {
-            state.order.iter().take(limit).take_while(|key| {
-                matches!(key, NotificationKey::Path { path, .. }
-                    if path.is_ascii() && job.path.is_ascii()
-                    && !path.as_bytes().get(..job.path.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(job.path.as_bytes())))
-            }).count()
-        } else {
-            limit
+    // The in-flight timer owns the front of the queue. Producers can append
+    // or coalesce, but cannot remove a key while we resolve its local path.
+    fn following_targets(
+        &self,
+        vfs: &StudioVfs,
+        job: &ProjectedJob,
+        available: usize,
+    ) -> Vec<Target> {
+        let more = job.tree.has_more();
+        let keys = {
+            let mut state = self.state.lock();
+            let limit = state
+                .projected
+                .window(available.min(state.order.len()), ProjectedJob::same_refresh);
+            if limit == 0 {
+                return Vec::new();
+            }
+            let keys: Vec<_> = state.order.iter().take(limit).cloned().collect();
+            state
+                .resolving
+                .extend(keys.iter().filter_map(|key| match key {
+                    NotificationKey::Inode(ino) => Some(*ino),
+                    NotificationKey::Path { .. } => None,
+                }));
+            keys
         };
-        state.projected.took_following(count);
-        let since = state.pending_since;
-        let targets = Self::take_targets(&mut state, count);
-        if count != 0
-            && let Some(since) = since
+        // Pin the resolved path for submission and any retry. Re-resolving
+        // after classification could redirect the purge into the swept slot.
+        let mut resolved = HashMap::new();
+        let mut take: Vec<_> = keys
+            .iter()
+            .map(|key| match key {
+                NotificationKey::Path { path, .. } => outside_slot(&job.path, path),
+                NotificationKey::Inode(ino) => match resolve_inode(vfs, *ino) {
+                    Ok(Some(target)) => {
+                        let outside = outside_slot(&job.path, &target.path);
+                        resolved.insert(*ino, Some(target));
+                        outside
+                    }
+                    Ok(None) => {
+                        resolved.insert(*ino, None);
+                        true
+                    }
+                    Err(_) => false,
+                },
+            })
+            .collect();
+        let mut state = self.state.lock();
+        if state.closed {
+            return Vec::new();
+        }
+        for (key, selected) in keys.iter().zip(&mut take) {
+            if let NotificationKey::Inode(ino) = key
+                && !state.resolving.remove(ino)
+            {
+                *selected = false;
+                resolved.remove(ino);
+            }
+        }
+        state
+            .projected
+            .choose(&mut take, more, ProjectedJob::same_refresh);
+        let mut selected = take.iter();
+        state
+            .order
+            .retain(|_| !selected.next().copied().unwrap_or(false));
+        let mut targets = Vec::new();
+        for (key, take) in keys.into_iter().zip(take) {
+            if !take {
+                continue;
+            }
+            state.pending.remove(&key);
+            match key {
+                NotificationKey::Path { ino, .. } => {
+                    targets.push((ino, state.path_overrides.remove(&key)))
+                }
+                NotificationKey::Inode(ino) => match resolved.remove(&ino) {
+                    Some(None) => {}
+                    // An unresolved or superseded key can be taken only after
+                    // the barrier clears. Use ordinary preparation in that case.
+                    target => targets.push((ino, target.flatten())),
+                },
+            }
+        }
+        if !targets.is_empty()
+            && let Some(since) = state.pending_since
         {
             state.deferred_since = Some(state.deferred_since.map_or(since, |age| age.min(since)));
+        }
+        if state.pending.is_empty() {
+            state.pending_since = None;
         }
         targets
     }
@@ -952,6 +1038,42 @@ impl WinfspInvalidationQueue {
             vfs.record_fuse_invalidation_snapshot(snapshot);
         }
     }
+}
+
+enum ResolveError {
+    Transient,
+    NoPath,
+}
+
+// Historical names travel through explicit entry notifications. A deleted
+// inode needs no current-path purge. Recheck an unlink racing the path walk.
+fn resolve_inode(
+    vfs: &StudioVfs,
+    ino: Ino,
+) -> Result<Option<WinfspInvalidationOverride>, ResolveError> {
+    let meta = vfs.meta();
+    let kind = || match meta.get_attr(ino) {
+        Ok(attr) if attr.nlink == 0 && attr.kind != FileType::Directory => Ok(None),
+        Ok(attr) => Ok(Some(attr.kind)),
+        Err(studiofs_meta::MetaError::InodeNotFound(_)) => Ok(None),
+        Err(_) => Err(ResolveError::Transient),
+    };
+    let Some(file_kind) = kind()? else {
+        return Ok(None);
+    };
+    let Some(path) = ino_to_windows_path(vfs, ino) else {
+        return if matches!(kind(), Ok(None)) {
+            Ok(None)
+        } else {
+            Err(ResolveError::NoPath)
+        };
+    };
+    Ok(Some(WinfspInvalidationOverride {
+        path,
+        kind: file_kind,
+        action: FILE_ACTION_MODIFIED,
+        filter: notify_filter_for_kind(file_kind),
+    }))
 }
 
 /// Resolve an inode number to a Windows-style path (`\dir\file`) by walking
@@ -1133,49 +1255,30 @@ impl KernelInvalidator for WinfspKernelInvalidator {
 
 impl StudioFsContext {
     fn prepare_targets(&self, targets: Vec<Target>, notifications: &mut Vec<PreparedWinfspNotify>) {
-        let meta = self.vfs.meta();
         for (ino, path_override) in targets {
-            let (path, kind, action, filter) = if let Some(path_override) = path_override {
-                (
-                    path_override.path,
-                    path_override.kind,
-                    path_override.action,
-                    path_override.filter,
-                )
-            } else {
-                let attr = match meta.get_attr(ino) {
-                    Ok(attr) if attr.nlink == 0 && attr.kind != FileType::Directory => continue,
-                    Ok(attr) => attr,
-                    // Deleted candidates need no current-path purge. Historical
-                    // namespace names are retained by explicit entry notifications.
-                    Err(studiofs_meta::MetaError::InodeNotFound(_)) => continue,
-                    // A transient read error must not lose the purge; retry next tick.
-                    Err(_) => {
+            let target = match path_override {
+                Some(target) => target,
+                None => match resolve_inode(&self.vfs, ino) {
+                    Ok(Some(target)) => target,
+                    Ok(None) => continue,
+                    Err(ResolveError::Transient) => {
                         self.invalidation_queue
                             .push_inode_preserving_deferred_age(ino);
                         continue;
                     }
-                };
-                let Some(path) = ino_to_windows_path(&self.vfs, ino) else {
-                    // Unlink can race the path walk after the first attribute read.
-                    match meta.get_attr(ino) {
-                        Err(studiofs_meta::MetaError::InodeNotFound(_)) => continue,
-                        Ok(attr) if attr.nlink == 0 && attr.kind != FileType::Directory => continue,
-                        _ => {}
+                    Err(ResolveError::NoPath) => {
+                        trace!(ino, "skipping notify - inode no longer resolvable");
+                        self.invalidation_queue.record_failed_notification();
+                        continue;
                     }
-                    trace!(ino, "skipping notify - inode no longer resolvable");
-                    self.invalidation_queue.record_failed_notification();
-                    continue;
-                };
-                let kind = attr.kind;
-                (
-                    path,
-                    kind,
-                    FILE_ACTION_MODIFIED,
-                    notify_filter_for_kind(kind),
-                )
+                },
             };
-
+            let WinfspInvalidationOverride {
+                path,
+                kind,
+                action,
+                filter,
+            } = target;
             if self.invalidation_queue.defer_inode_writer(&self.vfs, ino) {
                 self.invalidation_queue
                     .push_path_preserving_deferred_age(ino, path, kind, action, filter);
@@ -1216,6 +1319,7 @@ impl NotifyingFileSystemContext<PreparedWinfspNotifications> for StudioFsContext
                 self.prepare_targets(page, &mut notifications);
             }
             let following = self.invalidation_queue.following_targets(
+                &self.vfs,
                 job,
                 WINFSP_INVALIDATION_QUEUE_CAPACITY - notifications.len(),
             );

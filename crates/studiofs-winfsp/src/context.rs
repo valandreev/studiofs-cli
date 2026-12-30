@@ -5350,6 +5350,112 @@ mod tests {
     }
 
     #[test]
+    fn byos_unrelated_inodes_and_paths_pass_a_large_sweep() {
+        let (_tmp, v, c, q) = make_test_context("byos-ordinary-progress");
+        let ordinary: Vec<_> = (0..100)
+            .map(|i| {
+                v.create(ROOT_INO, format!("clip{i}").as_bytes(), 0, 0, 0o644)
+                    .unwrap()
+                    .ino
+            })
+            .collect();
+        let tree =
+            v.external_tree_for_test(ROOT_INO, 65_518, studiofs_vfs::ProjectedChange::Removed);
+        let a = WinfspKernelInvalidator::new(q.clone());
+        a.inval_projected_directory(ROOT_INO, b"media", tree);
+        c.should_notify().unwrap().mark_published();
+        let dir = v.mkdir(ROOT_INO, b"MEDIA", 0, 0, 0o755).unwrap().ino;
+        let child = v.create(dir, b"new", 0, 0, 0o644).unwrap().ino;
+        q.push(dir);
+        q.push(child);
+        for _ in 0..200 {
+            q.extend(ordinary.iter().copied());
+            q.push_deleted_path(0, r"\media-old".into(), FileType::RegularFile);
+            let mut batch = c.should_notify().unwrap();
+            assert_eq!(
+                batch.iter().filter(|n| ordinary.contains(&n.ino)).count(),
+                100
+            );
+            assert!(batch.iter().any(|n| n.path == r"\media-old"));
+            assert!(!batch.iter().any(|n| n.ino == dir || n.ino == child));
+            batch.mark_published();
+        }
+        let mut replacement = Vec::new();
+        for _ in 0..60 {
+            let Some(mut batch) = c.should_notify() else {
+                break;
+            };
+            replacement.extend(
+                batch
+                    .iter()
+                    .filter(|n| n.ino == dir || n.ino == child)
+                    .map(|n| n.ino),
+            );
+            batch.mark_published();
+        }
+        assert_eq!(replacement, [dir, child]);
+        assert_eq!(q.delivery_snapshot().failed_notifications, 0);
+        assert!(!a.invalidation_recovery_pending());
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn byos_alternating_refresh_keeps_up_with_ordinary_inodes() {
+        let (_tmp, v, c, q) = make_test_context("byos-alternating");
+        let ordinary = v.create(ROOT_INO, b"clip", 0, 0, 0o644).unwrap().ino;
+        let tree = v.external_tree_for_test(ROOT_INO, 600, studiofs_vfs::ProjectedChange::Modified);
+        let a = WinfspKernelInvalidator::new(q.clone());
+        for _ in 0..300 {
+            q.push(ordinary);
+            a.inval_projected_directory(ROOT_INO, b"media", tree.clone());
+            let mut batch = c.should_notify().unwrap();
+            assert_eq!(batch.iter().filter(|n| n.ino == ordinary).count(), 1);
+            batch.mark_published();
+        }
+        for _ in 0..3 {
+            let Some(mut batch) = c.should_notify() else {
+                break;
+            };
+            batch.mark_published();
+        }
+        assert!(q.is_empty());
+        assert_eq!(q.delivery_snapshot().failed_notifications, 0);
+    }
+
+    #[test]
+    fn byos_declined_subtree_holds_replacement_but_allows_unrelated_traffic() {
+        let (_tmp, v, c, q) = make_test_context("byos-retry-descendant");
+        let tree = v.external_tree_for_test(ROOT_INO, 600, studiofs_vfs::ProjectedChange::Removed);
+        let a = WinfspKernelInvalidator::new(q.clone());
+        a.inval_projected_directory(ROOT_INO, b"media", tree);
+        let first = c.should_notify().unwrap();
+        let dir = v.mkdir(ROOT_INO, b"media", 0, 0, 0o755).unwrap().ino;
+        let child = v.create(dir, b"clip", 0, 0, 0o644).unwrap().ino;
+        let ordinary = v.create(ROOT_INO, b"other", 0, 0, 0o644).unwrap().ino;
+        q.extend([dir, child, ordinary]);
+        drop(first);
+        let mut removals = 0;
+        let mut tracked = Vec::new();
+        for tick in 0..3 {
+            drop(c.should_notify().unwrap());
+            let mut batch = c.should_notify().unwrap();
+            assert_eq!(batch.iter().any(|n| n.ino == ordinary), tick == 0);
+            for n in batch.iter() {
+                if n.info.action == 2 {
+                    removals += 1;
+                }
+                if n.ino == dir || n.ino == child {
+                    assert_eq!(removals, 603);
+                    tracked.push(n.ino);
+                }
+            }
+            batch.mark_published();
+        }
+        assert_eq!(tracked, [dir, child]);
+        assert!(q.is_empty());
+    }
+
+    #[test]
     fn byos_ordinary_retry_order() {
         for mixed in [false, true] {
             let (_tmp, v, c, q) = make_test_context("byos-order");

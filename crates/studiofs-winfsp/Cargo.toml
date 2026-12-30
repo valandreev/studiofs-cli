@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dev-dependencies]
+unicode-normalization.workspace = true
 studiofs-data.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
@@ -19,6 +20,7 @@ studiofs-test-support.workspace = true
 studiofs-vfs = { workspace = true, features = ["test-utils"] }
 
 [target.'cfg(windows)'.dependencies]
+unicode-normalization.workspace = true
 studiofs-bridge.workspace = true
 studiofs-vfs.workspace = true
 studiofs-meta.workspace = true
