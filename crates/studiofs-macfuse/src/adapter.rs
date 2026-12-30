@@ -1728,9 +1728,10 @@ impl StudioVfsAdapter {
         if self.read_only {
             return Err(libc::EROFS);
         }
-        let overwritten = (parent != newparent || name != newname)
-            .then(|| self.vfs.lookup(newparent, newname).ok())
-            .flatten();
+        let overwritten = self
+            .vfs
+            .lookup_rename_destination(parent, name, newparent, newname)
+            .map_err(|error| vfs_err_to_errno(&error))?;
         self.vfs
             .rename(parent, name, newparent, newname, true)
             .inspect(|_| {
@@ -2272,6 +2273,15 @@ impl StudioVfsAdapter {
         Ok(attr)
     }
 
+    fn check_setattr_authority(&self, ino: u64) -> Result<(), i32> {
+        if self.read_only {
+            return Err(libc::EROFS);
+        }
+        self.vfs
+            .reject_external_mutation(ino)
+            .map_err(|error| vfs_err_to_errno(&error))
+    }
+
     /// Apply the requested VFS attributes and the Darwin `st_flags` overlay.
     ///
     /// The overlay is recorded only after the VFS `setattr` (or `getattr` for
@@ -2291,12 +2301,7 @@ impl StudioVfsAdapter {
         // Backup and change timestamps have no VFS field. Check authority
         // before treating them as a successful no-op on a writable file.
         if darwin_metadata || flags.is_some() {
-            if self.read_only {
-                return Err(libc::EROFS);
-            }
-            self.vfs
-                .reject_external_mutation(ino)
-                .map_err(|error| vfs_err_to_errno(&error))?;
+            self.check_setattr_authority(ino)?;
         }
         let attr = if args.is_empty() {
             self.getattr_attr(ino)?
@@ -4573,6 +4578,14 @@ fn setattr_x_callback(
         reply_error(pending, libc::EINVAL);
         return;
     }
+    // A nonempty mask expresses mutation intent, including NOW bits and
+    // fields this adapter does not parse. Only an empty mask is a query.
+    if to_set != 0
+        && let Err(errno) = state.adapter.check_setattr_authority(ino)
+    {
+        reply_error(pending, errno);
+        return;
+    }
     // SAFETY: macFUSE supplies an initialized payload and null was rejected above.
     let flags = unsafe { (*attr).flags };
     let args = match setattr_x_args_from_callback(attr, to_set) {
@@ -4598,7 +4611,7 @@ fn setattr_x_callback(
         ino,
         args,
         setattr_mask_has_flags(to_set).then_some(flags),
-        to_set & setattr_accepted_noop_mask() != 0,
+        false,
     ) {
         Ok(stat) => {
             if let Some(request) = pending.take() {
@@ -5911,6 +5924,112 @@ mod tests {
             (setattr_callback_replies(pending), flags),
             (vec![SetattrCallbackReply::Attr], Ok(MACOS_UF_HIDDEN))
         );
+    }
+
+    #[test]
+    fn byos_writable_mount_refuses_rename_and_both_setattr_callbacks() {
+        let (fixture, state, _) = setattr_callback_state("byos-mutations", false);
+        let root = fixture
+            .vfs()
+            .install_external_fixture_for_test(ROOT_INO)
+            .unwrap();
+        let file = fixture.vfs().lookup(root, b"clip").unwrap().ino;
+        for (parent, name, dest, target) in [
+            (ROOT_INO, b"flags.txt".as_slice(), root, b"new".as_slice()),
+            (root, b"clip", ROOT_INO, b"new"),
+            (ROOT_INO, b"media", ROOT_INO, b"new"),
+        ] {
+            assert_eq!(
+                state.adapter.rename(parent, name, dest, target),
+                Err(libc::EROFS)
+            );
+        }
+        for ino in [root, file] {
+            // The FSKit BKUPTIME / CHGTIME path has no VFS attributes.
+            assert_eq!(
+                state
+                    .adapter
+                    .setattr_with_file_flags(None, ino, SetattrArgs::default(), None, true)
+                    .err(),
+                Some(libc::EROFS)
+            );
+            let mut invalid = zeroed_setattr_x();
+            invalid.modtime.tv_nsec = 1_000_000_000;
+            let mut pending = setattr_callback_test_request();
+            // SAFETY: The C shim returns the header-defined MTIME bit.
+            let mtime = unsafe { crate::low_level::studiofs_macfuse_setattr_mtime_mask() };
+            setattr_x_callback(
+                &mut pending,
+                &state,
+                ino,
+                &mut invalid,
+                mtime,
+                std::ptr::null_mut(),
+            );
+            assert_eq!(
+                setattr_callback_replies(pending),
+                vec![SetattrCallbackReply::Error(libc::EROFS)]
+            );
+            let mut pending = setattr_callback_test_request();
+            setattr_callback(
+                &mut pending,
+                &state,
+                ino,
+                &mut minimal_stat(ino),
+                setattr_flags_mask(),
+                std::ptr::null_mut(),
+            );
+            assert_eq!(
+                setattr_callback_replies(pending),
+                vec![SetattrCallbackReply::Error(libc::EROFS)]
+            );
+            let mut pending = setattr_callback_test_request();
+            setattr_x_callback(
+                &mut pending,
+                &state,
+                ino,
+                &mut zeroed_setattr_x(),
+                libc::c_int::MIN,
+                std::ptr::null_mut(),
+            );
+            assert_eq!(
+                setattr_callback_replies(pending),
+                vec![SetattrCallbackReply::Error(libc::EROFS)]
+            );
+        }
+    }
+
+    #[test]
+    fn setattr_x_unparsed_bits_require_write_authority() {
+        // SAFETY: These shims return header constants.
+        let masks = unsafe {
+            [
+                crate::low_level::studiofs_macfuse_setattr_atime_now_mask(),
+                crate::low_level::studiofs_macfuse_setattr_mtime_now_mask(),
+                libc::c_int::MIN,
+                0,
+            ]
+        };
+        for read_only in [true, false] {
+            let (_fixture, state, attr) = setattr_callback_state("setattr-x-mask", read_only);
+            for mask in masks {
+                let mut pending = setattr_callback_test_request();
+                setattr_x_callback(
+                    &mut pending,
+                    &state,
+                    attr.ino,
+                    &mut zeroed_setattr_x(),
+                    mask,
+                    std::ptr::null_mut(),
+                );
+                let expected = if read_only && mask != 0 {
+                    SetattrCallbackReply::Error(libc::EROFS)
+                } else {
+                    SetattrCallbackReply::Attr
+                };
+                assert_eq!(setattr_callback_replies(pending), vec![expected]);
+            }
+        }
     }
 
     #[test]
