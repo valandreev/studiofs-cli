@@ -1347,13 +1347,25 @@ impl Drop for SessionInvalidationGuard<'_> {
 unsafe impl Send for SessionInvalidationTarget {}
 
 impl KernelInvalidator for LinuxFuseKernelInvalidator {
-    fn inval_entry(&self, parent: u64, name: &[u8]) {
-        if self.queue.push_entry(parent, name).is_err() {
+    // Ordinary Entry intents can accompany a peer setattr. FUSE_NOTIFY_INVAL_ENTRY
+    // unhashes even a live dentry, breaking getcwd and /proc/self/fd paths.
+    // Only a change in projected membership needs to evict the name.
+    fn inval_projected_directory(
+        &self,
+        parent: u64,
+        name: &[u8],
+        tree: studiofs_vfs::ProjectedInvalidation,
+    ) {
+        use studiofs_vfs::ProjectedChange::{Added, Removed};
+
+        self.inval_inode_attrs(parent);
+        if matches!(tree.change, Added | Removed) && self.queue.push_entry(parent, name).is_err() {
             debug!(
                 parent,
                 "Linux FUSE entry invalidation skipped after queue shutdown"
             );
         }
+        self.inval_inode_attrs(tree.root);
     }
 
     fn inval_inode(&self, ino: u64) {
@@ -11203,20 +11215,25 @@ mod tests {
         std::fs::remove_dir_all(&mount_point).expect("remove mount point");
     }
 
-    #[test]
-    fn byos_peer_entry_reaches_linux_worker() {
+    fn linux_notifications(
+        root: u64,
+        submit: impl FnOnce(&super::LinuxFuseKernelInvalidator),
+    ) -> Vec<(u64, super::FuseInvalidationGeometry, Option<Vec<u8>>)> {
         use super::*;
-        let queue = FuseInvalidationQueue::with_capacity(2);
+        let queue = FuseInvalidationQueue::with_capacity(8);
         let bridge = LinuxFuseKernelInvalidator {
             queue: queue.clone(),
         };
-        bridge.inval_entry(1, b"media");
+        let live = FuseInodeLiveness::default();
+        let _open = live.open_handle(root);
+        submit(&bridge);
         let (send, recv) = std::sync::mpsc::channel();
         let worker = FuseInvalidationWorker::spawn_with_entry_observer(
             queue,
-            FuseInodeLiveness::default(),
-            move |ino, _, name| {
-                send.send((ino, name.map(<[u8]>::to_vec))).unwrap();
+            live,
+            move |ino, geometry, name| {
+                send.send((ino, geometry, name.map(<[u8]>::to_vec)))
+                    .unwrap();
                 Ok(())
             },
             |_| {},
@@ -11226,6 +11243,49 @@ mod tests {
             worker.shutdown(Duration::from_secs(2)),
             FuseInvalidationShutdownOutcome::Drained
         );
-        assert_eq!(recv.try_recv(), Ok((1, Some(b"media".to_vec()))));
+        recv.try_iter().collect()
+    }
+
+    #[test]
+    fn peer_invalidation_does_not_drop_ordinary_names() {
+        use super::*;
+        use studiofs_meta::coherence::{InvalidationBatch, InvalidationIntent};
+        let batch = InvalidationBatch {
+            generation: 1,
+            intents: vec![
+                InvalidationIntent::Attributes { ino: 2 },
+                InvalidationIntent::Entry {
+                    parent: 1,
+                    name: b"repo".to_vec(),
+                    ancestors: None,
+                    ino: Some(2),
+                },
+            ],
+        };
+        let events = linux_notifications(2, |bridge| {
+            bridge.invalidate_batch(&batch, true);
+        });
+        assert_eq!(events, [(2, FuseInvalidationGeometry::ATTRIBUTES, None)]);
+    }
+
+    #[test]
+    fn byos_invalidation_drops_only_added_and_removed_entries() {
+        use super::*;
+        use studiofs_vfs::ProjectedChange::{Added, Modified, Removed};
+        let (fixture, _state) = reply_fixture("byos-linux-invalidation");
+        for change in [Added, Removed, Modified] {
+            let tree = fixture.vfs().external_tree_for_test(1, 0, change);
+            let root = tree.root;
+            let events = linux_notifications(root, |bridge| {
+                bridge.inval_projected_directory(1, b"media", tree);
+            });
+            let attrs = FuseInvalidationGeometry::ATTRIBUTES;
+            let mut expected = vec![(1, attrs, None)];
+            if change != Modified {
+                expected.push((1, attrs, Some(b"media".to_vec())));
+            }
+            expected.push((root, attrs, None));
+            assert_eq!(events, expected, "{change:?}");
+        }
     }
 }

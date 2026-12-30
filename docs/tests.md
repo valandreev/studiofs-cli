@@ -2024,8 +2024,10 @@ cargo test -p studiofs --bin studiofs byos
 The ignored tests activate volumes irreversibly. Give them disposable loopback
 servers only. The feature `test-byos` cannot be built in a release profile. The
 last command also needs an S3 bucket (`STUDIOFS_S3_*`), `STUDIOFS_TEST_PG_DSN`,
-`STUDIOFS_TEST_REDIS_URL` and `fusermount3`; the others use
-`ATTACHMENTS_PG_URL` and `ATTACHMENTS_VALKEY_URL`:
+`STUDIOFS_TEST_REDIS_URL`, `fusermount3` and Git. Its ordinary Valkey control
+runs `git status` from a working directory held across a peer update without
+activating BYOS. The other commands use `ATTACHMENTS_PG_URL` and
+`ATTACHMENTS_VALKEY_URL`.
 
 ```bash
 cargo test -p studiofs-meta --features test-byos,redis --test attachments_live -- --ignored

@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 use studiofs_meta::{RedbMetaEngine, contract_harness::attachments, engine::MetaFormat};
 use uuid::Uuid;
 
+#[path = "byos_mounted/cwd.rs"]
+mod cwd;
+
 #[path = "byos_mounted/reads.rs"]
 mod reads;
 
@@ -36,7 +39,7 @@ fn text(output: &Output) -> String {
     text
 }
 
-fn eventually(what: &str, check: impl Fn() -> bool) {
+fn eventually(what: &str, mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + CONVERGENCE;
     while !check() {
         assert!(Instant::now() < deadline, "timed out: {what}");
@@ -211,19 +214,13 @@ fn files_under(root: &Path, visit: &mut impl FnMut(&Path)) {
     }
 }
 
-fn activated_pair(
-    root: &Path,
-    volume: &str,
-    metadata: &str,
-    runtime: &tokio::runtime::Runtime,
-    source: &Source,
-) -> (Client, Client) {
+fn initialized_pair(root: &Path, volume: &str, metadata: &str) -> (Client, Client) {
     let endpoint = required_env("STUDIOFS_S3_ENDPOINT");
     let bucket = required_env("STUDIOFS_S3_BUCKET");
     let access = required_env("STUDIOFS_S3_ACCESS_KEY");
     let secret = required_env("STUDIOFS_S3_SECRET_KEY");
-    let mut a = Client::new(root.join("a"), volume);
-    let mut b = Client::new(root.join("b"), volume);
+    let a = Client::new(root.join("a"), volume);
+    let b = Client::new(root.join("b"), volume);
     a.expect(&[
         "init",
         volume,
@@ -239,6 +236,18 @@ fn activated_pair(
         metadata,
     ]);
 
+    (a, b)
+}
+
+fn activated_pair(
+    root: &Path,
+    volume: &str,
+    metadata: &str,
+    runtime: &tokio::runtime::Runtime,
+    source: &Source,
+) -> (Client, Client) {
+    let (mut a, mut b) = initialized_pair(root, volume, metadata);
+    let secret = required_env("STUDIOFS_S3_SECRET_KEY");
     let mut databases = Vec::new();
     files_under(&a.root.join("client"), &mut |path| {
         if path.extension().is_some_and(|ext| ext == "db") {

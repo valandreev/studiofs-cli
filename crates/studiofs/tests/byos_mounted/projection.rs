@@ -161,7 +161,7 @@ pub(super) fn exercise(
             objects.write(name, "new").await.unwrap();
         }
     });
-    a.expect(&["byos-refresh", &path]);
+    super::cwd::refresh(a, &path);
     assert_eq!(names(&path).unwrap(), ["clip.mov", "day1", "new.mov"]);
     assert_eq!(fs::read(a.path("footage/new.mov")).unwrap(), b"new");
     for key in ["Same", "same", "é", "e\u{301}"] {

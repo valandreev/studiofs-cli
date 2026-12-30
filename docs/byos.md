@@ -243,6 +243,8 @@ remain in its possession.
 
 The mount requests native invalidation of the parent and attachment entry
 when membership changes. Refresh also invalidates the local root listing.
+Linux refresh invalidates parent and root attributes while keeping the live
+directory name attached, so a process can keep using it as its working directory.
 On Windows, the notification includes directories and files the mount has
 already seen under that root. WinFSP processes up to 256 targets per batch
 without listing the source. The operating system and application control
