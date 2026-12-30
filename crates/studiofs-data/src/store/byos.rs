@@ -329,13 +329,23 @@ impl Provider for S3 {
             self.base,
             encode(&prefix)
         );
+        const CONTINUATION: &str = "&continuation-token=";
+        let base_len = uri.len();
         if !cursor.token.is_empty() {
-            uri.push_str("&continuation-token=");
+            uri.push_str(CONTINUATION);
             uri.push_str(&encode(&cursor.token));
         }
         let response = self.send(Request::get(uri), StatusCode::OK).await?;
         let xml = body(response, 8 * 1024 * 1024).await?;
-        cursor.parse(&xml)
+        let page = cursor.parse(&xml)?;
+        // http::Uri uses 16-bit offsets and reserves u16::MAX. Check the
+        // actual next request, including percent expansion and the prefix.
+        if let Some(next) = &page.next
+            && base_len + CONTINUATION.len() + encode(&next.token).len() >= usize::from(u16::MAX)
+        {
+            return Err(Error::ListingTooLarge);
+        }
+        Ok(page)
     }
 }
 

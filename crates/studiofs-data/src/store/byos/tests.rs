@@ -584,3 +584,26 @@ fn cursor_bounds_opaque_continuations() {
     );
     assert!(parse_fixture(fixture_cursor(), "", &token).is_err());
 }
+
+#[tokio::test]
+async fn encoded_continuation_must_fit_the_next_request_uri() {
+    for (token, fits) in [
+        ("?".repeat(22000), false),
+        ("a".repeat(65500), false),
+        ("a".repeat(20000), true),
+    ] {
+        let first = list(
+            "",
+            &format!("<NextContinuationToken>{token}</NextContinuationToken>"),
+        );
+        exchange("safe", &[&first], async |s| {
+            let page = s.list_page("", None).await;
+            if fits {
+                assert!(page.unwrap().next.is_some());
+            } else {
+                assert!(matches!(page, Err(Error::ListingTooLarge)));
+            }
+        })
+        .await;
+    }
+}
