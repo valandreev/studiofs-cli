@@ -467,8 +467,8 @@ impl<'a, P: Provider> Projection<'a, P> {
 
     async fn run<T>(&self, op: impl AsyncFn(&Epoch<P::Identity>) -> VfsResult<T>) -> VfsResult<T> {
         let mut epoch = self.epoch()?;
+        let deadline = tokio::time::Instant::now() + super::REMOTE_OBJECT_IO_TIMEOUT;
         let request = async {
-            let mut retried = false;
             loop {
                 let result = op(&epoch).await;
                 self.access()?;
@@ -480,11 +480,15 @@ impl<'a, P: Provider> Projection<'a, P> {
                 if !Arc::ptr_eq(&epoch.connection, &live.connection) {
                     return Err(hidden());
                 }
-                if retried {
+                // The synchronous probe hands a miss to the bounded loader.
+                // Even a loop of immediately-ready hits must obey the deadline.
+                if self.immediate {
                     return Err(VfsError::WouldBlock);
                 }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(io(ErrorKind::TimedOut));
+                }
                 epoch = live.clone();
-                retried = true;
             }
         };
         if self.immediate {
@@ -492,7 +496,7 @@ impl<'a, P: Provider> Projection<'a, P> {
             request.await
         } else {
             // A local refresh cannot extend the provider deadline.
-            tokio::time::timeout(super::REMOTE_OBJECT_IO_TIMEOUT, request)
+            tokio::time::timeout_at(deadline, request)
                 .await
                 .map_err(|_| io(ErrorKind::TimedOut))?
         }

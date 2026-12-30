@@ -85,7 +85,7 @@ impl Server {
                 || request.starts_with("GET /bucket/?")
             {
                 self.lists.fetch_add(1, Ordering::SeqCst);
-                body = format!("<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>healthy</Key><Size>1</Size></Contents><Contents><Key>z</Key><Size>{SIZE}</Size></Contents></ListBucketResult>").into_bytes();
+                body = format!("<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>bad%3F</Key><Size>1</Size></Contents><Contents><Key>healthy</Key><Size>1</Size></Contents><Contents><Key>z</Key><Size>{SIZE}</Size></Contents></ListBucketResult>").into_bytes();
                 format!("200 OK\r\nContent-Length: {}", body.len())
             } else if request == "HEAD /bucket/healthy HTTP/1.1" {
                 self.healthy_heads.fetch_add(1, Ordering::SeqCst);
@@ -1307,6 +1307,8 @@ fn isolated_rejections_preserve_healthy_stat_listing_and_reads() {
     ] {
         shared(async |vfs, view, server, ino| {
             let healthy = view.lookup(view.root, b"healthy").await.unwrap().ino;
+            let report = view.epoch().unwrap().omissions.lock().status();
+            assert_eq!(report.0, 1);
             let heads = server.heads.load(Ordering::SeqCst);
             let lists = server.lists.load(Ordering::SeqCst);
             *server.fail.lock() = Some(status);
@@ -1318,6 +1320,7 @@ fn isolated_rejections_preserve_healthy_stat_listing_and_reads() {
             }
             for _ in 0..10 {
                 assert!(vfs.read(ino, 0, 1).await.is_err());
+                assert_eq!(view.epoch().unwrap().omissions.lock().status(), report);
                 assert_eq!(view.getattr(healthy).await.unwrap().size, 1);
             }
             let counts = (
@@ -1351,7 +1354,8 @@ fn isolated_refresh_restarts_shared_ranges_for_both_readers() {
         server.pause.store(true, Ordering::SeqCst);
         let (leader, follower) = tokio::join!(vfs.read(ino, CHUNK - 1, CHUNK as u32 + 2), async {
             server.started.notified().await;
-            view.refresh().unwrap();
+            live::tests::install_test_store(vfs);
+            vfs.refresh_external_listing("parent/Mount").unwrap();
             view.getattr(ino).await.unwrap();
             let mut follower = Box::pin(vfs.read(ino, 0, 1));
             assert!(futures::poll!(&mut follower).is_pending());
@@ -1366,24 +1370,31 @@ fn isolated_refresh_restarts_shared_ranges_for_both_readers() {
 
 #[test]
 fn isolated_cancelled_leader_has_one_successor() {
-    shared(async |vfs, _, server, ino| {
-        server.pause.store(true, Ordering::SeqCst);
-        let mut leader = Box::pin(vfs.read(ino, 0, 1));
-        tokio::select! {
-            _ = server.started.notified() => {}
-            result = &mut leader => panic!("GET did not pause: {result:?}"),
-        }
-        let mut followers =
-            Box::pin(async { tokio::join!(vfs.read(ino, 0, 1), vfs.read(ino, 1, 1)) });
-        assert!(futures::poll!(&mut followers).is_pending());
-        drop(leader);
-        server.pause.store(false, Ordering::SeqCst);
-        server.resume.notify_one();
-        let (a, b) = followers.await;
-        assert_eq!(a.unwrap(), &b"a"[..]);
-        assert_eq!(b.unwrap(), &b"b"[..]);
-        assert_eq!(server.reads.lock().len(), 2);
-    });
+    for refresh in [false, true] {
+        shared(async |vfs, view, server, ino| {
+            server.pause.store(true, Ordering::SeqCst);
+            let mut leader = Box::pin(vfs.read(ino, 0, 1));
+            tokio::select! {
+                _ = server.started.notified() => {}
+                result = &mut leader => panic!("GET did not pause: {result:?}"),
+            }
+            if refresh {
+                live::tests::install_test_store(vfs);
+                vfs.refresh_external_listing("parent/Mount").unwrap();
+                view.getattr(ino).await.unwrap();
+            }
+            let mut followers =
+                Box::pin(async { tokio::join!(vfs.read(ino, 0, 1), vfs.read(ino, 1, 1)) });
+            assert!(futures::poll!(&mut followers).is_pending());
+            drop(leader);
+            server.pause.store(false, Ordering::SeqCst);
+            server.resume.notify_one();
+            let (a, b) = followers.await;
+            assert_eq!(a.unwrap(), &b"a"[..]);
+            assert_eq!(b.unwrap(), &b"b"[..]);
+            assert_eq!(server.reads.lock().len(), 2);
+        });
+    }
 }
 
 #[test]

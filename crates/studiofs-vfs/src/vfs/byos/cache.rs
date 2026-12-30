@@ -41,7 +41,7 @@ impl<T> Cache<T> {
                 .filter(|(_, cell)| Arc::strong_count(cell) == 1)
                 .min_by_key(|(_, cell)| cell.get().map(|(at, _)| *at))
                 .map(|(&key, _)| key)
-                .ok_or(VfsError::WouldBlock)?;
+                .ok_or_else(|| io(ErrorKind::Other))?;
             map.remove(&victim);
         }
         Ok(map.entry(ino).or_default().clone())

@@ -16,6 +16,7 @@ struct Object {
     switch_at: Option<usize>,
     failure: Option<u16>,
     heads: usize,
+    hold_get: Option<std::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>>,
     gets: Vec<(usize, String)>,
 }
 
@@ -97,8 +98,20 @@ async fn serve(object: Arc<Mutex<Object>>) -> Source {
             let object = object.clone();
             tokio::spawn(async move {
                 let service = service_fn(|request| {
-                    let response = object.lock().unwrap().answer(request);
-                    std::future::ready(Ok::<_, std::convert::Infallible>(response))
+                    let mut state = object.lock().unwrap();
+                    let before = state.gets.len();
+                    let response = state.answer(request);
+                    let hold = (state.gets.len() != before)
+                        .then(|| state.hold_get.take())
+                        .flatten();
+                    async move {
+                        if let Some(started) = hold {
+                            let (resume, paused) = tokio::sync::oneshot::channel();
+                            started.send(resume).unwrap();
+                            let _ = tokio::time::timeout(Duration::from_secs(8), paused).await;
+                        }
+                        Ok::<_, std::convert::Infallible>(response)
+                    }
                 });
                 let _ = http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service)
@@ -152,6 +165,7 @@ fn mounted_replacement(metadata: &str) {
         switch_at: None,
         failure: None,
         heads: 0,
+        hold_get: None,
         gets: Vec::new(),
     }));
     let source = runtime.block_on(serve(object.clone()));
@@ -235,6 +249,21 @@ fn mounted_replacement(metadata: &str) {
     check_read(&file, CHUNK, &[10; 16]);
     let status = a.status();
     assert!(status.contains("credentials=present") && status.contains("health=healthy"));
+
+    // Hold the old response at the source while the real refresh command
+    // invalidates this mount's stat. The held descriptor must re-resolve.
+    let (started, paused) = std::sync::mpsc::channel();
+    object.lock().unwrap().hold_get = Some(started);
+    std::thread::scope(|scope| {
+        let read = scope.spawn(|| check_read(&file, 0, &[11; 16]));
+        let resume = paused
+            .recv_timeout(Duration::from_secs(4))
+            .expect("cold GET");
+        object.lock().unwrap().replace(11, SIZE);
+        a.expect(&["byos-refresh", &a.path("media")]);
+        resume.send(()).unwrap();
+        read.join().unwrap();
+    });
 }
 
 #[test]

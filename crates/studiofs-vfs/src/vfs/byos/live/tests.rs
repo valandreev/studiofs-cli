@@ -372,6 +372,10 @@ fn mount(name: &str, store: &Arc<Store>) -> Mount {
     }
 }
 
+pub(in crate::vfs::byos) fn install_test_store(vfs: &StudioVfs) {
+    assert!(vfs.byos.control.store.set(store().peer()).is_ok());
+}
+
 fn store() -> Arc<Store> {
     Arc::new(Store {
         volume: uuid::Uuid::from_u128(7),
@@ -751,7 +755,10 @@ fn live_stalled_source_is_bounded_and_isolated() {
         // Excess waiters return at once and ordinary work never waits.
         for _ in 0..2 {
             let refused = waits.join_next().await.unwrap().unwrap();
-            assert!(matches!(refused, Err(VfsError::WouldBlock)), "{refused:?}");
+            assert!(
+                matches!(&refused, Err(VfsError::Io(error)) if error.kind() == std::io::ErrorKind::Other),
+                "{refused:?}"
+            );
         }
         let created = callback(a, move |vfs| {
             vfs.create(shared, b"local", 0, 0, 0o644)?;
