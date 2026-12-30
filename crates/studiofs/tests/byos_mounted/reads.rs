@@ -196,25 +196,35 @@ src, dest = sys.argv[1:]
 for syscall in ('copy_file_range', 'sendfile', 'splice'):
     with open(src, 'rb', buffering=0) as f, open(dest + syscall, 'wb', buffering=0) as g:
         a, b = f.fileno(), g.fileno()
-        if syscall == 'copy_file_range':
-            try:
-                n = os.copy_file_range(a, b, 8192)
-            except OSError as e:
-                if e.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.ENOSYS):
-                    raise
-                print("copy_file_range fallback", errno.errorcode[e.errno])
-                n = os.sendfile(b, a, None, 8192)
-        elif syscall == 'sendfile':
-            n = os.sendfile(b, a, None, 8192)
-        else:
+        n = 0
+        if syscall == 'splice':
             r, w = os.pipe()
-            n = 0
             while n < 8192:
-                sent = os.splice(a, w, 4096)
-                assert sent > 0 and os.splice(r, b, sent) == sent
-                n += sent
+                pending = os.splice(a, w, min(4096, 8192 - n))
+                assert pending > 0, (syscall, n)
+                while pending:
+                    sent = os.splice(r, b, pending)
+                    assert sent > 0, (syscall, n)
+                    pending -= sent
+                    n += sent
             os.close(w)
             os.close(r)
+        else:
+            use_range = syscall == 'copy_file_range'
+            while n < 8192:
+                if use_range:
+                    try:
+                        sent = os.copy_file_range(a, b, 8192 - n)
+                    except OSError as e:
+                        if e.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.ENOSYS):
+                            raise
+                        print("copy_file_range fallback", errno.errorcode[e.errno])
+                        use_range = False
+                        continue
+                else:
+                    sent = os.sendfile(b, a, None, 8192 - n)
+                assert sent > 0, (syscall, n)
+                n += sent
         assert n == 8192, (syscall, n)
 "#;
     let output = Command::new("python3")
