@@ -16,7 +16,7 @@ use winfsp::notify::{Notifier, NotifyInfo, NotifyingFileSystemContext};
 
 use super::{
     StudioFsContext,
-    projected::{Pending, outside_slot},
+    projected::{Barriers, Pending},
 };
 use crate::ensure_winfsp_runtime_loaded;
 use studiofs_vfs::{ProjectedChange, ProjectedInvalidation};
@@ -845,11 +845,9 @@ impl WinfspInvalidationQueue {
         available: usize,
     ) -> Vec<Target> {
         let more = job.tree.has_more();
-        let keys = {
+        let (keys, slots) = {
             let mut state = self.state.lock();
-            let limit = state
-                .projected
-                .window(available.min(state.order.len()), ProjectedJob::same_refresh);
+            let limit = available.min(state.order.len());
             if limit == 0 {
                 return Vec::new();
             }
@@ -860,18 +858,23 @@ impl WinfspInvalidationQueue {
                     NotificationKey::Inode(ino) => Some(*ino),
                     NotificationKey::Path { .. } => None,
                 }));
-            keys
+            (
+                keys,
+                state.projected.slots(limit, |queued| queued.path.clone()),
+            )
         };
+        let barriers = Barriers::new(slots);
         // Pin the resolved path for submission and any retry. Re-resolving
         // after classification could redirect the purge into the swept slot.
         let mut resolved = HashMap::new();
         let mut take: Vec<_> = keys
             .iter()
-            .map(|key| match key {
-                NotificationKey::Path { path, .. } => outside_slot(&job.path, path),
+            .enumerate()
+            .map(|(index, key)| match key {
+                NotificationKey::Path { path, .. } => barriers.allows(index, path),
                 NotificationKey::Inode(ino) => match resolve_inode(vfs, *ino) {
                     Ok(Some(target)) => {
-                        let outside = outside_slot(&job.path, &target.path);
+                        let outside = barriers.allows(index, &target.path);
                         resolved.insert(*ino, Some(target));
                         outside
                     }

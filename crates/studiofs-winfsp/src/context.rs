@@ -5432,7 +5432,13 @@ mod tests {
         let dir = v.mkdir(ROOT_INO, b"media", 0, 0, 0o755).unwrap().ino;
         let child = v.create(dir, b"clip", 0, 0, 0o644).unwrap().ino;
         let ordinary = v.create(ROOT_INO, b"other", 0, 0, 0o644).unwrap().ino;
-        q.extend([dir, child, ordinary]);
+        q.extend([dir, child]);
+        a.inval_projected_directory(
+            ROOT_INO,
+            b"elsewhere",
+            v.external_tree_for_test(ROOT_INO, 0, studiofs_vfs::ProjectedChange::Added),
+        );
+        q.push(ordinary);
         drop(first);
         let mut removals = 0;
         let mut tracked = Vec::new();
@@ -5452,6 +5458,14 @@ mod tests {
             batch.mark_published();
         }
         assert_eq!(tracked, [dir, child]);
+        let mut added = c.should_notify().unwrap();
+        assert!(
+            added
+                .iter()
+                .any(|n| n.path == r"\elsewhere" && n.info.action == 1)
+        );
+        added.mark_published();
+        drop(added);
         assert!(q.is_empty());
     }
 

@@ -15,21 +15,48 @@ pub(super) fn destructive(disposition: u32) -> bool {
     )
 }
 
-pub(super) fn outside_slot(slot: &str, path: &str) -> bool {
+// Store only the earliest preceding transition for each slot. Matching
+// walks path components and never scans all jobs for each ordinary key.
+pub(super) struct Barriers(std::collections::HashMap<String, usize>);
+
+fn folded(path: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    let mut parts = path.split('\\');
-    !slot.split('\\').all(|name| {
-        parts.next().is_some_and(|part| {
-            let name = name.trim_end_matches([' ', '.']);
-            let part = part.trim_end_matches([' ', '.']);
-            if name.is_ascii() && part.is_ascii() {
-                name.eq_ignore_ascii_case(part)
-            } else {
-                name.nfc().collect::<String>().to_lowercase()
-                    == part.nfc().collect::<String>().to_lowercase()
+    let mut result = String::with_capacity(path.len());
+    for part in path.split('\\').skip(1) {
+        result.push('\\');
+        let part = part.trim_end_matches([' ', '.']);
+        if part.is_ascii() {
+            result.extend(part.chars().map(|c| c.to_ascii_lowercase()));
+        } else {
+            result.push_str(&part.nfc().collect::<String>().to_lowercase());
+        }
+    }
+    result
+}
+
+impl Barriers {
+    pub(super) fn new(slots: Vec<(usize, String)>) -> Self {
+        let mut first = std::collections::HashMap::new();
+        for (offset, path) in slots {
+            first.entry(folded(&path)).or_insert(offset);
+        }
+        Self(first)
+    }
+
+    pub(super) fn allows(&self, index: usize, path: &str) -> bool {
+        let path = folded(path);
+        let mut prefix = path.as_str();
+        while !prefix.is_empty() {
+            if self.0.get(prefix).is_some_and(|offset| *offset <= index) {
+                return false;
             }
-        })
-    })
+            let Some((parent, _)) = prefix.rsplit_once('\\') else {
+                break;
+            };
+            prefix = parent;
+        }
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -135,20 +162,23 @@ impl<T: Clone> Pending<T> {
         }
     }
 
-    // A run of refreshes of the same slot is one ordering barrier for
-    // unrelated paths. Never cross a different binding or action.
-    pub(super) fn window(&self, available: usize, same: impl Fn(&T, &T) -> bool) -> usize {
-        let Some(first) = self.jobs.front() else {
-            return 0;
-        };
-        let mut end = 0;
-        for job in self.jobs.iter().skip(1) {
-            end += job.ahead;
-            if end >= available || !same(&first.cursor, &job.cursor) {
-                return end.min(available);
+    // Snapshot only transitions preceding at least one candidate. Offsets
+    // are stable during path resolution because producers append at the tail.
+    pub(super) fn slots(
+        &self,
+        available: usize,
+        path: impl Fn(&T) -> String,
+    ) -> Vec<(usize, String)> {
+        let mut slots = Vec::new();
+        let mut offset = 0;
+        for job in &self.jobs {
+            offset += job.ahead;
+            if offset >= available {
+                break;
             }
+            slots.push((offset, path(&job.cursor)));
         }
-        available
+        slots
     }
 
     // Each bit represents one ordinary key in FIFO order. The caller has
@@ -160,8 +190,7 @@ impl<T: Clone> Pending<T> {
         more: bool,
         same: impl Fn(&T, &T) -> bool,
     ) {
-        let limit = self.window(outside.len(), &same);
-        outside[limit..].fill(false);
+        let limit = outside.len();
         let first = self.following(limit);
         if !more {
             outside[..first].fill(true);
@@ -353,7 +382,12 @@ mod tests {
         }
         assert!(q.push(2, blocked, 8192, same));
         assert_eq!(q.begin(blocked), (0, Some(1)));
-        let mut batch = [false, false, true];
+        let slots = Barriers::new(q.slots(3, |id| format!("\\slot{id}")));
+        let mut batch = [
+            slots.allows(0, r"\slot1"),
+            slots.allows(1, r"\slot1\child"),
+            slots.allows(2, r"\slot2"),
+        ];
         q.choose(&mut batch, false, same);
         assert_eq!(batch, [true, true, false]);
         q.finish(true, None);
@@ -390,13 +424,33 @@ mod tests {
 
     #[test]
     fn byos_slot_fences_only_same_path_and_descendants() {
-        let slot = r"\Média";
+        let slots = Barriers::new(vec![(0, r"\Média".into()), (0, r"\media".into())]);
         for path in [r"\MÉDIA", "\\Me\u{301}dia\\clip.mov", r"\Média\nested\file"] {
-            assert!(!outside_slot(slot, path));
+            assert!(!slots.allows(0, path));
         }
         for path in [r"\Média-local", r"\MÉDIAS\file", r"\其他", r"\"] {
-            assert!(outside_slot(slot, path));
+            assert!(slots.allows(0, path));
         }
-        assert!(outside_slot(r"\media", r"\media2"));
+        assert!(slots.allows(0, r"\media2"));
+    }
+
+    #[test]
+    fn byos_unrelated_work_also_passes_a_waiting_replacement() {
+        let mut q = Pending::default();
+        let same = |a: &usize, b: &usize| a == b;
+        assert!(q.push(1, 0, 4, same));
+        assert!(q.push(2, 1, 4, same));
+        assert_eq!(q.begin(3), (0, Some(1)));
+        let slots = Barriers::new(q.slots(3, |id| format!("\\slot{id}")));
+        assert!(slots.allows(0, r"\slot2"));
+        let mut batch = [
+            slots.allows(0, r"\slot1"),
+            slots.allows(1, r"\slot2\child"),
+            slots.allows(2, r"\other"),
+        ];
+        q.choose(&mut batch, true, same);
+        assert_eq!(batch, [false, false, true]);
+        q.finish(true, None);
+        assert_eq!(q.begin(2), (1, Some(2)));
     }
 }
