@@ -1908,6 +1908,16 @@ pub(crate) mod byos_policy {
             let mut policy = VolumeProtocol::baseline_for(backend);
             let mut peer = tests::make_session(true, false, 1);
             peer.capabilities = current_session_capabilities(backend);
+            // The debug fixture binary advertises both capabilities. Model
+            // the pre-activation peer explicitly, then upgrade it below.
+            #[cfg(feature = "test-byos")]
+            for roles in [
+                &mut peer.capabilities.read,
+                &mut peer.capabilities.write,
+                &mut peer.capabilities.maintain,
+            ] {
+                roles.retain(|name| !BYOS.contains(&name.as_str()));
+            }
             peer.build = "0.3.6".into();
             let inspect = |current: &VolumeProtocol, request: &CutoverRequest, session| {
                 evaluate_cutover_readiness(
@@ -1981,6 +1991,16 @@ pub(crate) mod byos_policy {
     fn explicit_activation_only_and_no_rollback() {
         for backend in [MetadataBackend::Postgres, MetadataBackend::RedisCompatible] {
             let legacy = ClientCapabilities::for_backend(backend);
+            #[cfg(feature = "test-byos")]
+            let legacy = {
+                let mut legacy = legacy;
+                for name in BYOS {
+                    assert!(legacy.read.remove(name));
+                    assert!(legacy.write.remove(name));
+                    assert!(legacy.maintain.remove(name));
+                }
+                legacy
+            };
             let (actor, steps) = fixture(backend);
             let mut policy = VolumeProtocol::baseline_for(backend);
             let operations = Operation::ALL;
