@@ -20,8 +20,9 @@ design. Native macOS and Windows behavior still needs qualification.
 
 ## Connect, refresh and disconnect
 
-These commands act on a live, writable mount on the same machine. The path is an
-absolute path inside that mount.
+Use an absolute path in a live mount on this machine. Connect and disconnect
+require a writable mount. Refresh also works on a read-only live mount for
+an attachment you can read. Snapshot mounts refuse all three commands.
 
 ```bash
 studiofs byos-connect <mounted-path> --endpoint <origin> --bucket <name> \
@@ -39,9 +40,12 @@ After an upload completes, open a new listing or look up the name again.
 Directory and file metadata are cached for up to five seconds on each mount.
 Run `studiofs byos-refresh` on the attachment root to clear this mount's
 listings, file metadata and omission report immediately. The next access
-contacts the provider. A refresh keeps the same attachment identity and
-does not change the source or other clients. Reopen or rewind an existing
-directory stream to start a fresh listing.
+contacts the provider. The attachment name accepts the same case and
+canonical Unicode equivalents as disconnect. A listing or metadata request
+that crosses refresh can retry once within its original deadline.
+A refresh preserves attachment identity and leaves the source and other
+clients unchanged. Reopen or rewind an existing directory stream to start a
+fresh listing.
 
 Disconnect removes the shared directory and its stored keys. It does not contact
 the source, so it also works when the source is gone or the keys are revoked.
@@ -86,11 +90,14 @@ path, ID, generation, bucket and prefix, and these fields:
 | | `suspended` | The attachment could not be checked against shared metadata recently. |
 
 `skipped incompatible names` counts hidden children in the last complete
-listing of each directory visited since refresh or reconnection. Repeating a
-listing replaces that directory's count. The two sides of a file/directory
-conflict count separately. All spellings in a case or canonical Unicode
-collision are hidden from listing and lookup. A unique spelling keeps the
-original object key. See the [entry name rules](platform-bridges.md#entry-name-rules).
+listing of each directory visited since refresh or reconnection. After 64
+distinct directories, status marks this count as partial. It covers the
+first 64 visited directories in relative path order, including those with
+no omissions. Repeating a listing replaces that directory's count.
+Both sides of a file/directory conflict count separately. All spellings in
+a case or canonical Unicode collision are hidden from listing and lookup.
+A unique spelling keeps the original object key. See the
+[entry name rules](platform-bridges.md#entry-name-rules).
 
 Status includes up to eight examples per attachment in directory order.
 Each gives a reason and a relative path, with a trailing slash for a directory.
@@ -146,7 +153,10 @@ treated as a fresh read or recalled by disconnect.
   fails. A recursive delete can still remove unprotected siblings before it
   fails. Ignore rules cannot turn the attachment into scratch storage.
 - A scan must finish within 256 provider pages and 8,192 children including
-  omissions. A larger root fails connect with `source_too_large`. An oversized
+  omissions. A decoded S3 key including its prefix may use at most 1,024
+  bytes. Each scan allows 2 MiB of child names including invalid names and
+  directory slashes, plus 2 MiB of continuation tokens with at most 64 KiB
+  per token. A larger root fails connect with `source_too_large`. An oversized
   mounted listing fails with `EFBIG` or `STATUS_FILE_TOO_LARGE` and returns
   no partial inventory. Each attachment holds up to 64 cached listings and
   64 cached file stats, with at most 65,536 stable inodes and 1,024 bytes
