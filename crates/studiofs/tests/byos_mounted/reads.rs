@@ -142,12 +142,20 @@ fn seeks(path: &str, media: &Media) {
 }
 
 fn protected(path: &str) {
+    // The synthetic owner-write bit is visible even though changes are refused.
+    assert!(
+        Command::new("test")
+            .args(["-w", path])
+            .status()
+            .unwrap()
+            .success()
+    );
     for (write, read, flags) in [
         (true, false, 0),
         (true, true, 0),
         (false, true, libc::O_TRUNC),
         (true, false, libc::O_APPEND),
-        (false, true, libc::O_APPEND),
+        (true, true, libc::O_APPEND),
     ] {
         let result = OpenOptions::new()
             .read(read)
@@ -161,6 +169,20 @@ fn protected(path: &str) {
             "write={write}, read={read}, flags={flags:#x}"
         );
     }
+    let mut append = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_APPEND)
+        .open(path)
+        .expect("O_APPEND alone does not request write access");
+    assert_eq!(
+        append.write(b"x").unwrap_err().raw_os_error(),
+        Some(libc::EBADF)
+    );
+    assert_eq!(append.metadata().unwrap().len(), SIZE as u64);
+    let mut start = [0; 4];
+    append.read_exact(&mut start).unwrap();
+    assert_eq!(start, [0, 1, 2, 3]);
+
     let chmod = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     assert_eq!(chmod.unwrap_err().raw_os_error(), Some(libc::EROFS));
 }

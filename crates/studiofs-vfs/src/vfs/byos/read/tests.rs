@@ -735,13 +735,32 @@ fn shared_projected_open_errors() {
             (OpenFlags::WRONLY, false),
             (OpenFlags::RDWR, false),
             (OpenFlags::APPEND, false),
-            (OpenFlags::RDONLY | OpenFlags::APPEND, false),
+            (OpenFlags::WRONLY | OpenFlags::APPEND, false),
+            (OpenFlags::RDWR | OpenFlags::APPEND, false),
             (OpenFlags::RDONLY, true),
         ] {
             assert!(
                 matches!(vfs.open_file(ino,flags,trunc),Err(VfsError::Io(e)) if e.kind()==ErrorKind::ReadOnlyFilesystem)
             );
         }
+        let append = vfs
+            .open_file(ino, OpenFlags::RDONLY | OpenFlags::APPEND, false)
+            .expect("read-only access takes precedence over append");
+        assert!(matches!(
+            vfs.write_fh(append, ino, 0, b"x").await,
+            Err(VfsError::Meta(
+                studiofs_meta::MetaError::AccessDenied { .. }
+            ))
+        ));
+        let mut last = [0; 5];
+        assert_eq!(
+            vfs.read_into_fh(append, ino, SIZE - 5, &mut last)
+                .await
+                .unwrap(),
+            5
+        );
+        assert_eq!(&last, b"wxyza");
+        vfs.release_fh(append).await.unwrap();
         assert!(
             matches!(vfs.open_file(view.root,OpenFlags::RDONLY,false),Err(VfsError::Io(e)) if e.kind()==ErrorKind::IsADirectory)
         );

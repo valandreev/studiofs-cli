@@ -63,9 +63,7 @@ pub(super) struct Handle<'a> {
 impl Projection<'_, S3> {
     // Inodes are never reused. Their registry owner pins the generation.
     async fn check_open(&self, ino: Ino, flags: OpenFlags, trunc: bool) -> VfsResult<()> {
-        // POSIX O_APPEND without an access mode arrives as RDONLY | APPEND.
-        // Reject append intent even on an otherwise read-only external open.
-        if flags.contains(OpenFlags::APPEND) || StudioVfs::write_access_requested(flags, trunc) {
+        if StudioVfs::write_access_requested(flags, trunc) {
             self.route(policy::Operation::Write(ino))?;
         }
         self.run(async |epoch| self.file_stat(epoch, ino).await.map(drop))
