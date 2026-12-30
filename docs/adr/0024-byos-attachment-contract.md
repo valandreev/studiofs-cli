@@ -154,12 +154,21 @@ Do not install a speculative local binding.
   Check a stale create even when normal directory merging would drop it and
   redirect private children to a new owner. If an old parent has disappeared,
   hold its pending edits without blocking unrelated work.
-  `byos_v1_recovery` retains held ranges and disjoint completed ranges across
-  reopen. Self replay matches the earliest eligible prefix by journal key
-  and saves disjoint completions with the replay position. A held range
-  prevents volume-wide acknowledgement. It does not block completed paths
-  or pruning of durably completed rows. These are local records. Ordinary volumes create none of these
-  tables and keep their existing redb layout.
+  The optional redb table `byos_v1_recovery` maps byte keys to postcard
+  records. Key 0 holds quarantined and completed half-open journal ranges.
+  Key 1 records local-only completions. Their rows still protect draft
+  bindings from foreign apply and cannot be reclaimed as shared writes.
+  Before dispatch, key 2 records the expected version, ordered event digest
+  and source ranges for each part of the single outstanding publication.
+  The shared head comparison reserves consecutive versions if the request
+  succeeds. Replay requires the same publisher, version and digest before
+  recovering a lost acknowledgement. It never infers an acknowledgement
+  from later edits with equal bytes. A crash before the durable dispatch
+  record cannot have sent the request. One redb transaction commits the
+  replay position, completed ranges and retirement of the dispatch record.
+  A held range pins the volume acknowledgement. Already published siblings
+  can complete and their rows can be pruned. Ordinary volumes create none
+  of these tables and keep their existing redb layout.
 * Disable new connects first if necessary. Keep disconnect available to
   authorized capable clients, retain all receipts and retired identities,
   and never deactivate either required capability after activation.

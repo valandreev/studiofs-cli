@@ -1332,6 +1332,10 @@ script. Check active slots and the retirement history. A winning attachment
 leaves the losing claim and dependent edits in the client's local journal.
 The optional [redb projection and recovery tables](adr/0024-byos-attachment-contract.md#encoding-replay-and-recovery)
 preserve the acknowledgement barrier while independent writes proceed.
+On an activated volume with held work, the client durably records the
+source ranges of each publication version before dispatch. Replay cannot
+acknowledge a later edit solely because it has the same encoded value.
+Local-only draft bindings retain their journal rows during sparse pruning.
 BYOS conflicts require explicit recovery. Keep the stopped client's complete
 metadata and payload caches together.
 `studiofs mupdate` refuses to run while a mount holds the
