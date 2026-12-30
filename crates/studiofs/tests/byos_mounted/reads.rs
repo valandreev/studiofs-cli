@@ -4,6 +4,7 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{Method, Request, Response, body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -142,12 +143,20 @@ fn seeks(path: &str, media: &Media) {
 }
 
 fn protected(path: &str) {
+    // The synthetic owner-write bit is visible even though changes are refused.
+    assert!(
+        Command::new("test")
+            .args(["-w", path])
+            .status()
+            .unwrap()
+            .success()
+    );
     for (write, read, flags) in [
         (true, false, 0),
         (true, true, 0),
         (false, true, libc::O_TRUNC),
         (true, false, libc::O_APPEND),
-        (false, true, libc::O_APPEND),
+        (true, true, libc::O_APPEND),
     ] {
         let result = OpenOptions::new()
             .read(read)
@@ -161,6 +170,20 @@ fn protected(path: &str) {
             "write={write}, read={read}, flags={flags:#x}"
         );
     }
+    let mut append = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_APPEND)
+        .open(path)
+        .expect("O_APPEND alone does not request write access");
+    assert_eq!(
+        append.write(b"x").unwrap_err().raw_os_error(),
+        Some(libc::EBADF)
+    );
+    assert_eq!(append.metadata().unwrap().len(), SIZE as u64);
+    let mut start = [0; 4];
+    append.read_exact(&mut start).unwrap();
+    assert_eq!(start, [0, 1, 2, 3]);
+
     let chmod = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     assert_eq!(chmod.unwrap_err().raw_os_error(), Some(libc::EROFS));
 }
@@ -226,23 +249,33 @@ except OSError as e:
     print(errno.errorcode[e.errno])
 "#;
     let expected = value.map_or_else(|| "detached".to_owned(), |byte| byte.to_string());
+    let shared_enabled = std::env::var("STUDIOFS_FUSE_DIRECT_IO_MMAP").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
     for flags in [libc::MAP_PRIVATE, libc::MAP_SHARED] {
         let output = Command::new("python3")
             .stdin(held.try_clone().unwrap())
             .args(["-I", "-c", script, &flags.to_string(), &expected])
             .output()
             .unwrap();
-        eprintln!(
-            "map {flags} {value:?}: {:?} {}",
-            output.status,
-            text(&output)
-        );
+        let result = text(&output);
+        let outcome = result.trim();
+        let success = output.status.success();
+        let valid = if flags == libc::MAP_SHARED && !shared_enabled {
+            success && outcome == "ENODEV"
+        } else if value.is_some() {
+            success && outcome == "mapped"
+        } else {
+            output.status.signal() == Some(libc::SIGBUS)
+                || (success && matches!(outcome, "ENOENT" | "EIO"))
+        };
         assert!(
-            output.status.success()
-                || (value.is_none() && output.status.signal() == Some(libc::SIGBUS)),
-            "map {flags} {value:?}: {:?} {}",
+            valid,
+            "map {flags} {expected}, shared enabled={shared_enabled}: {:?} {outcome}",
             output.status,
-            text(&output)
         );
     }
 }
@@ -372,7 +405,7 @@ fn mounted_reads(metadata: &str) {
                 .unwrap()
                 .into_iter()
                 .map(|e| e.path().to_owned())
-                .collect::<Vec<_>>()
+                .collect::<BTreeSet<_>>()
         })
     };
     let before = inventory();
@@ -380,17 +413,29 @@ fn mounted_reads(metadata: &str) {
     assert!(connected.status.success(), "{}", text(&connected));
     let path = a.path("footage/clip.mov");
     seeks(&path, &media);
-    assert_eq!(inventory(), before);
     protected(&path);
     eventually("peer sees clip", || {
         Path::new(&b.path("footage/clip.mov")).exists()
     });
-    assert_eq!(inventory(), before);
+    // Wait for the ordinary upload path to publish a single-block file written
+    // after the external reads. The other client has no local copy of its bytes.
+    let marker = b"ordinary publication after external reads";
+    fs::write(a.path("neighbour/marker"), marker).unwrap();
+    eventually("peer reads the published marker", || {
+        fs::read(b.path("neighbour/marker")).is_ok_and(|bytes| bytes == marker)
+    });
+    let published = inventory();
+    let first = published.difference(&before).next().expect("marker object");
+    let id = studiofs_data::object::parse_object_id_from_key(first).unwrap();
+    let mut expected = before;
+    expected.extend(studiofs_data::object::format_fragment_keys("objects/", id));
+    assert_eq!(published, expected, "only the marker may add primary keys");
+
     copies(&a, &b, &media);
     assert!(
         inventory()
             .iter()
-            .any(|key| key.starts_with("objects/") && !before.contains(key))
+            .any(|key| key.starts_with("objects/") && !published.contains(key))
     );
 }
 

@@ -101,11 +101,17 @@ in either direction fails. Use a copy command instead.
 
 S3 provides no POSIX permissions. The POSIX bridges show external regular
 files as `0644` so that `cp`, `cp -p` and `rsync -a` can create owner-writable
-copies. A check of the mode bits alone may suggest the source is writable.
-The source still refuses writes, append opens, truncation and permission
-changes. Its directories remain `0555`. The POSIX bridges return `EROFS`
-and the Windows bridge maps the refusal to `STATUS_MEDIA_WRITE_PROTECTED`.
-The kernel can return `EACCES` first when checking permissions.
+copies. For the mount owner, `access(W_OK)` and `test -w` can therefore
+report that an external file is writable. Directories remain `0555`.
+Every attempted change to the source, including a write-capable open,
+truncation or chmod, still fails with `EROFS` on POSIX. The kernel can
+return `EACCES` first when checking permissions. The Windows bridge maps
+the read-only refusal to `STATUS_MEDIA_WRITE_PROTECTED`.
+
+`O_RDONLY | O_APPEND` opens a read-only descriptor. Reads succeed and
+Linux rejects `write(2)` on that descriptor with `EBADF` before it reaches
+the filesystem. Both `O_WRONLY | O_APPEND` and `O_RDWR | O_APPEND` fail
+at open.
 
 For Linux applications that need to follow changes, use positioned reads.
 With the default [Linux direct I/O policy](platform-bridges.md#linux-bridge-studiofs-linux-fuse),
