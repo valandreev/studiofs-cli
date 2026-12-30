@@ -306,29 +306,6 @@ async fn range_limits_and_last_u64_chunk() {
 }
 
 #[tokio::test]
-async fn retired_generation_reclaims_in_batches_after_reopen() {
-    let (root, c, a) = setup();
-    let next = attachment(2);
-    let mut s = Fake::new(8);
-    for i in 0..15 {
-        s.key = i.to_string();
-        // Exercise more than one batch in a single cache.
-        c.read(&a, &s, 0..1, sample).await.unwrap();
-    }
-    c.read(&next, &s, 0..1, sample).await.unwrap();
-    drop(c);
-    let c = RangeCache::open(root.path(), 64 * M, 64).unwrap();
-    a.retire();
-    assert!(c.reclaim_retired(&a).await.unwrap());
-    assert_eq!(c.usage(), 8 * 40);
-    assert!(!c.reclaim_retired(&a).await.unwrap());
-    assert_eq!(c.usage(), 40);
-    assert!(c.reclaim_retired(&next).await.is_err());
-    c.read(&next, &s, 0..1, sample).await.unwrap();
-    assert_eq!(s.calls().len(), 16);
-}
-
-#[tokio::test]
 async fn restart_finishes_interrupted_reclaim_without_retired_gate() {
     let (root, c, a) = setup();
     let next = attachment(2);
@@ -355,4 +332,27 @@ async fn restart_finishes_interrupted_reclaim_without_retired_gate() {
         c.read(live, &s, 0..1, sample).await.unwrap();
     }
     assert!(s.calls().is_empty());
+}
+
+#[tokio::test]
+async fn retired_generation_reclaims_in_batches_after_reopen() {
+    let (root, c, a) = setup();
+    let next = attachment(2);
+    let mut s = Fake::new(8);
+    for i in 0..15 {
+        s.key = i.to_string();
+        // Exercise more than one batch in a single cache.
+        c.read(&a, &s, 0..1, sample).await.unwrap();
+    }
+    c.read(&next, &s, 0..1, sample).await.unwrap();
+    drop(c);
+    let c = RangeCache::open(root.path(), 64 * M, 64).unwrap();
+    a.retire();
+    assert!(c.reclaim_retired(&a).await.unwrap());
+    assert_eq!(c.usage(), 8 * 40);
+    assert!(!c.reclaim_retired(&a).await.unwrap());
+    assert_eq!(c.usage(), 40);
+    assert!(c.reclaim_retired(&next).await.is_err());
+    c.read(&next, &s, 0..1, sample).await.unwrap();
+    assert_eq!(s.calls().len(), 16);
 }
