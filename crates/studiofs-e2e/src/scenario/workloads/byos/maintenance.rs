@@ -225,18 +225,20 @@ mod tests {
     #[test]
     fn backup_early_exit_publishes_redacted_stderr_artifact() -> anyhow::Result<()> {
         const CHILD_ENV: &str = "STUDIOFS_BYOS_BACKUP_STDERR_TEST_CHILD";
-        const SECRET: &str = "byos-test-secret-key";
+        const ACCESS: &str = "byos/access-key";
+        const SECRET: &str = "byos+secret/key";
         const DSN_PASSWORD: &str = "byos-test-dsn-pass";
 
         if std::env::var(CHILD_ENV).as_deref() == Ok("1") {
             eprintln!(
-                "Error: backup requires local APFS with ownership enabled (secret={SECRET}, dsn=postgres://user:{DSN_PASSWORD}@127.0.0.1:5432/db)"
+                "Error: backup requires local APFS with ownership enabled (access=byos%2faccess-key, secret={SECRET}, encoded_secret=byos%2bsecret%2fkey, dsn=postgres://user:{DSN_PASSWORD}@127.0.0.1:5432/db)"
             );
             std::process::exit(1);
         }
 
         let dir = studiofs_test_support::workspace_target_tempdir("byos-backup-stderr-");
         let mut config = super::super::super::super::tests::_test_config(dir.path());
+        config.s3.access_key = ACCESS.into();
         config.s3.secret_key = SECRET.into();
         config.meta_dsn = format!("postgres://user:{DSN_PASSWORD}@127.0.0.1:5432/db");
 
@@ -262,15 +264,23 @@ mod tests {
             "error should include redacted stderr diagnostic: {rendered}"
         );
         assert!(
-            !rendered.contains(SECRET) && !rendered.contains(DSN_PASSWORD),
+            !rendered.contains(ACCESS)
+                && !rendered.contains("byos%2faccess-key")
+                && !rendered.contains(SECRET)
+                && !rendered.contains("byos%2bsecret%2fkey")
+                && !rendered.contains(DSN_PASSWORD),
             "error must not leak credentials: {rendered}"
         );
 
         let stderr_log = fs::read_to_string(dir.path().join("backup.stderr.log"))?;
         assert!(stderr_log.contains("backup requires local APFS with ownership enabled"));
+        assert!(stderr_log.contains("<redacted-access-key>"));
         assert!(stderr_log.contains("<redacted-secret-key>"));
         assert!(stderr_log.contains("<redacted-dsn>"));
+        assert!(!stderr_log.contains(ACCESS));
+        assert!(!stderr_log.contains("byos%2faccess-key"));
         assert!(!stderr_log.contains(SECRET));
+        assert!(!stderr_log.contains("byos%2bsecret%2fkey"));
         assert!(!stderr_log.contains(DSN_PASSWORD));
         Ok(())
     }

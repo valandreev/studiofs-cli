@@ -127,13 +127,15 @@ fn snapshot_diagnostics_redact_normalized_and_encoded_credentials() {
     config.meta_dsn = "postgres://studiofs:p%40ss%20word@127.0.0.1:25432".to_string();
     let mixed_diagnostic = redact_diagnostics(
         &config,
-        "postgres://studiofs:p%40ss%20word@db; postgres://studiofs:p@ss%20word@db; postgres://studiofs:p@ss word@db; access%2Fkey; secret%2Bkey",
+        "postgres://studiofs:p%40ss%20word@db; postgres://studiofs:p@ss%20word@db; postgres://studiofs:p@ss word@db; access%2Fkey; access%2fkey; secret%2Bkey; secret%2bkey",
     );
     assert!(!mixed_diagnostic.contains("p%40ss%20word"));
     assert!(!mixed_diagnostic.contains("p@ss%20word"));
     assert!(!mixed_diagnostic.contains("p@ss word"));
     assert!(!mixed_diagnostic.contains("access%2Fkey"));
+    assert!(!mixed_diagnostic.contains("access%2fkey"));
     assert!(!mixed_diagnostic.contains("secret%2Bkey"));
+    assert!(!mixed_diagnostic.contains("secret%2bkey"));
 
     config.meta_dsn = "postgres://studiofs:%C3%A9@127.0.0.1:25432".to_string();
     let diagnostic = redact_diagnostics(

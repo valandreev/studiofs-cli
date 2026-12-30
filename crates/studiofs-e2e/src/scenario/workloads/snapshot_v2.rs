@@ -1081,22 +1081,22 @@ pub(in crate::scenario) fn redact_diagnostics(
     text: &str,
 ) -> String {
     let mut redacted = redact_dsn_diagnostics(&config.meta_dsn, text);
-    redact_value(
+    redact_encoded_variants(
         &mut redacted,
         &config.s3.access_key,
         "<redacted-access-key>",
     );
-    redact_value(
+    redact_encoded_variants(
         &mut redacted,
         &config.s3.secret_key,
         "<redacted-secret-key>",
     );
-    redact_value(
+    redact_encoded_variants(
         &mut redacted,
         &percent_encode(config.s3.access_key.as_bytes()),
         "<redacted-access-key>",
     );
-    redact_value(
+    redact_encoded_variants(
         &mut redacted,
         &percent_encode(config.s3.secret_key.as_bytes()),
         "<redacted-secret-key>",
