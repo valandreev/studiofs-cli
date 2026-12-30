@@ -579,7 +579,12 @@ enum PublicationCase {
     SplitParent,
     HeldRename,
     QueuedXattr,
+    ReplaceSinglePage,
     ReplacePages,
+    StaleRmdir,
+    StaleRename,
+    AliasMove,
+    AliasSplit,
     FoldCreate,
     FoldDelete,
     FoldRename,
@@ -605,7 +610,12 @@ fn publication_case(server: &str, case: PublicationCase) {
         case,
         PublicationCase::Split
             | PublicationCase::SplitParent
+            | PublicationCase::ReplaceSinglePage
             | PublicationCase::ReplacePages
+            | PublicationCase::StaleRmdir
+            | PublicationCase::StaleRename
+            | PublicationCase::AliasMove
+            | PublicationCase::AliasSplit
             | PublicationCase::FoldCreate
             | PublicationCase::FoldDelete
             | PublicationCase::FoldRename
@@ -617,10 +627,15 @@ fn publication_case(server: &str, case: PublicationCase) {
         // The child has its own static mutex. Serialize it here with all
         // in-process provisioning against the same disposable controller.
         let fixture = FIXTURE.lock().unwrap();
+        let (batches, bytes) = if matches!(case, PublicationCase::ReplaceSinglePage) {
+            ("64", "8388608")
+        } else {
+            ("1", "60000")
+        };
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .env("SFS_SPLIT_TEST", "1")
-            .env("STUDIOFS_PG_SYNC_MAX_BATCHES_PER_PAGE", "1")
-            .env("STUDIOFS_PG_SYNC_MAX_RESPONSE_BYTES_PER_PAGE", "60000")
+            .env("STUDIOFS_PG_SYNC_MAX_BATCHES_PER_PAGE", batches)
+            .env("STUDIOFS_PG_SYNC_MAX_RESPONSE_BYTES_PER_PAGE", bytes)
             .args([
                 "--exact",
                 std::thread::current().name().unwrap(),
@@ -967,6 +982,156 @@ fn publication_case(server: &str, case: PublicationCase) {
             assert_eq!(a.get_attr(parent).unwrap().nlink, 3);
             assert_eq!(b.get_attr(parent).unwrap().nlink, 4);
         }
+        PublicationCase::StaleRmdir
+        | PublicationCase::StaleRename
+        | PublicationCase::AliasMove
+        | PublicationCase::AliasSplit => {
+            let alias = matches!(
+                case,
+                PublicationCase::AliasMove | PublicationCase::AliasSplit
+            );
+            let remove = matches!(case, PublicationCase::StaleRmdir);
+            let split = matches!(case, PublicationCase::AliasSplit);
+            let old = if alias {
+                None
+            } else {
+                let ino = a.create_dir(parent, b"Foo", 0, 0, 0o755).unwrap().ino;
+                a.flush_metadata().unwrap();
+                b.sync_metadata().unwrap();
+                Some(ino)
+            };
+            store
+                .attach(&request(parent, b"reserved"), &free, sealer())
+                .unwrap();
+            let reserved = b.create_dir(parent, b"reserved", 0, 0, 0o755).unwrap().ino;
+            b.flush_metadata().unwrap();
+            assert!(b.pg_sync_diagnostics().byos_quarantined_events > 0);
+
+            // B still sees the old inode or an empty slot while A
+            // publishes the new owner of Foo.
+            let root_links = a.get_attr(ROOT_INO).unwrap().nlink;
+            if !alias {
+                a.rmdir(parent, b"Foo").unwrap();
+            }
+            let canonical = a.create_dir(parent, b"Foo", 41, 42, 0o710).unwrap().ino;
+            let child = alias.then(|| a.create_dir(canonical, b"child", 0, 0, 0o755).unwrap().ino);
+            a.flush_metadata().unwrap();
+            assert_ne!(Some(canonical), old);
+
+            let pad = |i| {
+                for j in 0..2 {
+                    b.set_xattr(
+                        ROOT_INO,
+                        format!("user.pad{i}{j}").as_bytes(),
+                        &vec![42; 36000],
+                        0,
+                    )
+                    .unwrap();
+                }
+            };
+            if alias {
+                let spelling: &[u8] = if split { b"Foo" } else { b"foo" };
+                b.create_dir(parent, spelling, 0, 0, 0o755).unwrap();
+                if split {
+                    pad(0);
+                }
+                b.rename(parent, spelling, ROOT_INO, b"moved").unwrap();
+            } else if remove {
+                b.rmdir(parent, b"Foo").unwrap();
+            } else {
+                b.rename(parent, b"Foo", ROOT_INO, b"moved").unwrap();
+            }
+            pad(1);
+            let sibling = b.create_dir(parent, b"later", 0, 0, 0o755).unwrap().ino;
+            interrupt_publication(false);
+            assert!(
+                b.flush_metadata()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixture stopped")
+            );
+
+            let check = |peer: &dyn MetaEngine, moved: bool, later: bool, private: bool| {
+                let mut names = peer
+                    .readdir(parent)
+                    .unwrap()
+                    .into_iter()
+                    .map(|d| (d.name, d.ino))
+                    .collect::<Vec<_>>();
+                names.sort();
+                let mut expected = Vec::new();
+                if !moved || (!alias && !remove) {
+                    expected.push((b"Foo".to_vec(), canonical));
+                }
+                if later {
+                    expected.push((b"later".to_vec(), sibling));
+                }
+                if private {
+                    expected.push((b"reserved".to_vec(), reserved));
+                }
+                assert_eq!(names, expected);
+                assert_eq!(
+                    peer.get_attr(parent).unwrap().nlink,
+                    2 + u32::try_from(names.len()).unwrap()
+                );
+                assert_eq!(
+                    peer.get_attr(ROOT_INO).unwrap().nlink,
+                    root_links + u32::from(moved && !remove)
+                );
+                if moved && !remove {
+                    assert_eq!(
+                        peer.lookup(ROOT_INO, b"moved").unwrap().ino,
+                        old.unwrap_or(canonical)
+                    );
+                }
+                if let Some(child) = child {
+                    assert_eq!(peer.lookup(canonical, b"child").unwrap().ino, child);
+                    let attr = peer.get_attr(canonical).unwrap();
+                    assert_eq!(attr.parent, if moved { ROOT_INO } else { parent });
+                    assert_eq!(
+                        (attr.uid, attr.gid, attr.mode, attr.nlink),
+                        (41, 42, 0o710, 3)
+                    );
+                }
+            };
+            let head = || a.pg_sync_diagnostics().local_applied_version.unwrap();
+            let initial = head();
+            let mut pages = 0;
+            let mut observed = Vec::new();
+            for _ in 0..8 {
+                a.sync_metadata_for_invalidation_poll().unwrap();
+                if head() == initial + pages {
+                    break;
+                }
+                pages += 1;
+                assert_eq!(head(), initial + pages);
+                let later = a.lookup(parent, b"later").is_ok();
+                let moved = remove || a.lookup(ROOT_INO, b"moved").is_ok();
+                check(&*a, moved, later, false);
+                observed.push((moved, later));
+            }
+            observed.dedup();
+            let mut expected = vec![(true, false), (true, true)];
+            if split {
+                expected.insert(0, (false, false));
+            }
+            assert_eq!(observed, expected);
+            b.sync_metadata().unwrap();
+            b.flush_metadata().unwrap();
+            check(&*b, true, true, true);
+            b.prepare_for_close().unwrap();
+            drop(b);
+            let b = client(&path, &fmt, &checkpoint);
+            b.sync_metadata().unwrap();
+            check(&*b, true, true, true);
+            let c = client(&tmp.path().join("c"), &fmt, &checkpoint);
+            c.sync_metadata().unwrap();
+            check(&*c, true, true, false);
+            b.prepare_for_close().unwrap();
+            c.prepare_for_close().unwrap();
+            a.prepare_for_close().unwrap();
+            return;
+        }
         PublicationCase::FoldCreate
         | PublicationCase::FoldDelete
         | PublicationCase::FoldRename
@@ -1081,7 +1246,7 @@ fn publication_case(server: &str, case: PublicationCase) {
                 assert_eq!(*links, u32::try_from(names.len()).unwrap() + 2);
             }
         }
-        PublicationCase::ReplacePages => {
+        PublicationCase::ReplacePages | PublicationCase::ReplaceSinglePage => {
             store
                 .attach(&request(parent, b"reserved"), &free, sealer())
                 .unwrap();
@@ -1126,10 +1291,26 @@ fn publication_case(server: &str, case: PublicationCase) {
             b.flush_metadata().unwrap();
             let c = client(&tmp.path().join("c"), &fmt, &checkpoint);
             c.sync_metadata().unwrap();
-            for peer in [&b, &c] {
-                assert!(peer.readdir(q).unwrap().is_empty());
-                assert_eq!(peer.get_attr(q).unwrap().nlink, 2);
+            let target = c.pg_sync_diagnostics().local_applied_version;
+            let max_pages = if matches!(case, PublicationCase::ReplaceSinglePage) {
+                1
+            } else {
+                16
+            };
+            for _ in 0..max_pages {
+                a.sync_metadata_for_invalidation_poll().unwrap();
+                if a.pg_sync_diagnostics().local_applied_version == target {
+                    break;
+                }
             }
+            assert_eq!(a.pg_sync_diagnostics().local_applied_version, target);
+            for peer in [&a, &b, &c] {
+                assert!(peer.readdir(q).unwrap().is_empty());
+            }
+            assert_eq!(
+                [&a, &b, &c].map(|peer| peer.get_attr(q).unwrap().nlink),
+                [2, 2, 2]
+            );
             assert_eq!(b.get_attr(parent).unwrap().nlink, 3);
             assert_eq!(c.get_attr(parent).unwrap().nlink, 2);
             b.prepare_for_close().unwrap();
@@ -1426,6 +1607,56 @@ publication!(
     publication_valkey_parent_split_pages,
     "ATTACHMENTS_VALKEY_URL",
     SplitParent
+);
+publication!(
+    publication_pg_binding_stale_rmdir,
+    "ATTACHMENTS_PG_URL",
+    StaleRmdir
+);
+publication!(
+    publication_pg_binding_stale_rename,
+    "ATTACHMENTS_PG_URL",
+    StaleRename
+);
+publication!(
+    publication_pg_binding_alias_move,
+    "ATTACHMENTS_PG_URL",
+    AliasMove
+);
+publication!(
+    publication_pg_binding_alias_split,
+    "ATTACHMENTS_PG_URL",
+    AliasSplit
+);
+publication!(
+    publication_valkey_binding_stale_rmdir,
+    "ATTACHMENTS_VALKEY_URL",
+    StaleRmdir
+);
+publication!(
+    publication_valkey_binding_stale_rename,
+    "ATTACHMENTS_VALKEY_URL",
+    StaleRename
+);
+publication!(
+    publication_valkey_binding_alias_move,
+    "ATTACHMENTS_VALKEY_URL",
+    AliasMove
+);
+publication!(
+    publication_valkey_binding_alias_split,
+    "ATTACHMENTS_VALKEY_URL",
+    AliasSplit
+);
+publication!(
+    publication_pg_replace_single_page,
+    "ATTACHMENTS_PG_URL",
+    ReplaceSinglePage
+);
+publication!(
+    publication_valkey_replace_single_page,
+    "ATTACHMENTS_VALKEY_URL",
+    ReplaceSinglePage
 );
 publication!(publication_pg_fold_create, "ATTACHMENTS_PG_URL", FoldCreate);
 publication!(publication_pg_fold_delete, "ATTACHMENTS_PG_URL", FoldDelete);

@@ -262,7 +262,17 @@ pub(crate) fn split_projected_event_batches(
         let would_exceed = batch_response_bytes
             .checked_add(group_response_bytes)
             .is_none_or(|bytes| bytes > max_response_bytes);
-        if !batch_events.is_empty() && would_exceed {
+        // Replay reconciles serving renames against the final base of
+        // each batch. If a replacement moves again in the same batch,
+        // the displaced mirror can survive until after the parent count
+        // is refreshed. Finish the replacement first, even when the
+        // next batch fits in the same replay page.
+        let replaced_directory = protect_directories
+            && matches!(batch_events.last(), Some(EncodedEvent {
+                event: MetaEvent::RenameEntry { entry, displaced_remove_attr_ino: Some(_), .. },
+                ..
+            }) if entry.kind == crate::FileType::Directory);
+        if !batch_events.is_empty() && (would_exceed || replaced_directory) {
             batches.push(EncodedEventBatch {
                 events: std::mem::take(&mut batch_events),
                 payload_bytes: batch_payload_bytes,

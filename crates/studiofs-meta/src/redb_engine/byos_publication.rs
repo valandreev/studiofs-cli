@@ -855,7 +855,8 @@ impl RedbMetaEngine {
         let base = tx.open_table(BASE_DENTRIES_TABLE).map_err(recovery_error)?;
         enum Binding<'a> {
             Set(&'a [u8], &'a DirEntryValue),
-            Remove(&'a [u8], Option<Ino>),
+            Source(&'a [u8], Ino),
+            Remove(&'a [u8]),
         }
         let mut directories = HashMap::<Ino, HashMap<Vec<u8>, Ino>>::new();
         let mut links = |ino: Ino, change: Option<Binding<'_>>| -> MetaResult<u32> {
@@ -874,12 +875,12 @@ impl RedbMetaEngine {
                 Some(Binding::Set(name, entry)) if entry.kind == FileType::Directory => {
                     names.insert(name.to_vec(), entry.ino);
                 }
-                Some(Binding::Remove(name, Some(ino))) if names.get(name) != Some(&ino) => {
+                Some(Binding::Source(name, ino)) if names.get(name) != Some(&ino) => {
                     // A stale or differently spelled source is removed by
                     // inode. Never remove an unrelated case sibling.
                     names.retain(|_, child| *child != ino);
                 }
-                Some(Binding::Remove(name, _) | Binding::Set(name, _)) => {
+                Some(Binding::Remove(name) | Binding::Source(name, _) | Binding::Set(name, _)) => {
                     names.remove(name);
                 }
                 None => (),
@@ -911,7 +912,13 @@ impl RedbMetaEngine {
                     }
                     RemoveAttr { ino } => removed = Some(*ino),
                     RemoveEntry { parent, name } => {
-                        links(*parent, Some(Binding::Remove(name, removed)))?;
+                        // Replay retires the inode and then unconditionally
+                        // unlinks this exact key, even after replacement.
+                        // A dropped alias row never reaches either step.
+                        if let Some(ino) = removed {
+                            links(*parent, Some(Binding::Source(name, ino)))?;
+                        }
+                        links(*parent, Some(Binding::Remove(name)))?;
                     }
                     RenameEntry {
                         parent,
@@ -921,21 +928,33 @@ impl RedbMetaEngine {
                         entry,
                         ..
                     } => {
-                        links(*parent, Some(Binding::Remove(name, Some(entry.ino))))?;
+                        links(*parent, Some(Binding::Source(name, entry.ino)))?;
                         links(*new_parent, Some(Binding::Set(new_name, entry)))?;
                     }
                     _ => (),
                 }
             }
-            let mut correct = |attr: &mut InodeAttr| -> MetaResult<()> {
+            let mut correct = |attr: &mut InodeAttr, ino: Ino| -> MetaResult<()> {
                 if attr.kind == FileType::Directory {
-                    attr.nlink = links(attr.ino, None)?;
+                    if ino != attr.ino {
+                        // Replay rewrites only a moved directory's identity.
+                        // Keep the raw journal keys, but move the canonical
+                        // owner's directory, including its existing children.
+                        let inodes = tx.open_table(BASE_INODES_TABLE).map_err(recovery_error)?;
+                        if let Some(mut shared) = Self::get_attr_from_opened_table(&inodes, ino)? {
+                            shared.ino = attr.ino;
+                            shared.parent = attr.parent;
+                            shared.ctime = shared.ctime.max(attr.ctime);
+                            *attr = shared;
+                        }
+                    }
+                    attr.nlink = links(ino, None)?;
                 }
                 Ok(())
             };
-            for event in &mut events[start..end] {
+            for (offset, event) in events[start..end].iter_mut().enumerate() {
                 match event {
-                    SetAttr { attr } => correct(attr)?,
+                    SetAttr { attr } => correct(attr, attr.ino)?,
                     RenameEntry {
                         old_parent_attr,
                         new_parent_attr,
@@ -943,15 +962,22 @@ impl RedbMetaEngine {
                         displaced_set_attr,
                         ..
                     } => {
-                        for attr in [
-                            old_parent_attr,
-                            new_parent_attr,
-                            moved_dir_attr,
-                            displaced_set_attr,
-                        ] {
+                        // Replay drops alias parent and displaced attributes.
+                        // Only moved_dir_attr can be retargeted to another ino.
+                        for attr in [old_parent_attr, new_parent_attr, displaced_set_attr] {
                             if let Some(attr) = attr.as_mut() {
-                                correct(attr)?;
+                                correct(attr, attr.ino)?;
                             }
+                        }
+                        if let Some(attr) = moved_dir_attr.as_mut() {
+                            let ino = match rewritten.get(&(start + offset)) {
+                                Some(Some(RenameEntry {
+                                    moved_dir_attr: resolved,
+                                    ..
+                                })) => resolved.as_ref().as_ref().map_or(attr.ino, |dir| dir.ino),
+                                _ => attr.ino,
+                            };
+                            correct(attr, ino)?;
                         }
                     }
                     _ => (),
