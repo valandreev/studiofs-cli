@@ -388,19 +388,15 @@ impl Run<'_> {
         }
         let copy = self.path(0, COPY)?;
         let proxy = self.path(0, PROXY)?;
-        run_bounded_mounted_io(
-            "read ordinary peer outputs",
-            self.remaining()?,
-            move || {
-                let read = |path| fs::read(path).map(|data| digest(&data));
-                match read(copy).and_then(|a| Ok(Observation::Ordinary(a, read(proxy)?))) {
-                    Err(e) if step == Published && e.kind() == io::ErrorKind::NotFound => {
-                        Ok(Observation::Pending)
-                    }
-                    result => result,
+        run_bounded_mounted_io("read ordinary peer outputs", self.remaining()?, move || {
+            let read = |path| fs::read(path).map(|data| digest(&data));
+            match read(copy).and_then(|a| Ok(Observation::Ordinary(a, read(proxy)?))) {
+                Err(e) if step == Published && e.kind() == io::ErrorKind::NotFound => {
+                    Ok(Observation::Pending)
                 }
-            },
-        )
+                result => result,
+            }
+        })
     }
 
     fn step(&mut self, step: Step) -> ResultOf<Observation> {
