@@ -308,6 +308,20 @@ impl AttachmentStore for Peer {
     }
 }
 
+#[test]
+fn live_range_budget_is_five_percent_with_floor_and_ceiling() {
+    for (size, expected) in [
+        (128 << 20, 64 << 20),
+        (5 << 30, 256 << 20),
+        (u64::MAX, 1 << 30),
+    ] {
+        assert_eq!(
+            Control::new(Path::new("cache"), size).cache_budget,
+            expected
+        );
+    }
+}
+
 fn keys() -> Credentials {
     Credentials::new(ACCESS.as_bytes(), SECRET.as_bytes()).unwrap()
 }

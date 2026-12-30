@@ -63,7 +63,9 @@ pub(super) struct Handle<'a> {
 impl Projection<'_, S3> {
     // Inodes are never reused. Their registry owner pins the generation.
     async fn check_open(&self, ino: Ino, flags: OpenFlags, trunc: bool) -> VfsResult<()> {
-        if StudioVfs::write_access_requested(flags, trunc) {
+        // POSIX O_APPEND without an access mode arrives as RDONLY | APPEND.
+        // Reject append intent even on an otherwise read-only external open.
+        if flags.contains(OpenFlags::APPEND) || StudioVfs::write_access_requested(flags, trunc) {
             self.route(policy::Operation::Write(ino))?;
         }
         self.run(async |epoch| self.file_stat(epoch, ino).await.map(drop))
@@ -214,6 +216,12 @@ impl From<ReadError> for VfsError {
 }
 
 impl StudioVfs {
+    /// Whether an inode belongs to the reserved external attachment range.
+    /// This identifies the projection only and grants no access to it.
+    pub fn is_external_inode(ino: Ino) -> bool {
+        contains(ino)
+    }
+
     fn projected_file(&self, ino: Ino) -> VfsResult<(Projection<'_, S3>, &RangeCache)> {
         // A snapshot never resolves live attachments, even by a known inode.
         if self.snapshot_roots.is_some() {

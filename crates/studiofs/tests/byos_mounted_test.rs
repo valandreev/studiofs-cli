@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 use studiofs_meta::{RedbMetaEngine, contract_harness::attachments, engine::MetaFormat};
 use uuid::Uuid;
 
+#[path = "byos_mounted/reads.rs"]
+mod reads;
+
 const CONVERGENCE: Duration = Duration::from_secs(60);
 
 fn required_env(key: &str) -> String {
@@ -208,6 +211,72 @@ fn files_under(root: &Path, visit: &mut impl FnMut(&Path)) {
     }
 }
 
+fn activated_pair(
+    root: &Path,
+    volume: &str,
+    metadata: &str,
+    runtime: &tokio::runtime::Runtime,
+    source: &Source,
+) -> (Client, Client) {
+    let endpoint = required_env("STUDIOFS_S3_ENDPOINT");
+    let bucket = required_env("STUDIOFS_S3_BUCKET");
+    let access = required_env("STUDIOFS_S3_ACCESS_KEY");
+    let secret = required_env("STUDIOFS_S3_SECRET_KEY");
+    let mut a = Client::new(root.join("a"), volume);
+    let mut b = Client::new(root.join("b"), volume);
+    a.expect(&[
+        "init",
+        volume,
+        "--endpoint",
+        &endpoint,
+        "--bucket",
+        &bucket,
+        "--access-key",
+        &access,
+        "--secret-key",
+        &secret,
+        "--meta",
+        metadata,
+    ]);
+
+    let mut databases = Vec::new();
+    files_under(&a.root.join("client"), &mut |path| {
+        if path.extension().is_some_and(|ext| ext == "db") {
+            databases.push(path.to_owned());
+        }
+    });
+    let format = databases
+        .iter()
+        .find_map(|path| RedbMetaEngine::open(path).ok()?.get_format_info().ok())
+        .expect("the client database names the shared volume");
+
+    // An ordinary volume refuses before the source or the keys matter.
+    a.mount();
+    let refused = a.connect("footage", source, &secret);
+    assert!(!refused.status.success());
+    assert!(text(&refused).contains("not enabled"), "{}", text(&refused));
+    // Activation needs a checkpoint, and only a mount publishes the first one.
+    std::fs::create_dir(a.path("tree")).expect("create a future attachment parent");
+    std::fs::create_dir(a.path("neighbour")).expect("create a neighbour");
+
+    eventually("the mount publishes a checkpoint", || {
+        runtime
+            .block_on(attachments::attachment_checkpoint_published(
+                metadata, &format,
+            ))
+            .expect("inspect the disposable volume")
+    });
+    a.umount();
+    runtime
+        .block_on(attachments::activate_attachments(metadata, &format))
+        .expect("activate the disposable volume");
+
+    b.expect(&["discover", volume, "--meta", metadata]);
+    a.mount();
+    b.mount();
+    (a, b)
+}
+
 fn mounted_contract(metadata: &str) {
     let temp = studiofs_test_support::workspace_target_tempdir("byos-mounted-");
     let volume = format!("byos-{}", Uuid::new_v4().simple());
@@ -244,58 +313,7 @@ fn mounted_contract(metadata: &str) {
         objects.write("day1/note.txt", "take 4").await.expect("put");
     });
 
-    let mut a = Client::new(temp.path().join("a"), &volume);
-    let mut b = Client::new(temp.path().join("b"), &volume);
-    a.expect(&[
-        "init",
-        &volume,
-        "--endpoint",
-        &endpoint,
-        "--bucket",
-        &bucket,
-        "--access-key",
-        &access,
-        "--secret-key",
-        &secret,
-        "--meta",
-        metadata,
-    ]);
-
-    let mut databases = Vec::new();
-    files_under(&a.root.join("client"), &mut |path| {
-        if path.extension().is_some_and(|ext| ext == "db") {
-            databases.push(path.to_owned());
-        }
-    });
-    let format = databases
-        .iter()
-        .find_map(|path| RedbMetaEngine::open(path).ok()?.get_format_info().ok())
-        .expect("the client database names the shared volume");
-
-    // An ordinary volume refuses before the source or the keys matter.
-    a.mount();
-    let refused = a.connect("footage", &source, &secret);
-    assert!(!refused.status.success());
-    assert!(text(&refused).contains("not enabled"), "{}", text(&refused));
-    // Activation needs a checkpoint, and only a mount publishes the first one.
-    std::fs::create_dir(a.path("tree")).expect("create a future attachment parent");
-    std::fs::create_dir(a.path("neighbour")).expect("create a neighbour");
-
-    eventually("the mount publishes a checkpoint", || {
-        runtime
-            .block_on(attachments::attachment_checkpoint_published(
-                metadata, &format,
-            ))
-            .expect("inspect the disposable volume")
-    });
-    a.umount();
-    runtime
-        .block_on(attachments::activate_attachments(metadata, &format))
-        .expect("activate the disposable volume");
-
-    b.expect(&["discover", &volume, "--meta", metadata]);
-    a.mount();
-    b.mount();
+    let (mut a, mut b) = activated_pair(temp.path(), &volume, metadata, &runtime, &source);
     std::fs::write(a.path("neighbour/kept.txt"), "kept").expect("write a neighbour");
 
     // Refusals leave the path free and no attachment behind.
@@ -407,13 +425,16 @@ fn mounted_contract(metadata: &str) {
 #[test]
 #[ignore = "requires disposable PostgreSQL and S3 servers and fusermount3"]
 fn two_mounts_connect_and_disconnect_over_postgres() {
+    mounted_contract(&postgres_dsn());
+}
+
+fn postgres_dsn() -> String {
     let raw = required_env("STUDIOFS_TEST_PG_DSN");
-    let dsn = tokio::runtime::Runtime::new()
+    tokio::runtime::Runtime::new()
         .expect("build a runtime")
         .block_on(studiofs_meta::ensure_studiofs_database(&raw))
         .unwrap_or_else(|_| panic!("connect to the PostgreSQL test service"))
-        .metadata_dsn;
-    mounted_contract(&dsn);
+        .metadata_dsn
 }
 
 #[test]

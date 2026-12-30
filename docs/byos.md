@@ -98,6 +98,43 @@ Bytes outside ASCII letters, digits and `-._/` use `%HH` escapes. For example,
 `bad%3F` ends in a question mark. Long examples end in `...` and take at most
 160 bytes including the reason.
 
+## Reading and copying in test builds
+
+A seek changes the next read offset. Reading fetches only the needed 4 MiB
+chunks, including a shorter final chunk. A request that crosses a chunk
+boundary can fetch adjacent chunks together. A warm read can use the local
+cache without another payload request. It still checks access, the attachment
+generation and the current cached object identity. The mount can reuse a
+successful object stat for five seconds, so an overwrite at the source can
+take time to appear. Reading or closing a file does not upload it.
+
+Projected handles request direct I/O without `keep_cache` on Linux and
+macFUSE and set `DisableCache` on WinFSP. Ordinary files keep the mount's
+usual file-data cache policy. The Windows and macOS paths still need native
+qualification.
+
+For an editable copy, copy the file to an ordinary directory on the volume.
+That destination uses normal local writes, upload and peer publication. You can
+also write a proxy next to the attachment. Moving a file across the boundary
+in either direction fails. Use a copy command instead.
+
+S3 provides no POSIX permissions. The POSIX bridges show external regular
+files as `0644` so that `cp`, `cp -p` and `rsync -a` can create owner-writable
+copies. A check of the mode bits alone may suggest the source is writable.
+The source still refuses writes, append opens, truncation and permission
+changes. Its directories remain `0555`. The POSIX bridges return `EROFS`
+and the Windows bridge maps the refusal to `STATUS_MEDIA_WRITE_PROTECTED`.
+The kernel can return `EACCES` first when checking permissions.
+
+For Linux applications that need to follow changes, use positioned reads.
+With the default [Linux direct I/O policy](platform-bridges.md#linux-bridge-studiofs-linux-fuse),
+a shared mapping fails with `ENODEV`. Private read-only mappings can succeed.
+On Linux 6.18 with `STUDIOFS_FUSE_DIRECT_IO_MMAP=1`, both mapping types
+worked in tests. Accessing a page after disconnect can raise `SIGBUS` even
+when creating the mapping succeeded. Unmap and reopen
+after a change. Bytes already faulted into an application's mapping cannot be
+treated as a fresh read or recalled by disconnect.
+
 ## Limits
 
 - The root and everything inside it are read-only. The VFS refuses changes

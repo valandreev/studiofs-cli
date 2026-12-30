@@ -732,8 +732,10 @@ fn shared_projected_ranges_and_copy() {
 fn shared_projected_open_errors() {
     shared(async |vfs, view, server, ino| {
         for (flags, trunc) in [
+            (OpenFlags::WRONLY, false),
             (OpenFlags::RDWR, false),
             (OpenFlags::APPEND, false),
+            (OpenFlags::RDONLY | OpenFlags::APPEND, false),
             (OpenFlags::RDONLY, true),
         ] {
             assert!(
