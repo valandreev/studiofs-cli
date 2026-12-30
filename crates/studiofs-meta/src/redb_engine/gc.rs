@@ -87,6 +87,52 @@ impl RedbMetaEngine {
         result
     }
 
+    /// Reclaim durable islands without moving the contiguous prune floor.
+    /// Fold the removed mutations into the same baseline as prefix pruning.
+    pub(crate) fn prune_completed_intervals(
+        &self,
+        ranges: &[crate::shared_metadata::replication::local_state::LocalEventRange],
+        batch: &mut LocalEventLogPruneBatch,
+        limit: usize,
+    ) -> MetaResult<()> {
+        let Some(tx) = self.try_begin_write_txn()? else {
+            batch.skipped_busy = true;
+            return Ok(());
+        };
+        {
+            let mut table = tx
+                .open_table(EVENT_LOG_TABLE)
+                .map_err(|e| MetaError::Storage(e.to_string()))?;
+            let mut baseline = tx
+                .open_table(LOCAL_DENTRY_MUTATIONS_TABLE)
+                .map_err(|e| MetaError::Storage(e.to_string()))?;
+            let mut reducer = super::replication::LocalDentryMutationReducer::default();
+            for range in ranges {
+                let keys = table
+                    .range(range.start..range.end)?
+                    .take(limit - batch.rows)
+                    .map(|row| row.map(|(key, _)| key.value()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                for seq in keys {
+                    let bytes = table.remove(seq)?.ok_or(MetaError::TargetChanged)?;
+                    reducer
+                        .apply_to_table(&baseline, &crate::events::decode_event(bytes.value())?)?;
+                    batch.first_seq.get_or_insert(seq);
+                    batch.last_seq = Some(seq);
+                    batch.rows += 1;
+                    batch.payload_bytes = batch
+                        .payload_bytes
+                        .saturating_add(bytes.value().len() as u64);
+                }
+                if batch.rows == limit {
+                    break;
+                }
+            }
+            reducer.persist_touched(&mut baseline)?;
+        }
+        tx.commit().map_err(|e| MetaError::Storage(e.to_string()))
+    }
+
     pub(crate) fn prune_local_event_log_batch_in_txn(
         txn: &redb::WriteTransaction,
         exclusive_floor: u64,

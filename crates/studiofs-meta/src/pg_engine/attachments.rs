@@ -30,6 +30,7 @@ pub(super) struct State {
     changes: Arc<tokio::sync::Notify>,
     // Serializes projection and control inside one mount, never ordinary IO.
     control: Mutex<()>,
+    publication: crate::shared_metadata::byos::PublicationCache,
 }
 
 impl State {
@@ -54,6 +55,7 @@ impl State {
 }
 
 enum Task {
+    Revision,
     Read,
     Compact,
     Apply(Box<(Request, Authority)>),
@@ -68,6 +70,7 @@ enum Task {
 }
 
 enum Outcome {
+    Revision(u64),
     Reply(Reply),
     Credential(SealedCredential),
 }
@@ -106,10 +109,6 @@ fn initialized(result: Result<Reply>) -> Result<Outcome> {
     }
 }
 
-#[cfg_attr(
-    not(feature = "redis"),
-    expect(unused_variables, reason = "PostgreSQL resolves the volume by UUID")
-)]
 async fn run(
     backend: SharedBackendHandle,
     volume_id: i64,
@@ -155,6 +154,9 @@ async fn run(
                                 seal: &mut *seal,
                             };
                             match task {
+                                Task::Revision => super::byos::revision(pg.client, volume_id)
+                                    .await
+                                    .map(Outcome::Revision),
                                 Task::Read => {
                                     pg.execute(&ctx, Command::Read).await.map(Outcome::Reply)
                                 }
@@ -198,6 +200,7 @@ async fn run(
                 seal,
             )?;
             match task {
+                Task::Revision => valkey.revision(&ctx).await.map(Outcome::Revision),
                 Task::Read => valkey
                     .execute(&ctx, Command::Read)
                     .await
@@ -278,16 +281,36 @@ impl PgMetaEngine {
     // takes it again). A remote advance after this sample fails the commit CAS.
     pub(super) fn publication_image(
         &self,
-    ) -> crate::MetaResult<Option<(crate::shared_metadata::types::AttachmentCut, Option<Image>)>>
-    {
+    ) -> crate::MetaResult<
+        Option<(
+            crate::shared_metadata::types::AttachmentCut,
+            Option<Arc<Image>>,
+        )>,
+    > {
         use crate::shared_metadata::types::AttachmentCut;
         if !self.activated() {
             return Ok(None);
         }
         self.catch_up_to_remote_head_locked()?;
-        let failure = |e: Error| crate::MetaError::Storage(e.to_string());
-        let image = match self.attachment_stream() {
-            Ok(stream) => Some(self.local.project_attachments(&stream).map_err(failure)?),
+        let failure = |e: Error| match e {
+            Error::Stale => crate::MetaError::TargetChanged,
+            _ => crate::MetaError::Storage(e.to_string()),
+        };
+        // The same revision can span many ordinary commits. Check the
+        // remote revision before using cached reservations, even if the
+        // entire pending batch will be quarantined and no CAS will run.
+        let image = match self.attachment_task(None, Task::Revision) {
+            Ok(Outcome::Revision(revision)) => {
+                Some(match self.attachments.publication.get(revision) {
+                    Some(image) => image,
+                    None => {
+                        let stream = self.attachment_stream().map_err(failure)?;
+                        let image = self.local.project_attachments(&stream).map_err(failure)?;
+                        self.attachments.publication.install(image)
+                    }
+                })
+            }
+            Ok(_) => return Err(failure(Error::Corrupt)),
             Err(Error::Absent) if !self.local.attachments_observed().map_err(failure)? => None,
             Err(e) => return Err(failure(e)),
         };

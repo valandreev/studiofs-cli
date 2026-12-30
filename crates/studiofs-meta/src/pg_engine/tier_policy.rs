@@ -180,17 +180,16 @@ impl TierPolicyStore for PgMetaEngine {
             _ => (),
         }
         let (event, receipt) = expected.event(change, true)?;
+        let stale = |err| match err {
+            MetaError::TargetChanged => TierError::Stale,
+            other => other.into(),
+        };
+        let cut = self.publication_image().map_err(stale)?.map(|(cut, _)| cut);
+        #[cfg(feature = "test-byos")]
+        crate::contract_harness::attachments::interleave_publication();
         let version = self
-            .push_projected_event_log_batch_locked(
-                vec![event],
-                None,
-                self.publication_image()?.map(|(cut, _)| cut),
-                &mut None,
-            )
-            .map_err(|err| match err {
-                MetaError::TargetChanged => TierError::Stale,
-                other => other.into(),
-            })?;
+            .push_projected_event_log_batch_locked(vec![event], None, cut, &mut None)
+            .map_err(stale)?;
         // Replay the confirmed event as foreign. Never install a speculative
         // local policy that could later be published over a competing writer.
         self.pull_foreign_events_locked_to_target(None, version, None)?;

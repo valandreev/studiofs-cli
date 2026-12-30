@@ -935,10 +935,17 @@ return guarded(function(keys,args)
         return {'err','CAS_CONFLICT','tier_head',expected,found}
     end
     if found ~= head then return {'err','CAS_CONFLICT','attachment_head',head,found} end
+    expect_type('attachment state',state,'string')
     local actual = redis.call('GETRANGE',state,0,19)
+    local function decimal(header)
+        if header == '' then return '0' end
+        if #header ~= 20 or not header:match('^BYV1%d+$') then bad('attachment revision') end
+        local digits = header:sub(5):gsub('^0+', '')
+        return digits == '' and '0' or digits
+    end
     if (revision == '' and redis.call('EXISTS',state) ~= 0)
        or (revision ~= '' and (actual ~= revision or redis.call('PTTL',state) ~= -1)) then
-        return {'err','CAS_CONFLICT','attachment_revision',string.format('%.0f',tonumber(revision:sub(5)) or 0),string.format('%.0f',tonumber(actual:sub(5)) or 0)}
+        return {'err','CAS_CONFLICT','attachment_revision',decimal(revision),decimal(actual)}
     end
     return nil,commit
 end)(KEYS,ARGV)
@@ -2555,6 +2562,34 @@ mod tests {
         assert_eq!(checksum.len(), 16);
         assert!(checksum.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_eq!(checksum, sha256_hex_16(STUDIOFS_META_V1_SOURCE.as_bytes()));
+    }
+
+    #[test]
+    fn attachment_revision_checks_type_before_reading_binary_state() {
+        let prefix = crate::redis_engine::keyspace::RedisKeyPrefix::new("fixture").unwrap();
+        let keys = crate::redis_engine::keyspace::VolumeKeys::new(&prefix, 1).unwrap();
+        let cmd = publish_attachment_cmd(
+            &keys,
+            &sample_publish(vec![]),
+            None,
+            crate::shared_metadata::types::AttachmentCut {
+                head: 4,
+                revision: Some(1),
+            },
+        );
+        let args = args_of(&cmd);
+        let wrapper = args[1]
+            .rsplit_once("local state = table.remove(KEYS)")
+            .unwrap()
+            .1;
+        assert!(
+            wrapper
+                .split_once("GETRANGE")
+                .unwrap()
+                .0
+                .contains("expect_type")
+        );
+        assert!(!wrapper.contains("tonumber(actual"));
     }
 
     #[test]

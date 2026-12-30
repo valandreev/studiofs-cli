@@ -212,32 +212,97 @@ impl Operations {
     fn from_journal(journal: &[(u64, MetaEvent)]) -> Self {
         use MetaEvent::*;
         let mut groups = Self::default();
-        for pair in journal.windows(2) {
-            let [(left, a), (right, b)] = pair else {
-                unreachable!()
+        let mut rest = journal;
+        // Consume one complete writer pattern at a time. In particular a
+        // draft's final RemoveAttr can never start a neighbouring rmdir.
+        while let Some((start, _)) = rest.first() {
+            let (len, parent_offset) = match rest {
+                [
+                    (_, SetAttr { attr: child }),
+                    (_, SetSymlinkTarget { ino, .. }),
+                    (_, SetAttr { attr: p }),
+                    (_, AddEntry { parent, entry, .. }),
+                    ..,
+                ] if child.ino == *ino && *ino == entry.ino && *parent == p.ino => (4, Some(2)),
+                [
+                    (_, SetAttr { attr: child }),
+                    (_, SetAttr { attr: p }),
+                    (_, AddEntry { parent, entry, .. }),
+                    ..,
+                ] if child.ino == entry.ino && *parent == p.ino => (3, Some(1)),
+                [
+                    (_, SetAttr { attr: child }),
+                    (_, AddEntry { parent, entry, .. }),
+                    (_, SetAttr { attr: p }),
+                    ..,
+                ] if child.ino == entry.ino && *parent == p.ino => (3, Some(2)),
+                [
+                    (_, SetAttr { attr: p }),
+                    (_, RemoveAttr { ino }),
+                    (_, RemoveEntry { parent, .. }),
+                    ..,
+                ] if p.kind == FileType::Directory && p.ino == *parent && *ino != *parent => {
+                    (3, Some(0))
+                }
+                [
+                    (_, RemoveEntry { parent, .. }),
+                    (_, RemoveRegularFileGraph { ino }),
+                    (_, RemoveAttr { ino: removed }),
+                    (_, SetAttr { attr: p }),
+                    ..,
+                ] if ino == removed && *parent == p.ino => (4, Some(3)),
+                [
+                    (_, RemoveLocalEntry { .. }),
+                    (_, RemoveRegularFileGraph { ino }),
+                    (_, RemoveAttr { ino: removed }),
+                    ..,
+                ] if ino == removed => (3, None),
+                [
+                    (_, RemoveEntry { .. } | RemoveLocalEntry { .. }),
+                    (_, PublishRegularFileBaseSlices { ino, .. }),
+                    (_, SetAttr { attr }),
+                    ..,
+                ] if *ino == attr.ino => (3, None),
+                [
+                    (_, RemoveEntry { parent, .. }),
+                    (_, SetAttr { attr: child }),
+                    (_, SetAttr { attr: p }),
+                    ..,
+                ] if *parent == p.ino && child.ino != *parent => (3, Some(2)),
+                // An empty draft replacing a published target journals
+                // the displaced inode separately from its hidden rename.
+                [
+                    (_, RemoveEntry { parent, name }),
+                    (_, RemoveAttr { .. }),
+                    (_, SetAttr { attr: p }),
+                    (
+                        _,
+                        RenameEntry {
+                            new_parent,
+                            new_name,
+                            ..
+                        },
+                    ),
+                    ..,
+                ] if p.ino == *parent && parent == new_parent && name == new_name => (3, Some(2)),
+                [(_, RenameEntry { entry, .. }), (_, SetAttr { attr }), ..]
+                    if entry.ino == attr.ino && entry.kind != FileType::Directory =>
+                {
+                    (2, None)
+                }
+                _ => (1, None),
             };
-            if right - left != 1 {
+            if rest[len - 1].0 - *start != len as u64 - 1 {
+                rest = &rest[1..];
                 continue;
             }
-            let parent = match (a, b) {
-                (SetAttr { attr }, AddEntry { parent, .. }) if attr.ino == *parent => *left,
-                (SetAttr { attr }, RemoveAttr { .. }) if attr.kind == FileType::Directory => *left,
-                (RemoveAttr { .. }, RemoveEntry { .. })
-                | (RemoveEntry { .. }, RemoveRegularFileGraph { .. }) => {
-                    groups.pairs.push((*left, *right));
-                    continue;
-                }
-                (AddEntry { entry, parent, .. }, SetAttr { attr })
-                    if entry.kind != FileType::Directory
-                        && *parent == attr.ino
-                        && attr.kind == FileType::Directory =>
-                {
-                    *right
-                }
-                _ => continue,
-            };
-            groups.bookkeeping.insert(parent);
-            groups.pairs.push((*left, *right));
+            if let Some(offset) = parent_offset {
+                groups.bookkeeping.insert(rest[offset].0);
+            }
+            groups
+                .pairs
+                .extend(rest[..len].windows(2).map(|w| (w[0].0, w[1].0)));
+            rest = &rest[len..];
         }
         groups
     }
@@ -441,4 +506,31 @@ impl RedbMetaEngine {
             .insert(0, bytes.as_slice())?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn quarantine_operation_boundaries_do_not_join_unrelated_deletes() {
+    use MetaEvent::*;
+    let rows = vec![
+        (
+            1,
+            RemoveLocalEntry {
+                parent: 1,
+                name: b"draft".to_vec(),
+            },
+        ),
+        (2, RemoveRegularFileGraph { ino: 10 }),
+        (3, RemoveAttr { ino: 10 }),
+        (
+            4,
+            RemoveEntry {
+                parent: 2,
+                name: b"link".to_vec(),
+            },
+        ),
+    ];
+    let groups = Operations::from_journal(&rows);
+    assert!(!groups.pairs.contains(&(3, 4)));
+    assert!(groups.pairs.contains(&(1, 2)) && groups.pairs.contains(&(2, 3)));
 }

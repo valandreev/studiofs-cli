@@ -13,8 +13,29 @@ impl PgMetaEngine {
             .lock()
             .map_err(|_| MetaError::Storage("pg local position lock poisoned".to_string()))?;
         let exclusive_floor = self.flushed_event_seq.load(Ordering::SeqCst).max(1);
-        self.local
-            .prune_local_event_log_before(exclusive_floor, LOCAL_EVENT_LOG_PRUNE_BATCH_ROWS)
+        let mut batch = self
+            .local
+            .prune_local_event_log_before(exclusive_floor, LOCAL_EVENT_LOG_PRUNE_BATCH_ROWS)?;
+        if !batch.skipped_busy && batch.rows < LOCAL_EVENT_LOG_PRUNE_BATCH_ROWS {
+            let progress = self
+                .local_event_progress
+                .lock()
+                .map_err(|_| MetaError::Storage("progress lock poisoned".into()))?;
+            if !progress.quarantined.is_empty() && !progress.completed.is_empty() {
+                let safe =
+                    crate::shared_metadata::replication::local_state::subtract_local_event_ranges(
+                        &progress.completed,
+                        &progress.quarantined,
+                    );
+                drop(progress);
+                self.local.prune_completed_intervals(
+                    &safe,
+                    &mut batch,
+                    LOCAL_EVENT_LOG_PRUNE_BATCH_ROWS,
+                )?;
+            }
+        }
+        Ok(batch)
     }
 
     pub(super) fn prune_local_event_log_for_poll(&self, shutdown: &AtomicBool) -> MetaResult<()> {

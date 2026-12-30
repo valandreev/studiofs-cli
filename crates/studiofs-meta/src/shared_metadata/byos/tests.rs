@@ -299,19 +299,14 @@ pub(crate) fn authority(r: &Request) -> Authority {
         },
     }
 }
-pub(crate) async fn submit(
-    b: &mut dyn Backend,
-    c: &RemoteCallContext,
-    r: &Request,
-    a: &Authority,
-) -> Result<Identity> {
-    match b.execute(c, Command::Apply(r, a)).await? {
+pub(crate) async fn submit(b: &mut dyn Backend, r: &Request, a: &Authority) -> Result<Identity> {
+    match b.execute(&context(), Command::Apply(r, a)).await? {
         Reply::Applied(id) => Ok(id),
         _ => panic!("wrong reply"),
     }
 }
-pub(crate) async fn read(b: &mut dyn Backend, c: &RemoteCallContext) -> Image {
-    let Reply::Stream(s) = b.execute(c, Command::Read).await.unwrap() else {
+pub(crate) async fn read(b: &mut dyn Backend) -> Image {
+    let Reply::Stream(s) = b.execute(&context(), Command::Read).await.unwrap() else {
         panic!("wrong reply")
     };
     s.current().unwrap()
@@ -393,14 +388,13 @@ fn byos_peer_reopens_retirement_before_accepting_a_new_generation() {
 
 // Shared by adapters. Supply two independent clients of one fresh volume.
 pub(crate) async fn contract(first: &mut dyn Backend, peer: &mut dyn Backend) {
-    let ctx = context();
     let bytes = Image::empty(start()).portable(b"base").unwrap();
     first
-        .execute(&ctx, Command::Restore(start(), b"base", &bytes))
+        .execute(&context(), Command::Restore(start(), b"base", &bytes))
         .await
         .unwrap();
     assert!(matches!(
-        peer.execute(&ctx, Command::Restore(start(), b"base", &bytes))
+        peer.execute(&context(), Command::Restore(start(), b"base", &bytes))
             .await,
         Err(Error::Conflict)
     ));
@@ -412,18 +406,18 @@ pub(crate) async fn contract(first: &mut dyn Backend, peer: &mut dyn Backend) {
     let a = authority(&one);
     let mut denied = authority(&one);
     denied.parent_access = AccessLevel::ReadOnly;
-    assert_eq!(submit(first, &ctx, &one, &denied).await, Err(Error::Denied));
+    assert_eq!(submit(first, &one, &denied).await, Err(Error::Denied));
     let mut lost = a.clone();
     lost.fence.session_fencing_token += 1;
-    assert_eq!(submit(peer, &ctx, &one, &lost).await, Err(Error::Denied));
-    assert_eq!(read(first, &ctx).await.cut, start());
-    let (x, y) = tokio::join!(submit(first, &ctx, &one, &a), submit(peer, &ctx, &two, &a));
+    assert_eq!(submit(peer, &one, &lost).await, Err(Error::Denied));
+    assert_eq!(read(first).await.cut, start());
+    let (x, y) = tokio::join!(submit(first, &one, &a), submit(peer, &two, &a));
     let (winner, id) = match (x, y) {
         (Ok(id), Err(Error::Conflict)) => (one, id),
         (Err(Error::Conflict), Ok(id)) => (two, id),
         other => panic!("{other:?}"),
     };
-    let live = read(peer, &ctx).await;
+    let live = read(peer).await;
     assert_eq!(live.active[&winner.slot].identity, id);
     assert_eq!(live.cut.head, start().head);
     let mut fixture = peer_fixture();
@@ -436,21 +430,21 @@ pub(crate) async fn contract(first: &mut dyn Backend, peer: &mut dyn Backend) {
         .unwrap()
         .created_attr()
         .unwrap();
-    assert_eq!(
-        replay_peer(peer, &ctx, &fixture.meta()).await.unwrap(),
-        live
-    );
+    assert_eq!(replay_peer(peer, &fixture.meta()).await.unwrap(), live);
     let occupied = Request {
         id: [10; 16],
         expected: live.cut,
         ..attach()
     };
     assert_eq!(
-        submit(peer, &ctx, &occupied, &authority(&occupied)).await,
+        submit(peer, &occupied, &authority(&occupied)).await,
         Err(Error::Occupied)
     );
-    first.execute(&ctx, Command::Checkpoint).await.unwrap();
-    assert_eq!(submit(peer, &ctx, &winner, &denied).await, Ok(id));
+    first
+        .execute(&context(), Command::Checkpoint)
+        .await
+        .unwrap();
+    assert_eq!(submit(peer, &winner, &denied).await, Ok(id));
     let retire = Request {
         id: [9; 16],
         expected: live.cut,
@@ -464,35 +458,29 @@ pub(crate) async fn contract(first: &mut dyn Backend, peer: &mut dyn Backend) {
     let a = authority(&retire);
     let mut revoked = a.clone();
     revoked.parent_access = AccessLevel::NoAccess;
-    assert_eq!(
-        submit(first, &ctx, &retire, &revoked).await,
-        Err(Error::Denied)
-    );
+    assert_eq!(submit(first, &retire, &revoked).await, Err(Error::Denied));
     revoked.parent_access = AccessLevel::ReadWrite;
     revoked.writable = false;
-    assert_eq!(
-        submit(peer, &ctx, &retire, &revoked).await,
-        Err(Error::Denied)
-    );
-    assert_eq!(read(first, &ctx).await, live);
-    let (x, y) = tokio::join!(
-        submit(first, &ctx, &retire, &a),
-        submit(peer, &ctx, &rival, &a)
-    );
+    assert_eq!(submit(peer, &retire, &revoked).await, Err(Error::Denied));
+    assert_eq!(read(first).await, live);
+    let (x, y) = tokio::join!(submit(first, &retire, &a), submit(peer, &rival, &a));
     assert!(matches!(
         (x, y),
         (Ok(_), Err(Error::Conflict)) | (Err(Error::Conflict), Ok(_))
     ));
     // Resolve a lost reply after losing authority, even after compaction.
     let committed = if x.is_ok() { &retire } else { &rival };
-    first.execute(&ctx, Command::Checkpoint).await.unwrap();
-    assert_eq!(submit(peer, &ctx, committed, &revoked).await, Ok(id));
-    let end = read(first, &ctx).await;
+    first
+        .execute(&context(), Command::Checkpoint)
+        .await
+        .unwrap();
+    assert_eq!(submit(peer, committed, &revoked).await, Ok(id));
+    let end = read(first).await;
     assert_eq!((end.cut.head, end.cut.revision), (start().head, 2));
     assert_eq!(end.retired.get(&id.attachment), Some(&id));
     assert!(end.active.is_empty());
     let reopened = fixture.reopen_meta().unwrap();
-    let retired = replay_peer(peer, &ctx, &reopened).await.unwrap();
+    let retired = replay_peer(peer, &reopened).await.unwrap();
     assert_eq!(retired, end);
     assert_eq!(retired.generation, id.generation);
     assert_eq!(reopened.lookup(1, b"ordinary").unwrap().ino, ordinary.ino);
@@ -707,12 +695,8 @@ pub(crate) fn seal(k: credentials::Key) -> Result<credentials::Envelope> {
 }
 
 /// Read through one adapter and install exactly that verified cut.
-async fn replay_peer(
-    backend: &mut dyn Backend,
-    ctx: &RemoteCallContext,
-    local: &crate::RedbMetaEngine,
-) -> Result<Image> {
-    let Reply::Stream(stream) = backend.execute(ctx, Command::Read).await? else {
+async fn replay_peer(backend: &mut dyn Backend, local: &crate::RedbMetaEngine) -> Result<Image> {
+    let Reply::Stream(stream) = backend.execute(&context(), Command::Read).await? else {
         return Err(Error::Corrupt);
     };
     local.project_attachments(&stream)
@@ -818,5 +802,43 @@ mod scheduling {
         let local = fixture.meta();
         // The root exists locally but its base row was never replicated here.
         assert_eq!(local.published_slot_free(9999, b"media"), Ok(None));
+    }
+}
+
+#[test]
+#[ignore = "local cost probe for publication history"]
+fn publication_history_cost() {
+    for count in [100, 2000] {
+        let mut image = Image::empty(start());
+        for _ in 0..count {
+            let mut req = attach();
+            req.expected = image.cut;
+            req.id = fresh();
+            let id = image.apply(&req, true).unwrap();
+            req.id = fresh();
+            req.expected = image.cut;
+            req.op = Operation::Retire(id);
+            image.apply(&req, true).unwrap();
+        }
+        let clock = std::time::Instant::now();
+        for _ in 0..5 {
+            std::hint::black_box(&image).validate().unwrap();
+        }
+        eprintln!(
+            "history {count} retired identities: {:?} per validation",
+            clock.elapsed() / 5
+        );
+        let revision = image.cut.revision;
+        let cache = PublicationCache::default();
+        cache.install(image);
+        assert!(cache.get(revision + 1).is_none());
+        let clock = std::time::Instant::now();
+        for _ in 0..10000 {
+            std::hint::black_box(cache.get(revision).unwrap());
+        }
+        eprintln!(
+            "history {count} retired identities: {:?} per cache lookup",
+            clock.elapsed() / 10000
+        );
     }
 }

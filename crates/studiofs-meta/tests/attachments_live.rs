@@ -345,15 +345,13 @@ fn publication_contract(server: &str) {
             .attach(&request(parent, b"media"), &free, sealer())
             .unwrap();
     });
-    assert!(
-        b.flush_metadata().is_err(),
-        "stale R must roll back the entire commit"
-    );
-    let root = store.refresh().unwrap().unwrap().active.remove(0);
-    assert_eq!(before, a.pg_sync_diagnostics().local_applied_version);
-    assert!(a.lookup(parent, b"independent").is_err());
     b.flush_metadata().unwrap();
+    let root = store.refresh().unwrap().unwrap().active.remove(0);
     a.sync_metadata().unwrap();
+    assert_eq!(
+        before.map(|v| v + 1),
+        a.pg_sync_diagnostics().local_applied_version
+    );
     assert!(a.lookup(parent, b"independent").is_ok());
     assert!(
         matches!(
@@ -565,3 +563,161 @@ fn protected_publication_on_postgresql() {
 fn protected_publication_on_valkey() {
     publication_contract("ATTACHMENTS_VALKEY_URL");
 }
+
+#[derive(Clone, Copy)]
+enum PublicationCase {
+    Crash,
+    Lost,
+    Unlink,
+    Tier,
+    Retry,
+    HeadRace,
+}
+
+fn publication_case(server: &str, case: PublicationCase) {
+    use studiofs_meta::contract_harness::attachments::{before_publication, interrupt_publication};
+    use studiofs_meta::tier::{TierChange, TierError, TierTarget};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dsn = std::env::var(server).unwrap();
+    let tmp = studiofs_test_support::workspace_target_tempdir("attachment-publish-");
+    let fixture = FIXTURE.lock().unwrap();
+    let (fmt, checkpoint) = rt
+        .block_on(provision_attachment_volume(&dsn, &tmp.path().join("seed")))
+        .unwrap();
+    drop(fixture);
+    rt.block_on(activate_attachments(&dsn, &fmt)).unwrap();
+    let a = client(&tmp.path().join("a"), &fmt, &checkpoint);
+    let path = tmp.path().join("b");
+    let b = client(&path, &fmt, &checkpoint);
+    a.sync_metadata().unwrap();
+    b.sync_metadata().unwrap();
+    let store = a.attachment_store().unwrap();
+    let parent = a.create_dir(ROOT_INO, b"photos", 0, 0, 0o755).unwrap().ino;
+    a.flush_metadata().unwrap();
+    b.sync_metadata().unwrap();
+
+    match case {
+        PublicationCase::Tier | PublicationCase::Retry | PublicationCase::HeadRace => {
+            let peer = Arc::clone(&a);
+            before_publication(move || {
+                if matches!(case, PublicationCase::HeadRace) {
+                    peer.create_dir(parent, b"concurrent", 0, 0, 0o755).unwrap();
+                    peer.flush_metadata().unwrap();
+                    return;
+                }
+                peer.attachment_store()
+                    .unwrap()
+                    .attach(&request(parent, b"reserved"), &free, sealer())
+                    .unwrap();
+            });
+            if matches!(case, PublicationCase::Tier) {
+                let tiers = b.tier_policy_store().unwrap();
+                let sample = tiers.sample(TierTarget::Volume).unwrap();
+                let outcome =
+                    tiers.compare_and_set(&sample, TierChange::Configure(Some("archive".into())));
+                assert!(
+                    matches!(outcome, Err(TierError::Stale)),
+                    "expected stale, got {:?}",
+                    outcome.err()
+                );
+            } else {
+                b.create_dir(parent, b"ok", 0, 0, 0o755).unwrap();
+                b.flush_metadata().unwrap();
+                a.sync_metadata().unwrap();
+                assert!(a.lookup(parent, b"ok").is_ok());
+                if matches!(case, PublicationCase::HeadRace) {
+                    assert!(b.lookup(parent, b"concurrent").is_ok());
+                }
+            }
+            assert!(b.pg_sync_diagnostics().last_sync_error.is_none());
+        }
+        PublicationCase::Unlink => {
+            let x = a.create_symlink(parent, b"x", b"target", 0, 0).unwrap().ino;
+            a.link_atomic(x, ROOT_INO, b"other").unwrap();
+            a.flush_metadata().unwrap();
+            b.sync_metadata().unwrap();
+            store
+                .attach(&request(parent, b"reserved"), &free, sealer())
+                .unwrap();
+            b.unlink(parent, b"x").unwrap();
+            b.rmdir(ROOT_INO, b"photos").unwrap();
+            b.create_dir(ROOT_INO, b"sibling", 0, 0, 0o755).unwrap();
+            b.flush_metadata().unwrap();
+            a.sync_metadata().unwrap();
+            assert_eq!(a.lookup(parent, b"x").unwrap().ino, x);
+            assert_eq!(a.get_attr(x).unwrap().nlink, 2, "partial unlink");
+            assert!(a.lookup(ROOT_INO, b"sibling").is_ok());
+            a.unlink(ROOT_INO, b"other").unwrap();
+            assert!(a.get_attr(x).is_ok());
+        }
+        PublicationCase::Lost | PublicationCase::Crash => {
+            store
+                .attach(&request(parent, b"reserved"), &free, sealer())
+                .unwrap();
+            b.create_dir(parent, b"reserved", 0, 0, 0o755).unwrap();
+            b.flush_metadata().unwrap();
+            assert!(b.pg_sync_diagnostics().byos_quarantined_events > 0);
+            b.create_dir(parent, b"ephemeral", 0, 0, 0o755).unwrap();
+            b.create_dir(parent, b"before", 0, 0, 0o755).unwrap();
+            interrupt_publication(matches!(case, PublicationCase::Lost));
+            assert!(
+                b.flush_metadata()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixture stopped")
+            );
+            b.prepare_for_close().unwrap();
+            drop(b);
+            a.sync_metadata().unwrap();
+            a.rmdir(parent, b"ephemeral").unwrap();
+            a.rename(parent, b"before", parent, b"after").unwrap();
+            a.flush_metadata().unwrap();
+            let head = a.pg_sync_diagnostics().local_applied_version;
+            let b = client(&path, &fmt, &checkpoint);
+            b.sync_metadata().unwrap();
+            b.flush_metadata().unwrap();
+            a.sync_metadata().unwrap();
+            assert_eq!(
+                a.pg_sync_diagnostics().local_applied_version,
+                head,
+                "repeated a committed publication"
+            );
+            assert!(a.lookup(parent, b"ephemeral").is_err());
+            assert!(a.lookup(parent, b"before").is_err());
+            assert!(a.lookup(parent, b"after").is_ok());
+            b.prepare_for_close().unwrap();
+            a.prepare_for_close().unwrap();
+            return;
+        }
+    }
+    b.prepare_for_close().unwrap();
+    a.prepare_for_close().unwrap();
+}
+macro_rules! publication {
+    ($test:ident,$server:literal,$case:ident) => {
+        #[test]
+        #[ignore = "requires disposable loopback metadata"]
+        fn $test() {
+            publication_case($server, PublicationCase::$case);
+        }
+    };
+}
+publication!(publication_pg_lost, "ATTACHMENTS_PG_URL", Lost);
+publication!(publication_pg_crash, "ATTACHMENTS_PG_URL", Crash);
+publication!(publication_pg_unlink, "ATTACHMENTS_PG_URL", Unlink);
+publication!(publication_pg_tier, "ATTACHMENTS_PG_URL", Tier);
+publication!(publication_pg_retry, "ATTACHMENTS_PG_URL", Retry);
+publication!(publication_valkey_lost, "ATTACHMENTS_VALKEY_URL", Lost);
+publication!(publication_valkey_crash, "ATTACHMENTS_VALKEY_URL", Crash);
+publication!(publication_valkey_unlink, "ATTACHMENTS_VALKEY_URL", Unlink);
+publication!(publication_valkey_tier, "ATTACHMENTS_VALKEY_URL", Tier);
+publication!(publication_valkey_retry, "ATTACHMENTS_VALKEY_URL", Retry);
+publication!(publication_pg_head_race, "ATTACHMENTS_PG_URL", HeadRace);
+publication!(
+    publication_valkey_head_race,
+    "ATTACHMENTS_VALKEY_URL",
+    HeadRace
+);

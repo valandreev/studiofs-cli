@@ -13,7 +13,7 @@ use super::coordinator::elapsed_micros;
 #[cfg(test)]
 use super::journal::CatchUpFaultPoint;
 use super::journal::LocalJournal;
-use super::local_state::write_replay_position_in_txn;
+use super::local_state::{LocalEventRange, merge_local_event_ranges, write_replay_position_in_txn};
 use super::remote_apply::{
     DecodedReplayBatch, OverlayConflictSets, RecentFlush, RemoteApplyCoordinator,
     RemoteReplayApplyContext, RemoteReplayApplyOutcome, RemoteReplayExecution,
@@ -311,7 +311,13 @@ impl LocalJournal<'_> {
                 scratch_reconciliation: Default::default(),
             });
         }
-        let (local_event_ack_barrier, published_prefixes, published_ranges, local_only_completed) = {
+        let (
+            local_event_ack_barrier,
+            mut published_prefixes,
+            mut published_ranges,
+            local_only_completed,
+            sparse,
+        ) = {
             let progress = self.local_event_progress.lock().map_err(|_| {
                 MetaError::Storage("pg local event progress lock poisoned".to_string())
             })?;
@@ -320,10 +326,72 @@ impl LocalJournal<'_> {
                 progress.published_prefixes.clone(),
                 progress.published.clone(),
                 progress.local_only_completed.clone(),
+                !progress.quarantined.is_empty(),
             )
         };
-        let local_event_overlay_exclusions = self.local_event_overlay_exclusions()?;
+        let mut local_event_overlay_exclusions = self.local_event_overlay_exclusions()?;
         let txn = self.local.begin_write_txn()?;
+        // A lost reply or process exit can erase the in-memory publication
+        // ledger. Match only the earliest still-eligible prefix, retaining the
+        // actual journal keys across quarantines and pruned intervals.
+        let mut recovered = Vec::new();
+        if sparse && batches.iter().any(|b| b.is_self_batch) {
+            let start = context.flushed_event_seq.max(1);
+            let (keys, rows) = crate::RedbMetaEngine::read_events_range_in_write_txn_with_check(
+                &txn,
+                start,
+                context.next_event_seq,
+                || execution.map_or(Ok(()), RemoteReplayExecution::check),
+            )?;
+            let selected = self.select_unprocessed_local_events(start, &keys, &rows)?;
+            let mut seqs = selected.ranges.iter().flat_map(|r| r.start..r.end);
+            let mut remaining = &selected.events[..];
+            let mut pending = crate::RedbMetaEngine::read_pending_self_replay_in_txn(&txn)?;
+            if pending.cursor != context.flushed_event_seq {
+                pending.batches.clear();
+            }
+            for batch in &batches {
+                if !batch.is_self_batch
+                    || published_prefixes
+                        .iter()
+                        .any(|(v, _)| *v == batch.batch_version)
+                {
+                    pending.batches.clear();
+                    continue;
+                }
+                let Some(consumed) = RemoteApplyCoordinator::matching_self_batch(
+                    &txn,
+                    remaining,
+                    &pending.batches,
+                    &batch.events,
+                    execution,
+                )?
+                else {
+                    if pending.batches.len() >= 64 {
+                        pending.batches.remove(0);
+                    }
+                    pending.batches.push(batch.events.clone());
+                    continue;
+                };
+                let mut ranges = seqs
+                    .by_ref()
+                    .take(consumed)
+                    .map(|start| LocalEventRange {
+                        start,
+                        end: start + 1,
+                    })
+                    .collect::<Vec<_>>();
+                merge_local_event_ranges(&mut ranges);
+                recovered.extend_from_slice(&ranges);
+                published_prefixes.push((batch.batch_version, ranges));
+                remaining = &remaining[consumed..];
+                pending.batches.clear();
+            }
+            published_ranges.extend_from_slice(&recovered);
+            merge_local_event_ranges(&mut published_ranges);
+            local_event_overlay_exclusions.extend_from_slice(&recovered);
+            merge_local_event_ranges(&mut local_event_overlay_exclusions);
+        }
         let result = RemoteApplyCoordinator::new(self.local)
             .with_local_event_ack_barrier(local_event_ack_barrier)
             .with_local_event_overlay_exclusions(local_event_overlay_exclusions)
@@ -360,6 +428,7 @@ impl LocalJournal<'_> {
                 .map_err(|_| MetaError::Storage("local journal progress poisoned".into()))?;
             if !progress.quarantined.is_empty() {
                 let mut completed = progress.completed.clone();
+                completed.extend_from_slice(&recovered);
                 for (version, ranges) in &progress.published_prefixes {
                     if *version <= outcome.max_version {
                         completed.extend_from_slice(ranges);
@@ -415,11 +484,22 @@ impl LocalJournal<'_> {
         })?;
         self.local
             .finish_scratch_reconciliation(outcome.scratch_reconciliation)?;
+        if !recovered.is_empty() {
+            let mut progress = self
+                .local_event_progress
+                .lock()
+                .map_err(|_| MetaError::Storage("progress lock poisoned".into()))?;
+            progress.completed.extend(recovered);
+            merge_local_event_ranges(&mut progress.completed);
+        }
         self.publish_replay_position(&outcome);
         self.trim_local_event_progress_before_locked(
             self.flushed_event_seq.load(Ordering::SeqCst),
             outcome.max_version,
         )?;
+        if sparse {
+            self.local.publication_progress.notify_waiters();
+        }
         Ok(outcome)
     }
 }

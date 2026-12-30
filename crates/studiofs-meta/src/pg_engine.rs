@@ -1309,6 +1309,9 @@ impl PgMetaEngine {
     }
 
     fn record_remote_operation_result<T>(&self, result: MetaResult<T>) -> MetaResult<T> {
+        if matches!(result, Err(MetaError::TargetChanged)) {
+            return result;
+        }
         // Cancellation supplies no new evidence about remote reachability or identity.
         if let Err(error @ MetaError::WorkerShutdownCancelled) = &result {
             self.record_pg_sync_failure(error);

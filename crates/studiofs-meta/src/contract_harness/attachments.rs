@@ -232,3 +232,29 @@ pub(crate) fn interleave_publication() {
         commit();
     }
 }
+
+thread_local! {
+    static SKIP_RECOVERY: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    static INTERRUPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Stop the next successful publication before self replay. When lost is
+/// true even the transient publication prefix will not have been recorded.
+pub fn interrupt_publication(lost: bool) {
+    INTERRUPT.set(Some(lost));
+}
+
+pub(crate) fn interrupted(lost: bool) -> crate::MetaResult<()> {
+    if INTERRUPT.get() == Some(lost) {
+        INTERRUPT.set(None);
+        SKIP_RECOVERY.set(true);
+        return Err(crate::MetaError::Storage(
+            "fixture stopped before replay".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn skip_recovery() -> bool {
+    SKIP_RECOVERY.take()
+}

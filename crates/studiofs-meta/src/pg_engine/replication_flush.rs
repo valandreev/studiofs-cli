@@ -81,7 +81,13 @@ impl PgMetaEngine {
                 self.push_projected_event_log_batch_locked(events, Some(event_seqs), cut, oversized)
             },
             |events, ranges| self.losing_retained_terminal_records(events, ranges),
-            || self.pull_foreign_events_locked(None),
+            || {
+                #[cfg(feature = "test-byos")]
+                if crate::contract_harness::attachments::skip_recovery() {
+                    return Ok(false);
+                }
+                self.pull_foreign_events_locked(None)
+            },
             || self.catch_up_to_remote_head_locked(),
         )
     }
@@ -110,11 +116,40 @@ impl PgMetaEngine {
     }
 
     pub(super) fn flush_due_pending(&self) -> MetaResult<()> {
-        let _guard = self
-            .replication_lock
-            .lock()
-            .map_err(|_| MetaError::Storage("pg replication lock poisoned".to_string()))?;
-        self.flush_local_replication(false)
+        self.flush_with_retry(false)
+    }
+
+    // Only a rejected compare-and-set proves no batch committed. An
+    // ambiguous error must still go through the replay-before-publish gate.
+    pub(super) fn flush_with_retry(&self, force: bool) -> MetaResult<()> {
+        use crate::attachments::AttachmentStore;
+        let shutdown = self.background_workers.poll_shutdown_ref();
+        for delay in [2, 4, 8, 0] {
+            {
+                let _guard = self
+                    .replication_lock
+                    .lock()
+                    .map_err(|_| MetaError::Storage("pg replication lock poisoned".to_string()))?;
+                match self.flush_local_replication(force) {
+                    Err(MetaError::TargetChanged) if delay > 0 && self.activated() => (),
+                    result => {
+                        result?;
+                        if force {
+                            self.retire_abandoned_uploads_or_warn();
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            if shutdown.load(Ordering::Acquire) {
+                return Err(MetaError::WorkerShutdownCancelled);
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(delay));
+            if shutdown.load(Ordering::Acquire) {
+                return Err(MetaError::WorkerShutdownCancelled);
+            }
+        }
+        Err(MetaError::TargetChanged)
     }
 
     pub(super) fn flush_local_replication(&self, force: bool) -> MetaResult<()> {

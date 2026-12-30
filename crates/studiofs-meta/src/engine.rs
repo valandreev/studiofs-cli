@@ -2911,6 +2911,17 @@ pub trait MetaAcl: Send + Sync {
     }
 }
 
+/// Extra evidence for a captured subtree when a BYOS conflict pins the journal cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathPublication {
+    /// Use the ordinary contiguous cursor.
+    Cursor,
+    /// Only durably completed work and unrelated quarantines precede the boundary.
+    Completed,
+    /// A captured inode has unpublished work held for manual recovery.
+    Quarantined,
+}
+
 /// Capability trait for replication, flushing, and remote consistency hooks.
 pub trait MetaReplication: Send + Sync {
     /// Verify that the local metadata matches the remote state (e.g. UUID check).
@@ -2998,6 +3009,16 @@ pub trait MetaReplication: Send + Sync {
 
     /// Best-effort count of local metadata mutations not yet durably pushed to remote.
     fn replication_backlog(&self) -> MetadataReplicationBacklog;
+
+    /// Check durable sparse progress for a captured path. An empty inode set
+    /// asks only whether any quarantine prevents volume-wide sync safety.
+    fn path_publication(
+        &self,
+        _inos: &std::collections::HashSet<Ino>,
+        _end: u64,
+    ) -> MetaResult<PathPublication> {
+        Ok(PathPublication::Cursor)
+    }
 
     /// Snapshot the durable acknowledgment boundary for this engine's local
     /// outbound journal. `None` means this backend cannot report the state.
