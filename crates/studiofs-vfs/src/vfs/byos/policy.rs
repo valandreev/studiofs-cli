@@ -86,6 +86,23 @@ impl<P: Provider> Projection<'_, P> {
     // Compare the current tracked ancestry, including equivalent spellings
     // and replacement targets. Never rely on an ACL-filtered listing.
     fn ancestor(&self, Slot(parent, name): Slot<'_>) -> VfsResult<bool> {
+        self.protects_ancestor(|current, owner| {
+            Ok(owner == parent
+                && self
+                    .vfs
+                    .sync_meta()
+                    .readdir(parent)?
+                    .iter()
+                    .any(|entry| entry.ino == current && key(&entry.name) == key(name)))
+        })
+    }
+
+    // Delete disposition can have only an open inode. Use the same unfiltered
+    // ancestry as commit, even when a suspended root is hidden from readdir.
+    pub(super) fn protects_ancestor(
+        &self,
+        matches: impl Fn(Ino, Ino) -> VfsResult<bool>,
+    ) -> VfsResult<bool> {
         if self.retired() {
             return Ok(false);
         }
@@ -102,12 +119,8 @@ impl<P: Provider> Projection<'_, P> {
                 }
                 result => result?,
             };
-            if attr.parent == parent {
-                let protected = meta
-                    .readdir(parent)?
-                    .iter()
-                    .any(|entry| entry.ino == current && key(&entry.name) == key(name));
-                return Ok(protected && !self.parent_excluded()?);
+            if matches(current, attr.parent)? {
+                return Ok(!self.parent_excluded()?);
             }
             current = attr.parent;
         }

@@ -1009,9 +1009,7 @@ fn shared_projected_open_errors() {
             .expect("read-only access takes precedence over append");
         assert!(matches!(
             vfs.write_fh(append, ino, 0, b"x").await,
-            Err(VfsError::Meta(
-                studiofs_meta::MetaError::AccessDenied { .. }
-            ))
+            Err(VfsError::Io(e)) if e.kind() == ErrorKind::ReadOnlyFilesystem
         ));
         let mut last = [0; 5];
         assert_eq!(

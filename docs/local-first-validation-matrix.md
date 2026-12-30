@@ -882,7 +882,15 @@ tests is in the [tests guide](tests.md#external-attachments-byos).
 | Connect never replaces an entry, and a concurrent local create or ancestor removal loses to a pending commit | `live_commit_reserves_the_slot_and_its_ancestors` |
 | Peers converge on connect and disconnect without a remount on PostgreSQL and Valkey | `replicated_peers_converge_on_postgresql`, `replicated_peers_converge_on_valkey` |
 | Disconnect works while the source is unreachable or the keys are gone | `live_peers_follow_connect_offline_disconnect_and_reconnect`, `live_credential_loss_and_rotation_are_reported_without_blocking_removal` |
-| A stalled source blocks at most four callbacks for a bounded time and no ordinary file | `live_stalled_source_is_bounded_and_isolated` |
+| Reconnecting the same slot never redirects an inode or handle | `ignored_allocator_skips_projection`, `registry_same_spelling_is_scoped_by_parent_and_generation`, `live_peers_follow_connect_offline_disconnect_and_reconnect` |
+| Root and child mutations fail before delete disposition, attribute changes or truncation. Read-only sync remains local | `live_projection_refuses_every_ordinary_mutation`, `live_projection_rejects_delete_disposition_before_cleanup`, `live_projection_rejects_reserved_xattr_mutations_as_read_only`, `live_projection_protects_truncation_and_keeps_read_only_sync_local`, `byos_acl_mutation_checks_the_projection_before_acl_support` |
+| Handle writes including both deferred payload paths and direct ACL changes refuse before handle or metadata work | `live_projection_handle_writes_refuse_before_handle_access`, `live_projection_acl_changes_refuse_before_metadata`, `byos_async_write_checks_owner_before_constrained_eof` (Windows), `setattr_time_only_checks_write_authority_but_empty_mask_is_a_query` (macOS) |
+| Mount-local refresh accepts visible folded slots on read-only live mounts and retries only within the same connection | `live_read_only_mount_serves_attachments_and_refuses_changes`, `live_projection_refresh_folds_slot_without_provider_io`, `refresh_restarts_lookup_getattr_and_enumeration_on_one_new_flight`, `repeated_refresh_is_retryable_but_reconnect_fences_pending_lookup` |
+| Inventory, cursor and status use explicit byte or directory limits | `cursor_bounds_full_key_before_retaining_malformed_children`, `cursor_bounds_names_across_pages`, `cursor_bounds_opaque_continuations`, `inventory_key_and_scan_byte_limits`, `omission_report_limits_directories_independent_of_visit_order` |
+| Ordinary ancestor rename preserves identity. Recursive deletion and moves into Trash, Scratch or discard cannot remove the binding | `live_projection_preserves_ancestor_and_ignores_scratch_rules`, `byos_mounted_test` |
+| A stalled source blocks at most four callbacks for a bounded time. Ordinary lookup, listing, create, write, rename and fsync still finish | `live_stalled_source_is_bounded_and_isolated`, `pending_list_is_shared_and_does_not_block_ordinary_io`, `byos_mounted_test` |
+| Directory and stat cache limits, TTL and mount-local refresh expose completed uploads despite prior misses and listings | `ttl_and_capacity_bound_cache`, `live_projection_enumeration_bypasses_persistent_bridge_snapshots`, `byos_mounted_test` |
+| Invalid or ambiguous names stay hidden. Status gives bounded examples and scans never return partial results | `collisions_cross_pages`, `invalid_names_count_once_across_provider_pages`, `live_projection_omissions_identify_candidates_and_reasons`, `live_projection_omission_samples_are_bounded_and_replaced_on_rescan`, `bounded_scan_never_exposes_partial_inventory`, `oversized_byos_inventory_reports_efbig` |
 | Keys never reach replies, status, errors or logs | `byos_gate_authenticates_and_never_echoes_input`, `byos_credentials_come_from_one_source_and_never_reach_errors`, `byos_mounted_test` |
 | The CLI drives the same contract through two FUSE mounts | `byos_mounted_test` |
 | Seeking across chunks or to EOF fetches only bounded ranges. Warm hits issue no payload GET. After a peer reads an ordinary marker, only its keys have been added to the primary inventory | `reads_and_copies_over_postgres`, `reads_and_copies_over_valkey` |
@@ -891,16 +899,20 @@ tests is in the [tests guide](tests.md#external-attachments-byos).
 | Concurrent readers share failed conditions and refreshed requests. Lagging HEAD, repeated replacement and the whole read have bounds | `failed_condition_reaches_every_waiter_without_another_get`, `replacement_shares_refresh_and_payload_among_readers`, `replacement_survives_one_lagging_head`, `lagging_head_cannot_restore_warm_bytes_after_an_exhausted_read`, `revalidation_skips_disk_and_older_flights_then_reuses_the_fill`, `replacement_exhaustion_is_a_blocking_io_error`, `replacement_deadline_includes_first_get_and_refresh` |
 | A refresh can restart while suspension, reconnect, retirement and revoked access fence delivery. Old chunks age out under pressure | `replacement_fences_refresh_and_reconnect_during_head`, `refresh_between_ranges_restarts_without_a_spurious_missing_object`, `replacement_head_rechecks_access_and_retirement`, `replacing_identical_bytes_evicts_the_old_version_under_pressure` |
 | Linux held descriptors follow an ETag-only key through warm expiry, growth, shrinkage, empty replacement and re-upload. Check errno and status. One split system call can contain bytes from successive FUSE requests | `replacement_over_postgres`, `replacement_over_valkey`, `replacement_missing_invalidates_warm_bytes_and_allows_reupload`, `replacement_head_failure_preserves_error_kind` |
+| Destructive opens stop at the root, even on a cold path. Delete disposition protects tracked ancestors during suspension | `live_mutating_windows_paths_stop_at_the_attachment`, `live_unverified_metadata_suspends_and_recovers_the_same_root`, `byos_open_refuses_destructive_dispositions_but_allows_delete_access` (Windows) |
+| External writes, allocation and reparse changes fail before WinFSP shortcuts. Repeated enumerations bypass directory snapshots | `byos_live_binding_refuses_shortcuts_and_bypasses_directory_snapshots` (Windows) |
+| Rename bookkeeping checks both operands before lookup. Every nonempty Darwin setattr_x mask requires write authority | `live_rename_bookkeeping_never_looks_up_external_targets`, `byos_writable_mount_refuses_rename_and_both_setattr_callbacks` and `setattr_x_unparsed_bits_require_write_authority` (macOS) |
+| A page cannot yield a continuation that would overflow the next encoded request URI | `encoded_continuation_must_fit_the_next_request_uri` |
 | Projected opens bypass file-data caching even under forced kernel policy. Ordinary handles keep their policy | `byos_file_data_bypasses_even_forced_kernel_cache`, `kernel_cache_policy_keeps_read_only_open_cache`, `byos_file_data_forces_direct_io_even_without_keep_cache` (macOS), `byos_file_data_bypasses_healthy_read_only_cache` (Windows) |
 | Read-only append opens allow reads and reject writes. Write-capable opens fail. Ordinary copies, including preserved modes, and nearby proxy files publish to a second mount and survive disconnect. Moves in either direction fail | `shared_projected_open_errors`, `byos_file_mode_allows_editing_preserved_copies_only`, `reads_and_copies_over_postgres`, `reads_and_copies_over_valkey` |
 
 The two `reads_and_copies` cases use Linux FUSE, a counting S3 fixture and a
 separate real primary object store. They need GNU cp and mv, rsync and Python
 3.10+ with splice support. They check private read-only mappings and expect
-shared mapping to return ENODEV by default. Repeat with
-`STUDIOFS_FUSE_DIRECT_IO_MMAP=1` on a supporting kernel to require both
-mapping types to return current bytes. Native macFUSE and WinFSP behavior needs separate
-qualification on those platforms.
+shared mapping to return ENODEV by default. With libfuse 3.13 or later and a
+supporting kernel, repeat with `STUDIOFS_FUSE_DIRECT_IO_MMAP=1` to require
+both mapping types to return current bytes. Native macFUSE and WinFSP
+behavior needs separate qualification on those platforms.
 
 ## Tier policy gate (ADR 0023)
 

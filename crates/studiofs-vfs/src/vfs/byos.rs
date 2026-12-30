@@ -54,6 +54,7 @@ fn hidden() -> VfsError {
 }
 fn provider_error(error: Error) -> ErrorKind {
     match error {
+        Error::ListingTooLarge => ErrorKind::FileTooLarge,
         Error::NotFound => ErrorKind::NotFound,
         Error::AccessDenied => ErrorKind::PermissionDenied,
         Error::RateLimited => ErrorKind::Other,
@@ -141,6 +142,7 @@ struct Epoch<I> {
     connection: Arc<()>,
     listings: Cache<Inventory>,
     stats: Cache<Object<I>>,
+    omissions: Mutex<inventory::Diagnostics>,
 }
 impl<I> Epoch<I> {
     fn new(connection: Arc<()>) -> Arc<Self> {
@@ -148,6 +150,7 @@ impl<I> Epoch<I> {
             connection,
             listings: Cache::default(),
             stats: Cache::default(),
+            omissions: Mutex::default(),
         })
     }
 }
@@ -166,15 +169,12 @@ enum Contact {
 
 struct Report {
     contact: AtomicU8,
-    // Per directory listed so far. Bounded by the node limit.
-    omitted: Mutex<HashMap<Ino, usize>>,
 }
 
 impl Report {
     fn new(contact: Contact) -> Self {
         Self {
             contact: AtomicU8::new(contact as u8),
-            omitted: Mutex::default(),
         }
     }
 
@@ -437,7 +437,6 @@ impl<'a, P: Provider> Projection<'a, P> {
         self.active.lock().live().cloned()
     }
 
-    #[cfg(test)]
     fn refresh(&self) -> VfsResult<()> {
         self.access()?;
         let mut state = self.active.lock();
@@ -466,25 +465,37 @@ impl<'a, P: Provider> Projection<'a, P> {
         cache.reclaim_retired(&self.gate).await
     }
 
-    async fn run<T>(
-        &self,
-        op: impl AsyncFnOnce(&Epoch<P::Identity>) -> VfsResult<T>,
-    ) -> VfsResult<T> {
-        let epoch = self.epoch()?;
-        let result = if self.immediate {
-            // The synchronous caller polls once and never needs a Tokio timer.
-            op(&epoch).await
-        } else {
-            tokio::time::timeout(super::REMOTE_OBJECT_IO_TIMEOUT, op(&epoch))
-                .await
-                .unwrap_or_else(|_| Err(io(ErrorKind::TimedOut)))
+    async fn run<T>(&self, op: impl AsyncFn(&Epoch<P::Identity>) -> VfsResult<T>) -> VfsResult<T> {
+        let mut epoch = self.epoch()?;
+        let request = async {
+            let mut retried = false;
+            loop {
+                let result = op(&epoch).await;
+                self.access()?;
+                let state = self.active.lock();
+                let live = state.live()?;
+                if Arc::ptr_eq(&epoch, live) {
+                    return result;
+                }
+                if !Arc::ptr_eq(&epoch.connection, &live.connection) {
+                    return Err(hidden());
+                }
+                if retried {
+                    return Err(VfsError::WouldBlock);
+                }
+                epoch = live.clone();
+                retried = true;
+            }
         };
-        self.access()?;
-        let state = self.active.lock();
-        if !Arc::ptr_eq(&epoch, state.live()?) {
-            return Err(hidden());
+        if self.immediate {
+            // Synchronous callers poll once, sometimes outside a runtime.
+            request.await
+        } else {
+            // A local refresh cannot extend the provider deadline.
+            tokio::time::timeout(super::REMOTE_OBJECT_IO_TIMEOUT, request)
+                .await
+                .map_err(|_| io(ErrorKind::TimedOut))?
         }
-        result
     }
 
     fn node(&self, ino: Ino) -> VfsResult<Node> {
@@ -524,15 +535,14 @@ impl<'a, P: Provider> Projection<'a, P> {
         epoch
             .listings
             .get(dir.attr.ino, async {
-                let inventory = read::provider_io(inventory::scan(
+                let mut inventory = read::provider_io(inventory::scan(
                     &self.provider,
                     &dir.path,
                     || self.authorize_request(epoch),
                     |error| self.report.listing(error),
                 ))
                 .await?;
-                let omitted = inventory.omitted.total();
-                self.report.omitted.lock().insert(dir.attr.ino, omitted);
+                epoch.omissions.lock().record(&dir.path, &mut inventory);
                 Ok(inventory)
             })
             .await
@@ -650,6 +660,7 @@ impl<'a, P: Provider> Projection<'a, P> {
             return self.vfs.lookup_local_component(parent, name);
         }
         self.run(async |epoch| {
+            super::validate_component(name)?;
             let dir = self.resolve(epoch, parent).await?;
             let listing = self.list(epoch, &dir).await?;
             let name = std::str::from_utf8(name).map_err(|_| hidden())?;

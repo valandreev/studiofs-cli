@@ -2114,6 +2114,7 @@ impl FsKitDispatcher {
             header.nodeid,
             args,
             (input.valid & FATTR_FLAGS != 0).then_some(input.flags),
+            input.valid & (FATTR_BKUPTIME | FATTR_CHGTIME) != 0,
         ) {
             Ok(stat) => {
                 let _ = request.reply_struct(attr_out_from_stat(

@@ -2001,6 +2001,7 @@ impl StudioVfs {
         data: &[u8],
         local_sync_policy: LocalSyncPolicy,
     ) -> VfsResult<u32> {
+        self.reject_external_mutation(ino)?;
         let _sync_safety_activity = self.state.sync_safety_activity.begin();
         let mut session = Some(
             self.state
@@ -2184,6 +2185,7 @@ impl StudioVfs {
         data: VfsWritePayload<'_>,
         local_sync_policy: LocalSyncPolicy,
     ) -> VfsResult<u32> {
+        self.reject_external_mutation(ino)?;
         let _sync_safety_activity = self.state.sync_safety_activity.begin();
         // ── Hard backpressure safety valve ───────────────────────────────
         // If background materialization falls behind and dirty memory is

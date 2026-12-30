@@ -5,6 +5,9 @@
 
 #![cfg(all(target_os = "linux", feature = "test-byos"))]
 
+#[path = "byos_mounted/projection.rs"]
+mod projection;
+
 use opendal::services::S3;
 use std::io::Write;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -46,6 +49,7 @@ struct Link {
     endpoint: String,
     open: Arc<AtomicBool>,
     peers: Arc<Mutex<Vec<TcpStream>>>,
+    stalled: Arc<Mutex<Option<std::sync::mpsc::Sender<TcpStream>>>>,
 }
 
 impl Link {
@@ -59,11 +63,16 @@ impl Link {
             endpoint: format!("http://{}", listener.local_addr().expect("link address")),
             open: Arc::new(AtomicBool::new(true)),
             peers: Arc::default(),
+            stalled: Arc::default(),
         };
+        let stalled = link.stalled.clone();
         let (open, peers) = (link.open.clone(), link.peers.clone());
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
                 if !open.load(Ordering::SeqCst) {
+                    if let Some(channel) = &*stalled.lock().unwrap() {
+                        let _ = channel.send(client);
+                    }
                     continue;
                 }
                 let server = TcpStream::connect(&target).expect("reach the S3 server");
@@ -247,6 +256,7 @@ fn activated_pair(
     assert!(!refused.status.success());
     assert!(text(&refused).contains("not enabled"), "{}", text(&refused));
     // Activation needs a checkpoint, and only a mount publishes the first one.
+    std::fs::create_dir(a.path("tree")).expect("create a future attachment parent");
     std::fs::create_dir(a.path("neighbour")).expect("create a neighbour");
 
     eventually("the mount publishes a checkpoint", || {
@@ -366,6 +376,8 @@ fn mounted_contract(metadata: &str) {
         assert!(!status.contains(&secret) && !status.contains(&access));
     }
 
+    projection::ancestors(&a, &source, &secret);
+    projection::exercise(&a, &b, &runtime, &objects, &link);
     // The source is gone. Any peer can still disconnect it.
     link.cut();
     let started = Instant::now();
