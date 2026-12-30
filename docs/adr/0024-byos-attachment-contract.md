@@ -182,7 +182,16 @@ Do not install a speculative local binding.
   visible at that version. A rename already carries its parent updates
   in one event. A sibling or ancestor rename queued before catch-up
   carries its namespace changes and times without republishing stale
-  permissions or ownership.
+  permissions or ownership. Likewise, the attribute row for a queued
+  directory xattr carries a ctime change only. On local restart and
+  self-acknowledgement, recount both ends of a directory rename in the
+  writer's merged view. Refresh held rename timestamps from the shared
+  base without erasing explicit pending edits.
+  Use ordinary replay semantics to count shared children. A concurrent
+  mkdir can merge with a peer directory through lowercase lookup without
+  Unicode normalization. A rename destination is exact and may create a
+  case sibling. Resolve the source by identity when its spelling differs.
+  The attachment reservation key is unsuitable for counting these names.
   A held range pins the volume acknowledgement. Already published siblings
   can complete and their rows can be pruned. Ordinary volumes create none
   of these tables and keep their existing redb layout.
