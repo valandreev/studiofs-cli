@@ -1245,3 +1245,57 @@ fn live_projection_omission_samples_are_bounded_and_replaced_on_rescan() {
         assert_eq!(a.external_attachments()[0], row);
     });
 }
+
+#[test]
+fn live_projection_handle_writes_refuse_before_handle_access() {
+    run(async |a, _, shared, _, source| {
+        connect(a, source.at("camera")).await;
+        let root = root(a, shared).await.unwrap().ino;
+        let (ino, fh) = callback(a, move |vfs| {
+            let ino = vfs.lookup(root, b"clip.mov").unwrap().ino;
+            (ino, vfs.open_file(ino, OpenFlags::RDONLY, false).unwrap())
+        })
+        .await;
+        let before = source.requests.load(Ordering::SeqCst);
+        let policy = crate::LocalSyncPolicy::Opportunistic;
+        let results = [
+            a.write_fh(fh, ino, 0, b"x").await,
+            a.write_fh_with_deferred_materialize(fh, ino, 0, b"x", policy)
+                .await,
+            a.write_fh_owned_with_deferred_materialize(
+                fh,
+                ino,
+                0,
+                bytes::Bytes::from_static(b"x"),
+                policy,
+            )
+            .await,
+        ];
+        a.release_fh(fh).await.unwrap();
+        assert_eq!(source.requests.load(Ordering::SeqCst), before);
+        assert!(
+            results.iter().all(
+                |r| matches!(r, Err(VfsError::Io(e)) if e.kind()==ErrorKind::ReadOnlyFilesystem)
+            ),
+            "{results:?}"
+        );
+    });
+}
+
+#[test]
+fn live_projection_acl_changes_refuse_before_metadata() {
+    run(async |a, _, shared, _, source| {
+        connect(a, source.at("camera")).await;
+        let root = root(a, shared).await.unwrap().ino;
+        let results = [
+            a.set_acl_rule(root, "*", AccessLevel::ReadWrite),
+            a.remove_acl_rule(root, "*"),
+        ];
+        assert!(
+            results.iter().all(
+                |r| matches!(r, Err(VfsError::Io(e)) if e.kind()==ErrorKind::ReadOnlyFilesystem)
+            ),
+            "{results:?}"
+        );
+    });
+}

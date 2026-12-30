@@ -2286,8 +2286,11 @@ impl StudioVfsAdapter {
         ino: u64,
         args: SetattrArgs,
         flags: Option<u32>,
+        darwin_metadata: bool,
     ) -> Result<stat, i32> {
-        if flags.is_some() {
+        // Backup and change timestamps have no VFS field. Check authority
+        // before treating them as a successful no-op on a writable file.
+        if darwin_metadata || flags.is_some() {
             if self.read_only {
                 return Err(libc::EROFS);
             }
@@ -4488,7 +4491,7 @@ fn setattr_callback(
             );
             match state
                 .adapter
-                .setattr_with_file_flags(None, ino, args, flags)
+                .setattr_with_file_flags(None, ino, args, flags, to_set != 0)
             {
                 Ok(stat) => {
                     if let Some(request) = pending.take() {
@@ -4523,7 +4526,7 @@ fn setattr_callback(
     };
     match state
         .adapter
-        .setattr_with_file_flags(file_handle, ino, args, flags)
+        .setattr_with_file_flags(file_handle, ino, args, flags, false)
     {
         Ok(stat) => {
             if let Some(request) = pending.take() {
@@ -4595,6 +4598,7 @@ fn setattr_x_callback(
         ino,
         args,
         setattr_mask_has_flags(to_set).then_some(flags),
+        to_set & setattr_accepted_noop_mask() != 0,
     ) {
         Ok(stat) => {
             if let Some(request) = pending.take() {
@@ -5439,6 +5443,7 @@ mod tests {
             attr.ino,
             SetattrArgs::default(),
             Some(libc::UF_NODUMP),
+            false,
         );
 
         let retained = adapter.file_flags_contains_for_test(attr.ino);
@@ -5495,6 +5500,7 @@ mod tests {
             attr.ino,
             SetattrArgs::size_only(u64::MAX),
             Some(0),
+            false,
         );
         assert!(result.is_err(), "VFS setattr must fail: {result:?}");
 
@@ -5507,7 +5513,7 @@ mod tests {
     fn file_flags_setattr_on_missing_inode_does_not_insert_overlay() {
         let (_fixture, adapter, _attr) = file_flags_fixture_file("macfuse-flags-missing");
         let result =
-            adapter.setattr_with_file_flags(None, u64::MAX, SetattrArgs::default(), Some(0));
+            adapter.setattr_with_file_flags(None, u64::MAX, SetattrArgs::default(), Some(0), false);
         assert_eq!(result.err(), Some(libc::ENOENT));
 
         assert!(!adapter.file_flags_contains_for_test(u64::MAX));
@@ -5527,7 +5533,7 @@ mod tests {
         );
         adapter.remember_file_flags(attr.ino, MACOS_UF_HIDDEN);
         let result =
-            adapter.setattr_with_file_flags(None, attr.ino, SetattrArgs::default(), Some(0));
+            adapter.setattr_with_file_flags(None, attr.ino, SetattrArgs::default(), Some(0), false);
         assert_eq!(result.err(), Some(libc::EROFS));
 
         let flags = adapter.getattr(attr.ino).expect("get file").st_flags;
@@ -5535,7 +5541,7 @@ mod tests {
         assert_eq!(flags, MACOS_UF_HIDDEN);
         assert_eq!(
             adapter
-                .setattr_with_file_flags(None, u64::MAX, SetattrArgs::default(), Some(0))
+                .setattr_with_file_flags(None, u64::MAX, SetattrArgs::default(), Some(0), false)
                 .err(),
             Some(libc::EROFS),
             "read-only policy is checked before inode existence"
@@ -5556,7 +5562,8 @@ mod tests {
             true,
         );
 
-        let result = adapter.setattr_with_file_flags(None, attr.ino, SetattrArgs::default(), None);
+        let result =
+            adapter.setattr_with_file_flags(None, attr.ino, SetattrArgs::default(), None, false);
 
         assert_eq!(result.map(|stat| stat.st_ino), Ok(attr.ino));
     }
@@ -5567,7 +5574,13 @@ mod tests {
         let ino = fixture.vfs().runtime_stats_file_attr().ino;
         let adapter = StudioVfsAdapter::new(fixture.vfs(), fixture.runtime().handle().clone());
         adapter
-            .setattr_with_file_flags(None, ino, SetattrArgs::default(), Some(libc::UF_NODUMP))
+            .setattr_with_file_flags(
+                None,
+                ino,
+                SetattrArgs::default(),
+                Some(libc::UF_NODUMP),
+                false,
+            )
             .expect("apply overlay to runtime stats");
 
         let flags = adapter
@@ -5588,6 +5601,7 @@ mod tests {
                 attr.ino,
                 SetattrArgs::size_only(1),
                 Some(MACOS_UF_HIDDEN | libc::UF_NODUMP),
+                false,
             )
             .expect("apply size and flags");
 
@@ -5602,7 +5616,7 @@ mod tests {
         let (_fixture, adapter, attr) = file_flags_fixture_file("macfuse-flags-cleared");
         adapter.remember_file_flags(attr.ino, MACOS_UF_HIDDEN);
         adapter
-            .setattr_with_file_flags(None, attr.ino, SetattrArgs::default(), Some(0))
+            .setattr_with_file_flags(None, attr.ino, SetattrArgs::default(), Some(0), false)
             .expect("clear flags only");
 
         let flags = adapter
@@ -5623,7 +5637,7 @@ mod tests {
         };
 
         let stat = adapter
-            .setattr_with_file_flags(None, attr.ino, args, None)
+            .setattr_with_file_flags(None, attr.ino, args, None, false)
             .expect("set mtime without flags");
 
         assert_eq!(stat.st_flags, MACOS_UF_HIDDEN);
@@ -5897,6 +5911,48 @@ mod tests {
             (setattr_callback_replies(pending), flags),
             (vec![SetattrCallbackReply::Attr], Ok(MACOS_UF_HIDDEN))
         );
+    }
+
+    #[test]
+    fn setattr_time_only_checks_write_authority_but_empty_mask_is_a_query() {
+        let (_fixture, state, attr) = setattr_callback_state("time-only-ro", true);
+        // SAFETY: The C shim exposes constant header bits.
+        let masks = unsafe {
+            [
+                crate::low_level::studiofs_macfuse_setattr_chgtime_mask(),
+                crate::low_level::studiofs_macfuse_setattr_bkuptime_mask(),
+                0,
+            ]
+        };
+        for mask in masks {
+            let expected = || {
+                if mask == 0 {
+                    SetattrCallbackReply::Attr
+                } else {
+                    SetattrCallbackReply::Error(libc::EROFS)
+                }
+            };
+            let mut pending = setattr_callback_test_request();
+            setattr_callback(
+                &mut pending,
+                &state,
+                attr.ino,
+                &mut minimal_stat(attr.ino),
+                mask,
+                std::ptr::null_mut(),
+            );
+            assert_eq!(setattr_callback_replies(pending), vec![expected()]);
+            let mut pending = setattr_callback_test_request();
+            setattr_x_callback(
+                &mut pending,
+                &state,
+                attr.ino,
+                &mut zeroed_setattr_x(),
+                mask,
+                std::ptr::null_mut(),
+            );
+            assert_eq!(setattr_callback_replies(pending), vec![expected()]);
+        }
     }
 
     #[test]

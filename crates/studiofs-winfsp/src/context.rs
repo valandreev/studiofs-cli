@@ -2483,6 +2483,8 @@ impl AsyncFileSystemContext for StudioFsContext {
             if read_only {
                 return Err(winfsp::FspError::from(STATUS_ACCESS_DENIED));
             }
+            vfs.reject_external_mutation(ino)
+                .map_err(vfs_to_winfsp_err)?;
             vfs.note_winfsp_write_callback();
             let pre_write_size =
                 pre_write_size_for_winfsp_write(&vfs, ino, write_to_eof, constrained_io)?;
@@ -6108,6 +6110,29 @@ mod tests {
             async move { vfs.release_fh(fh).await }
         })
         .expect("release_fh");
+    }
+
+    #[test]
+    fn byos_async_write_checks_owner_before_constrained_eof() {
+        let (_tmp, vfs, ctx, _queue) = make_test_context("byos-write-async");
+        let handle = StudioFileHandle::new(6 << 61, false, 0, OpenFlags::RDONLY);
+        for constrained in [true, false] {
+            let mut info = winfsp::filesystem::FileInfo::default();
+            let error = ctx
+                .rt
+                .block_on(AsyncFileSystemContext::write_async(
+                    &ctx,
+                    &handle,
+                    b"x",
+                    u64::MAX - 1,
+                    false,
+                    constrained,
+                    &mut info,
+                ))
+                .unwrap_err();
+            assert_eq!(error.to_ntstatus(), STATUS_OBJECT_NAME_NOT_FOUND.0);
+            assert_eq!(winfsp_callbacks(&vfs).write, 0);
+        }
     }
 
     #[test]

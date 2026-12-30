@@ -426,6 +426,7 @@ impl StudioVfs {
         principal: &str,
         access_level: AccessLevel,
     ) -> VfsResult<()> {
+        self.reject_external_mutation(ino)?;
         let _operation = self.try_mutating_operation_admission()?;
         self.enforce_metadata_serving_lifecycle()?;
         self.enforce_metadata_mutation_authority(ino)?;
@@ -438,6 +439,7 @@ impl StudioVfs {
 
     /// Removes an ACL rule for an inode and principal.
     pub fn remove_acl_rule(&self, ino: Ino, principal: &str) -> VfsResult<()> {
+        self.reject_external_mutation(ino)?;
         let _operation = self.try_mutating_operation_admission()?;
         self.enforce_metadata_serving_lifecycle()?;
         self.enforce_metadata_mutation_authority(ino)?;
