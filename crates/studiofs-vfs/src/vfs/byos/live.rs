@@ -353,8 +353,14 @@ impl StudioVfs {
         match view {
             Ok(None) => Ok(()),
             Ok(Some(view)) => {
-                if !view.active.is_empty() || self.byos.files.get().is_some() {
+                // A peer can miss every retirement while unmounted. Only a
+                // verified active set can classify the startup inventory.
+                if !view.active.is_empty()
+                    || self.byos.files.get().is_some()
+                    || self.byos.control.cache_root.is_dir()
+                {
                     self.open_external_cache().await?;
+                    self.recover_external_ranges(&view);
                     self.apply_external(view).await;
                 }
                 Ok(())
@@ -364,6 +370,32 @@ impl StudioVfs {
                 Err(error.into())
             }
         }
+    }
+
+    fn recover_external_ranges(self: &Arc<Self>, view: &AttachmentView) {
+        let Some(files) = self.byos.files.get() else {
+            return;
+        };
+        let active = view
+            .active
+            .iter()
+            .filter_map(|a| Some((a.id, a.generation.try_into().ok()?)));
+        let Some(mut recovery) = files.cache.recover(view.volume, active) else {
+            return;
+        };
+        let owner = Arc::downgrade(self);
+        self.spawn_background_task(async move {
+            while owner.upgrade().is_some_and(|vfs| !vfs.shutdown_requested()) {
+                match recovery.next_batch().await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        tracing::warn!(kind = ?error.kind(), "external cache recovery interrupted");
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     // A verified cut that contradicts local history is never served. A silent
@@ -946,7 +978,7 @@ impl StudioVfs {
     }
 }
 
-// Best effort. An interrupted run leaves unreachable chunks to the LRU.
+// A subsequent mount recovers an interrupted sweep from the verified active set.
 async fn reclaim(vfs: Weak<StudioVfs>, binding: Arc<Binding<S3>>) {
     loop {
         let Some(vfs) = vfs.upgrade() else { return };

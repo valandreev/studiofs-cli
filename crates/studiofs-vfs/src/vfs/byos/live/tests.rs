@@ -440,6 +440,7 @@ fn live_peers_follow_connect_offline_disconnect_and_reconnect() {
             let open = move |vfs: &Arc<StudioVfs>| vfs.open_file(file, OpenFlags::RDONLY, false);
             let handle = callback(vfs, open).await.unwrap();
             assert_eq!(vfs.read(file, 2, 4).await.unwrap(), &b"2345"[..]);
+            assert!(vfs.byos.files.get().unwrap().cache.usage() > 0);
             handles.push((vfs, file, handle));
             let rows = vfs.external_attachments();
             assert_eq!(rows[0].health, ExternalHealth::Healthy);
@@ -465,6 +466,7 @@ fn live_peers_follow_connect_offline_disconnect_and_reconnect() {
             assert!(vfs.read(file, 0, 1).await.is_err());
             assert!(vfs.external_attachments().is_empty());
             assert!(vfs.read_into_fh(handle, file, 0, &mut [0]).await.is_err());
+            eventually(async || vfs.byos.files.get().unwrap().cache.usage() == 0).await;
         }
         assert_eq!(a.lookup(shared, b"notes.txt").unwrap().ino, neighbour);
         assert_eq!(source.objects.lock().len(), 5);
@@ -1415,5 +1417,26 @@ fn live_windows_directory_open_with_write_rights_is_not_a_mutation() {
             );
         })
         .await;
+    });
+}
+
+#[test]
+fn live_restart_reclaims_ranges_detached_while_offline() {
+    let temp = studiofs_test_support::workspace_target_tempdir("byos-offline-");
+    let (runtime, vfs, _) = make_unstarted_test_vfs(&temp, "offline");
+    let store = store();
+    assert!(vfs.byos.control.store.set(store.peer()).is_ok());
+    let root = vfs.byos.control.cache_root.join("byos/aa");
+    std::fs::create_dir_all(&root).unwrap();
+    let orphan = root.join("a".repeat(128));
+    std::fs::write(&orphan, [1; 40]).unwrap();
+    runtime.block_on(async {
+        vfs.refresh_external().await.unwrap();
+        assert!(
+            vfs.byos.files.get().is_some(),
+            "no recovery on an empty verified view"
+        );
+        eventually(async || !orphan.exists()).await;
+        vfs.shutdown(Duration::from_secs(5)).await.unwrap();
     });
 }
