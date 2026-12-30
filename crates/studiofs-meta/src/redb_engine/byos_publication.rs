@@ -676,108 +676,128 @@ impl RedbMetaEngine {
             .zip(selected)
             .collect();
         let groups = Operations::from_rows(&journal);
-        let mut changes = HashMap::<Ino, HashMap<Vec<u8>, bool>>::new();
-        let mut update = |parent: Ino, name: &[u8], directory: bool| {
-            changes
-                .entry(parent)
-                .or_default()
-                .insert(name.to_vec(), directory);
-        };
-        for event in events.iter() {
-            match event {
-                AddEntry {
-                    parent,
-                    name,
-                    entry,
-                } => update(*parent, name, entry.kind == FileType::Directory),
-                RemoveEntry { parent, name } => update(*parent, name, false),
-                RenameEntry {
-                    parent,
-                    name,
-                    new_parent,
-                    new_name,
-                    entry,
-                    ..
-                } => {
-                    update(*parent, name, false);
-                    update(*new_parent, new_name, entry.kind == FileType::Directory);
+        let mut directories = HashMap::<Ino, HashSet<Vec<u8>>>::new();
+        let mut links = |ino: Ino, change: Option<(&[u8], bool)>| -> MetaResult<u32> {
+            use std::collections::hash_map::Entry;
+            let names = match directories.entry(ino) {
+                Entry::Vacant(slot) => slot.insert(
+                    Self::readdir_from_opened_dentry_table(&base, ino)?
+                        .into_iter()
+                        .filter(|e| e.kind == FileType::Directory)
+                        .map(|e| e.name)
+                        .collect(),
+                ),
+                Entry::Occupied(slot) => slot.into_mut(),
+            };
+            if let Some((name, is_directory)) = change {
+                if is_directory {
+                    names.insert(name.to_vec());
+                } else {
+                    names.remove(name);
                 }
-                _ => (),
             }
-        }
-
+            Ok(directory_links(names.len()))
+        };
         enum Change {
             Edit,
             Children,
             Move,
         }
         let mut projected = HashMap::<Ino, InodeAttr>::new();
-        let mut correct = |attr: &mut InodeAttr, change: Change| -> MetaResult<()> {
-            if attr.kind != FileType::Directory {
-                return Ok(());
+        // Apply only this operation's namespace changes before projecting
+        // its attributes. A peer can stop after any complete operation.
+        let mut start = 0;
+        while start < events.len() {
+            let end = start
+                + crate::shared_metadata::replication::batching::directory_group_len(
+                    &events[start..],
+                );
+            for event in &events[start..end] {
+                match event {
+                    AddEntry {
+                        parent,
+                        name,
+                        entry,
+                    } => {
+                        links(*parent, Some((name, entry.kind == FileType::Directory)))?;
+                    }
+                    RemoveEntry { parent, name } => {
+                        links(*parent, Some((name, false)))?;
+                    }
+                    RenameEntry {
+                        parent,
+                        name,
+                        new_parent,
+                        new_name,
+                        entry,
+                        ..
+                    } => {
+                        links(*parent, Some((name, false)))?;
+                        links(
+                            *new_parent,
+                            Some((new_name, entry.kind == FileType::Directory)),
+                        )?;
+                    }
+                    _ => (),
+                }
             }
-            let prior = projected.get(&attr.ino);
-            let links = if let Some(prior) = prior {
-                prior.nlink
-            } else {
-                let mut names = changes.remove(&attr.ino).unwrap_or_default();
-                for child in Self::readdir_from_opened_dentry_table(&base, attr.ino)? {
-                    if child.kind == FileType::Directory {
-                        names.entry(child.name).or_insert(true);
+            let mut correct = |attr: &mut InodeAttr, change: Change| -> MetaResult<()> {
+                if attr.kind != FileType::Directory {
+                    return Ok(());
+                }
+                let prior = projected.get(&attr.ino);
+                if !matches!(change, Change::Edit) {
+                    let previous = match prior {
+                        Some(prior) => Some(prior.clone()),
+                        None => Self::get_attr_from_opened_table(&inodes, attr.ino)?,
+                    };
+                    if let Some(mut shared) = previous {
+                        // Queued namespace changes carry times and a move
+                        // carries its destination. Neither changes ownership.
+                        if matches!(change, Change::Move) {
+                            shared.parent = attr.parent;
+                        } else {
+                            shared.mtime = shared.mtime.max(attr.mtime);
+                        }
+                        shared.ctime = shared.ctime.max(attr.ctime);
+                        *attr = shared;
                     }
                 }
-                directory_links(names.values().filter(|&&directory| directory).count())
+                attr.nlink = links(attr.ino, None)?;
+                projected.insert(attr.ino, attr.clone());
+                Ok(())
             };
-            if !matches!(change, Change::Edit) {
-                let previous = match prior {
-                    Some(prior) => Some(prior.clone()),
-                    None => Self::get_attr_from_opened_table(&inodes, attr.ino)?,
-                };
-                if let Some(mut shared) = previous {
-                    // Queued namespace changes carry times and a move
-                    // carries its destination. Neither changes ownership.
-                    if matches!(change, Change::Move) {
-                        shared.parent = attr.parent;
-                    } else {
-                        shared.mtime = shared.mtime.max(attr.mtime);
+            for (event, seq) in events[start..end].iter_mut().zip(&seqs[start..end]) {
+                match event {
+                    SetAttr { attr } => correct(
+                        attr,
+                        if groups.bookkeeping.contains(seq) {
+                            Change::Children
+                        } else {
+                            Change::Edit
+                        },
+                    )?,
+                    RenameEntry {
+                        old_parent_attr,
+                        new_parent_attr,
+                        moved_dir_attr,
+                        displaced_set_attr,
+                        ..
+                    } => {
+                        for attr in old_parent_attr.iter_mut().chain(new_parent_attr.iter_mut()) {
+                            correct(attr, Change::Children)?;
+                        }
+                        if let Some(attr) = moved_dir_attr.as_mut() {
+                            correct(attr, Change::Move)?;
+                        }
+                        if let Some(attr) = displaced_set_attr.as_mut() {
+                            correct(attr, Change::Edit)?;
+                        }
                     }
-                    shared.ctime = shared.ctime.max(attr.ctime);
-                    *attr = shared;
+                    _ => (),
                 }
             }
-            attr.nlink = links;
-            projected.insert(attr.ino, attr.clone());
-            Ok(())
-        };
-        for (event, seq) in events.iter_mut().zip(seqs) {
-            match event {
-                SetAttr { attr } => correct(
-                    attr,
-                    if groups.bookkeeping.contains(seq) {
-                        Change::Children
-                    } else {
-                        Change::Edit
-                    },
-                )?,
-                RenameEntry {
-                    old_parent_attr,
-                    new_parent_attr,
-                    moved_dir_attr,
-                    displaced_set_attr,
-                    ..
-                } => {
-                    for attr in old_parent_attr.iter_mut().chain(new_parent_attr.iter_mut()) {
-                        correct(attr, Change::Children)?;
-                    }
-                    if let Some(attr) = moved_dir_attr.as_mut() {
-                        correct(attr, Change::Move)?;
-                    }
-                    if let Some(attr) = displaced_set_attr.as_mut() {
-                        correct(attr, Change::Edit)?;
-                    }
-                }
-                _ => (),
-            }
+            start = end;
         }
         Ok(())
     }

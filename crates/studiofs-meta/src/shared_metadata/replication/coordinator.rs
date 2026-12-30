@@ -674,8 +674,13 @@ where
         .unwrap_or_default();
 
     let retained_publication_digest = publication_digest(client_id, &events)?;
-    let batches: Vec<EncodedEventBatch> =
-        split_projected_event_batches(events, client_id, max_response_bytes, oversized_event_span)?;
+    let batches: Vec<EncodedEventBatch> = split_projected_event_batches(
+        events,
+        client_id,
+        max_response_bytes,
+        oversized_event_span,
+        attachment_cut.is_some(),
+    )?;
 
     // Publication fence: an unclean shutdown keeps only durable commits, so
     // make the published journal durable first. A recovered image then

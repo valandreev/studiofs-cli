@@ -576,6 +576,7 @@ enum PublicationCase {
     Ancestor,
     Links,
     Split,
+    SplitParent,
     HeldEdit,
     QueuedSibling,
     LateHold,
@@ -591,12 +592,15 @@ enum PublicationCase {
 fn publication_case(server: &str, case: PublicationCase) {
     use studiofs_meta::contract_harness::attachments::{before_publication, interrupt_publication};
     use studiofs_meta::tier::{TierChange, TierError, TierTarget};
-    if matches!(case, PublicationCase::Split) && std::env::var_os("SFS_SPLIT_TEST").is_none() {
+    if matches!(case, PublicationCase::Split | PublicationCase::SplitParent)
+        && std::env::var_os("SFS_SPLIT_TEST").is_none()
+    {
         // The child has its own static mutex. Serialize it here with all
         // in-process provisioning against the same disposable controller.
-        let _fixture = FIXTURE.lock().unwrap();
+        let fixture = FIXTURE.lock().unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .env("SFS_SPLIT_TEST", "1")
+            .env("STUDIOFS_PG_SYNC_MAX_BATCHES_PER_PAGE", "1")
             .env("STUDIOFS_PG_SYNC_MAX_RESPONSE_BYTES_PER_PAGE", "60000")
             .args([
                 "--exact",
@@ -605,6 +609,7 @@ fn publication_case(server: &str, case: PublicationCase) {
             ])
             .status()
             .unwrap();
+        drop(fixture);
         assert!(status.success());
         return;
     }
@@ -833,25 +838,30 @@ fn publication_case(server: &str, case: PublicationCase) {
             }
             let private = u32::from(hold);
             let pending = matches!(case, PublicationCase::PendingParent);
+            for i in 0..5 {
+                a.rmdir(p, format!("dir{i}").as_bytes()).unwrap();
+            }
             let mut update = a.get_attr(p).unwrap();
             update.mode = 0o700;
             update.uid = 77;
             update.gid = 88;
             update.atime += 900;
-            update.ctime += 1000;
+            update.ctime = 1_700_000_000_000_000_001;
             a.set_attr(&update).unwrap();
-            for i in 0..5 {
-                a.rmdir(p, format!("dir{i}").as_bytes()).unwrap();
-            }
             if pending {
                 let mut local = b.get_attr(p).unwrap();
                 local.mode = 0o750;
                 local.uid = 99;
                 local.gid = 44;
                 local.atime += 5000;
-                local.ctime += 8000;
+                local.ctime = 1_700_000_000_000_000_002;
                 b.set_attr(&local).unwrap();
             }
+            let expected_ctime = if pending {
+                1_700_000_000_000_000_002
+            } else {
+                update.ctime
+            };
             let snapshot = |peer: &dyn MetaEngine| {
                 let attr = peer.get_attr(p).unwrap();
                 (attr.mode, attr.uid, attr.gid, attr.atime)
@@ -864,11 +874,13 @@ fn publication_case(server: &str, case: PublicationCase) {
             a.flush_metadata().unwrap();
             b.sync_metadata().unwrap();
             assert_eq!(snapshot(&*b), expected);
+            assert_eq!(b.get_attr(p).unwrap().ctime, expected_ctime);
             assert_eq!(b.get_attr(p).unwrap().nlink, initial + private);
             if pending {
                 b.flush_metadata().unwrap();
                 a.sync_metadata().unwrap();
                 assert_eq!(snapshot(&*a), expected);
+                assert_eq!(a.get_attr(p).unwrap().ctime, expected_ctime);
                 assert_eq!(a.get_attr(p).unwrap().nlink, initial);
             }
             b.prepare_for_close().unwrap();
@@ -876,6 +888,7 @@ fn publication_case(server: &str, case: PublicationCase) {
             let b = client(&path, &fmt, &checkpoint);
             b.sync_metadata().unwrap();
             assert_eq!(snapshot(&*b), expected);
+            assert_eq!(b.get_attr(p).unwrap().ctime, expected_ctime);
             assert_eq!(b.get_attr(p).unwrap().nlink, initial + private);
             if matches!(case, PublicationCase::HeldLinks) {
                 b.rename(ROOT_INO, b"photos", ROOT_INO, b"renamed").unwrap();
@@ -891,6 +904,7 @@ fn publication_case(server: &str, case: PublicationCase) {
             c.sync_metadata().unwrap();
             for peer in [&a, &c] {
                 assert_eq!(snapshot(&**peer), expected);
+                assert!(peer.get_attr(p).unwrap().ctime >= expected_ctime);
                 assert_eq!(peer.get_attr(p).unwrap().nlink, initial + 1);
                 assert!(peer.lookup(p, b"reserved").is_err());
             }
@@ -913,6 +927,98 @@ fn publication_case(server: &str, case: PublicationCase) {
             a.sync_metadata().unwrap();
             assert_eq!(a.get_attr(parent).unwrap().nlink, 3);
             assert_eq!(b.get_attr(parent).unwrap().nlink, 4);
+        }
+        PublicationCase::SplitParent => {
+            store
+                .attach(&request(parent, b"reserved"), &free, sealer())
+                .unwrap();
+            b.create_dir(parent, b"reserved", 0, 0, 0o755).unwrap();
+            b.flush_metadata().unwrap();
+            a.create_dir(parent, b"seed", 0, 0, 0o755).unwrap();
+            let mut peer = a.get_attr(parent).unwrap();
+            peer.mode = 0o710;
+            peer.uid = 39;
+            peer.ctime = 1_700_000_000_000_000_001;
+            a.set_attr(&peer).unwrap();
+            a.flush_metadata().unwrap();
+            b.sync_metadata().unwrap();
+            let head = || a.pg_sync_diagnostics().local_applied_version.unwrap();
+            let mut previous = head();
+            let root_links = a.get_attr(ROOT_INO).unwrap().nlink;
+            // Two 36 KiB rows cannot share a 60,000-byte batch. Leave
+            // room for the Valkey page framing around each individual row.
+            let pad = |i| {
+                for n in 0..2 {
+                    b.set_xattr(
+                        parent,
+                        format!("user.pad{i}-{n}").as_bytes(),
+                        &vec![42; 36 * 1024],
+                        0,
+                    )
+                    .unwrap();
+                }
+            };
+            let child = b.create_dir(parent, b"stage", 0, 0, 0o755).unwrap().ino;
+            pad(0);
+            b.rename(parent, b"stage", ROOT_INO, b"moved").unwrap();
+            pad(1);
+            b.rmdir(parent, b"seed").unwrap();
+            interrupt_publication(false);
+            assert!(
+                b.flush_metadata()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixture stopped")
+            );
+            let mut states = Vec::new();
+            for _ in 0..16 {
+                a.sync_metadata_for_invalidation_poll().unwrap();
+                if head() == previous {
+                    break;
+                }
+                assert_eq!(head(), previous + 1);
+                previous = head();
+                let seed = a.lookup(parent, b"seed").is_ok();
+                let stage = a.lookup(parent, b"stage").is_ok();
+                let moved = a.lookup(ROOT_INO, b"moved").is_ok();
+                let attr = a.get_attr(parent).unwrap();
+                assert_eq!((attr.mode, attr.uid), (0o710, 39));
+                assert_eq!(
+                    attr.nlink,
+                    2 + u32::from(seed) + u32::from(stage),
+                    "page {previous}, seed={seed}, stage={stage}, moved={moved}"
+                );
+                assert_eq!(
+                    a.get_attr(ROOT_INO).unwrap().nlink,
+                    root_links + u32::from(moved)
+                );
+                assert!(a.lookup(parent, b"reserved").is_err());
+                if stage || moved {
+                    assert_eq!(
+                        a.get_attr(child).unwrap().parent,
+                        if moved { ROOT_INO } else { parent }
+                    );
+                }
+                states.push((seed, stage, moved));
+            }
+            states.dedup();
+            assert_eq!(
+                states,
+                [
+                    (true, true, false),
+                    (true, false, true),
+                    (false, false, true)
+                ]
+            );
+            let mut pending = b.get_attr(parent).unwrap();
+            pending.mode = 0o750;
+            b.set_attr(&pending).unwrap();
+            b.flush_metadata().unwrap();
+            a.sync_metadata().unwrap();
+            assert_eq!(a.get_attr(parent).unwrap().mode, 0o750);
+            assert_eq!(a.get_attr(parent).unwrap().nlink, 2);
+            assert!(b.lookup(parent, b"reserved").is_ok());
+            assert_eq!(b.get_attr(parent).unwrap().nlink, 3);
         }
         PublicationCase::Split => {
             store
@@ -1102,6 +1208,16 @@ publication!(
     Ancestor
 );
 publication!(publication_pg_review_links, "ATTACHMENTS_PG_URL", Links);
+publication!(
+    publication_pg_parent_split_pages,
+    "ATTACHMENTS_PG_URL",
+    SplitParent
+);
+publication!(
+    publication_valkey_parent_split_pages,
+    "ATTACHMENTS_VALKEY_URL",
+    SplitParent
+);
 publication!(publication_pg_review_split, "ATTACHMENTS_PG_URL", Split);
 publication!(
     publication_pg_review_attachrace,

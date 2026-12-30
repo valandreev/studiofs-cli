@@ -176,9 +176,13 @@ Do not install a speculative local binding.
   Reconcile them at discovery, replay and restart against the replicated
   base, preserving real pending or held edits. Local link counts include
   private directories. When publishing around a hold, derive link counts
-  from shared directory entries plus the selected namespace changes. A
-  sibling or ancestor rename queued before catch-up carries its namespace
-  changes and times without republishing stale permissions or ownership.
+  from shared directory entries at each selected operation. An activated
+  publisher keeps the three mkdir or rmdir rows in a single replay batch.
+  A peer can stop between batches and must see the count for the children
+  visible at that version. A rename already carries its parent updates
+  in one event. A sibling or ancestor rename queued before catch-up
+  carries its namespace changes and times without republishing stale
+  permissions or ownership.
   A held range pins the volume acknowledgement. Already published siblings
   can complete and their rows can be pruned. Ordinary volumes create none
   of these tables and keep their existing redb layout.

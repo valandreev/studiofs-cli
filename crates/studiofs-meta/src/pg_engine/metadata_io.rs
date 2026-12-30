@@ -967,7 +967,13 @@ impl PgMetaEngine {
         max_response_bytes: i64,
         oversized_event_span: &mut Option<std::ops::Range<usize>>,
     ) -> MetaResult<Vec<crate::shared_metadata::EncodedEventBatch>> {
-        split_projected_event_batches(events, client_id, max_response_bytes, oversized_event_span)
+        split_projected_event_batches(
+            events,
+            client_id,
+            max_response_bytes,
+            oversized_event_span,
+            false,
+        )
     }
 
     fn validate_foreign_event_page_continuity(
