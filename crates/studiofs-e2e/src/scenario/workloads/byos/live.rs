@@ -1,5 +1,7 @@
 //! Drive the contract through two isolated mount processes and a third
 //! metadata client reserved for snapshot and maintenance commands.
+#[path = "maintenance.rs"]
+mod maintenance;
 use super::super::{run_bounded_mounted_io, scratch_e2e, snapshot_v2};
 use super::{NAME, contract::*, fixture};
 use crate::client::{ClientControllerConfig, MultiClientController, SystemClientProcessExecutor};
@@ -83,12 +85,37 @@ pub(super) fn run(ctx: &ScenarioContext) -> ResultOf {
 
 pub(super) fn validate(ctx: &ScenarioContext) -> ResultOf<Vec<String>> {
     let log = fs::read_to_string(ctx.scenario_dir.join(EVIDENCE))?;
+    validate_evidence(&log)?;
+    Ok(vec![format!("artifacts/scenarios/{NAME}/{EVIDENCE}")])
+}
+
+fn validate_evidence(log: &str) -> ResultOf {
     let last: Value = serde_json::from_str(
         log.lines()
             .last()
             .ok_or_else(|| fail("missing BYOS evidence"))?,
     )?;
-    if last["complete"] != true
+    let mut phases = Vec::new();
+    for line in log.lines() {
+        let event: Value = serde_json::from_str(line)?;
+        if let Some(phase) = event["maintenance"].as_str() {
+            if event["source"] != last["source"] || event["inventory"] != last["inventory"] {
+                return Err(fail(format!(
+                    "source activity during maintenance at {phase}"
+                )));
+            }
+            phases.push(phase.to_owned());
+        }
+    }
+    if phases
+        != [
+            "baseline", "quota", "tier", "backup", "snapshot", "smount", "cleanup", "hot", "fsck",
+            "janitor", "destroy",
+        ]
+        || ["lists", "heads", "gets"]
+            .iter()
+            .any(|op| last["source"][op].as_u64().unwrap_or_default() == 0)
+        || last["complete"] != true
         || last["source"]["reads"].as_u64().unwrap_or_default() == 0
         || ["copies", "writes", "deletes"]
             .iter()
@@ -97,7 +124,30 @@ pub(super) fn validate(ctx: &ScenarioContext) -> ResultOf<Vec<String>> {
     {
         return Err(fail("incomplete BYOS evidence or changed source"));
     }
-    Ok(vec![format!("artifacts/scenarios/{NAME}/{EVIDENCE}")])
+    Ok(())
+}
+
+#[test]
+fn byos_maintenance_requires_coverage_before_and_after_quota() {
+    let complete = json!({"complete":true,"inventory":expected(3),
+        "source":{"reads":17,"gets":7,"heads":4,"lists":6,"copies":0,"writes":0,"deletes":0}});
+    assert!(
+        validate_evidence(&complete.to_string()).is_err(),
+        "missing tier, backup and hot-accounting evidence"
+    );
+    let mut rows = ["baseline", "quota", "tier", "backup", "snapshot", "smount", "cleanup", "hot", "fsck", "janitor", "destroy"].map(|phase| {
+        json!({"maintenance":phase, "source":complete["source"], "inventory":complete["inventory"]})
+    });
+    let log = |rows: &[Value]| {
+        rows.iter()
+            .chain([&complete])
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    validate_evidence(&log(&rows)).unwrap();
+    rows[1]["source"]["heads"] = json!(5);
+    assert!(validate_evidence(&log(&rows)).is_err());
 }
 
 fn expected(version: u8) -> Value {
@@ -440,8 +490,19 @@ impl Run<'_> {
         Ok(Observation::Done)
     }
 
+    fn verify(&self, baseline: fixture::Counts, phase: &str) -> ResultOf {
+        let counts = self.fixture.counts();
+        let inventory = self.fixture.inventory();
+        self.record(json!({"maintenance":phase,"source":counts,"inventory":inventory}))?;
+        if counts != baseline || json!(inventory) != expected(self.version) {
+            return Err(fail(format!("external source changed during {phase}")));
+        }
+        Ok(())
+    }
+
     fn maintenance(&mut self) -> ResultOf {
-        self.check_source()?;
+        let baseline = self.fixture.counts();
+        self.verify(baseline, "baseline")?;
         let volume = &self.config.volume_name;
         let quota = self
             .clients
@@ -453,12 +514,39 @@ impl Run<'_> {
                 "logical quota must count only the ordinary copy and proxy",
             ));
         }
-        let reads = self.fixture.counts().reads;
+        if !quota["byos"].as_array().is_some_and(|rows| matches!(rows.as_slice(), [row] if row["prefix"] == "second" && row["path"] == SLOT)) {
+            return Err(fail("missing active second attachment before maintenance"));
+        }
+        self.verify(baseline, "quota")?;
+        let report: Value = serde_json::from_str(&self.cli(
+            0,
+            &[
+                "tier",
+                "show",
+                &self.path(0, "shared")?.display().to_string(),
+                "--recursive",
+                "--observe",
+            ],
+        )?)?;
+        let encoded = report["encoded_bytes"].as_u64().unwrap_or_default();
+        self.record(json!({"tier_objects":report["objects"],"tier_visited":report["visited"],"encoded":encoded, "tier_observation": report["observation"]}))?;
+        if report["observation"] != "verified_payloads"
+            || report["objects"] != 2
+            || report["visited"] != 3
+            || encoded == 0
+        {
+            return Err(fail(
+                "tier observation must cover exactly the copy and proxy",
+            ));
+        }
+        self.verify(baseline, "tier")?;
         self.clients.discover(ADMIN)?;
+        self.backup()?;
+        self.verify(baseline, "backup")?;
         let snapshot = self.cli(2, &snapshot_v2::snapshot_create_args(volume))?;
         let id =
             snapshot_v2::parse_snapshot_id(&snapshot).ok_or_else(|| fail("missing snapshot id"))?;
-        self.check_source()?;
+        self.verify(baseline, "snapshot")?;
         let admin = self.clients.client_at(2)?;
         let path = snapshot_v2::snapshot_mount_path(self.ctx, volume)?;
         let mut mount_config = self.config.clone();
@@ -494,7 +582,7 @@ impl Run<'_> {
                 },
             )?;
             self.record(json!({"snapshot_placeholder":"unavailable"}))?;
-            self.check_source()
+            self.verify(baseline, "smount")
         })();
         snapshot_v2::finish_snapshot_with_cleanup(
             admin,
@@ -515,10 +603,12 @@ impl Run<'_> {
             }
             std::thread::park_timeout(self.remaining()?.min(self.config.poll_interval));
         }
-        self.check_source()?;
+        self.verify(baseline, "cleanup")?;
         self.clients.unmount_all()?;
         // No live control socket remains for disconnect during error cleanup.
         self.connected = false;
+        self.hot_usage(encoded)?;
+        self.verify(baseline, "hot")?;
         let cache = self.clients.client_at(0)?.cache_dir.display().to_string();
         let fsck: Value = serde_json::from_str(&self.cli(
             0,
@@ -540,17 +630,37 @@ impl Run<'_> {
         {
             return Err(fail("incomplete volume inspection"));
         }
-        self.check_source()?;
-        self.cli(
+        self.verify(baseline, "fsck")?;
+        let scan = self.cli(
             0,
-            &["janitor", volume, "--cache-dir", &cache, "--full-scan"],
+            &[
+                "janitor",
+                volume,
+                "--cache-dir",
+                &cache,
+                "--full-scan",
+                "--output",
+                "jsonl",
+            ],
         )?;
-        self.check_source()?;
-        self.destroy()?;
-        if self.fixture.counts().reads != reads {
-            return Err(fail("maintenance contacted the live attachment"));
+        let cycle = scan
+            .lines()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .find(|v| v["event"] == "cycle")
+            .ok_or_else(|| fail("missing janitor cycle"))?;
+        self.record(
+            json!({"janitor_coverage":cycle["coverage"],"listed_entries":cycle["listed_entries"],
+            "partial":cycle["partial"], "delete_attempted":cycle["delete_attempted"]}),
+        )?;
+        if cycle["coverage"] != "complete"
+            || cycle["partial"] != false
+            || cycle["listed_entries"].as_u64().unwrap_or_default() < 2
+        {
+            return Err(fail("incomplete janitor scan"));
         }
-        self.check_source()
+        self.verify(baseline, "janitor")?;
+        self.destroy()?;
+        self.verify(baseline, "destroy")
     }
 
     fn destroy(&self) -> ResultOf {

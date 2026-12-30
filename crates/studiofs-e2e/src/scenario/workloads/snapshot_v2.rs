@@ -932,7 +932,9 @@ pub(super) fn spawn_snapshot_mount(
     Ok(SnapshotMountProcess { child, job })
 }
 
-fn spawn_isolated_command(mut command: Command) -> Result<(Child, ChildJob), ScenarioError> {
+pub(super) fn spawn_isolated_command(
+    mut command: Command,
+) -> Result<(Child, ChildJob), ScenarioError> {
     ChildJob::prepare_command(&mut command)?;
     let mut child = command.spawn()?;
     let job = match ChildJob::assign_to_child(&child) {
@@ -984,7 +986,10 @@ fn cleanup_snapshot_mount(
     }
 }
 
-fn kill_snapshot_process(process: &mut Child, job: &ChildJob) -> Result<(), ScenarioError> {
+pub(super) fn kill_snapshot_process(
+    process: &mut Child,
+    job: &ChildJob,
+) -> Result<(), ScenarioError> {
     let job_killed = match job.force_kill() {
         Ok(killed) => killed,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,

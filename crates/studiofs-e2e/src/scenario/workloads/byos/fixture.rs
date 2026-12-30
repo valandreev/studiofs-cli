@@ -13,9 +13,12 @@ use std::{
     time::Duration,
 };
 
-#[derive(Default, Clone, Copy, serde::Serialize)]
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub(super) struct Counts {
     pub reads: usize,
+    pub lists: usize,
+    pub heads: usize,
+    pub gets: usize,
     pub copies: usize,
     pub writes: usize,
     pub deletes: usize,
@@ -130,7 +133,16 @@ fn serve(mut stream: TcpStream, shared: &Mutex<Store>) -> io::Result<()> {
     match method {
         _ if copy => store.counts.copies += 1,
         _ if bulk_delete => store.counts.deletes += 1,
-        "GET" | "HEAD" => store.counts.reads += 1,
+        "GET" | "HEAD" => {
+            store.counts.reads += 1;
+            if method == "HEAD" {
+                store.counts.heads += 1;
+            } else if target.contains("list-type=2") {
+                store.counts.lists += 1;
+            } else {
+                store.counts.gets += 1;
+            }
+        }
         "DELETE" => store.counts.deletes += 1,
         _ => store.counts.writes += 1,
     }
@@ -215,4 +227,28 @@ fn byos_fixture_counts_rejected_mutations_even_if_hashes_are_unchanged() {
     let counts = fixture.counts();
     assert_eq!((counts.copies, counts.deletes, counts.writes), (1, 2, 1));
     assert_eq!(before, fixture.inventory());
+}
+
+#[test]
+fn byos_source_separates_inventory_metadata_and_payload_calls() {
+    let fixture = Fixture::start().unwrap();
+    fixture.seed(1);
+    for (method, target) in [
+        ("GET", "/media?list-type=2"),
+        ("HEAD", "/media/first/clip.mov"),
+        ("GET", "/media/first/clip.mov"),
+    ] {
+        let mut client =
+            TcpStream::connect_timeout(&fixture.address, Duration::from_secs(3)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(client, "{method} {target} HTTP/1.1\r\n\r\n").unwrap();
+        io::copy(&mut client, &mut io::sink()).unwrap();
+    }
+    let counts = serde_json::json!(fixture.counts());
+    for field in ["lists", "heads", "gets"] {
+        assert_eq!(counts[field], 1, "{field} must be reported independently");
+    }
+    assert_eq!(counts["reads"], 3);
 }
