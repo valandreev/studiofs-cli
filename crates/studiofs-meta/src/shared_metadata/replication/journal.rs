@@ -980,15 +980,12 @@ impl<'a> LocalJournal<'a> {
                     .collect::<Vec<_>>(),
             )
         };
-        let held = if cfg!(feature = "test-byos") {
-            self.local_event_progress
-                .lock()
-                .map_err(|_| MetaError::Storage("local journal progress poisoned".into()))?
-                .quarantined
-                .clone()
-        } else {
-            Vec::new()
-        };
+        let held = self
+            .local_event_progress
+            .lock()
+            .map_err(|_| MetaError::Storage("local journal progress poisoned".into()))?
+            .quarantined
+            .clone();
         self.local
             .apply_pending_serving_state(&serving_events, &held, &replay_exclusions)
             .map_err(|source| MetaError::LocalReplayFailed {

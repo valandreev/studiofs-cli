@@ -122,8 +122,8 @@ pub(crate) const POSTGRES_EVENT_PUBLICATION_FENCE_SCHEMA: VersionIdentity = Vers
 /// touching the read gate.
 pub const SHARED_WRITE_REQUIREMENT: VersionIdentity = VersionIdentity {
     name: "shared write requirement",
-    // ADR 0024: only the test-only activation build may publish at floor 2.
-    current: if cfg!(feature = "test-byos") { 2 } else { 1 },
+    // ADR 0024: BYOS-capable 0.3.6+ clients publish at floor 2 on BYOS-activated volumes.
+    current: 2,
     min_supported: 1,
 };
 

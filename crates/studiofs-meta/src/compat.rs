@@ -104,7 +104,7 @@ impl ClientCapabilities {
     /// Capabilities of the current baseline binary for `backend`.
     #[must_use]
     pub fn for_backend(backend: MetadataBackend) -> Self {
-        let client = Self {
+        let mut client = Self {
             backend,
             volume_format: SHARED_VOLUME_FORMAT,
             read: BTreeSet::from([
@@ -123,16 +123,11 @@ impl ClientCapabilities {
             checkpoint_schema: SERVING_CHECKPOINT_SCHEMA,
             local_formats: vec![LOCAL_METADATA_LAYOUT, LOCAL_PAYLOAD_INDEX_FORMAT],
         };
-        #[cfg(feature = "test-byos")]
-        let client = {
-            let mut client = client;
-            for name in crate::volume_protocol::BYOS {
-                client.read.insert(name);
-                client.write.insert(name);
-                client.maintain.insert(name);
-            }
-            client
-        };
+        for name in crate::volume_protocol::BYOS {
+            client.read.insert(name);
+            client.write.insert(name);
+            client.maintain.insert(name);
+        }
         client
     }
 

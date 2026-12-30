@@ -344,10 +344,12 @@ fn volume_protocol_policy_and_write_requirement_on_live_postgres() {
         // `metadata_format_version` read gate is untouched.
         let version = "SELECT version FROM metadata_state WHERE vol = $1";
         let before = scalar(client, version, existing).await;
+        let newer_level = crate::version::SHARED_WRITE_REQUIREMENT.current + 1;
+        let newer_i16 = i16::try_from(newer_level).expect("write requirement fits in i16");
         client
             .execute(
-                "UPDATE metadata_state SET write_requirement = 2 WHERE vol = $1",
-                &[&existing],
+                "UPDATE metadata_state SET write_requirement = $2 WHERE vol = $1",
+                &[&existing, &newer_i16],
             )
             .await
             .map_err(|e| MetaError::Storage(pg_err(e)))?;
@@ -357,10 +359,11 @@ fn volume_protocol_policy_and_write_requirement_on_live_postgres() {
                 refused,
                 Err(MetaError::UpgradeRequired {
                     reason: UpgradeRequiredReason::WriteRequirementNewer {
-                        found: 2,
-                        supported: 1
+                        found,
+                        supported
                     }
-                })
+                }) if found == newer_level
+                    && supported == crate::version::SHARED_WRITE_REQUIREMENT.current
             ),
             "{refused:?}"
         );
@@ -1729,7 +1732,6 @@ fn contract_ddl_step_refused_while_any_volume_needs_feature_and_allowed_once_ret
 
 #[test]
 #[ignore = "requires disposable STUDIOFS_TEST_PG_DSN"]
-#[cfg(not(feature = "test-byos"))]
 fn byos_policy_postgres() {
     use crate::volume_protocol::{CutoverLocalState, byos_policy};
     let schema = IsolatedPgSchema::new(&pg_dsn().expect("disposable PostgreSQL required"));
@@ -1763,16 +1765,16 @@ fn byos_policy_postgres() {
         let policy = read_volume_protocol(&client, vol).await?;
         assert_eq!((policy.epoch, policy.write_requirement), (6, 2));
         assert_eq!(scalar(&client, HISTORY, vol).await, 6);
-        assert!(matches!(
-            crate::pg_engine::volume_protocol::check_volume_read_policy(&client, vol, None).await,
-            Err(MetaError::UpgradeRequired { .. })
-        ));
-        assert!(matches!(
-            crate::pg_engine::volume_protocol::check_maintenance_policy(&client, vol).await,
-            Err(MetaError::VolumeProtocolRejected(
-                ProtocolRejection::MaintenanceForbidden { .. }
-            ))
-        ));
+        assert!(
+            crate::pg_engine::volume_protocol::check_volume_read_policy(&client, vol, None)
+                .await
+                .is_ok()
+        );
+        assert!(
+            crate::pg_engine::volume_protocol::check_maintenance_policy(&client, vol)
+                .await
+                .is_ok()
+        );
         for (stamp, level, allowed) in
             [("5", 2_i16, false), ("6", 1_i16, false), ("6", 2_i16, true)]
         {

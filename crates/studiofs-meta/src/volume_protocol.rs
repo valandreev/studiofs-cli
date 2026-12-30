@@ -31,8 +31,9 @@ pub const INITIAL_POLICY_EPOCH: u64 = 1;
 // write capability prevents it from lowering the floor back to 1 (ADR 0024).
 pub(crate) const BYOS: [&str; 2] = ["byos.namespace.v1", "byos.history.v1"];
 const BYOS_FLOOR: u16 = 2;
-// Released binaries can never activate. `test-byos` refuses release profiles.
-const BYOS_ACTIVATION: bool = cfg!(any(test, feature = "test-byos"));
+// Shipping 0.3.6+ binaries support explicit, irreversible per-volume BYOS
+// activation via `studiofs mupdate` with all ADR 0024 safeguards enforced.
+const BYOS_ACTIVATION: bool = true;
 const BYOS_RECOVERY: &str = "BYOS activation is irreversible. Preserve the journal and staged payloads. Use a BYOS-capable client for recovery before publishing.";
 
 fn byos_required(sets: &ProtocolRequirements) -> bool {
@@ -524,8 +525,8 @@ fn check_transition(
     }
     let found = proposed.write_requirement;
     let ceiling = if byos_required(new) {
-        // Internal proof only. Neither the shipping binary nor a raw policy
-        // update can claim level 2. Keep ordinary writer stamps at level 1.
+        // Explicit activation only. A raw policy update cannot claim level 2
+        // without the guarded BYOS Activate request and full role capability.
         if !BYOS_ACTIVATION
             || !request.is_some_and(|r| {
                 r.feature == BYOS[0]
@@ -1403,7 +1404,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "test-byos"))]
     fn activating_a_write_capability_raises_the_write_requirement_and_fences_old_writers() {
         let actor = successor_actor();
         let compatible = with(
@@ -1424,10 +1424,11 @@ mod tests {
             check_update(&compatible, &activate(1), &actor),
             Err(ProtocolRejection::WriteRequirement { found: 1, .. })
         ));
-        // The baseline binary cannot publish above its own write requirement.
+        // The binary cannot publish above its own write requirement.
+        let too_high = SHARED_WRITE_REQUIREMENT.current + 1;
         assert!(matches!(
-            check_update(&compatible, &activate(2), &actor),
-            Err(ProtocolRejection::WriteRequirement { found: 2, .. })
+            check_update(&compatible, &activate(too_high), &actor),
+            Err(ProtocolRejection::WriteRequirement { found, .. }) if found == too_high
         ));
         // A baseline actor does not declare the capability at all.
         let mut no_raise = activate(1);
@@ -1899,7 +1900,6 @@ pub(crate) mod byos_policy {
         (actor, steps)
     }
 
-    #[cfg(feature = "test-byos")]
     #[test]
     fn capable_test_client_can_evaluate_the_full_activation_sequence() {
         for backend in [MetadataBackend::Postgres, MetadataBackend::RedisCompatible] {
@@ -1933,9 +1933,7 @@ pub(crate) mod byos_policy {
             let mut policy = VolumeProtocol::baseline_for(backend);
             let mut peer = tests::make_session(true, false, 1);
             peer.capabilities = current_session_capabilities(backend);
-            // The debug fixture binary advertises both capabilities. Model
-            // the pre-activation peer explicitly, then upgrade it below.
-            #[cfg(feature = "test-byos")]
+            // Model the pre-activation peer explicitly, then upgrade it below.
             for roles in [
                 &mut peer.capabilities.read,
                 &mut peer.capabilities.write,
@@ -2015,17 +2013,12 @@ pub(crate) mod byos_policy {
     #[test]
     fn explicit_activation_only_and_no_rollback() {
         for backend in [MetadataBackend::Postgres, MetadataBackend::RedisCompatible] {
-            let legacy = ClientCapabilities::for_backend(backend);
-            #[cfg(feature = "test-byos")]
-            let legacy = {
-                let mut legacy = legacy;
-                for name in BYOS {
-                    assert!(legacy.read.remove(name));
-                    assert!(legacy.write.remove(name));
-                    assert!(legacy.maintain.remove(name));
-                }
-                legacy
-            };
+            let mut legacy = ClientCapabilities::for_backend(backend);
+            for name in BYOS {
+                assert!(legacy.read.remove(name));
+                assert!(legacy.write.remove(name));
+                assert!(legacy.maintain.remove(name));
+            }
             let (actor, steps) = fixture(backend);
             let mut policy = VolumeProtocol::baseline_for(backend);
             let operations = Operation::ALL;

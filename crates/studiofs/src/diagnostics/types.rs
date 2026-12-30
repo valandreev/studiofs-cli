@@ -792,7 +792,7 @@ impl ByosFailure {
         match self {
             Self::NotEnabled => (
                 "feature_unavailable",
-                "External attachments (BYOS) are not enabled on this volume. They stay disabled until every supported client can protect attachment paths (ADR 0024). Wait for a release that supports activation. Do not supply credentials.",
+                "External attachments (BYOS) are not enabled on this volume. Enable BYOS explicitly with `studiofs mupdate` after verifying client compatibility (ADR 0024). Do not supply credentials until enabled.",
             ),
             Self::ReadOnly => (
                 "read_only",

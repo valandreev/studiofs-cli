@@ -108,13 +108,12 @@ impl LocalJournal<'_> {
                 })
             })
             .collect::<MetaResult<Vec<_>>>()?;
-        if cfg!(feature = "test-byos")
-            && !self
-                .local_event_progress
-                .lock()
-                .map_err(|_| MetaError::Storage("progress lock poisoned".into()))?
-                .quarantined
-                .is_empty()
+        if !self
+            .local_event_progress
+            .lock()
+            .map_err(|_| MetaError::Storage("progress lock poisoned".into()))?
+            .quarantined
+            .is_empty()
         {
             self.local.project_directory_attributes(
                 &mut projected.events,
