@@ -3,6 +3,14 @@ use crate::shared_metadata::byos::tests::*;
 use redis::AsyncCommands;
 
 async fn connect() -> MultiplexedConnection {
+    if let Ok(url) = std::env::var("ATTACHMENTS_VALKEY_URL") {
+        assert_eq!(url::Url::parse(&url).unwrap().host_str(), Some("127.0.0.1"));
+        return redis::Client::open(url)
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+    }
     let port = std::env::var("SFS1180_PORT")
         .unwrap()
         .parse::<u16>()

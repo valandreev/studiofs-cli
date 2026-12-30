@@ -413,6 +413,10 @@ pub(crate) async fn contract(first: &mut dyn Backend, peer: &mut dyn Backend) {
     let mut denied = authority(&one);
     denied.parent_access = AccessLevel::ReadOnly;
     assert_eq!(submit(first, &ctx, &one, &denied).await, Err(Error::Denied));
+    let mut lost = a.clone();
+    lost.fence.session_fencing_token += 1;
+    assert_eq!(submit(peer, &ctx, &one, &lost).await, Err(Error::Denied));
+    assert_eq!(read(first, &ctx).await.cut, start());
     let (x, y) = tokio::join!(submit(first, &ctx, &one, &a), submit(peer, &ctx, &two, &a));
     let (winner, id) = match (x, y) {
         (Ok(id), Err(Error::Conflict)) => (one, id),
@@ -458,6 +462,19 @@ pub(crate) async fn contract(first: &mut dyn Backend, peer: &mut dyn Backend) {
         ..retire.clone()
     };
     let a = authority(&retire);
+    let mut revoked = a.clone();
+    revoked.parent_access = AccessLevel::NoAccess;
+    assert_eq!(
+        submit(first, &ctx, &retire, &revoked).await,
+        Err(Error::Denied)
+    );
+    revoked.parent_access = AccessLevel::ReadWrite;
+    revoked.writable = false;
+    assert_eq!(
+        submit(peer, &ctx, &retire, &revoked).await,
+        Err(Error::Denied)
+    );
+    assert_eq!(read(first, &ctx).await, live);
     let (x, y) = tokio::join!(
         submit(first, &ctx, &retire, &a),
         submit(peer, &ctx, &rival, &a)
@@ -466,7 +483,12 @@ pub(crate) async fn contract(first: &mut dyn Backend, peer: &mut dyn Backend) {
         (x, y),
         (Ok(_), Err(Error::Conflict)) | (Err(Error::Conflict), Ok(_))
     ));
+    // Resolve a lost reply after losing authority, even after compaction.
+    let committed = if x.is_ok() { &retire } else { &rival };
+    first.execute(&ctx, Command::Checkpoint).await.unwrap();
+    assert_eq!(submit(peer, &ctx, committed, &revoked).await, Ok(id));
     let end = read(first, &ctx).await;
+    assert_eq!((end.cut.head, end.cut.revision), (start().head, 2));
     assert_eq!(end.retired.get(&id.attachment), Some(&id));
     assert!(end.active.is_empty());
     let reopened = fixture.reopen_meta().unwrap();

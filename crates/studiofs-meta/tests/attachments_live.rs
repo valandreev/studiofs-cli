@@ -82,6 +82,9 @@ fn request(parent: u64, name: &[u8]) -> AttachRequest {
     }
 }
 
+// The prefix-wide layout installer refuses concurrent schema installs.
+static FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn contract(server: &str) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -89,10 +92,12 @@ fn contract(server: &str) {
         .unwrap();
     let dsn = std::env::var(server).expect("disposable test server required");
     let tmp = studiofs_test_support::workspace_target_tempdir("attachments-");
+    let fixture = FIXTURE.lock().unwrap();
     let (fmt, checkpoint) = rt
         .block_on(provision_attachment_volume(&dsn, &tmp.path().join("seed")))
         .unwrap();
 
+    drop(fixture);
     // Before activation both operations refuse without creating any state.
     let early = client(&tmp.path().join("early"), &fmt, &checkpoint);
     let store = early.attachment_store().unwrap();
@@ -114,6 +119,19 @@ fn contract(server: &str) {
     let (sa, sb) = (a.attachment_store().unwrap(), b.attachment_store().unwrap());
     assert!(sa.activated() && sb.activated());
     assert_eq!(sa.refresh().unwrap().unwrap().active, []);
+
+    assert_eq!(
+        sa.attach(&request(ROOT_INO, b".TrAsH-42"), &free, sealer()),
+        Err(AttachmentError::Denied)
+    );
+    let trash = a
+        .create_dir(ROOT_INO, b".Trashes", 0, 0, 0o755)
+        .unwrap()
+        .ino;
+    assert_eq!(
+        sa.attach(&request(trash, b"not-tracked"), &free, sealer()),
+        Err(AttachmentError::Denied)
+    );
 
     // The parent is local-only until connect publishes pending work.
     let parent = a.create_dir(ROOT_INO, b"shared", 0, 0, 0o755).unwrap().ino;
@@ -170,14 +188,50 @@ fn contract(server: &str) {
         sb.attach(&request(parent, b"MEDIA"), &free, sealer()),
         Err(AttachmentError::Occupied)
     );
-    a.create_dir(parent, b"Taken", 0, 0, 0o755).unwrap();
-    a.sync_metadata().unwrap();
-    a.flush_metadata().unwrap();
+    // Commit the ordinary create after the other peer has read H, so
+    // even a stale "free" callback cannot overwrite the winning entry.
+    let first_attempt = std::sync::atomic::AtomicBool::new(true);
+    let create_wins = || {
+        if first_attempt.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            a.create_dir(parent, b"Taken", 0, 0, 0o755).unwrap();
+            a.flush_metadata().unwrap();
+        }
+        free()
+    };
     assert_eq!(
-        sb.attach(&request(parent, b"tAKEN"), &free, sealer()),
+        sb.attach(&request(parent, b"tAKEN"), &create_wins, sealer()),
         Err(AttachmentError::Occupied)
     );
     assert!(b.lookup(parent, b"Taken").is_ok());
+
+    // An ACL change submitted during evidence collection changes H. The
+    // second authorization must observe the revocation before any mutation.
+    let first_check = std::sync::atomic::AtomicBool::new(true);
+    let revoke = || {
+        let level = a
+            .get_acl_rule(parent, "*")
+            .unwrap()
+            .unwrap_or(AccessLevel::ReadWrite);
+        if first_check.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            b.set_acl_rule(parent, "*", AccessLevel::ReadOnly).unwrap();
+            b.flush_metadata().unwrap();
+        }
+        Ok(SlotEvidence {
+            parent_access: level,
+            ..free()?
+        })
+    };
+    assert_eq!(
+        sa.attach(&request(parent, b"revoked"), &revoke, sealer()),
+        Err(AttachmentError::Denied)
+    );
+    assert_eq!(
+        a.get_acl_rule(parent, "*").unwrap(),
+        Some(AccessLevel::ReadOnly)
+    );
+    b.remove_acl_rule(parent, "*").unwrap();
+    b.flush_metadata().unwrap();
+    a.sync_metadata().unwrap();
 
     // Racing connects of one name leave exactly one owner.
     let (x, y) = std::thread::scope(|scope| {
@@ -256,4 +310,258 @@ fn attachments_converge_on_postgresql() {
 #[ignore = "requires a disposable loopback server in ATTACHMENTS_VALKEY_URL"]
 fn attachments_converge_on_valkey() {
     contract("ATTACHMENTS_VALKEY_URL");
+}
+
+fn publication_contract(server: &str) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dsn = std::env::var(server).unwrap();
+    let tmp = studiofs_test_support::workspace_target_tempdir("attachment-publish-");
+    let fixture = FIXTURE.lock().unwrap();
+    let (fmt, checkpoint) = rt
+        .block_on(provision_attachment_volume(&dsn, &tmp.path().join("seed")))
+        .unwrap();
+    drop(fixture);
+    rt.block_on(activate_attachments(&dsn, &fmt)).unwrap();
+    let a = client(&tmp.path().join("a"), &fmt, &checkpoint);
+    let path = tmp.path().join("b");
+    let b = client(&path, &fmt, &checkpoint);
+    a.sync_metadata().unwrap();
+    b.sync_metadata().unwrap();
+    let store = a.attachment_store().unwrap();
+    let parent = a.create_dir(ROOT_INO, b"photos", 0, 0, 0o755).unwrap().ino;
+    a.flush_metadata().unwrap();
+    b.sync_metadata().unwrap();
+    let local = b.create_dir(parent, b"MEDIA", 0, 0, 0o755).unwrap().ino;
+    b.create_dir(local, b"child", 0, 0, 0o755).unwrap();
+    b.create_dir(parent, b"independent", 0, 0, 0o755).unwrap();
+    let before = a.pg_sync_diagnostics().local_applied_version;
+    let peer = Arc::clone(&a);
+    studiofs_meta::contract_harness::attachments::before_publication(move || {
+        peer.attachment_store()
+            .unwrap()
+            .attach(&request(parent, b"media"), &free, sealer())
+            .unwrap();
+    });
+    assert!(
+        b.flush_metadata().is_err(),
+        "stale R must roll back the entire commit"
+    );
+    let root = store.refresh().unwrap().unwrap().active.remove(0);
+    assert_eq!(before, a.pg_sync_diagnostics().local_applied_version);
+    assert!(a.lookup(parent, b"independent").is_err());
+    b.flush_metadata().unwrap();
+    a.sync_metadata().unwrap();
+    assert!(a.lookup(parent, b"independent").is_ok());
+    assert!(
+        matches!(
+            a.lookup(parent, b"MEDIA"),
+            Err(MetaError::EntryNotFound { .. })
+        ),
+        "attachment must win"
+    );
+    assert!(a.get_attr(local).is_err(), "no orphaned inode");
+    assert!(b.lookup(local, b"child").is_ok());
+    let held = b.pg_sync_diagnostics().byos_quarantined_events;
+    assert!(held > 0);
+    let ack = b.local_outbound_ack_snapshot().unwrap();
+    assert!(!ack.is_acknowledged());
+    store.retire(&root, &free).unwrap();
+    b.prepare_for_close().unwrap();
+    drop(b);
+    let b = client(&path, &fmt, &checkpoint);
+    b.sync_metadata().unwrap();
+    assert!(b.lookup(local, b"child").is_ok());
+    assert_eq!(b.pg_sync_diagnostics().byos_quarantined_events, held);
+    assert_eq!(
+        b.local_outbound_ack_snapshot().unwrap().durable_cursor,
+        ack.durable_cursor
+    );
+    b.create_dir(local, b"later", 0, 0, 0o755).unwrap();
+    b.create_dir(parent, b"later-ok", 0, 0, 0o755).unwrap();
+    b.flush_metadata().unwrap();
+    a.sync_metadata().unwrap();
+    assert!(a.lookup(parent, b"later-ok").is_ok());
+    assert!(a.lookup(parent, b"MEDIA").is_err());
+    assert!(a.lookup(local, b"later").is_err());
+    assert!(b.lookup(local, b"later").is_ok());
+    // A writer that saw neither transition must also hold pre-retirement work.
+    let c = client(&tmp.path().join("c"), &fmt, &checkpoint);
+    c.sync_metadata().unwrap();
+    c.create_dir(parent, b"stale", 0, 0, 0o755).unwrap();
+    let d = client(&tmp.path().join("d"), &fmt, &checkpoint);
+    d.sync_metadata().unwrap();
+    let stale = d.create_dir(parent, b"stale", 0, 0, 0o755).unwrap().ino;
+    d.create_dir(stale, b"private", 0, 0, 0o755).unwrap();
+    let transient = store
+        .attach(&request(parent, b"stale"), &free, sealer())
+        .unwrap();
+    store.retire(&transient, &free).unwrap();
+    let before = a.pg_sync_diagnostics().local_applied_version;
+    c.flush_metadata().unwrap();
+    assert!(c.pg_sync_diagnostics().byos_quarantined_events > 0);
+    a.sync_metadata().unwrap();
+    assert_eq!(
+        before,
+        a.pg_sync_diagnostics().local_applied_version,
+        "a quarantined create must not publish parent attributes"
+    );
+    assert!(a.lookup(parent, b"stale").is_err());
+    store.refresh().unwrap();
+    a.create_dir(parent, b"stale", 0, 0, 0o755).unwrap();
+    a.flush_metadata().unwrap();
+    b.sync_metadata().unwrap();
+    let fresh = b.lookup(parent, b"stale").unwrap().ino;
+    // Reservations follow a directory through an ordinary rename, but
+    // replacing it, removing it or moving it into Trash must not publish.
+    for (i, action) in [
+        "rename",
+        "remove",
+        "replace",
+        "trash",
+        "link",
+        "alias",
+        "claim",
+        "recursive",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let name = format!("branch-{i}");
+        let name = name.as_bytes();
+        let writer = client(&tmp.path().join(format!("writer-{i}")), &fmt, &checkpoint);
+        writer.sync_metadata().unwrap();
+        let anchor = a.create_dir(ROOT_INO, name, 0, 0, 0o755).unwrap().ino;
+        let leaf = (*action == "recursive")
+            .then(|| a.create_dir(anchor, b"leaf", 0, 0, 0o755).unwrap().ino);
+        let source = format!("source-{i}");
+        a.create_dir(ROOT_INO, source.as_bytes(), 0, 0, 0o755)
+            .unwrap();
+        a.flush_metadata().unwrap();
+        if *action != "alias" {
+            writer.sync_metadata().unwrap();
+        }
+        let attached = store
+            .attach(&request(anchor, b"images"), &free, sealer())
+            .unwrap();
+        let moved = format!("valid-{i}");
+        match *action {
+            "rename" => writer
+                .rename(ROOT_INO, name, ROOT_INO, moved.as_bytes())
+                .unwrap(),
+            "claim" => writer
+                .rename(ROOT_INO, source.as_bytes(), anchor, b"IMAGES")
+                .unwrap(),
+            "recursive" => {
+                writer.rmdir(anchor, b"leaf").unwrap();
+                writer.rmdir(ROOT_INO, name).unwrap();
+            }
+            "remove" => writer.rmdir(ROOT_INO, name).unwrap(),
+            "replace" => writer
+                .rename(ROOT_INO, source.as_bytes(), ROOT_INO, name)
+                .unwrap(),
+            "trash" => {
+                let trash = writer
+                    .create_dir(ROOT_INO, b".TrAsH-1000", 0, 0, 0o755)
+                    .unwrap()
+                    .ino;
+                writer.rename(ROOT_INO, name, trash, b"lost").unwrap();
+            }
+            "link" => {
+                let file = writer
+                    .create_symlink(anchor, b"src", b"dest", 0, 0)
+                    .unwrap()
+                    .ino;
+                writer.link_atomic(file, anchor, b"IMAGES").unwrap();
+            }
+            "alias" => {
+                let alias = writer.create_dir(ROOT_INO, name, 0, 0, 0o755).unwrap().ino;
+                writer.create_dir(alias, b"images", 0, 0, 0o755).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let sibling = format!("ok-{i}");
+        writer
+            .create_dir(ROOT_INO, sibling.as_bytes(), 0, 0, 0o755)
+            .unwrap();
+        writer.flush_metadata().unwrap();
+        a.sync_metadata().unwrap();
+        assert!(a.lookup(ROOT_INO, sibling.as_bytes()).is_ok(), "{action}");
+        assert_eq!(
+            a.lookup(
+                ROOT_INO,
+                if *action == "rename" {
+                    moved.as_bytes()
+                } else {
+                    name
+                }
+            )
+            .unwrap()
+            .ino,
+            anchor,
+            "{action}"
+        );
+        assert!(a.lookup(anchor, b"images").is_err(), "{action}");
+        assert_eq!(
+            writer.pg_sync_diagnostics().byos_quarantined_events == 0,
+            *action == "rename",
+            "{action}"
+        );
+        if let Some(leaf) = leaf {
+            assert_eq!(a.lookup(anchor, b"leaf").unwrap().ino, leaf);
+            assert!(
+                a.get_attr(leaf).is_ok(),
+                "recursive delete split the dentry from its inode"
+            );
+        }
+        store.retire(&attached, &free).unwrap();
+        writer.prepare_for_close().unwrap();
+    }
+    // History outlives the ordinary directory. An old claim on that
+    // directory must not poison independent operations on reconnect.
+    let gone = a.create_dir(ROOT_INO, b"gone", 0, 0, 0o755).unwrap().ino;
+    a.flush_metadata().unwrap();
+    c.sync_metadata().unwrap();
+    c.create_dir(gone, b"reserved", 0, 0, 0o755).unwrap();
+    c.create_dir(ROOT_INO, b"unrelated", 0, 0, 0o755).unwrap();
+    let old = store
+        .attach(&request(gone, b"reserved"), &free, sealer())
+        .unwrap();
+    store.retire(&old, &free).unwrap();
+    // The disconnecting client has already observed retirement on success.
+    a.rmdir(ROOT_INO, b"gone").unwrap();
+    a.flush_metadata().unwrap();
+    b.sync_metadata().unwrap();
+    assert!(b.lookup(ROOT_INO, b"gone").is_err());
+    c.flush_metadata().unwrap();
+    a.sync_metadata().unwrap();
+    assert!(a.lookup(ROOT_INO, b"unrelated").is_ok());
+    assert!(a.lookup(gone, b"reserved").is_err());
+    // A stale create must not merge private descendants into a new
+    // ordinary directory which reused the name after retirement.
+    d.flush_metadata().unwrap();
+    a.sync_metadata().unwrap();
+    assert!(
+        a.lookup(fresh, b"private").is_err(),
+        "stale descendants escaped through directory merge"
+    );
+    assert!(d.pg_sync_diagnostics().byos_quarantined_events > 0);
+    assert!(d.lookup(stale, b"private").is_ok());
+    d.prepare_for_close().unwrap();
+    for peer in [a, b, c] {
+        peer.prepare_for_close().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "disposable loopback PostgreSQL"]
+fn protected_publication_on_postgresql() {
+    publication_contract("ATTACHMENTS_PG_URL");
+}
+#[test]
+#[ignore = "disposable loopback Valkey"]
+fn protected_publication_on_valkey() {
+    publication_contract("ATTACHMENTS_VALKEY_URL");
 }
