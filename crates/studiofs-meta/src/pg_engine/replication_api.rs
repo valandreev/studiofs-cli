@@ -248,6 +248,14 @@ impl MetaReplication for PgMetaEngine {
             (last_successful_sync_unix_ms > 0).then_some(last_successful_sync_unix_ms);
 
         PgSyncDiagnostics {
+            byos_quarantined_events: self
+                .local_event_progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .quarantined
+                .iter()
+                .map(|r| r.end - r.start)
+                .sum(),
             backend: Some(self.backend.backend_kind()),
             local_applied_version,
             startup_target_version,

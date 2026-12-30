@@ -355,7 +355,12 @@ pub(super) async fn prepare_publish(
     identity: RedisBatchIdentity,
     ctx: &RemoteCallContext,
 ) -> SharedMetadataResult<(redis::Cmd, String)> {
-    let lua = build_lua_publish_request(request, identity)?;
+    let mut lua = build_lua_publish_request(request, identity)?;
+    if request.attachment_cut.is_none() {
+        // An unresolved pre-activation request can be retried with a fresh
+        // lease. It must never inherit the new writer level.
+        lua.fence.write_requirement = lua.fence.write_requirement.min(1);
+    }
     let mut ids: Vec<_> = lua
         .batches
         .iter()
@@ -412,11 +417,15 @@ pub(super) async fn prepare_publish(
         }
     }
     Ok((
-        match crate::tier::publication_head(request) {
-            Some(head) => {
+        match (
+            crate::tier::publication_head(request),
+            request.attachment_cut,
+        ) {
+            (None, None) => publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua),
+            (Some(head), None) => {
                 super::lua_library::publish_tier_cmd(keys.publish_event_batch_keys(), &lua, head)
             }
-            None => publish_event_batch_cmd(keys.publish_event_batch_keys(), &lua),
+            (tier, Some(cut)) => super::lua_library::publish_attachment_cmd(keys, &lua, tier, cut),
         },
         lua.request_fingerprint,
     ))
@@ -977,6 +986,7 @@ mod tests {
             fence: fence(),
             batches,
             retained_publication_digest: None,
+            attachment_cut: None,
             payload_watermark: None,
         }
     }

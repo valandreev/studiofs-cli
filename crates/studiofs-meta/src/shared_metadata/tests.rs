@@ -1687,6 +1687,7 @@ async fn in_memory_stub_exercises_all_shared_metadata_ports() {
             events: vec![EncodedEvent { event, payload }],
         }],
         retained_publication_digest: Some(digest),
+        attachment_cut: None,
         payload_watermark: None,
     };
     let pub1 = adapter.publish_event_batch(&req, &ctx).await.expect("pub1");
@@ -2310,6 +2311,7 @@ fn coordinator_publish_retries_on_session_fence_lost_and_policy_epoch_stale() {
         vec![event.clone()],
         None,
         None,
+        None,
         &mut oversized,
         || Ok(initial.clone()),
         |stale| {
@@ -2357,6 +2359,7 @@ fn coordinator_publish_retries_on_session_fence_lost_and_policy_epoch_stale() {
         1024 * 1024,
         Duration::from_secs(5),
         vec![event],
+        None,
         None,
         None,
         &mut oversized,
@@ -2440,6 +2443,7 @@ fn coordinator_negotiation_validates_session_and_shares_retry_budget() {
             1024 * 1024,
             timeout,
             vec![MetaEvent::RemoveAttr { ino: 7 }],
+            None,
             None,
             None,
             &mut None,
@@ -3121,6 +3125,7 @@ mod checkpoint_state_machine {
                             }],
                         }],
                         retained_publication_digest: None,
+                        attachment_cut: None,
                         payload_watermark: None,
                     },
                     &ctx(),
@@ -5126,6 +5131,7 @@ mod coordination_tests {
                 pending_events,
                 Some(&seqs),
                 None,
+                None,
                 &mut None,
                 || Ok(session.clone()),
                 |stale| {
@@ -5238,6 +5244,7 @@ mod coordination_tests {
                 Duration::from_secs(5),
                 next_events,
                 Some(&next_seqs),
+                None,
                 None,
                 &mut None,
                 || Ok(session.clone()),
@@ -5424,6 +5431,7 @@ mod coordination_tests {
                 Duration::from_secs(5),
                 pending_events.clone(),
                 Some(&seqs),
+                None,
                 None,
                 &mut None,
                 || Ok(session.clone()),

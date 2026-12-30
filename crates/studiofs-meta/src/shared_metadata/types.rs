@@ -226,6 +226,14 @@ pub struct PayloadUploadWatermark {
     pub acked_through: u64,
 }
 
+/// Publication proof constructed only after checking the local journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachmentCut {
+    pub(crate) head: u64,
+    /// None identifies a volume before the first extension image is installed.
+    pub(crate) revision: Option<u64>,
+}
+
 /// Coarse-grained atomic event-batch publication request.
 ///
 /// The backend executes this as one atomic unit:
@@ -251,6 +259,8 @@ pub struct PublishEventBatchRequest {
     pub batches: Vec<EncodedEventBatch>,
     /// Optional SHA-256 publication digest for idempotent recoverable-trash retry deduplication.
     pub retained_publication_digest: Option<[u8; 32]>,
+    /// Verified ordinary head and attachment revision. Absent on ordinary volumes.
+    pub attachment_cut: Option<AttachmentCut>,
     /// Optional quiescent payload upload watermark to advance monotonically.
     pub payload_watermark: Option<PayloadUploadWatermark>,
 }

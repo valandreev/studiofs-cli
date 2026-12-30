@@ -12,6 +12,14 @@ use redb::ReadableTableMetadata;
 /// Bounds traversal when a previously canonical directory becomes an alias.
 const MAX_ALIAS_HOPS: usize = 8;
 
+/// Publication needs the original journal offset even when replay would
+/// merge a directory and silently redirect its children to a new parent.
+#[derive(Default)]
+pub(super) struct ReplaySources {
+    pub(super) kept: Vec<usize>,
+    pub(super) merged: Vec<(usize, Ino)>,
+}
+
 impl RedbMetaEngine {
     /// Rewrites one replay batch so a directory that reaches an existing
     /// directory's name merges into it instead of displacing it.
@@ -23,6 +31,14 @@ impl RedbMetaEngine {
     pub(crate) fn canonicalize_replay_batch_in_txn<'event>(
         txn: &RedbWriteTransaction<'_>,
         events: &'event [MetaEvent],
+    ) -> MetaResult<Cow<'event, [MetaEvent]>> {
+        Self::canonicalize_with_sources(txn, events, None)
+    }
+
+    pub(super) fn canonicalize_with_sources<'event>(
+        txn: &RedbWriteTransaction<'_>,
+        events: &'event [MetaEvent],
+        mut sources: Option<&mut ReplaySources>,
     ) -> MetaResult<Cow<'event, [MetaEvent]>> {
         let mut aliases = txn
             .open_table(DIRECTORY_ALIASES_TABLE)
@@ -45,6 +61,9 @@ impl RedbMetaEngine {
                 Rewrite::Replace(replacement) => Some(replacement),
             };
             if let Some(effective) = effective {
+                if let Some(indices) = &mut sources {
+                    indices.kept.push(index);
+                }
                 merge.observe_dentry_effect(effective);
             }
             match rewritten {
@@ -54,6 +73,13 @@ impl RedbMetaEngine {
                     }
                 }
                 Rewrite::Drop => {
+                    if let Some(indices) = &mut sources
+                        && let MetaEvent::AddEntry { parent, .. } = event
+                    {
+                        indices
+                            .merged
+                            .push((index, merge.resolve(&aliases, *parent)?));
+                    }
                     canonical.get_or_insert_with(|| events[..index].to_vec());
                 }
                 Rewrite::Replace(replacement) => canonical

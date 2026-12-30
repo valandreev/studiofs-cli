@@ -30,6 +30,7 @@ pub use self::layout::RedbSnapshot;
 use self::layout::*;
 
 mod byos;
+mod byos_publication;
 mod fs_ops;
 mod logical_usage;
 mod path_snapshot;

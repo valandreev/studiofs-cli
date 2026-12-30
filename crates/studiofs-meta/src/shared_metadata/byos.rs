@@ -180,7 +180,7 @@ impl Slot {
             && !self.name.iter().any(|c| matches!(c, 0 | b'/' | b'\\'))
     }
 }
-fn fold_slot_name(name: &[u8]) -> Vec<u8> {
+pub(crate) fn fold_slot_name(name: &[u8]) -> Vec<u8> {
     use unicode_normalization::UnicodeNormalization;
     let normalized = String::from_utf8_lossy(name).nfc().collect::<String>();
     crate::fold_dentry_name(normalized.as_bytes()).into_owned()

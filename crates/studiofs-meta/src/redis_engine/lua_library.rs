@@ -875,14 +875,18 @@ pub fn publish_event_batch_cmd(keys: [&str; 19], request: &LuaPublishRequest) ->
 // Reuse v1's exact validation and commit functions without changing the
 // installed library checksum. Duplicate acknowledgements take precedence
 // over the head condition when recovering a lost reply.
+fn publication_script() -> String {
+    let source = STUDIOFS_META_V1_SOURCE;
+    let start = source.find("local COUNTER_LIMIT =").expect("v1 constants");
+    let end = source
+        .find("local function validate_session_validate(")
+        .expect("v1 publication end");
+    source[start..end].to_owned()
+}
+
 pub(super) fn publish_tier_cmd(keys: [&str; 19], request: &LuaPublishRequest, head: u64) -> Cmd {
     static SCRIPT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        let source = STUDIOFS_META_V1_SOURCE;
-        let start = source.find("local COUNTER_LIMIT =").expect("v1 constants");
-        let end = source
-            .find("local function validate_session_validate(")
-            .expect("v1 publication end");
-        let mut script = source[start..end].to_owned();
+        let mut script = publication_script();
         script.push_str(
             r#"
 local expected = table.remove(ARGV)
@@ -905,6 +909,62 @@ end)(KEYS,ARGV)
         cmd.arg(arg);
     }
     cmd.arg(head);
+    cmd
+}
+
+pub(super) fn publish_attachment_cmd(
+    volume: &super::keyspace::VolumeKeys,
+    request: &LuaPublishRequest,
+    tier: Option<u64>,
+    cut: crate::shared_metadata::types::AttachmentCut,
+) -> Cmd {
+    let keys = volume.publish_event_batch_keys();
+    static SCRIPT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let mut script = publication_script();
+        script.push_str(
+            r#"
+local revision = table.remove(ARGV)
+local head = table.remove(ARGV)
+local expected = table.remove(ARGV)
+local state = table.remove(KEYS)
+return guarded(function(keys,args)
+    local reply,commit = publish_validate(keys,args)
+    if not commit then return reply end
+    local found = redis.call('HGET',keys[1],'version')
+    if expected ~= '' and found ~= expected then
+        return {'err','CAS_CONFLICT','tier_head',expected,found}
+    end
+    if found ~= head then return {'err','CAS_CONFLICT','attachment_head',head,found} end
+    local actual = redis.call('GETRANGE',state,0,19)
+    if (revision == '' and redis.call('EXISTS',state) ~= 0)
+       or (revision ~= '' and (actual ~= revision or redis.call('PTTL',state) ~= -1)) then
+        return {'err','CAS_CONFLICT','attachment_revision',string.format('%.0f',tonumber(revision:sub(5)) or 0),string.format('%.0f',tonumber(actual:sub(5)) or 0)}
+    end
+    return nil,commit
+end)(KEYS,ARGV)
+"#,
+        );
+        script
+    });
+    let mut cmd = redis::cmd("EVAL");
+    cmd.arg(SCRIPT.as_str()).arg(keys.len() + 1).arg(&keys[..]);
+    cmd.arg(format!(
+        "{}:byos:v1",
+        volume
+            .meta
+            .strip_suffix(":meta")
+            .expect("volume metadata key")
+    ));
+    for arg in encode_publish(request).0 {
+        cmd.arg(arg);
+    }
+    cmd.arg(tier.map(|n| n.to_string()).unwrap_or_default())
+        .arg(cut.head)
+        .arg(
+            cut.revision
+                .map(|r| format!("BYV1{r:016}"))
+                .unwrap_or_default(),
+        );
     cmd
 }
 
@@ -1449,6 +1509,8 @@ fn static_resource(name: &str) -> Option<&'static str> {
         "volume_settings" => Some("volume_settings"),
         "restore_head" => Some("restore_head"),
         "tier_head" => Some("tier_head"),
+        "attachment_head" => Some("attachment_head"),
+        "attachment_revision" => Some("attachment_revision"),
         _ => None,
     }
 }

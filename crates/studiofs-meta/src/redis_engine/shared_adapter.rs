@@ -1680,6 +1680,7 @@ mod tests {
                 payload_bytes,
             }],
             retained_publication_digest: None,
+            attachment_cut: None,
             payload_watermark: None,
         }
     }

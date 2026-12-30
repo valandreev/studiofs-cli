@@ -181,7 +181,12 @@ impl TierPolicyStore for PgMetaEngine {
         }
         let (event, receipt) = expected.event(change, true)?;
         let version = self
-            .push_projected_event_log_batch_locked(vec![event], None, &mut None)
+            .push_projected_event_log_batch_locked(
+                vec![event],
+                None,
+                self.publication_image()?.map(|(cut, _)| cut),
+                &mut None,
+            )
             .map_err(|err| match err {
                 MetaError::TargetChanged => TierError::Stale,
                 other => other.into(),

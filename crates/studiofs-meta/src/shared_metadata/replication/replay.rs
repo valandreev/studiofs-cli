@@ -353,6 +353,26 @@ impl LocalJournal<'_> {
         if outcome.flushed_event_seq.is_some() || completed_seq > flushed_event_seq {
             outcome.flushed_event_seq = Some(completed_seq);
         }
+        if local_event_ack_barrier.is_some() {
+            let progress = self
+                .local_event_progress
+                .lock()
+                .map_err(|_| MetaError::Storage("local journal progress poisoned".into()))?;
+            if !progress.quarantined.is_empty() {
+                let mut completed = progress.completed.clone();
+                for (version, ranges) in &progress.published_prefixes {
+                    if *version <= outcome.max_version {
+                        completed.extend_from_slice(ranges);
+                    }
+                }
+                super::local_state::merge_local_event_ranges(&mut completed);
+                crate::RedbMetaEngine::save_attachment_progress(
+                    &txn,
+                    &progress.quarantined,
+                    &completed,
+                )?;
+            }
+        }
         if let Err(error) = write_replay_position_in_txn(&txn, &outcome) {
             if let Err(abort_error) = txn.abort() {
                 tracing::warn!(

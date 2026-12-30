@@ -1340,6 +1340,9 @@ impl std::fmt::Display for PgSyncWriteAuthorityReason {
 /// Structured, low-cost PostgreSQL synchronization diagnostics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PgSyncDiagnostics {
+    /// Local journal events held for explicit BYOS recovery.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub byos_quarantined_events: u64,
     /// Shared metadata backend serving this mount. `None` when the diagnostics
     /// came from a peer that predates the field.
     #[serde(default)]
@@ -1378,6 +1381,9 @@ pub struct PgSyncDiagnostics {
     pub last_successful_sync_unix_ms: Option<i64>,
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
 impl PgSyncDiagnostics {
     /// Build a backend-neutral diagnostic snapshot from the lifecycle gate.
     pub fn from_status(status: PgSyncStatus) -> Self {

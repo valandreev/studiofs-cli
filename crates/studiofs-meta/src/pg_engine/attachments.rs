@@ -274,6 +274,34 @@ impl PgMetaEngine {
             .map_err(|_| Error::Unavailable)?
     }
 
+    // Caller owns replication_lock, so do not enter attachment_image (which
+    // takes it again). A remote advance after this sample fails the commit CAS.
+    pub(super) fn publication_image(
+        &self,
+    ) -> crate::MetaResult<Option<(crate::shared_metadata::types::AttachmentCut, Option<Image>)>>
+    {
+        use crate::shared_metadata::types::AttachmentCut;
+        if !self.activated() {
+            return Ok(None);
+        }
+        self.catch_up_to_remote_head_locked()?;
+        let failure = |e: Error| crate::MetaError::Storage(e.to_string());
+        let image = match self.attachment_stream() {
+            Ok(stream) => Some(self.local.project_attachments(&stream).map_err(failure)?),
+            Err(Error::Absent) if !self.local.attachments_observed().map_err(failure)? => None,
+            Err(e) => return Err(failure(e)),
+        };
+        let head = u64::try_from(self.local_version.load(Ordering::SeqCst))
+            .map_err(|_| crate::MetaError::TargetChanged)?;
+        Ok(Some((
+            AttachmentCut {
+                head,
+                revision: image.as_ref().map(|i| i.cut.revision),
+            },
+            image,
+        )))
+    }
+
     fn attachment_stream(&self) -> Result<Stream> {
         match self.attachment_task(None, Task::Read)? {
             Outcome::Reply(Reply::Stream(stream)) => Ok(stream),
@@ -346,6 +374,14 @@ impl PgMetaEngine {
             if published.is_none() {
                 return Err(Error::Unpublished);
             }
+            if matches!(op, Operation::Attach { .. })
+                && !self
+                    .local
+                    .tracked_attachment_path(slot.parent, &slot.name)
+                    .map_err(|_| Error::Storage)?
+            {
+                return Err(Error::Denied);
+            }
             let request = Request {
                 id,
                 expected: image.cut,
@@ -384,15 +420,19 @@ impl PgMetaEngine {
         Err(Error::Conflict)
     }
 
-    // The change is already durable. Compaction only bounds later reads, so a
-    // failure here is left for the next commit.
+    // The change is already durable. Install the observed retirement before
+    // returning so the next local edit can reuse the name. If H moved, the
+    // worker will catch up and retry. Until then publication stays conservative.
     fn settle_attachment_commit(&self) {
-        if self
-            .attachment_stream()
-            .is_ok_and(|stream| stream.tail.len() >= TAIL_LIMIT)
-            && let Err(error) = self.attachment_task(None, Task::Compact)
-        {
-            tracing::debug!(%error, "attachment history compaction deferred");
+        if let Ok(stream) = self.attachment_stream() {
+            if let Err(error) = self.local.project_attachments(&stream) {
+                tracing::debug!(%error, "external attachment projection deferred");
+            }
+            if stream.tail.len() >= TAIL_LIMIT
+                && let Err(error) = self.attachment_task(None, Task::Compact)
+            {
+                tracing::debug!(%error, "attachment history compaction deferred");
+            }
         }
         self.attachments.wake();
     }

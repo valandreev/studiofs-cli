@@ -47,6 +47,40 @@ CREATE TABLE IF NOT EXISTS byos_v1_stream (
     Ok(())
 }
 
+pub(super) async fn check_publication(
+    tx: &Transaction<'_>,
+    vol: i64,
+    version: i64,
+    cut: crate::shared_metadata::types::AttachmentCut,
+) -> crate::MetaResult<()> {
+    use crate::MetaError;
+    if u64::try_from(version - 1).ok() != Some(cut.head) {
+        return Err(MetaError::TargetChanged);
+    }
+    let failure = |_| MetaError::Storage("cannot verify attachment revision".into());
+    let expanded: bool = tx
+        .query_one("SELECT to_regclass('byos_v1_state') IS NOT NULL", &[])
+        .await
+        .map_err(failure)?
+        .get(0);
+    let revision = if expanded {
+        tx.query_opt(
+            "SELECT revision FROM byos_v1_state WHERE vol=$1 FOR SHARE",
+            &[&vol],
+        )
+        .await
+        .map_err(failure)?
+        .map(|row| u64::try_from(row.get::<_, i64>(0)).map_err(|_| MetaError::TargetChanged))
+        .transpose()?
+    } else {
+        None
+    };
+    if revision != cut.revision {
+        return Err(MetaError::TargetChanged);
+    }
+    Ok(())
+}
+
 pub(super) struct Pg<'a> {
     pub(super) client: &'a mut Client,
     pub(super) volume: Id,

@@ -1163,6 +1163,7 @@ async fn publish_worker(
             fence: fence.clone(),
             batches: vec![batch],
             retained_publication_digest: None,
+            attachment_cut: None,
             payload_watermark: None,
         };
         let started = Instant::now();

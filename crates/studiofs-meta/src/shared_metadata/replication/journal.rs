@@ -196,6 +196,37 @@ impl<'a> LocalJournal<'a> {
         Ok(())
     }
 
+    pub(crate) fn quarantine_attachment_conflicts(
+        &self,
+        image: &crate::shared_metadata::byos::Image,
+        end: u64,
+    ) -> MetaResult<()> {
+        let (_position, _pending) = self.lock_local_position_and_pending_state()?;
+        let start = self.flushed_event_seq.load(Ordering::SeqCst).max(1);
+        let excluded = self.local_event_overlay_exclusions()?;
+        let mut progress = self
+            .local_event_progress
+            .lock()
+            .map_err(|_| MetaError::Storage("local journal progress poisoned".into()))?;
+        let blocked =
+            self.local
+                .attachment_conflicts(image, start, end, &excluded, &progress.quarantined)?;
+        if blocked.is_empty() || blocked == progress.quarantined {
+            return Ok(());
+        }
+        let tx = self.local.begin_write_txn()?;
+        RedbMetaEngine::save_attachment_progress(&tx, &blocked, &progress.completed)?;
+        tx.commit()?;
+        progress.rejected.extend_from_slice(&blocked);
+        merge_local_event_ranges(&mut progress.rejected);
+        progress.quarantined = blocked;
+        warn!(
+            volume_id = self.volume_id,
+            "BYOS conflict: unpublished local work quarantined for explicit recovery"
+        );
+        Ok(())
+    }
+
     pub(crate) fn reject_local_event_ranges(&self, ranges: &[LocalEventRange]) -> MetaResult<()> {
         if ranges.is_empty() {
             return Ok(());

@@ -631,6 +631,7 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
         Box::pin(async move {
             let timeout = self.effective_timeout(ctx, "publish_event_batch")?;
             let tier_head = crate::tier::publication_head(&request);
+            let attachment_cut = request.attachment_cut;
             let volume_id = request.volume_id;
             let expected_metadata_format_version =
                 i16::try_from(request.fence.expected_format_version).map_err(|_| {
@@ -643,6 +644,11 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                 })?;
             let write_requirement = i16::try_from(request.fence.write_requirement)
                 .unwrap_or(PUBLICATION_WRITE_REQUIREMENT);
+            let write_requirement = if attachment_cut.is_none() {
+                write_requirement.min(1)
+            } else {
+                write_requirement
+            };
             let validated_epoch = i64::try_from(request.fence.policy_epoch).map_err(|_| {
                 SharedMetadataError::Integrity {
                     operation: "publish_event_batch",
@@ -820,6 +826,12 @@ impl SharedEventLogPort for PgSharedMetadataAdapter {
                                     0,
                                     "postgres metadata batch version",
                                 )?;
+                                // The bump owns metadata_state until commit, including when
+                                // there is no extension row yet. Read R in a fresh statement
+                                // after waiting for any concurrent attachment transaction.
+                                if index == 0 && let Some(cut) = attachment_cut {
+                                    super::byos::check_publication(&tx, volume_id, batch_version, cut).await?;
+                                }
                                 // The version increment and event insert share this transaction.
                                 if let Some(expected) = tier_head {
                                     let found = u64::try_from(batch_version.saturating_sub(1))

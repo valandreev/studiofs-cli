@@ -96,7 +96,7 @@ pub(crate) struct PendingVisibleWindow {
 }
 
 /// Half-open local journal sequence range: `start` is included and `end` is excluded.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LocalEventRange {
     pub(crate) start: u64,
     pub(crate) end: u64,
@@ -106,11 +106,13 @@ pub(crate) struct LocalEventRange {
 ///
 /// These markers let a live engine skip work already rejected, locally retired,
 /// or published while the contiguous durable cursor remains behind a gap.
-/// They are discarded on restart; replay reloads the durable cursor and
-/// reevaluates the remaining local journal under the current limits.
+/// Restart reloads the durable cursor and reevaluates the remaining local
+/// journal. A BYOS quarantine also restores held and completed ranges.
 #[derive(Clone, Default)]
 pub(crate) struct LocalEventProgress {
-    /// Ranges whose current publication failed because an event was too large.
+    /// Durable attachment conflicts. Also included in rejected for cursor accounting.
+    pub(crate) quarantined: Vec<LocalEventRange>,
+    /// Unacknowledged oversized events and attachment conflicts.
     pub(crate) rejected: Vec<LocalEventRange>,
     /// Ranges fully retired locally, including applied publication prefixes.
     pub(crate) completed: Vec<LocalEventRange>,

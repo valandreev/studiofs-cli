@@ -217,3 +217,18 @@ mod tests {
         ));
     }
 }
+
+thread_local! {
+    static BEFORE_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Interleave a peer commit after the next journal check on this test thread.
+pub fn before_publication(commit: impl FnOnce() + 'static) {
+    BEFORE_COMMIT.set(Some(Box::new(commit)));
+}
+
+pub(crate) fn interleave_publication() {
+    if let Some(commit) = BEFORE_COMMIT.take() {
+        commit();
+    }
+}

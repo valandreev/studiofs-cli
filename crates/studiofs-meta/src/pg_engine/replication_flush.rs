@@ -41,7 +41,12 @@ impl PgMetaEngine {
         self.local_journal().flush_pending_claimed_batch(
             batch,
             |events, event_seqs, oversized| {
-                self.push_projected_event_log_batch_locked(events, Some(event_seqs), oversized)
+                self.push_projected_event_log_batch_locked(
+                    events,
+                    Some(event_seqs),
+                    None,
+                    oversized,
+                )
             },
             |events, ranges| self.losing_retained_terminal_records(events, ranges),
         )
@@ -51,21 +56,39 @@ impl PgMetaEngine {
         &self,
         batch: ClaimedPendingBatch,
     ) -> MetaResult<Option<RecentFlush>> {
-        self.local_journal()
-            .flush_pending_claimed_batch_with_restore(
-                batch,
-                |events, event_seqs, oversized| {
-                    self.push_projected_event_log_batch_locked(events, Some(event_seqs), oversized)
-                },
-                |events, ranges| self.losing_retained_terminal_records(events, ranges),
-                || self.pull_foreign_events_locked(None),
-                || self.catch_up_to_remote_head_locked(),
-            )
+        let journal = self.local_journal();
+        let cut = self.publication_image().and_then(|sample| {
+            let Some((cut, image)) = sample else {
+                return Ok(None);
+            };
+            if let Some(image) = image {
+                journal.quarantine_attachment_conflicts(&image, batch.event_end)?;
+            }
+            Ok(Some(cut))
+        });
+        let cut = match cut {
+            Ok(cut) => cut,
+            Err(error) => {
+                journal.restore_pending_batch(batch);
+                return Err(error);
+            }
+        };
+        #[cfg(feature = "test-byos")]
+        crate::contract_harness::attachments::interleave_publication();
+        journal.flush_pending_claimed_batch_with_restore(
+            batch,
+            |events, event_seqs, oversized| {
+                self.push_projected_event_log_batch_locked(events, Some(event_seqs), cut, oversized)
+            },
+            |events, ranges| self.losing_retained_terminal_records(events, ranges),
+            || self.pull_foreign_events_locked(None),
+            || self.catch_up_to_remote_head_locked(),
+        )
     }
 
     /// Replays to a freshly read remote head before a publication that
     /// follows a failed one. The caller holds `replication_lock`.
-    fn catch_up_to_remote_head_locked(&self) -> MetaResult<()> {
+    pub(super) fn catch_up_to_remote_head_locked(&self) -> MetaResult<()> {
         const MAX_PAGES_PER_FLUSH: usize = 64;
         let target = self.read_remote_metadata_head_version_unrecorded()?;
         for _ in 0..MAX_PAGES_PER_FLUSH {
