@@ -717,6 +717,9 @@ where
                         .map(|()| PublishRemoteOutcome::NegotiationRejected(negotiation_error)))
                 }))?,
                 Ok(()) => {
+                    if let (Some(cut), Some(seqs)) = (attachment_cut, event_seqs) {
+                        local.prepare_sparse_dispatch(cut.head, &batches, seqs)?;
+                    }
                     let request = PublishEventBatchRequest {
                         volume_id,
                         client_id: client_id.to_owned(),

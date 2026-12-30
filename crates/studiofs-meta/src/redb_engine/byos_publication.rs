@@ -131,25 +131,60 @@ impl Namespace<'_> {
     }
 }
 
-// Depend on the child, not the parent of an ordinary create. Otherwise
-// quarantining one file would also quarantine every sibling.
+// Resolve name-only removals at the shared cut. A local addition or
+// rename supplying that name is joined through the slot itself. No writer
+// ordering or adjacency is required to hold the child's inode and graph.
 #[derive(Default)]
 struct Dependencies {
     inodes: HashSet<Ino>,
     names: BTreeSet<Slot>,
+    // Slot comparison folds case for reservations. Resolve each exact
+    // removed binding separately so case siblings cannot mask each other.
+    removed: HashMap<(Ino, Vec<u8>), Ino>,
+}
+
+#[derive(Default)]
+struct Operands {
+    children: Vec<Ino>,
+    names: Vec<Slot>,
+    parents: Vec<Ino>,
 }
 
 impl Dependencies {
-    fn operands(event: &MetaEvent) -> (Option<Ino>, Vec<Slot>) {
+    fn resolve_removals<'a>(
+        &mut self,
+        table: &impl ReadableTable<&'static [u8], &'static [u8]>,
+        events: impl Iterator<Item = &'a MetaEvent>,
+    ) -> MetaResult<()> {
+        for event in events {
+            if let MetaEvent::RemoveEntry { parent, name } = event
+                && let Some(entry) =
+                    RedbMetaEngine::lookup_exact_in_opened_dentry_table(table, *parent, name)?
+            {
+                self.removed.insert((*parent, name.clone()), entry.ino);
+            }
+        }
+        Ok(())
+    }
+
+    fn operands(&self, event: &MetaEvent) -> Operands {
         use MetaEvent::*;
+        let mut result = Operands::default();
         match event {
             AddEntry {
                 parent,
                 name,
                 entry,
-            } => (Some(entry.ino), vec![slot(*parent, name)]),
+            } => {
+                result.children.push(entry.ino);
+                result.names.push(slot(*parent, name));
+            }
             RemoveEntry { parent, name } | RemoveLocalEntry { parent, name } => {
-                (None, vec![slot(*parent, name)])
+                let binding = slot(*parent, name);
+                result
+                    .children
+                    .extend(self.removed.get(&(*parent, name.clone())));
+                result.names.push(binding);
             }
             RenameEntry {
                 parent,
@@ -157,45 +192,57 @@ impl Dependencies {
                 new_parent,
                 new_name,
                 entry,
-                ..
-            } => (
-                Some(entry.ino),
-                vec![slot(*parent, name), slot(*new_parent, new_name)],
-            ),
-            _ => (event.primary_ino(), vec![]),
+                displaced_remove_attr_ino,
+                displaced_set_attr,
+                moved_dir_attr,
+                old_parent_attr,
+                new_parent_attr,
+            } => {
+                result.children.push(entry.ino);
+                result.children.extend(displaced_remove_attr_ino);
+                result.children.extend(
+                    displaced_set_attr
+                        .iter()
+                        .chain(moved_dir_attr.iter())
+                        .map(|a| a.ino),
+                );
+                result
+                    .names
+                    .extend([slot(*parent, name), slot(*new_parent, new_name)]);
+                result.parents.extend(
+                    old_parent_attr
+                        .iter()
+                        .chain(new_parent_attr.iter())
+                        .map(|a| a.ino),
+                );
+            }
+            SetXattr {
+                ino, name, value, ..
+            } if name == crate::trash::RETAINED_RECEIPT_XATTR => {
+                result.children.push(*ino);
+                if let Ok(receipt) = crate::trash::decode_retained_entry(*ino, value) {
+                    result.children.push(receipt.inode);
+                }
+            }
+            _ => result.children.extend(event.primary_ino()),
         }
+        result.parents.extend(result.names.iter().map(|s| s.parent));
+        result
     }
 
     fn touches(&self, event: &MetaEvent) -> bool {
-        if let MetaEvent::SetXattr {
-            ino, name, value, ..
-        } = event
-            && name == crate::trash::RETAINED_RECEIPT_XATTR
-            && let Ok(receipt) = crate::trash::decode_retained_entry(*ino, value)
-            && self.inodes.contains(&receipt.inode)
-        {
-            return true;
-        }
-        let (ino, names) = Self::operands(event);
-        ino.is_some_and(|i| self.inodes.contains(&i))
-            || names
-                .iter()
-                .any(|s| self.names.contains(s) || self.inodes.contains(&s.parent))
+        let args = self.operands(event);
+        args.children
+            .iter()
+            .chain(&args.parents)
+            .any(|i| self.inodes.contains(i))
+            || args.names.iter().any(|s| self.names.contains(s))
     }
 
     fn include(&mut self, event: &MetaEvent) {
-        let (ino, names) = Self::operands(event);
-        self.inodes.extend(ino);
-        self.names.extend(names);
-        if let MetaEvent::RenameEntry {
-            displaced_remove_attr_ino,
-            displaced_set_attr,
-            ..
-        } = event
-        {
-            self.inodes.extend(displaced_remove_attr_ino);
-            self.inodes.extend(displaced_set_attr.iter().map(|a| a.ino));
-        }
+        let args = self.operands(event);
+        self.inodes.extend(args.children);
+        self.names.extend(args.names);
     }
 }
 
@@ -351,6 +398,10 @@ impl RedbMetaEngine {
         let groups = Operations::from_journal(&journal);
         let mut blocked = BTreeSet::new();
         let mut deps = Dependencies::default();
+        deps.resolve_removals(
+            &tx.open_table(BASE_DENTRIES_TABLE).map_err(recovery_error)?,
+            journal.iter().map(|(_, event)| event),
+        )?;
         for (seq, event) in &journal {
             if covers(prior, *seq) {
                 blocked.insert(*seq);
@@ -456,6 +507,144 @@ impl RedbMetaEngine {
         Ok(ranges)
     }
 
+    pub(crate) fn quarantine_touches(
+        &self,
+        held: &[LocalEventRange],
+        captured: &HashSet<Ino>,
+    ) -> MetaResult<bool> {
+        let tx = self.begin_read_txn()?;
+        let base = tx.open_table(BASE_DENTRIES_TABLE).map_err(recovery_error)?;
+        let mut deps = Dependencies::default();
+        let mut moved = HashSet::new();
+        for range in held {
+            let events = self.read_events_range(range.start, range.end)?;
+            deps.resolve_removals(&base, events.iter())?;
+            for event in &events {
+                let args = deps.operands(event);
+                if args
+                    .children
+                    .iter()
+                    .chain(&args.parents)
+                    .any(|i| captured.contains(i))
+                {
+                    return Ok(true);
+                }
+                // A changed binding affects its descendants. Parent bookkeeping
+                // alone must never turn a completed sibling into a conflict.
+                if !args.names.is_empty() {
+                    moved.extend(args.children);
+                }
+            }
+        }
+        let mut visited = HashSet::new();
+        let mut pending: Vec<_> = captured.iter().copied().collect();
+        while let Some(ino) = pending.pop() {
+            if ino == ROOT_INO || !visited.insert(ino) {
+                continue;
+            }
+            for (parent, _) in self.entry_bindings_for_inode(ino)? {
+                if moved.contains(&parent) {
+                    return Ok(true);
+                }
+                pending.push(parent);
+            }
+        }
+        Ok(false)
+    }
+
+    // Only the transport copy is adjusted. A local directory counts both
+    // private and shared children, whereas peers see only shared bindings.
+    pub(crate) fn project_directory_links(
+        &self,
+        held: &[LocalEventRange],
+        events: &mut [MetaEvent],
+        seqs: &[u64],
+    ) -> MetaResult<()> {
+        use MetaEvent::*;
+        let tx = self.begin_read_txn()?;
+        let base = tx.open_table(BASE_DENTRIES_TABLE).map_err(recovery_error)?;
+        let mut journal = Vec::new();
+        for r in held {
+            let mut keys = Vec::new();
+            let rows = self.read_journal_rows(r.start, r.end, &mut keys, || Ok(()))?;
+            // Held ranges are contiguous and cannot have been pruned.
+            if !keys.is_empty() || rows.len() as u64 != r.end - r.start {
+                return Err(MetaError::TargetChanged);
+            }
+            journal.extend((r.start..r.end).zip(rows));
+        }
+        let mut rows = journal.into_iter().peekable();
+        let mut state = HashMap::new();
+        let mut correction = HashMap::<Ino, i64>::new();
+        for (event, &seq) in events.iter_mut().zip(seqs) {
+            while let Some((_, held_event)) = rows.next_if(|(key, _)| *key < seq) {
+                let mut update = |parent, name: Vec<u8>, directory: bool| -> MetaResult<()> {
+                    let old = match state.get(&(parent, name.clone())) {
+                        Some(&v) => v,
+                        None => Self::lookup_exact_in_opened_dentry_table(&base, parent, &name)?
+                            .is_some_and(|e| e.kind == FileType::Directory),
+                    };
+                    state.insert((parent, name), directory);
+                    *correction.entry(parent).or_default() += i64::from(old) - i64::from(directory);
+                    Ok(())
+                };
+                match held_event {
+                    AddEntry {
+                        parent,
+                        name,
+                        entry,
+                    } => update(parent, name, entry.kind == FileType::Directory)?,
+                    RemoveEntry { parent, name } => update(parent, name, false)?,
+                    RenameEntry {
+                        parent,
+                        name,
+                        new_parent,
+                        new_name,
+                        entry,
+                        ..
+                    } => {
+                        update(parent, name, false)?;
+                        update(new_parent, new_name, entry.kind == FileType::Directory)?;
+                    }
+                    _ => (),
+                }
+            }
+            let correct = |attr: &mut InodeAttr| -> MetaResult<()> {
+                if attr.kind == FileType::Directory
+                    && let Some(delta) = correction.get(&attr.ino)
+                {
+                    attr.nlink =
+                        u32::try_from(i64::from(attr.nlink) + delta).map_err(recovery_error)?;
+                }
+                Ok(())
+            };
+            match event {
+                SetAttr { attr } => correct(attr)?,
+                RenameEntry {
+                    old_parent_attr,
+                    new_parent_attr,
+                    moved_dir_attr,
+                    displaced_set_attr,
+                    ..
+                } => {
+                    for attr in [
+                        old_parent_attr,
+                        new_parent_attr,
+                        moved_dir_attr,
+                        displaced_set_attr,
+                    ]
+                    .into_iter()
+                    .flat_map(|a| a.iter_mut())
+                    {
+                        correct(attr)?;
+                    }
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn next_attachment_event(tx: &WriteTransaction) -> MetaResult<u64> {
         Ok(tx
             .open_table(COUNTERS_TABLE)
@@ -470,11 +659,102 @@ impl RedbMetaEngine {
 const RECOVERY: TableDefinition<u8, &[u8]> = TableDefinition::new("byos_v1_recovery");
 use crate::shared_metadata::replication::local_state::LocalEventProgress;
 
+// At most one request can be outstanding under the replication lock.
+// A compare-and-swap against H reserves H+1..H+n for exactly this request
+// if it wins. Replay also verifies the publisher and encoded batch digest.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Dispatch {
+    pub(crate) version: i64,
+    digest: [u8; 32],
+    pub(crate) ranges: Vec<LocalEventRange>,
+}
+
+impl Dispatch {
+    fn digest<'a>(events: impl Iterator<Item = &'a MetaEvent>) -> MetaResult<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for event in events {
+            let bytes = crate::events::encode_event(event)?;
+            digest.update((bytes.len() as u64).to_le_bytes());
+            digest.update(bytes);
+        }
+        Ok(digest.finalize().into())
+    }
+
+    pub(crate) fn matches(&self, events: &[MetaEvent]) -> MetaResult<bool> {
+        Ok(Self::digest(events.iter())? == self.digest)
+    }
+}
+
 fn recovery_error(_: impl std::fmt::Display) -> MetaError {
     MetaError::Storage("cannot verify BYOS journal quarantine".into())
 }
 
 impl RedbMetaEngine {
+    pub(crate) fn prepare_sparse_dispatch(
+        &self,
+        head: u64,
+        batches: &[crate::shared_metadata::EncodedEventBatch],
+        seqs: &[u64],
+    ) -> MetaResult<()> {
+        if self.attachment_progress()?.quarantined.is_empty() {
+            return Ok(());
+        }
+        let mut keys = seqs.iter().copied();
+        let mut proof = Vec::with_capacity(batches.len());
+        let mut version = i64::try_from(head).map_err(recovery_error)?;
+        for batch in batches {
+            version = version.checked_add(1).ok_or(MetaError::TargetChanged)?;
+            let mut ranges = Vec::new();
+            for _ in &batch.events {
+                let start = keys.next().ok_or(MetaError::TargetChanged)?;
+                ranges.push(LocalEventRange {
+                    start,
+                    end: start + 1,
+                });
+            }
+            merge_local_event_ranges(&mut ranges);
+            proof.push(Dispatch {
+                version,
+                ranges,
+                digest: Dispatch::digest(batch.events.iter().map(|e| &e.event))?,
+            });
+        }
+        if keys.next().is_some() {
+            return Err(MetaError::TargetChanged);
+        }
+        let bytes = postcard::to_stdvec(&proof).map_err(recovery_error)?;
+        let tx = self.begin_write_txn()?;
+        tx.open_table(RECOVERY)
+            .map_err(recovery_error)?
+            .insert(2, bytes.as_slice())?;
+        tx.commit()?;
+        self.sync_local_metadata()
+    }
+
+    pub(crate) fn dispatched_versions(&self) -> MetaResult<Vec<Dispatch>> {
+        let tx = self.begin_read_txn()?;
+        let table = tx.open_table(RECOVERY).map_err(recovery_error)?;
+        let row = table.get(2)?.ok_or(MetaError::TargetChanged)?;
+        postcard::from_bytes(row.value()).map_err(recovery_error)
+    }
+
+    pub(crate) fn sparse_dispatch(
+        tx: &WriteTransaction,
+        through: i64,
+    ) -> MetaResult<Vec<Dispatch>> {
+        let mut table = tx.open_table(RECOVERY).map_err(recovery_error)?;
+        let Some(row) = table.get(2)? else {
+            return Ok(Vec::new());
+        };
+        let proof: Vec<Dispatch> = postcard::from_bytes(row.value()).map_err(recovery_error)?;
+        drop(row);
+        if proof.last().is_some_and(|p| p.version <= through) {
+            table.remove(2)?;
+        }
+        Ok(proof)
+    }
+
     pub(crate) fn attachment_progress(&self) -> MetaResult<LocalEventProgress> {
         let mut progress = LocalEventProgress::default();
         if !cfg!(feature = "test-byos") {
@@ -492,6 +772,10 @@ impl RedbMetaEngine {
         progress.rejected = blocked.clone();
         progress.quarantined = blocked;
         progress.completed = completed;
+        if let Some(bytes) = table.get(1)? {
+            progress.local_only_completed =
+                postcard::from_bytes(bytes.value()).map_err(recovery_error)?;
+        }
         Ok(progress)
     }
 
@@ -499,11 +783,16 @@ impl RedbMetaEngine {
         tx: &WriteTransaction,
         blocked: &[LocalEventRange],
         completed: &[LocalEventRange],
+        local_only: &[LocalEventRange],
     ) -> MetaResult<()> {
         let bytes = postcard::to_stdvec(&(blocked, completed)).map_err(recovery_error)?;
         tx.open_table(RECOVERY)
             .map_err(recovery_error)?
             .insert(0, bytes.as_slice())?;
+        let local = postcard::to_stdvec(local_only).map_err(recovery_error)?;
+        tx.open_table(RECOVERY)
+            .map_err(recovery_error)?
+            .insert(1, local.as_slice())?;
         Ok(())
     }
 }
@@ -533,4 +822,35 @@ fn quarantine_operation_boundaries_do_not_join_unrelated_deletes() {
     let groups = Operations::from_journal(&rows);
     assert!(!groups.pairs.contains(&(3, 4)));
     assert!(groups.pairs.contains(&(1, 2)) && groups.pairs.contains(&(2, 3)));
+}
+
+#[cfg(test)]
+#[test]
+fn quarantine_rename_operands_cover_both_parents_and_displacement() {
+    let deps = Dependencies::default();
+    let rename = MetaEvent::RenameEntry {
+        parent: 2,
+        name: b"from".to_vec(),
+        new_parent: 3,
+        new_name: b"to".to_vec(),
+        entry: DirEntryValue {
+            ino: 4,
+            kind: FileType::Directory,
+        },
+        displaced_set_attr: Box::new(Some(InodeAttr::new_file(5, 3, 0, 0, 0o600))),
+        displaced_remove_attr_ino: Some(6),
+        moved_dir_attr: Box::new(Some(InodeAttr::new_dir(4, 3, 0, 0, 0o700))),
+        old_parent_attr: Box::new(Some(InodeAttr::new_dir(2, 1, 0, 0, 0o700))),
+        new_parent_attr: Box::new(Some(InodeAttr::new_dir(3, 1, 0, 0, 0o700))),
+    };
+    let operands = deps.operands(&rename);
+    assert_eq!(operands.names, [slot(2, b"from"), slot(3, b"to")]);
+    assert_eq!(
+        operands.children.into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([4, 5, 6])
+    );
+    assert_eq!(
+        operands.parents.into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([2, 3])
+    );
 }

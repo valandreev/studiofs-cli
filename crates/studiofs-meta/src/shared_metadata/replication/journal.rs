@@ -215,7 +215,12 @@ impl<'a> LocalJournal<'a> {
             return Ok(());
         }
         let tx = self.local.begin_write_txn()?;
-        RedbMetaEngine::save_attachment_progress(&tx, &blocked, &progress.completed)?;
+        RedbMetaEngine::save_attachment_progress(
+            &tx,
+            &blocked,
+            &progress.completed,
+            &progress.local_only_completed,
+        )?;
         tx.commit()?;
         progress.rejected.extend_from_slice(&blocked);
         merge_local_event_ranges(&mut progress.rejected);
@@ -283,8 +288,22 @@ impl<'a> LocalJournal<'a> {
             }
         }
         merge_local_event_ranges(&mut progress.published);
-        if let Some(prefix) = prefix {
-            progress.published_prefixes.push(prefix);
+        if let Some((last, mut prefix)) = prefix {
+            if !progress.quarantined.is_empty() {
+                // A successful reply covers the whole request. Gate each
+                // projected row by its own version and any hidden local
+                // bookkeeping by the final version of this same request.
+                let proof = self.local.dispatched_versions()?;
+                if proof.last().is_some_and(|p| p.version == last) {
+                    for part in proof.into_iter().take_while(|p| p.version < last) {
+                        prefix = subtract_local_event_ranges(&prefix, &part.ranges);
+                        progress
+                            .published_prefixes
+                            .push((part.version, part.ranges));
+                    }
+                }
+            }
+            progress.published_prefixes.push((last, prefix));
         }
         Ok(())
     }
@@ -337,8 +356,11 @@ impl<'a> LocalJournal<'a> {
         self.local.persist_flushed_and_clear_base_replacements(
             advanced,
             ranges,
-            (!progress.quarantined.is_empty())
-                .then_some((&progress.quarantined, &completed_ranges)),
+            (!progress.quarantined.is_empty()).then_some([
+                &progress.quarantined,
+                &completed_ranges,
+                &local_only_completed,
+            ]),
         )?;
         if let Some(next) = advanced {
             self.flushed_event_seq.store(next, Ordering::SeqCst);

@@ -44,6 +44,15 @@ impl RedbMetaEngine {
         exclusive_floor: u64,
         max_rows: usize,
     ) -> MetaResult<LocalEventLogPruneBatch> {
+        self.prune_local_event_log(exclusive_floor, max_rows, &[])
+    }
+
+    pub(crate) fn prune_local_event_log(
+        &self,
+        exclusive_floor: u64,
+        max_rows: usize,
+        safe: &[crate::shared_metadata::replication::local_state::LocalEventRange],
+    ) -> MetaResult<LocalEventLogPruneBatch> {
         let started = Instant::now();
         let result = (|| {
             if max_rows == 0 {
@@ -83,20 +92,45 @@ impl RedbMetaEngine {
             }
             Ok(batch)
         })();
+        let result = result.and_then(|mut batch| {
+            if !safe.is_empty() && !batch.skipped_busy && batch.rows < max_rows {
+                self.prune_completed_intervals(safe, &mut batch, max_rows)?;
+            }
+            Ok(batch)
+        });
         self.record_local_event_log_prune(&result, started.elapsed());
         result
     }
 
     /// Reclaim durable islands without moving the contiguous prune floor.
     /// Fold the removed mutations into the same baseline as prefix pruning.
-    pub(crate) fn prune_completed_intervals(
+    fn prune_completed_intervals(
         &self,
         ranges: &[crate::shared_metadata::replication::local_state::LocalEventRange],
         batch: &mut LocalEventLogPruneBatch,
         limit: usize,
     ) -> MetaResult<()> {
+        // The same completed ranges remain in the ledger after pruning.
+        // Avoid contending for the writer on subsequent idle polls.
+        {
+            let tx = self.begin_read_txn()?;
+            let table = tx
+                .open_table(EVENT_LOG_TABLE)
+                .map_err(|e| MetaError::Storage(e.to_string()))?;
+            let mut found = false;
+            for r in ranges {
+                if table.range(r.start..r.end)?.next().transpose()?.is_some() {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Ok(());
+            }
+        }
+        let before = batch.rows;
         let Some(tx) = self.try_begin_write_txn()? else {
-            batch.skipped_busy = true;
+            batch.skipped_busy = before == 0;
             return Ok(());
         };
         {
@@ -129,6 +163,10 @@ impl RedbMetaEngine {
                 }
             }
             reducer.persist_touched(&mut baseline)?;
+        }
+        if batch.rows == before {
+            tx.abort()?;
+            return Ok(());
         }
         tx.commit().map_err(|e| MetaError::Storage(e.to_string()))
     }

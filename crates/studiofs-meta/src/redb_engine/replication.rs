@@ -3548,7 +3548,7 @@ impl RedbMetaEngine {
         &self,
         flushed_event_seq: Option<u64>,
         ranges: &[LocalEventRange],
-        recovery: Option<(&[LocalEventRange], &[LocalEventRange])>,
+        recovery: Option<[&[LocalEventRange]; 3]>,
     ) -> MetaResult<()> {
         let prune_below = flushed_event_seq.unwrap_or(0);
         if flushed_event_seq.is_none() && recovery.is_none() {
@@ -3574,8 +3574,8 @@ impl RedbMetaEngine {
         }
         Self::prune_acknowledged_base_replacements_in_txn(&txn, prune_below)?;
         Self::clear_base_replacements_in_ranges_in_txn(&txn, ranges)?;
-        if let Some((held, completed)) = recovery {
-            Self::save_attachment_progress(&txn, held, completed)?;
+        if let Some([held, completed, local_only]) = recovery {
+            Self::save_attachment_progress(&txn, held, completed, local_only)?;
         }
         txn.commit()
             .map_err(|e| MetaError::Storage(e.to_string()))?;

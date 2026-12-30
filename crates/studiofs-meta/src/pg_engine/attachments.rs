@@ -353,11 +353,9 @@ impl PgMetaEngine {
     }
 
     // Unpublished local work can hide or claim the parent or the slot. Drain
-    // it once; a volume that cannot publish cannot change attachments either.
+    // it with the same bounded head-race retry as a normal flush.
     fn publish_before_attachment(&self) -> Result<()> {
-        let _guard = self.replication_lock.lock().map_err(|_| Error::Storage)?;
-        self.flush_local_replication(true)
-            .map_err(|_| Error::Unpublished)
+        self.flush_with_retry(true).map_err(|_| Error::Unpublished)
     }
 
     fn commit_attachment(

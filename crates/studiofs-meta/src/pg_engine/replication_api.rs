@@ -189,7 +189,6 @@ impl MetaReplication for PgMetaEngine {
         end: u64,
     ) -> MetaResult<crate::engine::PathPublication> {
         use crate::engine::PathPublication;
-        use crate::events::MetaEvent;
         use crate::shared_metadata::replication::local_state::merge_local_event_ranges;
         let progress = self
             .local_event_progress
@@ -205,14 +204,8 @@ impl MetaReplication for PgMetaEngine {
         let held = progress.quarantined.clone();
         let cursor = self.flushed_event_seq.load(Ordering::SeqCst).max(1);
         drop(progress);
-        for range in &held {
-            for event in self.local.read_events_range(range.start, range.end)? {
-                if event.primary_ino().is_some_and(|ino| inos.contains(&ino))
-                    || matches!(event,MetaEvent::AddEntry{ref entry,..}|MetaEvent::RenameEntry{ref entry,..} if inos.contains(&entry.ino))
-                {
-                    return Ok(PathPublication::Quarantined);
-                }
-            }
+        if self.local.quarantine_touches(&held, inos)? {
+            return Ok(PathPublication::Quarantined);
         }
         covered.extend(held);
         merge_local_event_ranges(&mut covered);

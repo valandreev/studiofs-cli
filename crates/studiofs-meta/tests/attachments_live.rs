@@ -572,11 +572,31 @@ enum PublicationCase {
     Tier,
     Retry,
     HeadRace,
+    Scratch,
+    Ancestor,
+    Links,
+    Split,
+    AttachRace,
+    Retained,
 }
 
 fn publication_case(server: &str, case: PublicationCase) {
     use studiofs_meta::contract_harness::attachments::{before_publication, interrupt_publication};
     use studiofs_meta::tier::{TierChange, TierError, TierTarget};
+    if matches!(case, PublicationCase::Split) && std::env::var_os("SFS_SPLIT_TEST").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("SFS_SPLIT_TEST", "1")
+            .env("STUDIOFS_PG_SYNC_MAX_RESPONSE_BYTES_PER_PAGE", "60000")
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--ignored",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -591,6 +611,23 @@ fn publication_case(server: &str, case: PublicationCase) {
     rt.block_on(activate_attachments(&dsn, &fmt)).unwrap();
     let a = client(&tmp.path().join("a"), &fmt, &checkpoint);
     let path = tmp.path().join("b");
+    if matches!(case, PublicationCase::Retained) && server == "ATTACHMENTS_VALKEY_URL" {
+        // Mounted volume-settings CAS is PostgreSQL-only. Import a writer
+        // with retention already enabled to exercise the stale journal.
+        let local = RedbMetaEngine::open(&path).unwrap();
+        local.set_format_info(&fmt).unwrap();
+        local.import_serving_checkpoint_bytes(&checkpoint).unwrap();
+        let mut settings = studiofs_meta::trash::VolumeSettings {
+            revision: 1,
+            ..Default::default()
+        };
+        settings.trash.set_days(7);
+        local
+            .apply_replica_serving_state(&[studiofs_meta::MetaEvent::SetVolumeSettings {
+                settings,
+            }])
+            .unwrap();
+    }
     let b = client(&path, &fmt, &checkpoint);
     a.sync_metadata().unwrap();
     b.sync_metadata().unwrap();
@@ -600,6 +637,184 @@ fn publication_case(server: &str, case: PublicationCase) {
     b.sync_metadata().unwrap();
 
     match case {
+        PublicationCase::Retained => {
+            let trash = a
+                .create_dir(ROOT_INO, b".studiofs-retained", 0, 0, 0o700)
+                .unwrap()
+                .ino;
+            a.flush_metadata().unwrap();
+            b.sync_metadata().unwrap();
+            let retained = b.retained_store().unwrap();
+            if server == "ATTACHMENTS_PG_URL" {
+                retained.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+            }
+            b.sync_metadata().unwrap();
+            a.sync_metadata().unwrap();
+            store
+                .attach(&request(parent, b"reserved"), &free, sealer())
+                .unwrap();
+            let receipt = b.next_inode().unwrap();
+            retained
+                .retain_namespace_entry(ROOT_INO, b"photos", trash, receipt)
+                .unwrap();
+            b.create_dir(ROOT_INO, b"before", 0, 0, 0o755).unwrap();
+            b.flush_metadata().unwrap();
+            a.sync_metadata().unwrap();
+            assert_eq!(a.lookup(ROOT_INO, b"photos").unwrap().ino, parent);
+            assert!(a.get_attr(receipt).is_err());
+            assert!(a.lookup(ROOT_INO, b"before").is_ok());
+            let attr = b.get_attr(parent).unwrap();
+            b.create_dir(receipt, b"stage", 0, 0, 0o755).unwrap();
+            retained
+                .restore_retained_entry(
+                    receipt,
+                    ROOT_INO,
+                    b"restored",
+                    b"stage",
+                    &[studiofs_meta::trash::RetainedSourceFence {
+                        ino: parent,
+                        ctime: attr.ctime,
+                        size: attr.size,
+                        content_epoch: attr.content_epoch,
+                    }],
+                )
+                .unwrap();
+            b.create_dir(ROOT_INO, b"after", 0, 0, 0o755).unwrap();
+            b.flush_metadata().unwrap();
+            a.sync_metadata().unwrap();
+            assert_eq!(a.lookup(ROOT_INO, b"photos").unwrap().ino, parent);
+            assert!(a.get_attr(receipt).is_err());
+            assert!(a.lookup(ROOT_INO, b"restored").is_err());
+            assert!(a.lookup(ROOT_INO, b"after").is_ok());
+        }
+        PublicationCase::Scratch => {
+            use studiofs_meta::{engine::ScratchDemotion, schema::InodeAttr};
+            let inner = a.create_dir(parent, b"inside", 0, 0, 0o755).unwrap().ino;
+            let x = a.create_symlink(inner, b"x", b"target", 0, 0).unwrap().ino;
+            a.flush_metadata().unwrap();
+            b.sync_metadata().unwrap();
+            store
+                .attach(&request(parent, b"reserved"), &free, sealer())
+                .unwrap();
+            let local = b
+                .create_symlink(inner, b"local", b"private", 0, 0)
+                .unwrap()
+                .ino;
+            let sink = InodeAttr::new_dir(1 << 40, ROOT_INO, 0, 0, 0o755);
+            b.create_scratch_entry(ROOT_INO, b"sink.tmp", &sink)
+                .unwrap();
+            b.demote_scratch_entry(
+                (ROOT_INO, b"photos"),
+                (sink.ino, b"photos"),
+                &ScratchDemotion {
+                    source: parent,
+                    displaced: None,
+                    frozen: [parent, inner, x, local].into_iter().collect(),
+                    files: Default::default(),
+                    objects: Default::default(),
+                },
+            )
+            .unwrap();
+            b.create_dir(ROOT_INO, b"sibling", 0, 0, 0o755).unwrap();
+            b.flush_metadata().unwrap();
+            a.sync_metadata().unwrap();
+            assert!(a.lookup(ROOT_INO, b"sibling").is_ok());
+            assert_eq!(a.lookup(parent, b"inside").unwrap().ino, inner);
+            assert_eq!(a.lookup(inner, b"x").unwrap().ino, x);
+            assert!(a.get_attr(x).is_ok());
+            assert!(a.lookup(inner, b"local").is_err());
+        }
+        PublicationCase::Ancestor => {
+            use studiofs_meta::engine::PathPublication;
+            let src = a.create_dir(ROOT_INO, b"src", 0, 0, 0o755).unwrap().ino;
+            let f = a.create_symlink(src, b"f", b"target", 0, 0).unwrap().ino;
+            a.flush_metadata().unwrap();
+            b.sync_metadata().unwrap();
+            store
+                .attach(&request(parent, b"reserved"), &free, sealer())
+                .unwrap();
+            b.rename(ROOT_INO, b"src", parent, b"reserved").unwrap();
+            b.flush_metadata().unwrap();
+            let end = b.local_outbound_ack_snapshot().unwrap().local_event_end;
+            for ino in [f, src, parent] {
+                assert_eq!(
+                    b.path_publication(&[ino].into_iter().collect(), end)
+                        .unwrap(),
+                    PathPublication::Quarantined
+                );
+            }
+        }
+        PublicationCase::Links => {
+            store
+                .attach(&request(parent, b"reserved"), &free, sealer())
+                .unwrap();
+            b.create_dir(parent, b"reserved", 0, 0, 0o755).unwrap();
+            b.create_dir(parent, b"sibling", 0, 0, 0o755).unwrap();
+            b.flush_metadata().unwrap();
+            a.sync_metadata().unwrap();
+            assert_eq!(a.get_attr(parent).unwrap().nlink, 3);
+            assert_eq!(b.get_attr(parent).unwrap().nlink, 4);
+        }
+        PublicationCase::Split => {
+            store
+                .attach(&request(parent, b"reserved"), &free, sealer())
+                .unwrap();
+            b.create_dir(parent, b"reserved", 0, 0, 0o755).unwrap();
+            let d = b
+                .create_dir(ROOT_INO, b"independent", 0, 0, 0o755)
+                .unwrap()
+                .ino;
+            b.flush_metadata().unwrap();
+            a.sync_metadata().unwrap();
+            let head = || a.pg_sync_diagnostics().local_applied_version.unwrap();
+            let initial = head();
+            let set = |peer: &dyn MetaEngine, level| {
+                for i in 0..16 {
+                    peer.set_acl_rule(d, &format!("guest-{i:060}"), level)
+                        .unwrap()
+                }
+            };
+            set(&*b, AccessLevel::ReadOnly);
+            b.set_xattr(d, b"user.pad", &vec![42; 59000], 0).unwrap();
+            interrupt_publication(false);
+            assert!(
+                b.flush_metadata()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixture stopped")
+            );
+            a.sync_metadata().unwrap();
+            a.sync_metadata().unwrap();
+            assert!(head() >= initial + 2, "must split the original request");
+            set(&*a, AccessLevel::ReadWrite);
+            a.flush_metadata().unwrap();
+            set(&*b, AccessLevel::ReadOnly);
+            for _ in 0..4 {
+                b.sync_metadata().unwrap();
+            }
+            b.flush_metadata().unwrap();
+            a.sync_metadata().unwrap();
+            for peer in [&a, &b] {
+                assert_eq!(
+                    peer.get_acl_rule(d, &format!("guest-{:060}", 3)).unwrap(),
+                    Some(AccessLevel::ReadOnly)
+                );
+            }
+        }
+        PublicationCase::AttachRace => {
+            b.create_dir(parent, b"first", 0, 0, 0o755).unwrap();
+            let peer = a.clone();
+            before_publication(move || {
+                peer.create_dir(parent, b"winner", 0, 0, 0o755).unwrap();
+                peer.flush_metadata().unwrap();
+            });
+            b.attachment_store()
+                .unwrap()
+                .attach(&request(parent, b"reserved"), &free, sealer())
+                .unwrap();
+            a.sync_metadata().unwrap();
+            assert!(a.lookup(parent, b"first").is_ok());
+        }
         PublicationCase::Tier | PublicationCase::Retry | PublicationCase::HeadRace => {
             let peer = Arc::clone(&a);
             before_publication(move || {
@@ -720,4 +935,53 @@ publication!(
     publication_valkey_head_race,
     "ATTACHMENTS_VALKEY_URL",
     HeadRace
+);
+publication!(publication_pg_review_scratch, "ATTACHMENTS_PG_URL", Scratch);
+publication!(
+    publication_pg_review_ancestor,
+    "ATTACHMENTS_PG_URL",
+    Ancestor
+);
+publication!(publication_pg_review_links, "ATTACHMENTS_PG_URL", Links);
+publication!(publication_pg_review_split, "ATTACHMENTS_PG_URL", Split);
+publication!(
+    publication_pg_review_attachrace,
+    "ATTACHMENTS_PG_URL",
+    AttachRace
+);
+publication!(
+    publication_valkey_review_scratch,
+    "ATTACHMENTS_VALKEY_URL",
+    Scratch
+);
+publication!(
+    publication_valkey_review_ancestor,
+    "ATTACHMENTS_VALKEY_URL",
+    Ancestor
+);
+publication!(
+    publication_valkey_review_links,
+    "ATTACHMENTS_VALKEY_URL",
+    Links
+);
+publication!(
+    publication_valkey_review_split,
+    "ATTACHMENTS_VALKEY_URL",
+    Split
+);
+publication!(
+    publication_valkey_review_attachrace,
+    "ATTACHMENTS_VALKEY_URL",
+    AttachRace
+);
+
+publication!(
+    publication_pg_review_retained,
+    "ATTACHMENTS_PG_URL",
+    Retained
+);
+publication!(
+    publication_valkey_review_retained,
+    "ATTACHMENTS_VALKEY_URL",
+    Retained
 );

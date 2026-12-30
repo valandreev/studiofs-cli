@@ -67,7 +67,7 @@ impl LocalJournal<'_> {
             return Ok(None);
         }
         let mut projected_source_event_indices = Vec::with_capacity(selected.events.len());
-        let projected = RemoteApplyCoordinator::project_local_batch_with_event_sources(
+        let mut projected = RemoteApplyCoordinator::project_local_batch_with_event_sources(
             selected.events.as_ref(),
             &mut projected_source_event_indices,
         );
@@ -108,6 +108,21 @@ impl LocalJournal<'_> {
                 })
             })
             .collect::<MetaResult<Vec<_>>>()?;
+        if cfg!(feature = "test-byos") {
+            let held = self
+                .local_event_progress
+                .lock()
+                .map_err(|_| MetaError::Storage("progress lock poisoned".into()))?
+                .quarantined
+                .clone();
+            if !held.is_empty() {
+                self.local.project_directory_links(
+                    &held,
+                    &mut projected.events,
+                    &projected_event_seqs,
+                )?;
+            }
+        }
         let mut oversized_projected_event_span = None;
         let batch_version = match publish(
             projected.events,
