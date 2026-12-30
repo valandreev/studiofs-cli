@@ -57,7 +57,8 @@ fn provider_error(error: Error) -> ErrorKind {
         Error::ListingTooLarge => ErrorKind::FileTooLarge,
         Error::NotFound => ErrorKind::NotFound,
         Error::AccessDenied => ErrorKind::PermissionDenied,
-        Error::RateLimited | Error::Transport => ErrorKind::WouldBlock,
+        Error::RateLimited => ErrorKind::Other,
+        Error::Transport => ErrorKind::NotConnected,
         _ => ErrorKind::InvalidData,
     }
 }
@@ -80,6 +81,8 @@ struct Identity {
 
 #[derive(Clone)]
 struct Node {
+    // Shared across stat refreshes, scoped to this inode and binding.
+    revalidation: Arc<Mutex<read::Revalidation>>,
     path: String,
     attr: InodeAttr,
 }
@@ -107,7 +110,11 @@ impl Nodes {
         } else {
             InodeAttr::new_file(ino, parent, 0, 0, 0o444)
         };
-        let node = Node { path, attr };
+        let node = Node {
+            path,
+            attr,
+            revalidation: Arc::default(),
+        };
         self.by_path.insert(key, ino);
         self.by_ino.insert(ino, node.clone());
         if let Some(member) = &self.membership {
@@ -184,10 +191,13 @@ impl Report {
             .unwrap_or(Unsupported)
     }
 
-    // A changed or missing object says nothing about the source itself.
+    // Missing, archived or restricted keys say nothing about access to
+    // the prefix. Only a listing can establish a source-wide denial.
     fn object(&self, error: Option<&Error>) {
         match error {
-            Some(Error::NotFound | Error::VersionChanged | Error::InvalidRange) => {}
+            Some(
+                Error::NotFound | Error::AccessDenied | Error::VersionChanged | Error::InvalidRange,
+            ) => {}
             other => self.listing(other),
         }
     }
@@ -457,8 +467,8 @@ impl<'a, P: Provider> Projection<'a, P> {
 
     async fn run<T>(&self, op: impl AsyncFn(&Epoch<P::Identity>) -> VfsResult<T>) -> VfsResult<T> {
         let mut epoch = self.epoch()?;
+        let deadline = tokio::time::Instant::now() + super::REMOTE_OBJECT_IO_TIMEOUT;
         let request = async {
-            let mut retried = false;
             loop {
                 let result = op(&epoch).await;
                 self.access()?;
@@ -470,11 +480,15 @@ impl<'a, P: Provider> Projection<'a, P> {
                 if !Arc::ptr_eq(&epoch.connection, &live.connection) {
                     return Err(hidden());
                 }
-                if retried {
+                // The synchronous probe hands a miss to the bounded loader.
+                // Even a loop of immediately-ready hits must obey the deadline.
+                if self.immediate {
                     return Err(VfsError::WouldBlock);
                 }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(io(ErrorKind::TimedOut));
+                }
                 epoch = live.clone();
-                retried = true;
             }
         };
         if self.immediate {
@@ -482,9 +496,19 @@ impl<'a, P: Provider> Projection<'a, P> {
             request.await
         } else {
             // A local refresh cannot extend the provider deadline.
-            tokio::time::timeout(super::REMOTE_OBJECT_IO_TIMEOUT, request)
+            let request = Box::pin(request);
+            read::PROVIDER_IO
+                .scope(false.into(), async {
+                    tokio::time::timeout_at(deadline, request)
+                        .await
+                        .map_err(|_| {
+                            if read::PROVIDER_IO.with(std::cell::Cell::get) {
+                                self.report.record(Contact::Unreachable);
+                            }
+                            io(ErrorKind::TimedOut)
+                        })?
+                })
                 .await
-                .map_err(|_| io(ErrorKind::TimedOut))?
         }
     }
 
@@ -525,12 +549,12 @@ impl<'a, P: Provider> Projection<'a, P> {
         epoch
             .listings
             .get(dir.attr.ino, async {
-                let mut inventory = inventory::scan(
+                let mut inventory = read::provider_io(inventory::scan(
                     &self.provider,
                     &dir.path,
                     || self.authorize_request(epoch),
                     |error| self.report.listing(error),
-                )
+                ))
                 .await?;
                 epoch.omissions.lock().record(&dir.path, &mut inventory);
                 Ok(inventory)
@@ -574,7 +598,21 @@ impl<'a, P: Provider> Projection<'a, P> {
             .stats
             .get(node.attr.ino, async {
                 self.authorize_request(epoch)?;
-                let object = self.provider.stat(&node.path).await;
+                let object = read::provider_io(self.provider.stat(&node.path)).await;
+                if matches!(object, Err(Error::NotFound | Error::AccessDenied))
+                    && self
+                        .active
+                        .lock()
+                        .live()
+                        .is_ok_and(|live| std::ptr::eq(live.as_ref(), epoch))
+                {
+                    // Failed stats are never reused by Cache::flight. Also
+                    // fence old disk hits if the next HEAD is stale.
+                    node.revalidation.lock().reject();
+                    if matches!(object, Err(Error::NotFound)) {
+                        epoch.listings.invalidate(node.attr.parent);
+                    }
+                }
                 self.report.object(object.as_ref().err());
                 object.map_err(provider_error)
             })

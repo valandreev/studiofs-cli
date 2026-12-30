@@ -182,6 +182,26 @@ impl S3 {
         })
     }
 
+    /// Confirm an empty stat after rejection. An empty object has no valid
+    /// byte range. Inspect only the headers, even if the key has grown.
+    pub async fn confirm_empty_if_match(&self, id: &Identity) -> Result<()> {
+        if !Arc::ptr_eq(&self.scope, &id.scope) || id.size != 0 {
+            return Err(Error::InvalidInput);
+        }
+        let req = Request::get(&id.uri).header(header::IF_MATCH, &id.etag);
+        let response = self.send(req, StatusCode::OK).await?;
+        let headers = response.headers();
+        if single(headers, "etag")? != Some(&id.etag)
+            || single(headers, "x-amz-version-id")? != id.version.as_deref()
+        {
+            return Err(Error::VersionChanged);
+        }
+        if single(headers, "content-length")? != Some("0") {
+            return Err(Error::Protocol);
+        }
+        Ok(())
+    }
+
     async fn send(
         &self,
         builder: http::request::Builder,
