@@ -827,7 +827,7 @@ impl StudioVfs {
         let dirty_before = self.total_pending_write_buffer_bytes();
         info!(
             dirty_bytes = dirty_before,
-            pending_uploads = self.pending_uploads_snapshot().len(),
+            pending_uploads = self.pending_upload_count(),
             "VFS shutdown: flushing pending local dirty state"
         );
         self.state
@@ -840,7 +840,7 @@ impl StudioVfs {
             self.flush_pending_payloads_for_shutdown().await.err()
         };
         info!(
-            pending_uploads = self.pending_uploads_snapshot().len(),
+            pending_uploads = self.pending_upload_count(),
             elapsed_ms = t0.elapsed().as_millis() as u64,
             "VFS shutdown: local dirty drain complete"
         );
@@ -860,7 +860,7 @@ impl StudioVfs {
 
         // Phase 2: attempt graceful upload drain (bounded by user timeout),
         // then cancel uploader work so network-blocked requests are aborted.
-        let pending = self.pending_uploads_snapshot().len();
+        let pending = self.pending_upload_count();
         let mut drained = pending == 0;
         if pending > 0 {
             if upload_drain_timeout.is_zero() {
@@ -966,7 +966,7 @@ impl StudioVfs {
         let local_payload_sync_result = self.persist_cache_result().await;
         let local_payload_sync_ok = local_payload_sync_result.is_ok();
         let dirty_after = self.total_pending_write_buffer_bytes();
-        let pending_uploads_after = self.pending_uploads_snapshot().len();
+        let pending_uploads_after = self.pending_upload_count();
         let recoverable_on_restart = shutdown_recoverable_on_restart(
             dirty_after,
             local_payload_sync_ok,

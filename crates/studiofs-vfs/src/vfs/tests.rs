@@ -68,6 +68,57 @@ fn sync_safety_never_reports_safe_before_pg_startup_reaches_live() {
 }
 
 #[test]
+fn pending_descriptor_selection_keeps_unrelated_owners_and_uses_inode_keys() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "pending-selection");
+    let store = vfs.cached_store();
+    for ino in [41, 42, 43] {
+        for index in 0..4 {
+            store.submit_upload(ino, index * 4096, ino * 100 + index, 1);
+        }
+    }
+    let snapshots = || {
+        store
+            .cache_pipeline_metrics()
+            .upload_queue
+            .snapshot_pending_calls
+    };
+    let before = snapshots();
+    let known = vfs.runtime_namespace_invalidation_inodes();
+    assert!([41, 42, 43].iter().all(|ino| known.contains(ino)));
+    let after = snapshots();
+    let retained = store.snapshot_pending_uploads_for_ino(42);
+    vfs.cancel_pending_uploads_for_inodes(&HashSet::from([41, 43]));
+    assert_eq!(vfs.pending_upload_count(), 4);
+    assert_eq!(store.snapshot_pending_uploads(), retained);
+    assert_eq!(before, after);
+}
+
+#[test]
+fn pending_descriptor_selection_dirty_blocks_follow_chunk_boundaries() {
+    let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+    let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "dirty-chunks");
+    let index = DEFAULT_CHUNK_SIZE / vfs.block_size + 1;
+    for block_index in [0, index] {
+        vfs.install_persisted_pending_local_dirty_slice(
+            41,
+            local_dirty::PersistedPendingLocalDirtySliceSpec {
+                block_index,
+                file_offset: u64::from(block_index) * u64::from(vfs.block_size),
+                len: 512,
+                seq: 1,
+                object_id: 400 + u64::from(block_index),
+                initial_object_offset: 0,
+            },
+        );
+    }
+    assert!(vfs.has_pending_dirty_slices_for_block(41, 0));
+    assert!(vfs.has_pending_dirty_slices_for_block(41, index));
+    assert!(!vfs.has_pending_dirty_slices_for_block(41, index - 1));
+    assert!(!vfs.has_pending_dirty_slices_for_block(42, index));
+}
+
+#[test]
 fn sync_safety_snapshot_reports_dirty_writer_and_persisted_slice_owners() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "sync-safety-dirty-owners");

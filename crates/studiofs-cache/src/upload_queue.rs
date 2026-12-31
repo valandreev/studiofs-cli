@@ -126,7 +126,8 @@ struct ClosedDispatchHook {
 /// object-id index but the per-inode index has not yet been updated.
 struct PendingState {
     by_object: BTreeMap<u64, PendingUpload>,
-    by_inode: BTreeMap<Ino, BTreeSet<u64>>,
+    // (file offset, object ID), including claimed and delayed owners.
+    by_inode: BTreeMap<Ino, BTreeSet<(u64, u64)>>,
     // Dirty IDs permit cancellation before due; deadline and due indexes partition them.
     dirty_by_inode: BTreeMap<Ino, BTreeSet<u64>>,
     due_by_inode: BTreeMap<Ino, BTreeSet<u64>>,
@@ -774,18 +775,34 @@ impl UploadQueue {
 
     /// Snapshot currently pending upload ops for one inode.
     pub fn snapshot_pending_for_ino(&self, ino: Ino) -> Vec<PendingUpload> {
+        self.snapshot_pending_for_inodes([ino], 0..=u64::MAX)
+    }
+
+    pub(crate) fn pending_inodes(&self) -> Vec<Ino> {
+        self.pending_state.lock().by_inode.keys().copied().collect()
+    }
+
+    // Capture all selected owners together, then restore global submission order
+    // outside the mutex. Offsets are descriptor starts, not payload overlap.
+    pub(crate) fn snapshot_pending_for_inodes(
+        &self,
+        inos: impl IntoIterator<Item = Ino>,
+        offsets: std::ops::RangeInclusive<u64>,
+    ) -> Vec<PendingUpload> {
+        let mut ops = Vec::new();
+        if offsets.is_empty() {
+            return ops;
+        }
         let state = self.pending_state.lock();
-        let mut ops: Vec<_> = state
-            .by_inode
-            .get(&ino)
-            .map(|object_ids| {
-                object_ids
-                    .iter()
-                    .filter_map(|object_id| state.by_object.get(object_id).cloned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        ops.sort_by_key(|op: &PendingUpload| (op.created_unix_ms, op.object_id));
+        for ino in inos {
+            if let Some(entries) = state.by_inode.get(&ino) {
+                for &(_, id) in entries.range((*offsets.start(), 0)..=(*offsets.end(), u64::MAX)) {
+                    ops.push(state.by_object[&id].clone());
+                }
+            }
+        }
+        drop(state);
+        ops.sort_unstable_by_key(|op| (op.created_unix_ms, op.object_id));
         ops
     }
 
@@ -802,7 +819,7 @@ impl UploadQueue {
             .get(&ino)
             .into_iter()
             .flat_map(|object_ids| object_ids.iter())
-            .filter_map(|object_id| state.by_object.get(object_id))
+            .filter_map(|(_, object_id)| state.by_object.get(object_id))
             .any(|op| op.content_epoch > content_epoch)
     }
 
@@ -816,6 +833,7 @@ impl UploadQueue {
         if let Some(current) = state.by_object.get_mut(&op.object_id) {
             if current.ino == op.ino && op.content_epoch > current.content_epoch {
                 let previous = std::mem::replace(current, op.clone());
+                Self::update_inode_offset(state, &previous, op);
                 state.totals.remove(&previous);
                 state.totals.add(op);
                 Self::unmark_dirty(state, &previous);
@@ -828,7 +846,11 @@ impl UploadQueue {
         let ino = op.ino;
         state.by_object.insert(op.object_id, op.clone());
         state.totals.add(op);
-        state.by_inode.entry(ino).or_default().insert(op.object_id);
+        state
+            .by_inode
+            .entry(ino)
+            .or_default()
+            .insert((op.offset, op.object_id));
         Self::mark_dirty(state, op);
         PendingSubmit::New
     }
@@ -884,7 +906,7 @@ impl UploadQueue {
         }
         let removed = entry.remove();
         state.totals.remove(&removed);
-        Self::remove_inode_index_entry(state, removed.ino, op.object_id);
+        Self::remove_inode_index_entry(state, &removed);
         Self::unmark_dirty(state, &removed);
         let became_idle = state.by_object.is_empty();
         (true, became_idle)
@@ -927,6 +949,7 @@ impl UploadQueue {
         }
         let previous = std::mem::replace(current, replacement.clone());
         state.totals.remove(&previous);
+        Self::update_inode_offset(state, &previous, replacement);
         state.totals.add(replacement);
         Self::unmark_dirty(state, &previous);
         Self::mark_dirty(state, replacement);
@@ -943,6 +966,7 @@ impl UploadQueue {
         };
         if current == failed_op {
             *current = previous.clone();
+            Self::update_inode_offset(state, failed_op, &previous);
             state.totals.remove(failed_op);
             state.totals.add(&previous);
             Self::unmark_dirty(state, failed_op);
@@ -950,9 +974,22 @@ impl UploadQueue {
         }
     }
 
-    fn remove_inode_index_entry(state: &mut PendingState, ino: Ino, object_id: u64) {
-        if let std::collections::btree_map::Entry::Occupied(mut entry) = state.by_inode.entry(ino) {
-            entry.get_mut().remove(&object_id);
+    fn update_inode_offset(state: &mut PendingState, old: &PendingUpload, new: &PendingUpload) {
+        if old.offset != new.offset {
+            let entries = state
+                .by_inode
+                .get_mut(&old.ino)
+                .expect("indexed pending owner");
+            entries.remove(&(old.offset, old.object_id));
+            entries.insert((new.offset, new.object_id));
+        }
+    }
+
+    fn remove_inode_index_entry(state: &mut PendingState, op: &PendingUpload) {
+        if let std::collections::btree_map::Entry::Occupied(mut entry) =
+            state.by_inode.entry(op.ino)
+        {
+            entry.get_mut().remove(&(op.offset, op.object_id));
             if entry.get().is_empty() {
                 entry.remove_entry();
             }
@@ -984,6 +1021,36 @@ mod tests {
             .into_iter()
             .next()
             .expect("claimed upload")
+    }
+
+    #[test]
+    fn pending_descriptor_selection_is_bounded_and_ordered() {
+        let dir = studiofs_test_support::workspace_target_tempdir("test-");
+        let (queue, _rx) = UploadQueue::new(dir.path());
+        for id in 1..=128 {
+            queue.submit(7, (128 - id) * 4096, id, 1);
+            queue.submit(8, id * 4096, id + 128, 1);
+        }
+        queue.submit(7, 4096, 257, 2);
+        let all = queue.snapshot_pending();
+        let expected: Vec<_> = all
+            .iter()
+            .filter(|op| op.ino == 7 && (4096..=8192).contains(&op.offset))
+            .cloned()
+            .collect();
+        let selected = queue.snapshot_pending_for_inodes([7], 4096..=8192);
+        assert_eq!(selected.len(), 3);
+        assert_eq!(selected, expected);
+        assert_eq!(queue.pending_inodes(), [7, 8]);
+        assert_eq!(queue.snapshot_pending_for_inodes([8, 7], 0..=u64::MAX), all);
+        for op in queue.snapshot_pending_for_ino(7) {
+            assert!(queue.cancel(&op));
+        }
+        assert_eq!(queue.pending_inodes(), [8]);
+        assert_eq!(
+            queue.snapshot_pending(),
+            all.into_iter().filter(|op| op.ino == 8).collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]
@@ -1062,6 +1129,11 @@ mod tests {
             "the displaced worker cannot complete the new owner"
         );
         assert!(!queue.cancel(&stale));
+        assert!(queue.snapshot_pending_for_inodes([1], 0..=0).is_empty());
+        assert_eq!(
+            queue.snapshot_pending_for_inodes([1], 32768..=32768),
+            std::slice::from_ref(&current)
+        );
         assert!(!queue.requeue(stale));
         assert_eq!(queue.pending_count(), 1);
         assert_eq!(queue.submit(2, 32768, 77, 3), UploadSubmitOutcome::Ignored);
@@ -1398,6 +1470,8 @@ mod tests {
         assert_eq!(pending[0].object_id, 100);
         assert_eq!(pending[0].retry_count, 2);
         assert_eq!(pending[0].not_before_unix_ms, retry.not_before_unix_ms);
+        assert_eq!(queue.pending_inodes(), [10]);
+        assert_eq!(queue.snapshot_pending_for_inodes([10], 0..=0), pending);
     }
 
     #[tokio::test]
@@ -1495,8 +1569,18 @@ mod tests {
         assert_eq!(pending[0].offset, 4096);
         assert_eq!(pending[0].content_epoch, 2);
         assert_eq!(pending[0], rebased);
+        assert!(
+            queue
+                .snapshot_pending_for_inodes([current.ino], 0..=0)
+                .is_empty()
+        );
+        assert_eq!(
+            queue.snapshot_pending_for_inodes([current.ino], 4096..=4096),
+            pending
+        );
         assert!(!queue.complete(&current));
         assert!(queue.complete(&rebased));
+        assert!(queue.pending_inodes().is_empty());
     }
 
     #[tokio::test]

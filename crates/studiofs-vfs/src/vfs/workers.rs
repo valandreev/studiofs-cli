@@ -1855,11 +1855,7 @@ impl StudioVfs {
             .copied()
             .collect::<HashSet<_>>();
         inodes.extend(self.state.namespace.attr_read_cache.lock().keys());
-        inodes.extend(
-            self.pending_uploads_snapshot()
-                .into_iter()
-                .map(|upload| upload.ino),
-        );
+        inodes.extend(self.cached_store.pending_upload_inodes());
         inodes.extend(self.os_cache.lock().generation_inodes());
         inodes
     }
@@ -2293,7 +2289,6 @@ impl StudioVfs {
                 false
             };
 
-            let (p95_ms, max_ms) = self.cached_store.pending_upload_age_stats_ms();
             let ingress = self.ingress_stats();
             let materialize_batches = self.state.metrics.materialize_batch_stats.snapshot();
             let foreground_read_protection = self.foreground_read_protection_stats();
@@ -2362,7 +2357,8 @@ impl StudioVfs {
                             network_errors = upload_trouble_counters.network_errors,
                             retries = upload_trouble_counters.retries,
                             exhausted = upload_trouble_counters.exhausted,
-                            oldest_pending_upload_age_ms = max_ms,
+                            oldest_pending_upload_age_ms = pending_summary.oldest_created_unix_ms
+                                .map_or(0, |created| now_unix_millis().saturating_sub(created)),
                             last_put_bytes_uploaded = upload_trouble_counters.bytes_uploaded,
                             "S3 upload pipeline appears stuck; uploads are retrying"
                         );
@@ -2549,7 +2545,8 @@ impl StudioVfs {
                     "upload pipeline adaptive throttle"
                 );
             }
-            self.upload_scheduler.log_stats(pending, p95_ms, max_ms);
+            self.upload_scheduler
+                .log_stats_with_ages(pending, || self.cached_store.pending_upload_age_stats_ms());
         }
     }
 

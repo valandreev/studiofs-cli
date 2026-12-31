@@ -3712,9 +3712,24 @@ impl StudioVfs {
             .lock()
             .get(&ino)
             .is_some_and(|chunks| {
+                use studiofs_meta::schema::{DEFAULT_CHUNK_SIZE, chunk_id_from_offset};
+                let size = u64::from(self.block_size);
+                let start = u64::from(block_index) * size;
+                let chunk = |offset| chunk_id_from_offset(offset, DEFAULT_CHUNK_SIZE).0;
+                let matches = |slices: &Vec<PendingDirtySlice>| {
+                    slices.iter().any(|slice| slice.block_index == block_index)
+                };
+                // Writer slices stay in their chunk and spill segments stay in their
+                // block. Keep the full check if a file offset could alias a u32 index.
+                if chunks
+                    .last_key_value()
+                    .is_some_and(|(&last, _)| last >= chunk((1u64 << 32) * size))
+                {
+                    return chunks.values().any(matches);
+                }
                 chunks
-                    .values()
-                    .any(|slices| slices.iter().any(|slice| slice.block_index == block_index))
+                    .range(chunk(start)..=chunk(start + size - 1))
+                    .any(|(_, slices)| matches(slices))
             })
     }
 

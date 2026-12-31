@@ -1281,6 +1281,29 @@ impl CachedStore {
         self.upload_queue.snapshot_pending_for_ino(ino)
     }
 
+    /// Unique inode keys for all pending owners, including active uploads.
+    pub fn pending_upload_inodes(&self) -> Vec<u64> {
+        self.upload_queue.pending_inodes()
+    }
+
+    /// Snapshot descriptors starting in the inclusive file offset range.
+    pub fn snapshot_pending_uploads_in_range(
+        &self,
+        ino: u64,
+        offsets: std::ops::RangeInclusive<u64>,
+    ) -> Vec<PendingUpload> {
+        self.metrics.upload_queue.record_snapshot_pending();
+        self.upload_queue
+            .snapshot_pending_for_inodes([ino], offsets)
+    }
+
+    /// Snapshot the requested inodes together in global submission order.
+    pub fn snapshot_pending_uploads_for_inodes(&self, inos: &HashSet<u64>) -> Vec<PendingUpload> {
+        self.metrics.upload_queue.record_snapshot_pending();
+        self.upload_queue
+            .snapshot_pending_for_inodes(inos.iter().copied(), 0..=u64::MAX)
+    }
+
     /// Returns whether the upload queue has any pending uploads for `ino`.
     pub fn has_pending_uploads_for_ino(&self, ino: u64) -> bool {
         self.upload_queue.has_pending_for_ino(ino)
