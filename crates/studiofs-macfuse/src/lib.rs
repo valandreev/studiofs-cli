@@ -2306,7 +2306,7 @@ mod tests {
             )
             .expect("create file outside the macFUSE adapter");
         let adapter =
-            super::adapter::StudioVfsAdapter::new(vfs, fixture.runtime().handle().clone());
+            super::adapter::StudioVfsAdapter::new(vfs.clone(), fixture.runtime().handle().clone());
         let inner = Arc::new(RecordingInvalidator::default());
         let invalidator = adapter.kernel_invalidator_for_test(inner.clone());
 
@@ -2315,6 +2315,10 @@ mod tests {
 
         assert_eq!(inner.data_calls.load(Ordering::Acquire), 0);
         assert_eq!(inner.attr_calls.load(Ordering::Acquire), 0);
+        let counters = vfs.runtime_stats_snapshot().bridge.counters;
+        assert_eq!(counters["macfuse_inval_data_filtered"].value, 1);
+        assert_eq!(counters["macfuse_inval_attr_filtered"].value, 2);
+        assert_eq!(counters["macfuse_inval_data_prequeue"].value, 0);
     }
 
     #[test]
@@ -2353,8 +2357,11 @@ mod tests {
             .runtime()
             .block_on(vfs.write(attr.ino, 0, b"0123456789abcdef"))
             .expect("seed payload");
-        let adapter =
-            super::adapter::StudioVfsAdapter::new(vfs.clone(), fixture.runtime().handle().clone());
+        let adapter = super::adapter::StudioVfsAdapter::new_with_read_queue_byte_limit_for_test(
+            vfs.clone(),
+            fixture.runtime().handle().clone(),
+            8,
+        );
         let reader = adapter
             .open(attr.ino, libc::O_RDONLY)
             .expect("open reader through macFUSE adapter");
@@ -2365,7 +2372,7 @@ mod tests {
         fixture.runtime().block_on(async {
             let observed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
                 loop {
-                    if adapter.pending_async_read_count_for_test() == 1 {
+                    if adapter.read_guard_active_for_test() {
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -2381,6 +2388,11 @@ mod tests {
         let inner = Arc::new(RecordingInvalidator::default());
         let invalidator = adapter.kernel_invalidator_for_test(inner.clone());
         invalidator.inval_inode(attr.ino);
+
+        let first = adapter.first_deferrals_for_test(attr.ino);
+        let minimum_age = first.map(|start| start.elapsed().as_nanos() as u64);
+        invalidator.inval_inode(attr.ino);
+        assert_eq!(adapter.first_deferrals_for_test(attr.ino), first);
 
         assert_eq!(
             inner.data_calls.load(Ordering::Acquire),
@@ -2399,6 +2411,22 @@ mod tests {
             "deferred kernel invalidation must flush after active reads drain"
         );
         assert_eq!(inner.attr_calls.load(Ordering::Acquire), 1);
+        let counters = vfs.runtime_stats_snapshot().bridge.counters;
+        for kind in ["data", "attr"] {
+            for event in ["deferred", "repeats", "drained", "prequeue"] {
+                assert_eq!(counters[&format!("macfuse_inval_{kind}_{event}")].value, 1);
+            }
+        }
+        assert!(counters["macfuse_inval_data_barrier_ns"].value >= minimum_age[0]);
+        assert!(counters["macfuse_inval_attr_barrier_ns"].value >= minimum_age[1]);
+        assert!(counters["macfuse_inval_unadmitted_ns"].value > 0);
+        assert!(counters["macfuse_inval_admitted_ns"].value > 0);
+        assert_eq!(
+            counters["macfuse_inval_admitted_ns"].value
+                + counters["macfuse_inval_unadmitted_ns"].value,
+            counters["macfuse_inval_data_barrier_ns"].value
+                + counters["macfuse_inval_attr_barrier_ns"].value
+        );
     }
 
     #[test]

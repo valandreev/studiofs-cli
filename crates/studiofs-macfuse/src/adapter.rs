@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr};
 use std::fmt;
 use std::mem::MaybeUninit;
@@ -257,9 +257,9 @@ impl KernelInodeLiveness {
         }
     }
 
-    fn notify_if_observed(&self, ino: u64, notify: impl FnOnce()) {
+    fn notify_if_observed(&self, ino: u64, notify: impl FnOnce()) -> bool {
         let Some(state) = self.current(ino) else {
-            return;
+            return false;
         };
         let should_notify = {
             let count = state.lock();
@@ -268,6 +268,7 @@ impl KernelInodeLiveness {
         if should_notify {
             notify();
         }
+        should_notify
     }
 }
 
@@ -356,23 +357,30 @@ struct OpenCacheKernelInvalidator {
     #[cfg(test)]
     open_cache_snapshots: Arc<ParkingMutex<LruCache<u64, MacFuseOpenCacheSnapshot>>>,
     kernel_invalidations: Arc<KernelInvalidationGate>,
-    inner: Arc<dyn KernelInvalidator>,
+    inner: Arc<LiveKernelInvalidator>,
 }
 
 struct LiveKernelInvalidator {
+    metrics: std::sync::Weak<StudioVfs>,
     kernel_inode_liveness: Arc<KernelInodeLiveness>,
     inner: Arc<dyn KernelInvalidator>,
 }
 
-impl KernelInvalidator for LiveKernelInvalidator {
-    fn inval_inode(&self, ino: u64) {
-        self.kernel_inode_liveness
-            .notify_if_observed(ino, || self.inner.inval_inode(ino));
-    }
-
-    fn inval_inode_attrs(&self, ino: u64) {
-        self.kernel_inode_liveness
-            .notify_if_observed(ino, || self.inner.inval_inode_attrs(ino));
+impl LiveKernelInvalidator {
+    fn forward(&self, ino: u64, data: bool, started: Instant) {
+        let observed = self.kernel_inode_liveness.notify_if_observed(ino, || {
+            if let Some(vfs) = self.metrics.upgrade() {
+                vfs.record_macfuse_prequeue(data, Some(started.elapsed()));
+            }
+            if data {
+                self.inner.inval_inode(ino);
+            } else {
+                self.inner.inval_inode_attrs(ino);
+            }
+        });
+        if !observed && let Some(vfs) = self.metrics.upgrade() {
+            vfs.record_macfuse_prequeue(data, None);
+        }
     }
 
     fn inval_entry(&self, parent: u64, name: &[u8]) {
@@ -392,29 +400,31 @@ impl KernelInvalidator for LiveKernelInvalidator {
 
 impl KernelInvalidator for OpenCacheKernelInvalidator {
     fn inval_inode(&self, ino: u64) {
+        let started = Instant::now();
         #[cfg(test)]
         self.open_cache_snapshots.lock().pop(&ino);
-        if self.kernel_invalidations.defer_data_if_reads_active(ino) {
-            self.kernel_invalidations.defer_attrs_if_reads_active(ino);
+        if self.defer(ino, true) {
+            self.defer(ino, false);
             debug!(
                 ino,
                 "macFUSE kernel data invalidation deferred until async reads drain"
             );
             return;
         }
-        self.inner.inval_inode(ino);
-        self.inner.inval_inode_attrs(ino);
+        self.inner.forward(ino, true, started);
+        self.inner.forward(ino, false, started);
     }
 
     fn inval_inode_attrs(&self, ino: u64) {
-        if self.kernel_invalidations.defer_attrs_if_reads_active(ino) {
+        let started = Instant::now();
+        if self.defer(ino, false) {
             debug!(
                 ino,
                 "macFUSE kernel attr invalidation deferred until async reads drain"
             );
             return;
         }
-        self.inner.inval_inode_attrs(ino);
+        self.inner.forward(ino, false, started);
     }
 
     fn inval_entry(&self, parent: u64, name: &[u8]) {
@@ -430,15 +440,46 @@ impl KernelInvalidator for OpenCacheKernelInvalidator {
     }
 }
 
+impl OpenCacheKernelInvalidator {
+    fn defer(&self, ino: u64, data: bool) -> bool {
+        let Some(repeat) = self.kernel_invalidations.defer_if_active(ino, data) else {
+            return false;
+        };
+        if let Some(vfs) = self.inner.metrics.upgrade() {
+            vfs.record_macfuse_deferral(data, repeat);
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Deferral {
+    first: Instant,
+    admitted_at_start: Duration,
+}
+
 #[derive(Debug, Default)]
 struct KernelInvalidationState {
     active_reads: usize,
-    pending_data_inodes: HashSet<u64>,
-    pending_attr_inodes: HashSet<u64>,
+    admitted_reads: usize,
+    admitted_since: Option<Instant>,
+    admitted_total: Duration,
+    pending_data_inodes: HashMap<u64, Deferral>,
+    pending_attr_inodes: HashMap<u64, Deferral>,
+}
+
+impl KernelInvalidationState {
+    // Union of admitted guard intervals. Overlapping readers count only once.
+    fn admitted_time(&self, now: Instant) -> Duration {
+        self.admitted_total
+            + self
+                .admitted_since
+                .map_or(Duration::ZERO, |start| now - start)
+    }
 }
 
 struct KernelInvalidationGate {
-    inner: ParkingMutex<Option<Arc<dyn KernelInvalidator>>>,
+    inner: ParkingMutex<Option<Arc<LiveKernelInvalidator>>>,
     state: ParkingMutex<KernelInvalidationState>,
 }
 
@@ -456,7 +497,7 @@ impl KernelInvalidationGate {
         }
     }
 
-    fn set_inner(&self, inner: Arc<dyn KernelInvalidator>) {
+    fn set_inner(&self, inner: Arc<LiveKernelInvalidator>) {
         *self.inner.lock() = Some(inner);
     }
 
@@ -464,9 +505,25 @@ impl KernelInvalidationGate {
         self.state.lock().active_reads += 1;
     }
 
-    fn finish_read(&self) -> Option<DeferredKernelInvalidationFlush> {
+    fn admit_read(&self) {
+        let mut state = self.state.lock();
+        if state.admitted_reads == 0 {
+            state.admitted_since = Some(Instant::now());
+        }
+        state.admitted_reads += 1;
+    }
+
+    fn finish_read(&self, admitted: bool) -> Option<DeferredKernelInvalidationFlush> {
         let inner = self.inner.lock().clone();
         let mut state = self.state.lock();
+        let drained = Instant::now();
+        if admitted {
+            state.admitted_reads -= 1;
+            if state.admitted_reads == 0 {
+                state.admitted_total = state.admitted_time(drained);
+                state.admitted_since = None;
+            }
+        }
         state.active_reads = state.active_reads.saturating_sub(1);
         if state.active_reads > 0 {
             return None;
@@ -479,27 +536,34 @@ impl KernelInvalidationGate {
         let attr_inodes = state.pending_attr_inodes.drain().collect::<Vec<_>>();
         Some(DeferredKernelInvalidationFlush {
             inner,
+            drained,
+            admitted_total: state.admitted_total,
             data_inodes,
             attr_inodes,
         })
     }
 
-    fn defer_data_if_reads_active(&self, ino: u64) -> bool {
+    fn defer_if_active(&self, ino: u64, data: bool) -> Option<bool> {
         let mut state = self.state.lock();
         if state.active_reads == 0 {
-            return false;
+            return None;
         }
-        state.pending_data_inodes.insert(ino);
-        true
-    }
-
-    fn defer_attrs_if_reads_active(&self, ino: u64) -> bool {
-        let mut state = self.state.lock();
-        if state.active_reads == 0 {
-            return false;
+        let first = Instant::now();
+        let admitted_at_start = state.admitted_time(first);
+        let pending = if data {
+            &mut state.pending_data_inodes
+        } else {
+            &mut state.pending_attr_inodes
+        };
+        if let std::collections::hash_map::Entry::Vacant(slot) = pending.entry(ino) {
+            slot.insert(Deferral {
+                first,
+                admitted_at_start,
+            });
+            Some(false)
+        } else {
+            Some(true)
         }
-        state.pending_attr_inodes.insert(ino);
-        true
     }
 }
 
@@ -510,18 +574,26 @@ impl Default for KernelInvalidationGate {
 }
 
 struct DeferredKernelInvalidationFlush {
-    inner: Arc<dyn KernelInvalidator>,
-    data_inodes: Vec<u64>,
-    attr_inodes: Vec<u64>,
+    inner: Arc<LiveKernelInvalidator>,
+    drained: Instant,
+    admitted_total: Duration,
+    data_inodes: Vec<(u64, Deferral)>,
+    attr_inodes: Vec<(u64, Deferral)>,
 }
 
 impl DeferredKernelInvalidationFlush {
     fn flush(self) {
-        for ino in self.data_inodes {
-            self.inner.inval_inode(ino);
-        }
-        for ino in self.attr_inodes {
-            self.inner.inval_inode_attrs(ino);
+        for (data, inodes) in [(true, self.data_inodes), (false, self.attr_inodes)] {
+            for (ino, pending) in inodes {
+                if let Some(vfs) = self.inner.metrics.upgrade() {
+                    vfs.record_macfuse_barrier(
+                        data,
+                        self.drained - pending.first,
+                        self.admitted_total - pending.admitted_at_start,
+                    );
+                }
+                self.inner.forward(ino, data, pending.first);
+            }
         }
     }
 }
@@ -779,6 +851,7 @@ struct AsyncReadTaskGuard<'a> {
     shared: &'a AdapterSharedState,
     vfs: &'a StudioVfs,
     outcome: AsyncReadOutcome,
+    admitted: bool,
 }
 
 impl<'a> AsyncReadTaskGuard<'a> {
@@ -790,7 +863,13 @@ impl<'a> AsyncReadTaskGuard<'a> {
             shared,
             vfs,
             outcome: AsyncReadOutcome::Failed,
+            admitted: false,
         }
+    }
+
+    fn admit(&mut self) {
+        self.shared.kernel_invalidations.admit_read();
+        self.admitted = true;
     }
 
     fn finish_with(&mut self, outcome: AsyncReadOutcome) {
@@ -809,7 +888,7 @@ impl Drop for AsyncReadTaskGuard<'_> {
             pending_reads,
             &self.shared.read_buffers,
         );
-        if let Some(flush) = self.shared.kernel_invalidations.finish_read() {
+        if let Some(flush) = self.shared.kernel_invalidations.finish_read(self.admitted) {
             flush.flush();
         }
     }
@@ -1047,6 +1126,20 @@ impl StudioVfsAdapter {
     }
 
     #[cfg(test)]
+    pub(crate) fn read_guard_active_for_test(&self) -> bool {
+        self.shared.kernel_invalidations.state.lock().active_reads != 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_deferrals_for_test(&self, ino: u64) -> [Instant; 2] {
+        let state = self.shared.kernel_invalidations.state.lock();
+        [
+            state.pending_data_inodes[&ino].first,
+            state.pending_attr_inodes[&ino].first,
+        ]
+    }
+
+    #[cfg(test)]
     pub(crate) fn kernel_invalidator_for_test(
         &self,
         inner: Arc<dyn KernelInvalidator>,
@@ -1068,7 +1161,8 @@ impl StudioVfsAdapter {
         &self,
         inner: Arc<dyn KernelInvalidator>,
     ) -> Arc<dyn KernelInvalidator> {
-        let inner: Arc<dyn KernelInvalidator> = Arc::new(LiveKernelInvalidator {
+        let inner = Arc::new(LiveKernelInvalidator {
+            metrics: Arc::downgrade(&self.vfs),
             kernel_inode_liveness: Arc::clone(&self.shared.kernel_inode_liveness),
             inner,
         });
@@ -1909,6 +2003,7 @@ impl StudioVfsAdapter {
             .await
             {
                 Ok(permit) => {
+                    read_guard.admit();
                     admission(true);
                     permit
                 }
@@ -2018,6 +2113,7 @@ impl StudioVfsAdapter {
                     };
                     read_guard.finish_with(outcome);
                 })?;
+                read_guard.admit();
                 let result = Self::perform_read(
                     &state,
                     ReadExecutionRequest {
@@ -2087,6 +2183,7 @@ impl StudioVfsAdapter {
                         };
                         read_guard.finish_with(outcome);
                     })?;
+                    read_guard.admit();
                     let result = Self::perform_read(
                         &state,
                         ReadExecutionRequest {
@@ -6300,6 +6397,7 @@ mod tests {
     fn entry_invalidation_reaches_kernel_after_parent_lookup_is_forgotten() {
         let inner = Arc::new(EntryRecordingKernelInvalidator::default());
         let invalidator = LiveKernelInvalidator {
+            metrics: std::sync::Weak::new(),
             kernel_inode_liveness: Arc::new(KernelInodeLiveness::default()),
             inner: Arc::clone(&inner) as Arc<dyn KernelInvalidator>,
         };

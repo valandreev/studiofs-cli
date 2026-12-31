@@ -423,8 +423,38 @@ counts attempts to send an errno, including interruption. Independently,
 `macfuse_read_reply_bytes` credits only successful data replies, including
 short replies at their actual length. A successful API return cannot prove
 application consumption. Fallback replies on task destruction are outside
-these explicit calls. SFS-1330 owns invalidation prequeue age, active-read
-barrier, producer wait, filtering, coalescing and notification delivery.
+these explicit calls. The following macFUSE inode invalidation counters use the same optional
+schema-1 `bridge` map. A supporting adapter exports idle zeros. Missing keys
+on older producers or other platforms are unknown.
+
+All names below start with `macfuse_inval_`. Take deltas within a mount.
+Counters are cumulative and sampled independently. Events can cross snapshot
+boundaries. The existing resettable `fuse_invalidation` snapshot is unchanged.
+
+* For each of `data_` and `attr_`, `deferred` counts new pending inode
+  entries, `repeats` counts merges at the read gate, and `drained` counts
+  entries released by the last guard. Each drained entry contributes once to
+  `barrier_ns` from first insertion, including entries later filtered.
+  A data request also requests attributes. These are separate populations.
+* Across both kinds, `admitted_ns` counts the part of each barrier with at
+  least one guard past successful byte admission through guard drop.
+  `unadmitted_ns` covers the remainder with active guards only. Concurrent
+  admitted guards overlap once per pending entry. Summing across entries
+  yields notification time, not elapsed mount time or individual read latency.
+* Per kind, `filtered` counts liveness rejections. Only live requests contribute
+  to `prequeue` and `prequeue_ns`, from adapter entry for immediate requests
+  or first deferral for pending ones to just before native enqueue. This
+  includes any barrier and earlier work in the same flush. Do not add barrier
+  time again.
+* `enqueued` counts new slots, `coalesced` counts native merges by inode,
+  and `closed` counts refused enqueues. `producer_waits` counts producers
+  that waited for capacity once per enqueue, including shutdown wakeups.
+  `producer_wait_ns` sums their condition waits through lock reacquisition.
+* `notify_ok`, `notify_enoent`, and `notify_errors` partition native
+  notify calls. `notify_ns` measures only those calls. `shutdown_skips`
+  counts dequeued requests refused by the session guard. Shutdown can also
+  clear queued work. API success does not prove kernel eviction or visibility
+  to an application. Verify the reopened file contents separately.
 
 In `studiofs-winfsp/src/context.rs::read_async`, `bridge.winfsp_read_admission_ns`
 covers callback entry through dispatch and the tracker decision. Counts are
