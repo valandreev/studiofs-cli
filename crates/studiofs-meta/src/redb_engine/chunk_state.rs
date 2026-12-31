@@ -1,5 +1,40 @@
 use super::*;
 
+// Snapshot imports can supply counters. Disjoint ranges shadow no bytes
+// regardless of slice order or whether the newer slice is a tombstone.
+fn verified_disjoint_metrics(
+    slices: &[crate::schema::SliceRecord],
+    counters: ChunkFragmentationCounters,
+) -> bool {
+    if counters.overlapping_slices != 0 || counters.fragmented_bytes != 0 {
+        return false;
+    }
+    let mut live = 0usize;
+    let mut previous_end = 0;
+    let mut ordered = true;
+    for slice in slices {
+        if slice.range.is_empty() {
+            return false;
+        }
+        live += usize::from(slice.payload.is_some());
+        ordered &= previous_end <= slice.range.start;
+        previous_end = slice.range.end;
+    }
+    if counters.live_slices as usize != live
+        || counters.tombstone_slices as usize != slices.len() - live
+    {
+        return false;
+    }
+    if ordered {
+        return true;
+    }
+
+    // Keep creation order intact for the stored chunk and its event.
+    let mut ranges: Vec<_> = slices.iter().map(|slice| slice.range).collect();
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges.windows(2).all(|pair| pair[0].end <= pair[1].start)
+}
+
 type ChunkTable = redb::ReadOnlyTable<&'static [u8], &'static [u8]>;
 
 /// Keep one encoded row per side. redb orders these little-endian keys by bytes,
@@ -457,20 +492,9 @@ impl RedbMetaEngine {
             ),
             None => SliceOrder(0),
         };
-        // Snapshot imports can supply counters. Prove all four against the
-        // rebuilt map: disjoint data slices shadow no bytes in any order.
         if let Some(counters) = uploaded
-            && counters.live_slices as usize == chunk_slices.len()
-            && counters.tombstone_slices == 0
-            && counters.overlapping_slices == 0
-            && counters.fragmented_bytes == 0
             && state.slices.len() == chunk_slices.len()
-            && chunk_slices
-                .iter()
-                .all(|s| s.payload.is_some() && !s.range.is_empty())
-            && chunk_slices
-                .windows(2)
-                .all(|w| w[0].range.end <= w[1].range.start)
+            && verified_disjoint_metrics(chunk_slices, counters)
         {
             state.fragmentation = counters;
         } else {
