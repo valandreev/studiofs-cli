@@ -4526,6 +4526,26 @@ mod tests {
     }
 
     #[test]
+    fn sfs1365_admitted_read_error_returns_no_bytes() {
+        let (_tmp, vfs, ctx, _queue) = make_test_context("async-read-missing");
+        let missing = StudioFileHandle::new(999_999, false, 0, OpenFlags::RDONLY);
+        let mut buffer = [0; 8];
+        let result = ctx.rt.block_on(AsyncFileSystemContext::read_async(
+            &ctx,
+            &missing,
+            &mut buffer,
+            0,
+        ));
+        assert!(result.is_err());
+        let bridge = vfs.runtime_stats_snapshot().bridge.counters;
+        assert_eq!(bridge["winfsp_read_admitted"].value, 1);
+        assert_eq!(bridge["winfsp_read_rejected"].value, 0);
+        assert_eq!(bridge["winfsp_read_returns"].value, 1);
+        assert_eq!(bridge["winfsp_read_return_errors"].value, 1);
+        assert_eq!(bridge["winfsp_read_return_bytes"].value, 0);
+    }
+
+    #[test]
     fn async_read_records_callback_observability() {
         let (_tmp, vfs, ctx, _queue) = make_test_context("async-read-observability");
         let attr = vfs

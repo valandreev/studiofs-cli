@@ -2,7 +2,9 @@
 
 StudioFS exposes one cross-platform runtime stats schema for live performance
 readers and benchmark reports. Windows, macOS, and Linux producers should fill
-the same `RuntimeStatsSnapshot` shape from `studiofs-vfs`; some legacy
+the same `RuntimeStatsSnapshot` shape from `studiofs-vfs`. Never rename a
+shared counter by platform. Platform prefixes identify distinct native API
+boundaries, such as macFUSE reply delivery and WinFSP future return. Some legacy
 bridge counters default to zero. For new optional observations omit unsupported
 keys. A present zero means the producer observed no work of that kind.
 
@@ -435,8 +437,10 @@ Mounted benchmark JSON optionally includes
 `mounted_runtime.linux_host_block_device_io.{read_bytes,written_bytes}`.
 The runner samples Linux whole-device sector counters around the measured
 profile, including its setup and teardown. It includes all visible devices
-with a device link and no lower block devices, across all processes. Virtual
-hardware may be present. This measures block-layer traffic. It cannot isolate
+with a device link and no lower block devices, across all processes. Hidden
+multipath devices (`hidden=1`) are excluded. Unreadable or malformed visibility
+omits the sample. A missing attribute is allowed for non-NVMe devices only.
+Virtual hardware may be present. This measures block-layer traffic. It cannot isolate
 the cache, infer media activity behind a controller or establish durability.
 Compare separately with logical cache work and process accounting.
 `benchmark_engine/device_io.rs` converts 512-byte sectors after matching

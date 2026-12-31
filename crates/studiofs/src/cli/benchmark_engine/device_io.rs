@@ -31,6 +31,21 @@ fn sample(root: &Path) -> Option<Sample> {
         {
             continue;
         }
+        // Native NVMe multipath exposes both a visible namespace and hidden
+        // paths. Both can have device links and empty slaves directories.
+        match fs::read_to_string(disk.join("hidden")) {
+            Ok(flag) => match flag.trim() {
+                "1" => continue,
+                "0" => {}
+                _ => return None,
+            },
+            // Ordinary devices may lack this attribute. For NVMe, missing
+            // visibility makes it unsafe to aggregate paths.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !disk.file_name()?.as_encoded_bytes().starts_with(b"nvme") => {}
+            Err(_) => return None,
+        }
         // The sequence changes when a device name is recycled.
         let sequence = || {
             fs::read_to_string(disk.join("diskseq"))
@@ -106,5 +121,36 @@ mod tests {
         let truncated = sample(root);
         assert_eq!(valid, Some(Sample::from([(12, (3, 7))])));
         assert_eq!(truncated, None);
+    }
+
+    #[test]
+    fn sfs1365_multipath_counts_only_visible_head() {
+        use std::fs;
+        let temp = studiofs_test_support::workspace_target_tempdir("device-multipath-");
+        let root = temp.path();
+        let head = root.join("nvme0n1");
+        let path = root.join("nvme0c1n1");
+        for (disk, id, hidden) in [(&head, "1", "0\n"), (&path, "2", "1\n")] {
+            fs::create_dir_all(disk.join("device")).unwrap();
+            fs::create_dir(disk.join("slaves")).unwrap();
+            fs::write(disk.join("diskseq"), id).unwrap();
+            fs::write(disk.join("hidden"), hidden).unwrap();
+            fs::write(disk.join("stat"), "0 0 10 0 0 0 20 0 0 0 0").unwrap();
+        }
+        let before = sample(root).unwrap();
+        assert_eq!(before, Sample::from([(1, (10, 20))]));
+        assert_eq!(delta(before.clone(), sample(root).unwrap()), Some((0, 0)));
+        for disk in [&head, &path] {
+            fs::write(disk.join("stat"), "0 0 12 0 0 0 21 0 0 0 0").unwrap();
+        }
+        assert_eq!(delta(before, sample(root).unwrap()), Some((1024, 512)));
+        fs::write(head.join("hidden"), "1").unwrap();
+        assert_eq!(sample(root), None);
+        fs::write(head.join("hidden"), "invalid").unwrap();
+        assert_eq!(sample(root), None);
+        fs::remove_file(head.join("hidden")).unwrap();
+        assert_eq!(sample(root), None);
+        fs::create_dir(head.join("hidden")).unwrap();
+        assert_eq!(sample(root), None);
     }
 }
