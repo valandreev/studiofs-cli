@@ -19,7 +19,7 @@
 
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -983,6 +983,8 @@ struct DirPrefetchState {
     /// Disjoint available intervals keyed by exclusive end, initially one
     /// interval spanning both listing order and all numeric runs.
     available: BTreeMap<usize, usize>,
+    /// Declines keep their order but never displace an untried sibling.
+    retries: BTreeSet<usize>,
     #[cfg(test)]
     checks: usize,
     /// Stable generation stamp for the current readdir child set.
@@ -1042,6 +1044,9 @@ struct FrameSequenceIndex {
 impl DirPrefetchState {
     fn retire(&mut self, ino: Ino) {
         for &slot in &self.index.positions[&ino].slots {
+            if self.retries.remove(&slot) {
+                continue;
+            }
             let Some((&end, &start)) = self.available.range(slot + 1..).next() else {
                 continue;
             };
@@ -1063,16 +1068,7 @@ impl DirPrefetchState {
         if child.accessed {
             return;
         }
-        for &slot in &child.slots {
-            let start = self.available.remove(&slot).unwrap_or(slot);
-            if let Some((_, right)) = self.available.range_mut(slot + 1..).next()
-                && *right == slot + 1
-            {
-                *right = start;
-            } else {
-                self.available.insert(slot + 1, start);
-            }
-        }
+        self.retries.extend(child.slots.iter().copied());
     }
 }
 
@@ -1084,10 +1080,12 @@ pub(crate) struct SiblingReservation {
     dir: Ino,
     generation: u64,
     pub(crate) ino: Ino,
+    pub(crate) numeric: bool,
 }
 
 impl SiblingReservation {
-    pub(crate) fn complete(mut self) {
+    /// Retire this prediction without recording a payload or a cache hit.
+    pub(crate) fn consume(mut self) {
         self.tracker = Weak::new();
     }
 }
@@ -1350,6 +1348,7 @@ impl DirAccessTracker {
                 index,
                 seen: 0,
                 available,
+                retries: BTreeSet::new(),
                 #[cfg(test)]
                 checks: 0,
                 readdir_touch: touch,
@@ -1374,19 +1373,27 @@ impl DirAccessTracker {
 
     /// Called when a child inode is read, with an upper bound on returned inodes.
     pub fn on_child_read_limited(&self, child_ino: Ino, limit: usize) -> Vec<Ino> {
-        self.select(child_ino, limit, |_, _, ino| ino)
+        self.select(child_ino, limit, |_, _, ino, _| ino)
     }
 
     pub(crate) fn reserve(self: &Arc<Self>, child: Ino, limit: usize) -> Vec<SiblingReservation> {
-        self.select(child, limit, |dir, generation, ino| SiblingReservation {
-            tracker: Arc::downgrade(self),
-            dir,
-            generation,
-            ino,
+        self.select(child, limit, |dir, generation, ino, numeric| {
+            SiblingReservation {
+                tracker: Arc::downgrade(self),
+                dir,
+                generation,
+                ino,
+                numeric,
+            }
         })
     }
 
-    fn select<T>(&self, child_ino: Ino, limit: usize, make: impl Fn(Ino, u64, Ino) -> T) -> Vec<T> {
+    fn select<T>(
+        &self,
+        child_ino: Ino,
+        limit: usize,
+        make: impl Fn(Ino, u64, Ino, bool) -> T,
+    ) -> Vec<T> {
         if limit == 0 {
             return Vec::new();
         }
@@ -1434,20 +1441,23 @@ impl DirAccessTracker {
         };
         let mut result = Vec::new();
         while result.len() < limit && start < end {
-            let Some((_, &first)) = state.available.range(start + 1..).next() else {
+            let fresh = state
+                .available
+                .range(start + 1..)
+                .next()
+                .map(|(_, &first)| first.max(start))
+                .filter(|&slot| slot < end);
+            let Some(slot) = fresh.or_else(|| state.retries.range(start..end).next().copied())
+            else {
                 break;
             };
-            let slot = first.max(start);
-            if slot >= end {
-                break;
-            }
             #[cfg(test)]
             {
                 state.checks += 1;
             }
             let ino = state.index.order[slot];
             state.retire(ino);
-            result.push(make(dir_ino, mapping_touch, ino));
+            result.push(make(dir_ino, mapping_touch, ino, sequence.is_some()));
         }
         result
     }
@@ -1563,6 +1573,18 @@ mod dir_prefetch_tests {
     }
 
     #[test]
+    fn perf05_decline_yields_to_untried_siblings_before_retry() {
+        let tracker = Arc::new(DirAccessTracker::new(2));
+        tracker.on_readdir(100, vec![1, 2, 3, 4, 5, 6]);
+        assert!(tracker.reserve(6, 1).is_empty());
+        let declined = tracker.reserve(5, 1);
+        assert_eq!(declined[0].ino, 1);
+        drop(declined);
+        assert_eq!(tracker.on_child_read_limited(4, 1), vec![2]);
+        assert_eq!(tracker.on_child_read_limited(3, 1), vec![1]);
+    }
+
+    #[test]
     fn perf05_generic_retry_preserves_order_and_generation() {
         let tracker = Arc::new(DirAccessTracker::new(1));
         tracker.on_readdir(100, vec![1, 2, 3, 4, 5, 6, 7, 8]);
@@ -1573,13 +1595,13 @@ mod dir_prefetch_tests {
         );
         assert!(tracker.reserve(8, 3).is_empty());
         assert_eq!(tracker.on_child_read_limited(7, 1), vec![4]);
-        pending.remove(1).complete();
+        pending.remove(1).consume();
         drop(pending);
-        assert_eq!(tracker.on_child_read_limited(6, 2), vec![1, 3]);
+        assert_eq!(tracker.on_child_read_limited(6, 2), vec![5, 1]);
         let old = tracker.reserve(1, 1);
-        assert_eq!(old[0].ino, 5);
-        tracker.on_readdir(100, vec![5, 6, 7]);
-        assert_eq!(tracker.on_child_read_limited(7, 1), vec![5]);
+        assert_eq!(old[0].ino, 3);
+        tracker.on_readdir(100, vec![3, 6, 7]);
+        assert_eq!(tracker.on_child_read_limited(7, 1), vec![3]);
         drop(old);
         assert!(tracker.on_child_read(6).is_empty());
     }

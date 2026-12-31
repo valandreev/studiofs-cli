@@ -945,6 +945,83 @@ mod tests {
     }
 
     #[test]
+    fn perf05_generic_empty_first_does_not_block_later_files() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "perf05-generic");
+        let files = ["blank", "clip", "delta", "echo", "fox", "golf"].map(|name| {
+            vfs.create(ROOT_INO, name.as_bytes(), 1000, 1000, 0o644)
+                .unwrap()
+                .ino
+        });
+        for ino in &files[1..] {
+            rt.block_on(vfs.write(*ino, 0, b"data")).unwrap();
+        }
+        vfs.dir_prefetch.on_readdir(ROOT_INO, files.to_vec());
+        assert_eq!(vfs.dir_prefetch_max_batch, 1);
+        let policy = AccessPolicy::from_class(AccessClass::SequentialMediaRead, vfs.access_tracker);
+        assert!(vfs.dir_prefetch.on_child_read(files[5]).is_empty());
+        for (source, expected) in [(4, 0), (3, 1)] {
+            let mut planned = vfs.plan_prefetch_batches_from_hint_with_owner(
+                files[source],
+                456,
+                0,
+                0,
+                policy,
+                None,
+            );
+            let batch = planned.pop().unwrap();
+            assert_eq!(batch.ino, files[expected]);
+            assert!(vfs.readahead.start_prefetch(batch.ino, 0));
+            rt.block_on(vfs.read_prefetch_batch(batch));
+        }
+        assert!(vfs.dir_prefetch.on_child_read(files[2]).is_empty());
+    }
+
+    #[test]
+    fn perf05_unlinked_sibling_is_consumed_until_refresh() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "perf05-unlink");
+        let files = ["clip", "delta", "echo", "fox"].map(|name| {
+            vfs.create(ROOT_INO, name.as_bytes(), 1000, 1000, 0o644)
+                .unwrap()
+                .ino
+        });
+        vfs.dir_prefetch.on_readdir(ROOT_INO, files.to_vec());
+        vfs.dir_prefetch.on_child_read(files[3]);
+        let mut batch = PrefetchBatch::single(files[0], 0, None);
+        batch.sibling = vfs.dir_prefetch.reserve(files[2], 1).pop();
+        assert_eq!(batch.sibling.as_ref().unwrap().ino, files[0]);
+        vfs.unlink(ROOT_INO, b"clip").unwrap();
+        assert!(vfs.readahead.start_prefetch(files[0], 0));
+        rt.block_on(vfs.read_prefetch_batch(batch));
+        assert!(vfs.dir_prefetch.on_child_read(files[1]).is_empty());
+    }
+
+    #[test]
+    fn perf05_irrelevant_sibling_releases_inflight_block() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "perf05-relevant");
+        let ino = vfs
+            .create(ROOT_INO, b"clip", 1000, 1000, 0o644)
+            .unwrap()
+            .ino;
+        vfs.dir_prefetch
+            .on_readdir(ROOT_INO, vec![ino, 100, 101, 102]);
+        vfs.dir_prefetch.on_child_read(100);
+        let mut batch = PrefetchBatch::single(ino, 0, None);
+        batch.sibling = vfs.dir_prefetch.reserve(101, 1).pop();
+        assert_eq!(batch.sibling.as_ref().unwrap().ino, ino);
+        assert!(vfs.readahead.start_prefetch(ino, 0));
+        let head = vfs.readahead.width.max(1) + 1;
+        vfs.readahead.record_read(ino, head, head);
+        assert!(!vfs.readahead.is_prefetch_relevant(ino, 0));
+        rt.block_on(vfs.read_prefetch_batch(batch));
+        assert_eq!(vfs.dir_prefetch.on_child_read(102), vec![ino]);
+        assert!(vfs.readahead.start_prefetch(ino, 0));
+        vfs.readahead.finish_prefetch(ino, 0);
+    }
+
+    #[test]
     fn perf05_empty_sibling_retries_and_local_completion_suppresses_duplicates() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "perf05-local");

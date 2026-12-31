@@ -2470,11 +2470,17 @@ impl StudioVfs {
             return;
         }
 
+        let owner_is_current =
+            || owner_token.is_none_or(|token| self.read_ahead_token_is_current(token));
         let result = async {
-            let owner_is_current =
-                || owner_token.is_none_or(|token| self.read_ahead_token_is_current(token));
-            block_indices
-                .retain(|object_idx| self.readahead.is_prefetch_relevant(ino, *object_idx));
+            // Filtered blocks will no longer reach finish_prefetch_blocks.
+            block_indices.retain(|&block| {
+                let relevant = self.readahead.is_prefetch_relevant(ino, block);
+                if !relevant {
+                    self.readahead.finish_prefetch(ino, block);
+                }
+                relevant
+            });
             if block_indices.is_empty() {
                 return Ok(());
             }
@@ -2489,12 +2495,24 @@ impl StudioVfs {
                 return Ok(());
             }
             if queued_context.size == 0 {
+                // Generic listings have no block zero to warm. A numbered
+                // frame may still be growing, so preserve its retry policy.
+                if !self.shutdown_requested()
+                    && let Some(reservation) = sibling.take_if(|r| !r.numeric)
+                {
+                    reservation.consume();
+                }
                 return Ok(());
             }
             let Some(eof_block) = queued_context.eof_block(self.block_size) else {
                 return Ok(());
             };
-            block_indices.retain(|object_idx| *object_idx <= eof_block);
+            block_indices.retain(|&block| {
+                if block > eof_block {
+                    self.readahead.finish_prefetch(ino, block);
+                }
+                block <= eof_block
+            });
             if block_indices.is_empty() {
                 return Ok(());
             }
@@ -2540,18 +2558,25 @@ impl StudioVfs {
                     return Ok(());
                 }
                 // Only sibling batches carry a reservation and they contain
-                // exactly block zero. All early exits release it for retry.
+                // exactly block zero. Declined work remains retryable.
                 if data_reader.prefetch_only().await?
                     && owner_is_current()
                     && !self.shutdown_requested()
                     && let Some(reservation) = sibling.take()
                 {
-                    reservation.complete();
+                    reservation.consume();
                 }
             }
             Ok::<(), VfsError>(())
         }
         .await;
+        if matches!(&result, Err(VfsError::Meta(MetaError::InodeNotFound(missing))) if *missing == ino)
+            && owner_is_current()
+            && !self.shutdown_requested()
+            && let Some(reservation) = sibling.take()
+        {
+            reservation.consume();
+        }
         if let Err(error) = result {
             debug!(
                 ino,
