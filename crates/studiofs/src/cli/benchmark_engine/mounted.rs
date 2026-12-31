@@ -288,8 +288,26 @@ impl MountedPortablePhaseControl {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PhaseClock {
+    wall: Instant,
+    unix_ms: u64,
+    runner_cpu: Option<Duration>,
+}
+
+impl PhaseClock {
+    fn now() -> Self {
+        Self {
+            wall: Instant::now(),
+            unix_ms: unix_ms_now(),
+            runner_cpu: process_cpu_time(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct MountedProcessTelemetrySample {
+    observed: PhaseClock,
     rss_bytes: u64,
     virtual_memory_bytes: u64,
     cpu_usage_percent: f64,
@@ -521,7 +539,17 @@ impl MountedProfileAccumulator {
         self.portable.observe_process(phase, sample);
     }
 
-    fn observe_snapshot(&mut self, phase: &str, snapshot: &VfsWritePathObservabilitySnapshot) {
+    fn observe_snapshot(
+        &mut self,
+        phase: &str,
+        started: u64,
+        snapshot: &VfsWritePathObservabilitySnapshot,
+    ) {
+        if snapshot.publisher_pid != self.portable.process.mount_pid
+            || !fresh_at(snapshot.generated_unix_ms, started, unix_ms_now())
+        {
+            return;
+        }
         self.memory.observe_dirty_pressure(
             snapshot.dirty_pressure.total_dirty_bytes as u64,
             snapshot.dirty_pressure.dirty_limit_bytes as u64,
@@ -826,9 +854,12 @@ fn sample_mount_process(
             .with_cpu()
             .with_disk_usage(),
     );
+    // Timestamp the completed refresh before inspecting or forwarding its counters.
+    let observed = PhaseClock::now();
     system.process(pid).map(|process| {
         let disk_usage = process.disk_usage();
         MountedProcessTelemetrySample {
+            observed,
             rss_bytes: process.memory(),
             virtual_memory_bytes: process.virtual_memory(),
             cpu_usage_percent: process.cpu_usage() as f64,
@@ -943,7 +974,7 @@ fn spawn_mounted_profile_sampler_with<
     mut sample: impl FnMut(&mut Option<System>, Pid) -> Option<MountedProcessTelemetrySample>
     + Send
     + 'static,
-    mut read_boundary: impl FnMut(std::path::PathBuf, u32) -> F + Send + 'static,
+    mut read_snapshot: impl FnMut(std::path::PathBuf, u32) -> F + Send + 'static,
 ) -> (
     watch::Sender<bool>,
     MountedPortablePhaseControl,
@@ -954,25 +985,24 @@ fn spawn_mounted_profile_sampler_with<
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let (phase_tx, mut phase_rx) = tokio::sync::mpsc::channel::<PhaseBoundary>(1);
     let phase_control = MountedPortablePhaseControl { phase_tx };
-    let mut started = unix_ms_now();
+    let mut started = PhaseClock::now();
     let handle = tokio::spawn(async move {
         let mut system = System::new().ok();
         let mut accumulator = MountedProfileAccumulator::new(mount_pid);
         let mut warned_metrics_error = false;
 
         let mut phase = String::new();
-        let mut wall_start = Instant::now();
-        let mut runner_start = process_cpu_time();
+
         loop {
             if let Some(process_sample) = sample(&mut system, pid) {
                 accumulator.observe_process(&phase, &process_sample);
             }
             if let Some(metrics_path) = metrics_path.as_deref() {
-                match read_write_path_observability_snapshot(metrics_path, mount_pid).await {
-                    Ok(Some(snapshot)) if snapshot.generated_unix_ms >= started => {
-                        accumulator.observe_snapshot(&phase, &snapshot)
+                match read_snapshot(metrics_path.to_owned(), mount_pid).await {
+                    Ok(Some(snapshot)) => {
+                        accumulator.observe_snapshot(&phase, started.unix_ms, &snapshot)
                     }
-                    Ok(_) => {}
+                    Ok(None) => {}
                     Err(error) => {
                         if !warned_metrics_error {
                             tracing::warn!(
@@ -996,29 +1026,29 @@ fn spawn_mounted_profile_sampler_with<
                 }
                 Some(boundary) = phase_rx.recv() => {
                     // Acknowledge only after sampling both sides, even for sub-interval work.
-                    if let Some(closing) = sample(&mut system, pid) {
+                    let closing = sample(&mut system, pid);
+                    let ended = closing.as_ref().map_or_else(PhaseClock::now, |s| s.observed);
+                    if let Some(closing) = closing {
                         accumulator.observe_process(&phase, &closing);
                     }
                     if let Some(acc) = accumulator.portable.phase(&phase) {
                         acc.work = boundary.completed.unwrap_or_default();
-                        acc.work.started_unix_ms = Some(started);
-                        acc.work.wall_ms = Some(wall_start.elapsed().as_secs_f64() * 1000.);
-                        acc.work.runner_cpu_ms = runner_start.zip(process_cpu_time())
+                        acc.work.started_unix_ms = Some(started.unix_ms);
+                        acc.work.wall_ms = ended.wall.checked_duration_since(started.wall)
+                            .map(|wall|wall.as_secs_f64()*1000.);
+                        acc.work.runner_cpu_ms = started.runner_cpu.zip(ended.runner_cpu)
                             .and_then(|(start,end)|end.checked_sub(start))
                             .map(|cpu|cpu.as_secs_f64()*1000.);
                     }
                     if let Some(path) = metrics_path.as_deref()
-                        && let Ok(Some(snapshot)) = read_boundary(path.to_owned(), mount_pid).await
-                        && snapshot.generated_unix_ms >= started {
-                        accumulator.observe_snapshot(&phase, &snapshot);
+                        && let Ok(Some(snapshot)) = read_snapshot(path.to_owned(), mount_pid).await
+                    {
+                        accumulator.observe_snapshot(&phase, started.unix_ms, &snapshot);
                     }
-                    // Metrics I/O may span unrelated mount work. Start the next phase
-                    // with a new sample next to its clocks, never the closing sample.
+                    // Both ends use the clocks carried by their process observations.
                     phase = boundary.next;
                     let opening = if phase.is_empty() { None } else { sample(&mut system, pid) };
-                    started = unix_ms_now();
-                    wall_start = Instant::now();
-                    runner_start = process_cpu_time();
+                    started = opening.as_ref().map_or_else(PhaseClock::now, |s| s.observed);
                     accumulator.writeback_timeline.previous = None;
                     if let Some(opening) = opening {
                         accumulator.observe_process(&phase, &opening);
@@ -1033,11 +1063,9 @@ fn spawn_mounted_profile_sampler_with<
             accumulator.observe_process(&phase, &process_sample);
         }
         if let Some(metrics_path) = metrics_path.as_deref()
-            && let Ok(Some(snapshot)) =
-                read_write_path_observability_snapshot(metrics_path, mount_pid).await
-            && snapshot.generated_unix_ms >= started
+            && let Ok(Some(snapshot)) = read_snapshot(metrics_path.to_owned(), mount_pid).await
         {
-            accumulator.observe_snapshot(&phase, &snapshot);
+            accumulator.observe_snapshot(&phase, started.unix_ms, &snapshot);
         }
 
         accumulator
@@ -4678,6 +4706,18 @@ mod tests {
         assert!(snapshot.is_none());
     }
 
+    // The fixture must publish strictly after the acknowledged phase start.
+    async fn await_next_publish_timestamp() {
+        let boundary = unix_ms_now();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while unix_ms_now() <= boundary {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("publication clock did not advance");
+    }
+
     #[tokio::test]
     async fn sample_mounted_memory_during_scopes_collection_to_measured_run() {
         let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
@@ -4687,6 +4727,7 @@ mod tests {
         write_snapshot(&metrics_path, mount_pid, 64, 1024).await;
         let (_, mounted_memory) =
             sample_mounted_memory_during(mount_pid, Some(&metrics_path), || async {
+                await_next_publish_timestamp().await;
                 write_snapshot_with_pressure(&metrics_path, mount_pid, 256, 1024, 0, 512).await;
                 Ok::<_, anyhow::Error>(())
             })
@@ -4870,8 +4911,10 @@ mod tests {
             Some(&metrics_path),
             move |profile| async move {
                 profile.set_phase(PHASE_WRITE).await?;
+                await_next_publish_timestamp().await;
                 write_snapshot_with_allocator(metrics_path_ref, mount_pid, 256, 512).await;
                 profile.set_phase(PHASE_DURING_UPLOAD_READ).await?;
+                await_next_publish_timestamp().await;
                 write_snapshot_with_allocator(metrics_path_ref, mount_pid, 128, 1024).await;
                 Ok::<_, anyhow::Error>(())
             },
@@ -5540,6 +5583,7 @@ mod tests {
     fn sfs1293_single_sample_and_reset_are_unknown() {
         let mut acc = MountedPortableProcessAccumulator::new(1);
         let mut sample = MountedProcessTelemetrySample {
+            observed: PhaseClock::now(),
             rss_bytes: 1,
             virtual_memory_bytes: 1,
             cpu_usage_percent: 0.,
@@ -5780,17 +5824,19 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sfs1293_review_delayed_boundary_excludes_gap_from_short_phase() {
         let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
         let counter = Arc::new(AtomicUsize::new(0));
         let observed = counter.clone();
+        let mut reads = 0;
         let (stop, control, handle) = spawn_mounted_profile_sampler_with(
             42,
             Some(&temp.path().join("metrics")),
             move |_, _| {
                 let tick = observed.load(Ordering::SeqCst) as u64;
                 Some(MountedProcessTelemetrySample {
+                    observed: PhaseClock::now(),
                     cpu_time_ms: tick * 50,
                     rss_bytes: 1000 - tick * 100,
                     virtual_memory_bytes: 0,
@@ -5800,10 +5846,14 @@ mod tests {
                 })
             },
             move |_, _| {
+                let boundary = matches!(reads, 1 | 3 | 5);
+                reads += 1;
                 let counter = counter.clone();
                 async move {
                     tokio::task::yield_now().await;
-                    counter.fetch_add(1, Ordering::SeqCst);
+                    if boundary {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
                     Ok(None)
                 }
             },
@@ -5819,5 +5869,107 @@ mod tests {
         assert_eq!(report.phases[1].process.cpu_time_ms_delta, Some(0));
         assert_eq!(report.phases[1].process.rss_bytes_peak, Some(800));
         assert_eq!(report.process.cpu_time_ms_delta, Some(150));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sfs1293_delta_clock_tracks_process_observation() {
+        let base = Instant::now();
+        let mut elapsed = 0;
+        let mut calls = 0;
+        let (stop, control, handle) = spawn_mounted_profile_sampler_with(
+            42,
+            None,
+            move |_, _| {
+                let time = elapsed;
+                // Initial poll, close unnamed interval, then open write. Advance
+                // both counters after this observation but before returning it.
+                if calls == 2 {
+                    elapsed += 50;
+                }
+                calls += 1;
+                Some(MountedProcessTelemetrySample {
+                    observed: PhaseClock {
+                        wall: base + Duration::from_millis(time),
+                        unix_ms: 100 + time,
+                        runner_cpu: Some(Duration::from_millis(time)),
+                    },
+                    cpu_time_ms: time,
+                    rss_bytes: 1,
+                    virtual_memory_bytes: 0,
+                    cpu_usage_percent: 0.,
+                    disk_read_bytes_total: 0,
+                    disk_write_bytes_total: 0,
+                })
+            },
+            |_, _| async { Ok(None) },
+        );
+        control.set_phase(PHASE_WRITE).await.unwrap();
+        control.set_phase("").await.unwrap();
+        stop.send(true).unwrap();
+        let report = handle.await.unwrap().portable.into_report().unwrap();
+        let write = &report.phases[0];
+        assert_eq!(write.process.cpu_time_ms_delta, Some(50));
+        assert_eq!(write.work.wall_ms, Some(50.));
+        assert_eq!(write.work.runner_cpu_ms, Some(50.));
+        assert_eq!(write.work.started_unix_ms, Some(100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sfs1293_delta_sampler_snapshot_freshness() {
+        // With time paused: initial poll, opening boundary, periodic poll,
+        // then either shutdown or closing boundary.
+        for (label, target, close) in [
+            ("periodic", 2, false),
+            ("boundary", 3, true),
+            ("shutdown", 3, false),
+        ] {
+            for (offset, pid, expected) in [(0, 42, None), (1, 42, Some(256)), (1, 43, None)] {
+                let started = unix_ms_now() - 1;
+                let mut reads = 0;
+                let (stop, control, handle) = spawn_mounted_profile_sampler_with(
+                    42,
+                    Some(Path::new("fixture")),
+                    move |_, _| {
+                        Some(MountedProcessTelemetrySample {
+                            observed: PhaseClock {
+                                unix_ms: started,
+                                ..PhaseClock::now()
+                            },
+                            cpu_time_ms: 0,
+                            rss_bytes: 1,
+                            virtual_memory_bytes: 0,
+                            cpu_usage_percent: 0.,
+                            disk_read_bytes_total: 0,
+                            disk_write_bytes_total: 0,
+                        })
+                    },
+                    move |_, _| {
+                        let selected = reads == target;
+                        reads += 1;
+                        async move {
+                            Ok(selected.then(|| VfsWritePathObservabilitySnapshot {
+                                publisher_pid: pid,
+                                generated_unix_ms: started + offset,
+                                dirty_pressure: VfsWritePathDirtyPressureStats {
+                                    total_dirty_bytes: 256,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }))
+                        }
+                    },
+                );
+                control.set_phase(PHASE_WRITE).await.unwrap();
+                if close {
+                    control.set_phase("").await.unwrap();
+                }
+                stop.send(true).unwrap();
+                let memory = handle.await.unwrap().memory.into_report().unwrap();
+                assert_eq!(
+                    memory.dirty_bytes_peak, expected,
+                    "{label} offset={offset} pid={pid}"
+                );
+            }
+        }
     }
 }
