@@ -881,6 +881,57 @@ fn regular_file_overlay_batch_rolls_back_on_middle_failure() {
 }
 
 #[test]
+fn upload_status_fragmentation_matches_reference_after_geometry_changes() {
+    use crate::schema::FRAGMENTATION_CALLS;
+
+    let engine = temp_engine();
+    let mut attr = engine
+        .create_file(ROOT_INO, b"upload-geometry", 1000, 1000, 0o644)
+        .unwrap();
+    let ino = attr.ino;
+    attr.size = 8192;
+    attr.content_epoch = 7;
+    let read_chunk = || {
+        let txn = engine.begin_write_txn().unwrap();
+        RedbMetaEngine::regular_file_chunk_states_for_inode_in_write_txn(
+            &txn,
+            REGULAR_FILE_OVERLAY_TABLE,
+            ino,
+        )
+        .unwrap()
+        .remove(&ChunkId(0))
+        .unwrap()
+    };
+    for (object, start, expected_refreshes) in [(101, 0, 0), (102, 4096, 0), (103, 2048, 1)] {
+        let mut slice = local_payload_slice(object);
+        slice.range = SliceRange::new(start, start + 4096).unwrap();
+        FRAGMENTATION_CALLS.set(0);
+        engine
+            .flush_regular_file_overlay_slices_with_attr(
+                ino,
+                &[(ChunkId(0), vec![slice])],
+                Some(&attr),
+            )
+            .unwrap();
+        assert_eq!(FRAGMENTATION_CALLS.get(), 1);
+        let mut expected = read_chunk();
+        assert_eq!(expected.fragmentation, expected.fragmentation_metrics());
+        expected.slices.values_mut().last().unwrap().payload_state = PayloadRefState::Uploaded;
+        expected.refresh_fragmentation_metrics();
+
+        FRAGMENTATION_CALLS.set(0);
+        assert!(
+            engine
+                .mark_regular_file_overlay_object_uploaded_if_matches(ino, 7, object)
+                .unwrap()
+        );
+        let calls = FRAGMENTATION_CALLS.get();
+        assert_eq!(read_chunk(), expected);
+        assert_eq!(calls, expected_refreshes, "object {object}");
+    }
+}
+
+#[test]
 fn mark_overlay_objects_uploaded_batches_matching_objects() {
     let engine = temp_engine();
     let mut attr = engine
