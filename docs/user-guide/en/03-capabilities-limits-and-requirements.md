@@ -27,7 +27,7 @@ StudioFS is a command-line application. You will need to know how to run command
 
 ## What do you need for shared storage?
 
-You need **S3-compatible storage** for the files themselves and **PostgreSQL** for metadata. You can run them on your own servers or use hosted cloud services.
+You need **S3-compatible storage** for the files themselves and **PostgreSQL** (the default) or [**Valkey**](33-valkey-a-metadata-server-without-postgresql.md) for metadata. You can run them on your own servers or use hosted cloud services.
 
 All computers need access to these services. It is best to connect to PostgreSQL through a private network such as **Tailscale or NetBird**. Exposing PostgreSQL ports directly to the internet is not a great idea. But if you enjoy extreme sports, who are we to stop you? If you try it, please share how long your database lasted.
 

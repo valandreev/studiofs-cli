@@ -45,6 +45,7 @@ See the [architecture](architecture.md),
 | [0.3.3](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.3) | [Per-path sync and cache status](user-guide/en/22-settings-status-and-activity.md#check-a-file-or-folder) and `wait-synced` for scripted publication checks. |
 | [0.3.4](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.4) | [`studiofs find`](user-guide/en/34-find.md) searches live mount metadata without downloading file contents. |
 | [0.3.5](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.5) | [RustFS tiering](user-guide/en/rustfs-tiering.md), a soft hot-storage target and a [headless disaster-recovery mirror](backup.md) of current published files. |
+| [0.3.6](https://github.com/valandreev/studiofs-cli/releases/tag/v0.3.6) | [Read-only external S3 storage attachments (BYOS)](byos.md), with local range caching. BYOS-enabled volumes require 0.3.6+ clients. |
 
 GitHub Releases records publication. Some historical release notes in the
 repository still carry draft labels. See each release for its verification limits.
@@ -129,21 +130,19 @@ checks passed with attribute loss. Mounted NFS on Linux remains untested.
 Network destinations on macOS and Windows remain unqualified. Direct FTP,
 FTPS and SFTP destinations are deferred. See the [backup guide](backup.md).
 
+## External storage attachments in 0.3.6
+
+BYOS presents an external S3-compatible bucket or prefix as a shared read-only
+directory. Reads cache ranges locally without importing the originals. An
+explicit copy into an ordinary directory creates a StudioFS file. External
+originals are excluded from the hot quota, snapshots and backup mirror; retain
+independent copies at the source.
+
+BYOS-enabled volumes require StudioFS 0.3.6 or later on every client. Ordinary
+volumes retain the [rolling compatibility window](persisted-format-compatibility.md).
+See the [BYOS guide](byos.md) for the supported behavior and limitations.
+
 ## Planned releases
-
-### 0.3.6 — Bring Your Own Storage (BYOS)
-
-BYOS is planned and unpublished. The goal is to attach an external
-S3-compatible bucket or prefix as a shared read-only directory. Reads would
-cache ranges locally without importing the originals into StudioFS storage.
-An explicit copy into an ordinary directory would create a StudioFS file.
-External originals would stay outside the hot quota and backup mirror.
-
-Only volumes with BYOS enabled would require StudioFS 0.3.6 or later on
-every client. Ordinary volumes retain the [rolling compatibility
-window](persisted-format-compatibility.md). Provider and platform support
-remain subject to verification. See
-[External attachments](byos.md) for the planned commands.
 
 ### 0.3.7 — Performance & Resource Efficiency
 
@@ -172,9 +171,10 @@ compatibility.
 - Snapshot browse/diff and individual file restore; lock-owner/status UX,
   read-only workspace profiles, and measured creative I/O presets. Extend existing
   snapshots, locking, and ACLs.
-- An experimental LAN read-through S3 cache proxy for verified immutable objects.
-  Validate range reads, authentication, encrypted object identity, cleanup, and
-  failure behavior before adoption; keep writes and shared metadata independent.
+- Distributed peer cache (0.4.x, exact release TBD): investigate optional
+  sharing of verified cached data between StudioFS clients on a LAN, with S3
+  fallback and no separate cache server. Keep writes and shared metadata independent;
+  qualify correctness, performance and failure behavior before adoption.
 
 ### Possible 0.5.x — studio operations and external access
 
@@ -198,8 +198,7 @@ compatibility.
 - Small-object packing only if measurements justify read, encryption, metadata,
   and garbage-collection complexity. This roadmap is not a
   commitment to revive chunk grouping.
-- Multi-volume runtime sharing where deployments demonstrate a need; a native
-  LAN peer cache only after the simpler proxy experiment establishes value.
+- Multi-volume runtime sharing where deployments demonstrate a need.
 - Fast same-volume copies that share immutable payloads instead of downloading
   and uploading file contents again. Start with an explicit copy operation;
   gate implementation on copy-on-write isolation, encrypted object identity,
