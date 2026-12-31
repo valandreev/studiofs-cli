@@ -1089,6 +1089,11 @@ mod tests {
 
         assert_eq!(vfs.pending_local_dirty_slice_counts(), (2, 1));
 
+        assert_eq!(
+            vfs.pending_persisted_slice_stats(ino),
+            (4096, Some(persisted.created_at))
+        );
+
         let committed_prefix = persisted.prefix(1024).expect("prefix slice");
         let committed = std::collections::BTreeMap::from([(chunk_id, vec![committed_prefix])]);
         vfs.commit_pending_local_dirty_slices(ino, &committed);
@@ -1107,10 +1112,49 @@ mod tests {
         vfs.commit_pending_local_dirty_slices(ino, &committed);
 
         assert_eq!(vfs.pending_local_dirty_slice_counts(), (1, 0));
+        assert_eq!(vfs.pending_persisted_slice_stats(ino), (0, None));
 
         vfs.clear_pending_dirty_slices_for_inode(ino);
 
         assert_eq!(vfs.pending_local_dirty_slice_counts(), (0, 0));
+    }
+
+    #[test]
+    fn background_commit_observation_matches_materialized_slices() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "commit-observation");
+        rt.block_on(async {
+            for (name, stride, expected_count) in [("contiguous", 4096, 1), ("fragmented", 8192, 8)]
+            {
+                let ino = vfs.create(1, name.as_bytes(), 0, 0, 0o644).unwrap().ino;
+                let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+                for i in 0..8 {
+                    vfs.write_fh(fh, ino, i * stride, &[7; 4096]).await.unwrap();
+                }
+                vfs.materialize_writer_stack_for_inode(ino).await.unwrap();
+                // Keep a dirty tail and age the last descriptor without waiting on a timer.
+                vfs.write_fh(fh, ino, 8 * stride, b"tail").await.unwrap();
+                {
+                    let mut pending = vfs.state.local_dirty.pending_chunk_slices.lock();
+                    let chunks = pending.get_mut(&ino).unwrap();
+                    chunks
+                        .values_mut()
+                        .flatten()
+                        .next_back()
+                        .unwrap()
+                        .created_at = Instant::now() - PENDING_SLICE_COMMIT_MAX_AGE;
+                }
+                let snapshot = vfs.snapshot_pending_persisted_local_dirty_slices(ino);
+                let slices = snapshot.values().flatten();
+                assert_eq!(slices.clone().count(), expected_count, "{name}");
+                let bytes: usize = slices.clone().copied().map(PendingDirtySlice::len).sum();
+                assert_eq!(bytes, 8 * 4096);
+                let oldest = slices.map(|slice| slice.created_at).min();
+                assert_eq!(vfs.pending_persisted_slice_stats(ino), (bytes, oldest));
+                assert!(vfs.should_background_flush_pending_local_dirty_inode(ino));
+                vfs.release_fh(fh).await.unwrap();
+            }
+        });
     }
 
     #[test]

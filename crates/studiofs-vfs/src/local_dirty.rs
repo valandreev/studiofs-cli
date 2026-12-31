@@ -2705,6 +2705,25 @@ impl StudioVfs {
             .sum()
     }
 
+    // Eligibility needs no owned commit wave. Keep the timestamp so the age
+    // check still samples the clock after the handle and writer checks.
+    fn pending_persisted_slice_stats(&self, ino: Ino) -> (usize, Option<Instant>) {
+        let pending = self.state.local_dirty.pending_chunk_slices.lock();
+        let mut bytes = 0;
+        let mut oldest: Option<Instant> = None;
+        if let Some(chunks) = pending.get(&ino) {
+            for slice in chunks
+                .values()
+                .flatten()
+                .filter(|slice| slice.is_persisted())
+            {
+                bytes += slice.len();
+                oldest = Some(oldest.map_or(slice.created_at, |time| time.min(slice.created_at)));
+            }
+        }
+        (bytes, oldest)
+    }
+
     pub(super) fn should_background_flush_pending_local_dirty_inode(&self, ino: Ino) -> bool {
         let has_pending_payloads = self.has_pending_local_dirty_payloads_for_inode(ino);
         if !has_pending_payloads {
@@ -2729,12 +2748,7 @@ impl StudioVfs {
             return self.state.namespace.dirty_attrs.lock().contains_key(&ino);
         }
 
-        let pending_slices = self.snapshot_pending_persisted_local_dirty_slices(ino);
-        let pending_slice_bytes: usize = pending_slices
-            .values()
-            .flat_map(|slices| slices.iter().copied())
-            .map(PendingDirtySlice::len)
-            .sum();
+        let (pending_slice_bytes, oldest) = self.pending_persisted_slice_stats(ino);
         if pending_slice_bytes == 0 {
             if self.handle_table.open_count(ino) == 0 {
                 return true;
@@ -2754,9 +2768,7 @@ impl StudioVfs {
         }
 
         pending_slice_bytes >= self.pending_slice_commit_wave_bytes()
-            || self
-                .oldest_pending_persisted_local_dirty_slice_age(&pending_slices)
-                .is_some_and(|age| age >= PENDING_SLICE_COMMIT_MAX_AGE)
+            || oldest.is_some_and(|created_at| created_at.elapsed() >= PENDING_SLICE_COMMIT_MAX_AGE)
     }
 
     pub(super) async fn persist_local_object_payloads(
