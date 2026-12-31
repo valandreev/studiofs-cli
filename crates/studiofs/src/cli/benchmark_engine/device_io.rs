@@ -11,6 +11,13 @@ pub(super) async fn capture() -> Option<Sample> {
 }
 
 fn sample(root: &Path) -> Option<Sample> {
+    sample_with_reader(root, std::fs::read_to_string)
+}
+
+fn sample_with_reader(
+    root: &Path,
+    read_attribute: impl Fn(std::path::PathBuf) -> std::io::Result<String>,
+) -> Option<Sample> {
     use std::fs;
     let mut devices = Sample::new();
     for (index, entry) in fs::read_dir(root).ok()?.enumerate() {
@@ -19,6 +26,17 @@ fn sample(root: &Path) -> Option<Sample> {
             return None;
         }
         let disk = entry.ok()?.path();
+        // The sequence changes when a device name is recycled.
+        let sequence = || {
+            read_attribute(disk.join("diskseq"))
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        };
+        // Bracket eligibility and stats with the same identity. Only require
+        // a sequence for included devices, since excluded entries may lack one.
+        let initial_sequence = sequence();
         if !disk.join("device").try_exists().ok()? {
             continue;
         }
@@ -33,7 +51,7 @@ fn sample(root: &Path) -> Option<Sample> {
         }
         // Native NVMe multipath exposes both a visible namespace and hidden
         // paths. Both can have device links and empty slaves directories.
-        match fs::read_to_string(disk.join("hidden")) {
+        match read_attribute(disk.join("hidden")) {
             Ok(flag) => match flag.trim() {
                 "1" => continue,
                 "0" => {}
@@ -46,16 +64,8 @@ fn sample(root: &Path) -> Option<Sample> {
                     && !disk.file_name()?.as_encoded_bytes().starts_with(b"nvme") => {}
             Err(_) => return None,
         }
-        // The sequence changes when a device name is recycled.
-        let sequence = || {
-            fs::read_to_string(disk.join("diskseq"))
-                .ok()?
-                .trim()
-                .parse::<u64>()
-                .ok()
-        };
-        let id = sequence()?;
-        let stat = fs::read_to_string(disk.join("stat")).ok()?;
+        let id = initial_sequence?;
+        let stat = read_attribute(disk.join("stat")).ok()?;
         let mut fields = stat.split_whitespace();
         let read = fields.nth(2)?.parse().ok()?;
         let written = fields.nth(3)?.parse().ok()?;
@@ -119,8 +129,35 @@ mod tests {
         let valid = sample(root);
         fs::write(disk.join("stat"), "1 2").unwrap();
         let truncated = sample(root);
+        fs::write(disk.join("stat"), "1 2 3 4 5 6 7 8 9 10 11").unwrap();
+        fs::remove_file(disk.join("diskseq")).unwrap();
+        assert_eq!(sample(root), None);
         assert_eq!(valid, Some(Sample::from([(12, (3, 7))])));
         assert_eq!(truncated, None);
+    }
+
+    #[test]
+    fn sfs1365_device_replacement_during_classification_invalidates_sample() {
+        use std::fs;
+        let temp = studiofs_test_support::workspace_target_tempdir("device-replacement-");
+        let root = temp.path();
+        let disk = root.join("nvme0n1");
+        fs::create_dir_all(disk.join("device")).unwrap();
+        fs::create_dir(disk.join("slaves")).unwrap();
+        fs::write(disk.join("diskseq"), "1").unwrap();
+        fs::write(disk.join("hidden"), "0").unwrap();
+        fs::write(disk.join("stat"), "0 0 10 0 0 0 20 0 0 0 0").unwrap();
+        let observed = sample_with_reader(root, |path| {
+            let value = fs::read_to_string(&path)?;
+            if path == disk.join("hidden") {
+                // Recycle the name immediately after reading the old visibility.
+                fs::write(disk.join("diskseq"), "2")?;
+                fs::write(disk.join("hidden"), "1")?;
+            }
+            Ok(value)
+        });
+        assert_eq!(fs::read_to_string(disk.join("diskseq")).unwrap(), "2");
+        assert_eq!(observed, None);
     }
 
     #[test]
