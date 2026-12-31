@@ -208,7 +208,18 @@ counters!(MacReads {
     bridge {
         macfuse_read_admitted, macfuse_read_unadmitted, macfuse_read_admission_ns,
         macfuse_read_reply_calls, macfuse_read_reply_ns, macfuse_read_reply_errors,
-        macfuse_read_errno_replies, macfuse_read_reply_bytes, macfuse_read_full_ns
+        macfuse_read_errno_replies, macfuse_read_reply_bytes, macfuse_read_full_ns,
+        macfuse_inval_data_deferred, macfuse_inval_data_repeats, macfuse_inval_data_drained,
+        macfuse_inval_attr_deferred, macfuse_inval_attr_repeats, macfuse_inval_attr_drained,
+        macfuse_inval_data_barrier_ns, macfuse_inval_attr_barrier_ns,
+        macfuse_inval_admitted_ns, macfuse_inval_unadmitted_ns,
+        macfuse_inval_data_filtered, macfuse_inval_attr_filtered,
+        macfuse_inval_data_prequeue, macfuse_inval_data_prequeue_ns,
+        macfuse_inval_attr_prequeue, macfuse_inval_attr_prequeue_ns,
+        macfuse_inval_enqueued, macfuse_inval_coalesced, macfuse_inval_closed,
+        macfuse_inval_producer_waits, macfuse_inval_producer_wait_ns,
+        macfuse_inval_notify_ok, macfuse_inval_notify_enoent, macfuse_inval_notify_errors,
+        macfuse_inval_notify_ns, macfuse_inval_shutdown_skips
     }
 });
 counters!(WinReads {
@@ -223,6 +234,85 @@ impl StudioVfs {
     /// Publish idle counters only once a macFUSE adapter exists.
     pub fn enable_macfuse_read_metrics(&self) {
         self.state.metrics.mac_reads.get_or_init(Default::default);
+    }
+
+    /// Count first insertions separately from repeated requests at the read gate.
+    pub fn record_macfuse_deferral(&self, data: bool, repeat: bool) {
+        if let Some(m) = self.state.metrics.mac_reads.get() {
+            match (data, repeat) {
+                (true, false) => m.macfuse_inval_data_deferred.inc(),
+                (true, true) => m.macfuse_inval_data_repeats.inc(),
+                (false, false) => m.macfuse_inval_attr_deferred.inc(),
+                (false, true) => m.macfuse_inval_attr_repeats.inc(),
+            }
+        }
+    }
+
+    /// One sample per drained inode and kind, split by overlapping admitted guards.
+    pub fn record_macfuse_barrier(&self, data: bool, age: Duration, admitted: Duration) {
+        if let Some(m) = self.state.metrics.mac_reads.get() {
+            if data {
+                m.macfuse_inval_data_drained.inc();
+                m.macfuse_inval_data_barrier_ns.time(age);
+            } else {
+                m.macfuse_inval_attr_drained.inc();
+                m.macfuse_inval_attr_barrier_ns.time(age);
+            }
+            m.macfuse_inval_admitted_ns.time(admitted);
+            m.macfuse_inval_unadmitted_ns
+                .time(age.saturating_sub(admitted));
+        }
+    }
+
+    /// None means liveness filtered the request before the native queue.
+    pub fn record_macfuse_prequeue(&self, data: bool, age: Option<Duration>) {
+        if let Some(m) = self.state.metrics.mac_reads.get() {
+            match (data, age) {
+                (true, None) => m.macfuse_inval_data_filtered.inc(),
+                (false, None) => m.macfuse_inval_attr_filtered.inc(),
+                (true, Some(age)) => {
+                    m.macfuse_inval_data_prequeue.inc();
+                    m.macfuse_inval_data_prequeue_ns.time(age);
+                }
+                (false, Some(age)) => {
+                    m.macfuse_inval_attr_prequeue.inc();
+                    m.macfuse_inval_attr_prequeue_ns.time(age);
+                }
+            }
+        }
+    }
+
+    /// Some(true) added a queue slot, Some(false) merged, None saw shutdown.
+    pub fn record_macfuse_enqueue(&self, inserted: Option<bool>, waited: Option<Duration>) {
+        if let Some(m) = self.state.metrics.mac_reads.get() {
+            match inserted {
+                Some(true) => m.macfuse_inval_enqueued.inc(),
+                Some(false) => m.macfuse_inval_coalesced.inc(),
+                None => m.macfuse_inval_closed.inc(),
+            }
+            if let Some(waited) = waited {
+                m.macfuse_inval_producer_waits.inc();
+                m.macfuse_inval_producer_wait_ns.time(waited);
+            }
+        }
+    }
+
+    /// Observe only the notify API result. None means the session guard refused entry.
+    pub fn record_macfuse_notify(&self, call: Option<(Duration, std::io::Result<()>)>) {
+        if let Some(m) = self.state.metrics.mac_reads.get() {
+            let Some((elapsed, result)) = call else {
+                m.macfuse_inval_shutdown_skips.inc();
+                return;
+            };
+            m.macfuse_inval_notify_ns.time(elapsed);
+            if result.is_ok() {
+                m.macfuse_inval_notify_ok.inc();
+            } else if result.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+                m.macfuse_inval_notify_enoent.inc();
+            } else {
+                m.macfuse_inval_notify_errors.inc();
+            }
+        }
     }
 
     /// Observe queue entry through the byte permit decision, including dispatch.

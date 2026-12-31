@@ -32359,6 +32359,40 @@ fn rename_noreplace_into_pending_deferred_dir_waits_for_parent_commit() {
 }
 
 #[test]
+fn sfs1330_macfuse_invalidation_presence_and_delivery_outcomes() {
+    let tmp = runtime_stats_test_tempdir();
+    let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "mac-invalidation");
+    let bridge = || vfs.runtime_stats_snapshot().bridge.counters;
+    assert!(!bridge().contains_key("macfuse_inval_notify_ok"));
+    vfs.enable_macfuse_read_metrics();
+    assert_eq!(bridge()["macfuse_inval_notify_ok"].value, 0);
+    vfs.record_macfuse_notify(None);
+    for result in [
+        Ok(()),
+        Err(std::io::ErrorKind::NotFound.into()),
+        Err(std::io::ErrorKind::PermissionDenied.into()),
+    ] {
+        vfs.record_macfuse_notify(Some((std::time::Duration::from_nanos(7), result)));
+    }
+    vfs.record_macfuse_enqueue(Some(false), None);
+    vfs.record_macfuse_enqueue(None, Some(std::time::Duration::from_nanos(9)));
+    let counters = bridge();
+    for event in [
+        "notify_ok",
+        "notify_enoent",
+        "notify_errors",
+        "shutdown_skips",
+        "coalesced",
+        "closed",
+        "producer_waits",
+    ] {
+        assert_eq!(counters[&format!("macfuse_inval_{event}")].value, 1);
+    }
+    assert_eq!(counters["macfuse_inval_notify_ns"].value, 21);
+    assert_eq!(counters["macfuse_inval_producer_wait_ns"].value, 9);
+}
+
+#[test]
 fn sfs1365_native_read_producer_presence() {
     let tmp = runtime_stats_test_tempdir();
     let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "native-read");

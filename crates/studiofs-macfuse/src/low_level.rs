@@ -1075,7 +1075,16 @@ impl SessionInvalidationQueue {
             .spawn(move || {
                 while let Some(invalidation) = worker_queue.next() {
                     let (offset, len) = invalidation_range(invalidation.data);
-                    notify_inode_range(channel, &invalidation_state, invalidation.ino, offset, len);
+                    let call = notify_inode_range(
+                        channel,
+                        &invalidation_state,
+                        invalidation.ino,
+                        offset,
+                        len,
+                    );
+                    if let Some(vfs) = worker_queue.metrics_vfs.get().and_then(Weak::upgrade) {
+                        vfs.record_macfuse_notify(call);
+                    }
                 }
             })?;
         *queue.worker.lock() = Some(worker);
@@ -1084,21 +1093,22 @@ impl SessionInvalidationQueue {
 
     fn enqueue(&self, ino: u64, data: bool) {
         let mut state = self.state.lock();
-        loop {
+        let mut waited = None;
+        let inserted = loop {
             if state.closed {
-                return;
+                break None;
             }
             if let Some(invalidate_data) = state.invalidate_data.get_mut(&ino) {
                 *invalidate_data |= data;
                 state.coalesced = state.coalesced.saturating_add(1);
-                break;
+                break Some(false);
             }
             if state.pending.len() < MACFUSE_INVALIDATION_QUEUE_CAPACITY {
                 state.invalidate_data.insert(ino, data);
                 state.pending.push_back(ino);
                 state.queue_peak = state.queue_peak.max(state.pending.len());
                 self.wake.notify_one();
-                break;
+                break Some(true);
             }
             // Preserve every invalidation while bounding memory: producers
             // wait for the dedicated worker to make queue capacity available.
@@ -1107,15 +1117,22 @@ impl SessionInvalidationQueue {
                 state.waiting_producers = state.waiting_producers.saturating_add(1);
                 self.wake.notify_all();
             }
+            let start = Instant::now();
             self.wake.wait(&mut state);
+            *waited.get_or_insert(Duration::ZERO) += start.elapsed();
             #[cfg(test)]
             {
                 state.waiting_producers = state.waiting_producers.saturating_sub(1);
             }
-        }
-        let snapshot = Self::next_metrics_snapshot(&mut state);
+        };
+        let snapshot = inserted.map(|_| Self::next_metrics_snapshot(&mut state));
         drop(state);
-        self.record_metrics(snapshot);
+        if let Some(vfs) = self.metrics_vfs.get().and_then(Weak::upgrade) {
+            vfs.record_macfuse_enqueue(inserted, waited);
+            if let Some(snapshot) = snapshot {
+                vfs.record_fuse_invalidation_snapshot(snapshot);
+            }
+        }
     }
 
     fn next(&self) -> Option<InodeInvalidation> {
@@ -1328,25 +1345,35 @@ fn notify_inode_range(
     ino: u64,
     offset: off_t,
     len: off_t,
-) {
+) -> Option<(Duration, io::Result<()>)> {
     let Some(_active) = state.begin_invalidation() else {
         debug!(
             ino,
             offset, len, "macFUSE inode invalidation skipped after session shutdown"
         );
-        return;
+        return None;
     };
+    let start = Instant::now();
     // SAFETY: `channel` comes from a mounted macFUSE session. The counted
     // invalidation guard prevents `Session::drop` from destroying the raw
     // handles while this FFI call may still use the channel.
     let result =
         unsafe { raw::fuse_lowlevel_notify_inval_inode(channel.0.as_ptr(), ino, offset, len) };
+    let elapsed = start.elapsed();
     if result != 0 && result != -libc::ENOENT {
         debug!(
             ino,
             offset, len, result, "macFUSE inode invalidation failed"
         );
     }
+    Some((
+        elapsed,
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(result.saturating_neg()))
+        },
+    ))
 }
 
 impl Drop for Session {
@@ -2632,6 +2659,11 @@ mod tests {
     #[test]
     fn session_invalidation_queue_backpressures_distinct_inodes_at_capacity() {
         let queue = SessionInvalidationQueue::new();
+        let fixture =
+            studiofs_vfs::contract_harness::ContractVfsFixture::new("inval-producer").unwrap();
+        let vfs = fixture.vfs();
+        vfs.enable_macfuse_read_metrics();
+        queue.attach_metrics(&vfs);
         for ino in 0..MACFUSE_INVALIDATION_QUEUE_CAPACITY as u64 {
             queue.enqueue(ino, false);
         }
@@ -2672,6 +2704,13 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("producer should continue after queue capacity is freed");
         producer.join().expect("blocked producer should exit");
+        let counters = vfs.runtime_stats_snapshot().bridge.counters;
+        assert_eq!(counters["macfuse_inval_producer_waits"].value, 1);
+        assert!(counters["macfuse_inval_producer_wait_ns"].value > 0);
+        assert_eq!(
+            counters["macfuse_inval_enqueued"].value,
+            MACFUSE_INVALIDATION_QUEUE_CAPACITY as u64 + 1
+        );
     }
 
     #[test]
