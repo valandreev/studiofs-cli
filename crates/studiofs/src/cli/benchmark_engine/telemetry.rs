@@ -237,6 +237,9 @@ impl AddAssign<&Self> for SizeClassLatencySamples {
 pub(crate) struct PhaseTelemetry {
     pub(crate) overall: LatencySamples,
     pub(crate) application_io: LatencySamples,
+    pub(crate) create: LatencySamples,
+    pub(crate) first_nonempty_write: LatencySamples,
+    pub(crate) handle_drop: LatencySamples,
     pub(crate) generation: LatencySamples,
     pub(crate) verification: LatencySamples,
     pub(crate) flush: LatencySamples,
@@ -260,6 +263,9 @@ impl PhaseTelemetry {
     pub(crate) fn work_report(&self) -> super::result::PhaseWorkReport {
         super::result::PhaseWorkReport {
             application_io: self.application_io.timing(),
+            create: self.create.timing(),
+            first_nonempty_write: self.first_nonempty_write.timing(),
+            handle_drop: self.handle_drop.timing(),
             generation: self.generation.timing(),
             verification: self.verification.timing(),
             flush: self.flush.timing(),
@@ -308,6 +314,9 @@ impl AddAssign<&Self> for PhaseTelemetry {
     fn add_assign(&mut self, other: &Self) {
         self.overall += &other.overall;
         self.application_io += &other.application_io;
+        self.create += &other.create;
+        self.first_nonempty_write += &other.first_nonempty_write;
+        self.handle_drop += &other.handle_drop;
         self.generation += &other.generation;
         self.verification += &other.verification;
         self.flush += &other.flush;

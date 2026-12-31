@@ -1833,6 +1833,7 @@ pub extern "C" fn studiofs_linux_fuse_read(
                 reply_error(req, errno);
             }
         }
+        state.vfs.record_linux_read_full(started.elapsed());
     });
 }
 
@@ -2907,7 +2908,10 @@ impl SessionState {
         buffer: SyncReadBuffer,
         reply: impl FnOnce(&[u8]) -> c_int,
     ) -> c_int {
+        let started = Instant::now();
         let result = reply(buffer.as_ref());
+        self.vfs
+            .record_linux_read_reply(started.elapsed(), result != 0);
         self.read_buffers.put(buffer);
         result
     }
@@ -8375,6 +8379,9 @@ mod tests {
         let reused = state.read_buffers.take(4096);
 
         assert_eq!(reply_result, -libc::ENOENT);
+        let bridge = state.vfs.runtime_stats_snapshot().bridge.counters;
+        assert_eq!(bridge["linux_read_reply_calls"].value, 1);
+        assert_eq!(bridge["linux_read_reply_errors"].value, 1);
         assert_eq!(reused.as_ref().as_ptr(), allocation);
     }
 

@@ -263,6 +263,10 @@ pub(crate) enum BroadcastResult {
 
 /// Adaptive block fetcher with singleflight dedup and AIMD concurrency.
 pub struct FetchScheduler {
+    pub(crate) observations: crate::vfs::io_observation::FetchCounters,
+    speculative:
+        parking_lot::Mutex<lru::LruCache<u64, (u64, crate::vfs::io_observation::Coverage)>>,
+    has_speculative: std::sync::atomic::AtomicBool,
     /// AIMD-based adaptive concurrency controller.
     aimd: AimdController,
     /// In-flight fetch map for singleflight dedup.
@@ -420,6 +424,11 @@ impl FetchScheduler {
             prefetch_reserve_slots,
             prefetch_acquire_wait_ms: AtomicU64::new(prefetch_acquire_wait_ms),
             metrics: FetchMetrics::new(),
+            observations: Default::default(),
+            speculative: parking_lot::Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(4096).unwrap(),
+            )),
+            has_speculative: Default::default(),
             qos,
             transit_memory_budget,
         }
@@ -486,7 +495,7 @@ impl FetchScheduler {
             return Err(invalid_range());
         }
         let cached_range = async || -> Result<Option<Bytes>, FetchError> {
-            let Some(payload) = self.payload_store_get_async(object_id).await? else {
+            let Some(payload) = self.probe(object_id, ProbeKind::Range).await? else {
                 return Ok(None);
             };
             let payload = slice_payload_range(payload, &range);
@@ -504,6 +513,7 @@ impl FetchScheduler {
         // registers itself in the full-object singleflight map.
         let mut joined_full_fetch = false;
         if let Some(mut rx) = self.inflight.get(&object_id).map(|entry| entry.subscribe()) {
+            let _join = self.observations.fetch_join_ns.start();
             joined_full_fetch = true;
             self.metrics
                 .singleflight_joins
@@ -529,11 +539,13 @@ impl FetchScheduler {
                 budget_bytes: budget_limit,
             });
         }
+        let transit = self.observations.fetch_transit_ns.start();
         let _transit_credit = self
             .transit_memory_budget
             .acquire_foreground(budget_bytes)
             .await;
 
+        drop(transit);
         let fragment_index =
             usize::try_from(range.start / CLOUD_FRAGMENT_SIZE as u64).map_err(|_| {
                 FetchError::CorruptFragment {
@@ -566,6 +578,11 @@ impl FetchScheduler {
                 object_id,
                 reason: "partial payload fetch returned more bytes than requested".to_string(),
             });
+        }
+        // A remote range result cannot credit an earlier, evicted full
+        // prefetch. Retire its observation without touching the cache.
+        if self.has_speculation() {
+            self.speculative.lock().pop(&object_id);
         }
         Ok(payload)
     }
@@ -602,6 +619,23 @@ impl FetchScheduler {
         .await
     }
 
+    pub(crate) fn has_speculation(&self) -> bool {
+        self.has_speculative.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn consume_speculation(&self, object: u64, start: u64, len: u64) {
+        if let Some((size, coverage)) = self.speculative.lock().get_mut(&object) {
+            let m = &self.observations;
+            coverage.consume(
+                start,
+                start.saturating_add(len).min(*size),
+                &m.prefetch_unique_bytes,
+                &m.prefetch_repeat_bytes,
+                &m.prefetch_unclassified_bytes,
+            );
+        }
+    }
+
     async fn fetch_block_with_class(
         &self,
         object_id: u64,
@@ -611,7 +645,7 @@ impl FetchScheduler {
     ) -> Result<Bytes, FetchError> {
         // ── Fast path: cache ────────────────────────────────────────
         if matches!(local_cache_hint, LocalCacheHint::CheckFastPath)
-            && let Some(cached) = self.payload_store_get_async(object_id).await?
+            && let Some(cached) = self.probe(object_id, ProbeKind::Eager).await?
         {
             self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
             self.metrics
@@ -655,7 +689,9 @@ impl FetchScheduler {
                 Action::Wait(mut rx) => {
                     // Wait for the fetcher to finish (with a generous timeout
                     // to avoid infinite hangs).
+                    let join = self.observations.fetch_join_ns.start();
                     let recv = tokio::time::timeout(Duration::from_secs(300), rx.recv()).await;
+                    drop(join);
                     match recv {
                         Ok(Ok(BroadcastResult::Success(payload))) => {
                             return Ok(payload);
@@ -688,7 +724,7 @@ impl FetchScheduler {
         // Another fetch may have filled the cache since either kind of miss.
         // Scrub refetches must still bypass the cache.
         let result = if local_cache_hint != LocalCacheHint::Skip
-            && let Some(cached) = self.payload_store_get_async(object_id).await?
+            && let Some(cached) = self.probe(object_id, ProbeKind::Recheck).await?
         {
             self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
             self.metrics
@@ -696,7 +732,22 @@ impl FetchScheduler {
                 .fetch_add(cached.len() as u64, Ordering::Relaxed);
             Ok(cached)
         } else {
-            self.do_fetch_with_retry(object_id, keys, class).await
+            let result = self.do_fetch_with_retry(object_id, keys, class).await;
+            // Only an elected prefetch that actually fetched a payload creates
+            // coverage. Neither joining nor finding it cached is production.
+            if let Ok(bytes) = &result {
+                if matches!(class, FetchClass::Prefetch { scrub: false }) {
+                    let len = bytes.len() as u64;
+                    self.speculative
+                        .lock()
+                        .put(object_id, (len, Default::default()));
+                    self.has_speculative.store(true, Ordering::Relaxed);
+                    self.observations.prefetch_loaded_bytes.add(len);
+                } else if self.has_speculation() {
+                    self.speculative.lock().pop(&object_id);
+                }
+            }
+            result
         };
 
         // Hand off cache hits and remote results through the same sender.
@@ -862,6 +913,7 @@ impl FetchScheduler {
                 budget_bytes: budget_limit,
             });
         }
+        let transit = self.observations.fetch_transit_ns.start();
         let _transit_credit = match class {
             FetchClass::Foreground => {
                 self.transit_memory_budget
@@ -884,6 +936,7 @@ impl FetchScheduler {
             }
         };
 
+        drop(transit);
         if let [key] = keys {
             let (payload, xxh64) = self
                 .fetch_fragment_with_retry(object_id, 0, key, class, None)
@@ -954,8 +1007,33 @@ impl FetchScheduler {
             })
     }
 
+    async fn probe(&self, object_id: u64, kind: ProbeKind) -> Result<Option<Bytes>, FetchError> {
+        let mut pending = crate::vfs::io_observation::PendingObservation(Some(
+            &self.observations.probe_cancelled,
+        ));
+        let result = self.payload_store_get_async(object_id).await;
+        pending.0 = None;
+        let result = result.inspect_err(|_| self.observations.probe_errors.inc())?;
+        let m = &self.observations;
+        match (kind, result.is_some()) {
+            (ProbeKind::Range, true) => &m.range_probe_hits,
+            (ProbeKind::Range, false) => &m.range_probe_misses,
+            (ProbeKind::Eager, true) => &m.eager_hits,
+            (ProbeKind::Eager, false) => &m.eager_misses,
+            (ProbeKind::Recheck, true) => &m.recheck_hits,
+            (ProbeKind::Recheck, false) => &m.recheck_misses,
+        }
+        .inc();
+        if let Some(data) = &result {
+            m.probe_hit_bytes.add(data.len() as u64);
+        }
+        Ok(result)
+    }
+
     async fn payload_store_get_async(&self, object_id: u64) -> Result<Option<Bytes>, FetchError> {
+        let wait = self.observations.probe_permit_ns.start();
         let local_io = self.foreground_local_io_permit().await?;
+        drop(wait);
         let cached_store = self.cached_store.clone();
         let submitted_at = Instant::now();
         let (result, timing) = task::spawn_blocking(move || {
@@ -980,6 +1058,8 @@ impl FetchScheduler {
         .map_err(|error| {
             FetchError::CacheAccess(format!("payload store get task failed: {error}"))
         })?;
+        self.observations.probe_handoff_ns.add(timing.handoff_ns);
+        self.observations.probe_backend_ns.add(timing.backend_io_ns);
         self.record_local_cache_io(timing);
         Ok(result)
     }
@@ -1007,7 +1087,10 @@ impl FetchScheduler {
             .0
             .map_err(|error| FetchError::CacheAccess(error.to_string()));
         }
+        let wait = self.observations.fill_permit_ns.start();
         let local_io = self.foreground_local_io_permit().await?;
+        drop(wait);
+        let len = payload.len() as u64;
         let cached_store = self.cached_store.clone();
         let submitted_at = Instant::now();
         let (result, timing) = task::spawn_blocking(move || {
@@ -1037,7 +1120,15 @@ impl FetchScheduler {
         .map_err(|error| {
             FetchError::CacheAccess(format!("payload store put task failed: {error}"))
         })?;
+        self.observations.fill_handoff_ns.add(timing.handoff_ns);
+        self.observations.fill_backend_ns.add(timing.backend_io_ns);
         self.record_local_cache_io(timing);
+        self.observations.fill_calls.inc();
+        if result.is_ok() {
+            self.observations.fill_bytes.add(len);
+        } else {
+            self.observations.fill_errors.inc();
+        }
         result.map_err(|error| FetchError::CacheAccess(error.to_string()))
     }
 
@@ -1068,6 +1159,7 @@ impl FetchScheduler {
             };
             let mut range_budget = None;
             if foreground && let Some(range) = &payload_range {
+                let _pacing = self.observations.fetch_pacing_ns.start();
                 range_budget = Some(
                     self.data_store
                         .acquire_download_range_budget(range, true)
@@ -1078,6 +1170,7 @@ impl FetchScheduler {
             // Acquire an AIMD permit — blocks until the concurrency window
             // allows another in-flight request.
             let wait_start = Instant::now();
+            let admission = self.observations.fetch_admission_ns.start();
             let permit = match class {
                 FetchClass::Foreground => self.aimd.acquire().await,
                 FetchClass::Prefetch { .. } => {
@@ -1092,8 +1185,10 @@ impl FetchScheduler {
                 self.qos.acquire_fetch().await.map_err(|e| {
                     FetchError::CacheAccess(format!("fetch qos permit failed: {e}"))
                 })?;
+            drop(admission);
             // Prefetch budget is charged only after it has been admitted.
             if !foreground && let Some(range) = &payload_range {
+                let _pacing = self.observations.fetch_pacing_ns.start();
                 range_budget = Some(
                     self.data_store
                         .acquire_download_range_budget(range, false)
@@ -1111,6 +1206,15 @@ impl FetchScheduler {
                 );
             }
 
+            match class {
+                FetchClass::Foreground if RAM_FILL.try_with(|_| ()).is_ok() => {
+                    &self.observations.ram_fill_attempts
+                }
+                FetchClass::Foreground => &self.observations.foreground_attempts,
+                FetchClass::Prefetch { scrub: false } => &self.observations.prefetch_attempts,
+                FetchClass::Prefetch { scrub: true } => &self.observations.scrub_attempts,
+            }
+            .inc();
             let req_start = Instant::now();
             let get_result = match &mut range_budget {
                 Some(budget) => tokio::time::timeout(self.request_timeout, budget.read(key))
@@ -1136,6 +1240,7 @@ impl FetchScheduler {
             drop(_fetch_qos);
             let settle_range = async move {
                 if let Some(budget) = range_budget {
+                    let _pacing = self.observations.fetch_pacing_ns.start();
                     budget.finish().await.map_err(transfer_error)?;
                 }
                 Ok::<_, FetchError>(())
@@ -1146,6 +1251,7 @@ impl FetchScheduler {
                     permit.success();
                     settle_range.await?;
                     if payload_range.is_none() {
+                        let _pacing = self.observations.fetch_pacing_ns.start();
                         self.data_store
                             .charge_download_bytes(read_stats.encrypted_bytes, foreground)
                             .await
@@ -1195,6 +1301,9 @@ impl FetchScheduler {
                         };
                         (payload, Some(xxh64))
                     };
+                    self.observations
+                        .fetch_verified_bytes
+                        .add(result.0.len() as u64);
                     return Ok(result);
                 }
                 Ok(Err(e)) => {
@@ -1557,6 +1666,16 @@ enum Action {
     Wait(broadcast::Receiver<BroadcastResult>),
 }
 
+tokio::task_local! {
+    pub(crate) static RAM_FILL: ();
+}
+
+enum ProbeKind {
+    Eager,
+    Recheck,
+    Range,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum FetchClass {
     Foreground,
@@ -1820,6 +1939,9 @@ mod tests {
         let mut waiter = scheduler.inflight.get(&object_id).unwrap().subscribe();
         drop(owner);
 
+        let mut snapshot = crate::vfs::RuntimeStatsSnapshot::default();
+        scheduler.observations.export(&mut snapshot);
+        assert_eq!(snapshot.cache.counters["probe_cancelled"].value, 1);
         assert!(!scheduler.inflight.contains_key(&object_id));
         assert!(matches!(waiter.try_recv(), Ok(BroadcastResult::Failure)));
     }
@@ -1939,6 +2061,24 @@ mod tests {
             cached_store.get(object_id).expect("prefetch cache entry"),
             expected
         );
+        let m = &scheduler.observations;
+        assert_eq!(m.prefetch_attempts.value(), 1);
+        assert_eq!(m.foreground_attempts.value(), 0);
+        assert_eq!(m.fill_bytes.value(), expected.len() as u64);
+        assert_eq!(m.prefetch_unique_bytes.value(), 0);
+        scheduler.consume_speculation(object_id, 8, 5);
+        scheduler.consume_speculation(object_id, 0, 3);
+        scheduler
+            .fetch_block_prefetch(object_id, std::slice::from_ref(&key))
+            .await
+            .unwrap();
+        scheduler.consume_speculation(object_id, 7, 5);
+        assert_eq!(m.prefetch_loaded_bytes.value(), expected.len() as u64);
+        assert_eq!(m.prefetch_unique_bytes.value(), 9);
+        assert_eq!(m.prefetch_repeat_bytes.value(), 4);
+        assert_eq!(m.eager_hits.value(), 1);
+        assert_eq!(m.eager_misses.value(), 1);
+        assert_eq!(m.recheck_misses.value(), 1);
         assert_eq!(scheduler.metrics.s3_fetches.load(Ordering::Relaxed), 1);
     }
 
@@ -2216,6 +2356,12 @@ mod tests {
         let remote = put_encrypted_fragment(&scheduler, &raw, &key, expected.clone()).await;
         let range = (2 * 1024 * 1024 + 37) as u64..(2 * 1024 * 1024 + 101) as u64;
 
+        // Stale observation after the original prefetched copy was evicted.
+        scheduler
+            .speculative
+            .lock()
+            .put(object_id, (expected.len() as u64, Default::default()));
+        scheduler.has_speculative.store(true, Ordering::Relaxed);
         let fetched = scheduler
             .fetch_block_range_after_local_miss(
                 object_id,
@@ -2229,6 +2375,8 @@ mod tests {
             fetched,
             expected.slice(range.start as usize..range.end as usize)
         );
+        scheduler.consume_speculation(object_id, range.start, range.end - range.start);
+        assert_eq!(scheduler.observations.prefetch_unique_bytes.value(), 0);
         assert!(cached_store.get(object_id).is_none());
         assert!(!scheduler.inflight.contains_key(&object_id));
         assert!(
@@ -2533,6 +2681,10 @@ mod tests {
                 .fetch_block_after_local_miss(object_id, &keys)
                 .await
                 .expect("fetcher-side cache recheck should avoid remote fetch");
+            let cache = vfs.runtime_stats_snapshot().cache.counters;
+            assert_eq!(cache["recheck_hits"].value, 1);
+            assert_eq!(cache["eager_hits"].value, 0);
+            assert_eq!(cache["probe_hit_bytes"].value, data.len() as u64);
             assert_eq!(data.as_ref(), b"payload-from-cache");
             assert_eq!(
                 scheduler

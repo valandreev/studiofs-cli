@@ -62,6 +62,8 @@ pub(super) struct FileSessionDebugSnapshot {
 
 #[derive(Clone, Debug)]
 struct ReadWindow {
+    prefix: usize,
+    used: super::io_observation::Coverage,
     ino: Ino,
     start: u64,
     data: Bytes,
@@ -287,12 +289,18 @@ impl OpenFile {
         self.access_state.lock().observe_write(offset, len, cfg)
     }
 
-    pub(super) fn read_window_hit(&self, ino: Ino, offset: u64, buffer: &mut [u8]) -> Option<u32> {
+    pub(super) fn read_window_hit(
+        &self,
+        ino: Ino,
+        offset: u64,
+        buffer: &mut [u8],
+        io: &super::io_observation::IoCounters,
+    ) -> Option<u32> {
         let mut state = self.read_window.lock();
         if state.owner == ReadAheadOwner::Kernel {
             return None;
         }
-        let window = state.window.as_ref()?;
+        let window = state.window.as_mut()?;
         if window.ino != ino || offset < window.start {
             return None;
         }
@@ -302,6 +310,13 @@ impl OpenFile {
             return None;
         }
         buffer.copy_from_slice(&window.data[rel..end]);
+        window.used.consume(
+            rel.max(window.prefix) as u64,
+            end as u64,
+            &io.window_unique_bytes,
+            &io.window_repeat_bytes,
+            &io.window_unclassified_bytes,
+        );
         state.last_end = Some(offset.saturating_add(buffer.len() as u64));
         Some(buffer.len() as u32)
     }
@@ -330,13 +345,19 @@ impl OpenFile {
         }
     }
 
-    pub(super) fn replace_read_window(&self, ino: Ino, start: u64, data: Bytes) {
+    pub(super) fn replace_read_window(&self, ino: Ino, start: u64, data: Bytes, prefix: usize) {
         let mut state = self.read_window.lock();
         if state.owner == ReadAheadOwner::Kernel {
             return;
         }
         state.last_end = Some(start.saturating_add(data.len() as u64));
-        state.window = Some(ReadWindow { ino, start, data });
+        state.window = Some(ReadWindow {
+            ino,
+            start,
+            data,
+            prefix,
+            used: Default::default(),
+        });
     }
 
     pub(super) fn clear_read_window(&self) {
@@ -982,14 +1003,20 @@ mod tests {
     #[test]
     fn read_window_hit_requires_full_range_coverage() {
         let open_file = OpenFile::new(7, 42, OpenFlags::RDONLY, None, false);
-        open_file.replace_read_window(42, 1024, Bytes::from_static(b"abcdef"));
+        open_file.replace_read_window(42, 1024, Bytes::from_static(b"abcdef"), 0);
 
         let mut hit = [0u8; 3];
-        assert_eq!(open_file.read_window_hit(42, 1026, &mut hit), Some(3));
+        assert_eq!(
+            open_file.read_window_hit(42, 1026, &mut hit, &Default::default()),
+            Some(3)
+        );
         assert_eq!(&hit, b"cde");
 
         let mut miss = [0u8; 4];
-        assert_eq!(open_file.read_window_hit(42, 1027, &mut miss), None);
+        assert_eq!(
+            open_file.read_window_hit(42, 1027, &mut miss, &Default::default()),
+            None
+        );
     }
 
     #[test]
@@ -1017,7 +1044,7 @@ mod tests {
             readahead_min_prefetch: 2,
         };
 
-        open_file.replace_read_window(42, 0, Bytes::from_static(b"window"));
+        open_file.replace_read_window(42, 0, Bytes::from_static(b"window"), 0);
         assert_eq!(
             open_file.set_read_ahead_owner(ReadAheadOwner::Kernel),
             ReadAheadOwner::Vfs
@@ -1031,10 +1058,16 @@ mod tests {
         assert_eq!(access.policy.readahead_min_prefetch, 0);
 
         let mut buffer = [0_u8; 3];
-        assert_eq!(open_file.read_window_hit(42, 0, &mut buffer), None);
+        assert_eq!(
+            open_file.read_window_hit(42, 0, &mut buffer, &Default::default()),
+            None
+        );
         assert!(open_file.arm_read_window_prefetch(0, 3, 4096).is_none());
-        open_file.replace_read_window(42, 0, Bytes::from_static(b"new"));
-        assert_eq!(open_file.read_window_hit(42, 0, &mut buffer), None);
+        open_file.replace_read_window(42, 0, Bytes::from_static(b"new"), 0);
+        assert_eq!(
+            open_file.read_window_hit(42, 0, &mut buffer, &Default::default()),
+            None
+        );
     }
 
     #[test]
@@ -1055,9 +1088,12 @@ mod tests {
                 .prefetch_enabled
         );
 
-        open_file.replace_read_window(42, 0, Bytes::from_static(b"window"));
+        open_file.replace_read_window(42, 0, Bytes::from_static(b"window"), 0);
         let mut buffer = [0_u8; 3];
-        assert_eq!(open_file.read_window_hit(42, 0, &mut buffer), Some(3));
+        assert_eq!(
+            open_file.read_window_hit(42, 0, &mut buffer, &Default::default()),
+            Some(3)
+        );
         assert_eq!(&buffer, b"win");
     }
 

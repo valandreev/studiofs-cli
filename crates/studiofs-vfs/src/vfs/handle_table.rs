@@ -618,17 +618,29 @@ mod tests {
         let ht = HandleTable::new();
         let open = |ino| {
             let file = ht.open(ino, OpenFlags::RDONLY, None, false);
-            file.replace_read_window(ino, 0, bytes::Bytes::from_static(b"x"));
-            assert_eq!(file.read_window_hit(ino, 0, &mut [0]), Some(1));
+            file.replace_read_window(ino, 0, bytes::Bytes::from_static(b"x"), 0);
+            assert_eq!(
+                file.read_window_hit(ino, 0, &mut [0], &Default::default()),
+                Some(1)
+            );
             file
         };
         let first = open(10);
         let second = open(10);
         let other = open(20);
         ht.clear_read_windows_for_inode(10);
-        assert_eq!(first.read_window_hit(10, 0, &mut [0]), None);
-        assert_eq!(second.read_window_hit(10, 0, &mut [0]), None);
-        assert_eq!(other.read_window_hit(20, 0, &mut [0]), Some(1));
+        assert_eq!(
+            first.read_window_hit(10, 0, &mut [0], &Default::default()),
+            None
+        );
+        assert_eq!(
+            second.read_window_hit(10, 0, &mut [0], &Default::default()),
+            None
+        );
+        assert_eq!(
+            other.read_window_hit(20, 0, &mut [0], &Default::default()),
+            Some(1)
+        );
     }
 
     #[test]

@@ -2068,10 +2068,17 @@ async fn write_deterministic_file_with_buffer(
     let mut out = fs::File::create(path)
         .await
         .with_context(|| format!("create {}", path.display()))?;
+    telemetry.create.record(io.elapsed(), 0);
     for (_, len) in chunks {
+        let first = (completed == 0 && len > 0).then(Instant::now);
         out.write_all(&scratch[..len])
             .await
             .with_context(|| format!("write {}", path.display()))?;
+        if let Some(first) = first {
+            telemetry
+                .first_nonempty_write
+                .record(first.elapsed(), len as u64);
+        }
         completed += len as u64;
     }
     anyhow::ensure!(completed == total_size, "incomplete benchmark write");
@@ -2084,6 +2091,10 @@ async fn write_deterministic_file_with_buffer(
         out.sync_all().await?;
         telemetry.sync_all.record(sync.elapsed(), 0);
     }
+    // Tokio may defer the OS close. Measure only release of our handle.
+    let release = Instant::now();
+    drop(out);
+    telemetry.handle_drop.record(release.elapsed(), 0);
     Ok(())
 }
 
@@ -5701,6 +5712,9 @@ mod tests {
             assert!(row["cpu_seconds_per_gib"].is_number());
             assert_eq!(row[runner]["operations"], 1);
             if phase == PHASE_WRITE {
+                assert_eq!(row["first_nonempty_write"]["operations"], 1);
+                assert_eq!(row["create"]["operations"], 1);
+                assert_eq!(row["handle_drop"]["operations"], 1);
                 assert_eq!(row["flush"]["operations"], 1);
                 assert!(row["sync_all"].is_null());
             }

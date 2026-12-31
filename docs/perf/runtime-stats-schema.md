@@ -249,3 +249,118 @@ The supported line kinds are `counter`, `gauge`, `histogram_count`,
 `histogram_sum`, and `histogram_bucket`. Readers must ignore comments and blank
 lines. Schema readers should accept missing newer sections or fields and treat
 them as defaults.
+
+## Interpreting the additive I/O counters (SFS-1291)
+
+These schema 1 counters are cumulative for a live instance. Use two fresh,
+ordered samples from the same publisher and phase with matching units. Missing
+observations are unknown. The mounted benchmark omits counter and latency deltas without a matching
+opening value and unit. Perf warns once per section for unmatched counters.
+The perf table uses a dash for unavailable values.
+The diagnostic socket's older projection can omit the new counters. Use the
+mounted runtime file for the complete set.
+
+Durations ending in `_ns` sum elapsed nanoseconds. Parallel work overlaps.
+Nested intervals such as VFS demand, a cache wait and a native reply must
+never be added together as a wall time. Each counter is sampled independently.
+An operation spanning a snapshot can contribute to different intervals at
+different stages. The original scheduling windows and historical counters
+retain their meanings.
+
+### VFS completion and speculative coverage
+
+- `vfs_read.demand_calls` counts returned results from read, read_into and
+  read_into_fh, including inode-only requests. `demand_ns` includes access,
+  gate wait, RAM and window paths through return. `demand_requested_bytes`
+  includes errors. `demand_returned_bytes` includes only successful bytes.
+  `demand_zero`, `demand_short` (positive only) and `demand_errors` are
+  disjoint. Cancelled futures have no result. This is a VFS boundary. Kernel
+  cache hits can bypass it and a later bridge reply can fail.
+- `vfs_write.write_outcomes`, `write_outcome_ns`, `write_requested_bytes`,
+  `returned_write_bytes`, `write_zero`, `write_short` and `write_errors`
+  apply the same rule to inode and handle writes. Deferred fallback counts
+  once. Recovery replay bypasses this accounting. Keep legacy `accepted_bytes`
+  separate. Returned bytes do not measure dirty growth, durability or publication.
+  `vfs_write.writer_dirty_growth_bytes` accumulates positive changes to dirty
+  slice lengths, including gaps. A contained overwrite adds no growth.
+  Draining leaves the cumulative value unchanged. This measures neither net
+  dirty state nor physical allocation.
+- Mounted deterministic file writes report successful `create` (including open)
+  and `first_nonempty_write` (first nonempty write_all per file) within
+  `application_io`. Do not add those times or bytes to the inclusive total.
+  `handle_drop` measures release of the runner's handle after flush and any
+  sync. The operating system close may occur later.
+- `ram_wait_ns` measures pending chunk waits and `ram_copy_ns` measures copies,
+  including abandoned work before fallback. `ram_ready_discards` and
+  `ram_ready_discard_bytes` count explicit invalidation or trimming of ready
+  slots, including previously consumed bytes. They exclude normal forward
+  retirement. `ram_hint_attempts` and `demand_hint_attempts` count calls to
+  hint planning before suppression or admission.
+- `window_extra_bytes` counts bytes assembled beyond the caller prefix.
+  `window_hit_bytes` includes reads of that prefix. The `window_` coverage
+  counters exclude it. The `ram_` counters cover successful RAM hits.
+  `cache.prefetch_loaded_bytes` counts payloads fetched by elected prefetch
+  owners only. For `cache.prefetch_` coverage, intersect successfully assembled
+  committed demand segments with tracked object offsets, excluding speculative
+  tails and RAM production. This tracks subsequent logical references, without
+  a claim that the cache saved an HTTP request.
+- Each family reports `unique_bytes`, `repeat_bytes` and `unclassified_bytes`
+  per speculative copy. At most 16 disjoint ranges are tracked per copy. On
+  overflow subsequent consumption is unclassified. Object history retains at
+  most 4096 entries and can miss late use after eviction. The three families
+  describe different layers and cannot establish globally unique file bytes.
+
+### Fetch, local I/O and native timing
+
+- `cache.eager_hits` and `eager_misses` cover initial full probes. The
+  `recheck_` pair covers mandatory post-election probes and `range_probe_`
+  covers partial requests' full-cache lookups. `probe_hit_bytes` counts the
+  payload returned by the cache before slicing. `probe_cancelled` and
+  `probe_errors` are separate. `fill_calls` includes returned ordinary fetch
+  puts, `fill_errors` their failures and `fill_bytes` successful payload bytes.
+  For probes and fills, `permit_ns` includes interrupted waits. `handoff_ns`
+  and `backend_ns` cover jobs whose results reached the caller.
+  `direct_read_calls`, `direct_read_bytes`, `direct_read_misses` and
+  `direct_read_ns` cover serial and parallel local backend read_into calls,
+  including retries. These are logical backend operations. Device bytes and
+  operating system page cache effects remain unknown. Scrub recovery uses
+  `put_scrub_refetch` outside ordinary fill accounting, so fill metrics
+  undercount total cache writes when recovery runs.
+- `object_io.fetch_transit_ns`, `fetch_admission_ns`, `fetch_pacing_ns`
+  and `fetch_join_ns` measure memory credit, concurrency admission,
+  transfer budget acquisition and settlement, and singleflight waits
+  respectively. `foreground_attempts`, `ram_fill_attempts`,
+  `prefetch_attempts` and `scrub_attempts` count admitted fragment or range
+  operations including retries. Foreground class can include maintenance and
+  window extensions. `fetch_verified_bytes` counts successful decoded fragment
+  or authenticated range output, including repetitions. Fetch retry backoff
+  and the OpenDAL concurrent-limit queue have no separate timer. Neither
+  delay belongs to HTTP dispatch timing.
+- In `object_io`, `read_pool_` and `write_pool_` identify client pools.
+  `http_get_attempts`, `http_put_attempts` and `http_other_attempts` count
+  transport dispatches. Redirects internal to the client are opaque.
+  `http_get_headers_ns` and `http_put_headers_ns` run from dispatch to response
+  headers, transport error or cancellation, including any request body transfer
+  before headers. Each method has separate `header_errors` and
+  `header_cancelled` counters. `http_put_success_headers` counts 2xx responses
+  and `http_put_rejected_headers` counts other statuses before semantic checks.
+  `http_put_submitted_bytes` sums request buffer lengths at dispatch, including
+  retries, failures and cancellations. The transport owns upload streaming.
+  Actual streamed and peer-received bytes remain unknown. Connection acquisition,
+  reuse and precise object-to-request attribution are unavailable. GET body polling
+  contributes `http_get_receive_ns` and `http_get_body_bytes`, including
+  error responses and partial bodies. Stream EOF, stream error and drop before
+  either are separate terminal observations. EOF precedes outer length and
+  integrity checks. No provider charge, connection reuse or wire overhead
+  can be inferred. `codec_permit_ns` covers successful admission,
+  `codec_queue_ns` admission to blocking start, `codec_jobs` started jobs
+  and `codec_compute_ns` worker execution through return, including errors.
+  Jobs may finish after caller cancellation. Inline work is outside these timers.
+- `upload_queue.worker_permits` and `worker_permit_ns` count released permits
+  and their occupancy from acquisition through drop, including abandoned
+  dispatch. `worker_completed` and `worker_other_outcomes` count processor
+  returns only. Neither proves peer visibility.
+- Linux `bridge.linux_read_full_calls` and `linux_read_full_ns` include
+  dispatch through synchronous data or error reply and buffer return.
+  `linux_read_reply_calls`, `linux_read_reply_errors` and `linux_read_reply_ns`
+  cover the data reply alone. The existing callback timer ends before reply.

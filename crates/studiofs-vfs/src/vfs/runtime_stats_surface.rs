@@ -775,6 +775,34 @@ impl StudioVfs {
             upload.upload_ingress_coalesced,
         );
         insert_foreground_read_protection(&mut snapshot, &self.foreground_read_protection_stats());
+        self.state.metrics.io.export(&mut snapshot);
+        insert_counter(
+            &mut snapshot.vfs_write,
+            "writer_dirty_growth_bytes",
+            "bytes",
+            self.cached_store.writer_dirty_growth_bytes(),
+        );
+        self.fetch_scheduler.observations.export(&mut snapshot);
+        for (pool, store) in [
+            ("read_pool", self.fetch_scheduler.data_store()),
+            ("write_pool", &self.data_write),
+        ] {
+            for (name, value) in store.io_observations() {
+                let unit = if name.ends_with("_ns") {
+                    "ns"
+                } else if name.ends_with("_bytes") {
+                    "bytes"
+                } else {
+                    "count"
+                };
+                insert_counter(
+                    &mut snapshot.object_io,
+                    &format!("{pool}_{name}"),
+                    unit,
+                    value,
+                );
+            }
+        }
         insert_ram_readahead(&mut snapshot.vfs_read, self.ram_readahead_stats());
         insert_gauge(
             &mut snapshot.upload_queue,
@@ -1325,7 +1353,12 @@ impl super::VfsUploadStats {
     }
 }
 
-fn insert_counter(section: &mut RuntimeStatsSection, name: &str, unit: &'static str, value: u64) {
+pub(super) fn insert_counter(
+    section: &mut RuntimeStatsSection,
+    name: &str,
+    unit: &'static str,
+    value: u64,
+) {
     section.counters.insert(
         name.to_owned(),
         RuntimeScalarMetric {

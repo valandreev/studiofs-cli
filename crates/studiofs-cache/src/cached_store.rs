@@ -128,6 +128,7 @@ pub struct CachedStoreWriterCountersSnapshot {
 
 #[derive(Debug, Default)]
 struct CachedStoreWriterCounters {
+    dirty_growth_bytes: AtomicU64,
     dirty_bytes: AtomicU64,
     staged_bytes: AtomicU64,
     pending_upload_bytes: AtomicU64,
@@ -149,6 +150,8 @@ impl CachedStoreWriterCounters {
     }
 
     fn add_dirty_bytes(&self, bytes: usize) {
+        self.dirty_growth_bytes
+            .fetch_add(saturating_u64_from_usize(bytes), Ordering::Relaxed);
         self.dirty_bytes
             .fetch_add(saturating_u64_from_usize(bytes), Ordering::Relaxed);
     }
@@ -579,6 +582,13 @@ impl CachedStore {
             pages: VecDeque::new(),
             dirty_len: 0,
         }
+    }
+
+    /// Cumulative positive growth of slice dirty lengths, including sparse gaps.
+    pub fn writer_dirty_growth_bytes(&self) -> u64 {
+        self.writer_counters
+            .dirty_growth_bytes
+            .load(Ordering::Relaxed)
     }
 
     /// Returns a point-in-time snapshot of writer counters.
@@ -2972,6 +2982,10 @@ mod tests {
         let mut out = [0_u8; 12];
         assert_eq!(writer.read_accepted(0, &mut out), out.len());
         assert_eq!(&out, b"abcdEFghijkl");
+        assert_eq!(cached_store.writer_dirty_growth_bytes(), 12);
+        writer.finish().unwrap();
+        assert_eq!(cached_store.snapshot_writer_counters().dirty_bytes, 0);
+        assert_eq!(cached_store.writer_dirty_growth_bytes(), 12);
     }
 
     #[test]

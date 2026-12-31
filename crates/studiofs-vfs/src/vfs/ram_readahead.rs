@@ -73,19 +73,26 @@ enum RamChunkState {
 #[derive(Debug)]
 struct RamChunkSlot {
     state: watch::Sender<RamChunkState>,
+    io: Arc<super::io_observation::IoCounters>,
+    used: Arc<Mutex<super::io_observation::Coverage>>,
     _budget: OwnedSemaphorePermit,
 }
 
 impl RamChunkSlot {
-    fn new(budget: OwnedSemaphorePermit) -> Self {
+    fn new(budget: OwnedSemaphorePermit, io: Arc<super::io_observation::IoCounters>) -> Self {
         Self {
             state: watch::Sender::new(RamChunkState::Pending),
+            io,
+            used: Arc::default(),
             _budget: budget,
         }
     }
 
     fn discard(&self) {
-        self.state.send_replace(RamChunkState::Discarded);
+        if let RamChunkState::Ready(data) = self.state.send_replace(RamChunkState::Discarded) {
+            self.io.ram_ready_discards.inc();
+            self.io.ram_ready_discard_bytes.add(data.len() as u64);
+        }
     }
 
     /// Wait until the chunk resolves and return its bytes, or `None` when it
@@ -101,6 +108,7 @@ impl RamChunkSlot {
             }
             waited = true;
             // The sender lives in this slot, which the caller keeps alive.
+            let _wait = self.io.ram_wait_ns.start();
             if rx.changed().await.is_err() {
                 return (None, waited);
             }
@@ -393,6 +401,10 @@ impl StudioVfs {
         let mut copied = 0usize;
         let mut waited = false;
         let mut chunk_start = offset - offset % CHUNK_BYTES;
+        let io = &self.state.metrics.io;
+        // Only retain the accounting state across subsequent waits. A slot
+        // also owns a budget permit and must drop at the original boundary.
+        let mut consumed = smallvec::SmallVec::<[_; 2]>::new();
         for slot in slots {
             let (data, slot_waited) = slot.resolved().await;
             waited |= slot_waited;
@@ -405,7 +417,10 @@ impl StudioVfs {
                 break;
             }
             let len = (data.len() - rel).min(buffer.len() - copied);
+            let start = Instant::now();
             buffer[copied..copied + len].copy_from_slice(&data[rel..rel + len]);
+            io.ram_copy_ns.time(start.elapsed());
+            consumed.push((slot.used.clone(), rel as u64, (rel + len) as u64));
             copied += len;
             // Only the chunk that contains EOF is shorter than a full chunk.
             if data.len() < RAM_READAHEAD_CHUNK_BYTES || copied == buffer.len() {
@@ -415,6 +430,16 @@ impl StudioVfs {
         }
         if copied == 0 {
             return Ok(None);
+        }
+        // Commit consumption only after every required slot resolved.
+        for (used, start, end) in consumed {
+            used.lock().consume(
+                start,
+                end,
+                &io.ram_unique_bytes,
+                &io.ram_repeat_bytes,
+                &io.ram_unclassified_bytes,
+            );
         }
         // Account the hit like a normal read only once it is certain, so a
         // fallback to the read path does not observe the same read twice.
@@ -519,7 +544,7 @@ impl StudioVfs {
                         .fetch_add(1, Ordering::Relaxed);
                     break;
                 };
-                let slot = Arc::new(RamChunkSlot::new(budget));
+                let slot = Arc::new(RamChunkSlot::new(budget, self.state.metrics.io.clone()));
                 state.chunks.insert(
                     position,
                     RamChunk {
@@ -594,6 +619,15 @@ impl StudioVfs {
         }
     }
 
+    #[cfg(test)]
+    pub(super) async fn test_read_ram_chunk(&self, ino: Ino) -> Bytes {
+        self.read_ram_readahead_chunk(ino, 0)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+    }
+
     /// Read one chunk through the normal foreground read path. Returns the
     /// bytes and the file size the read observed, or `None` when the chunk
     /// must not be cached.
@@ -605,9 +639,10 @@ impl StudioVfs {
         if self.shutdown_requested() || self.ignored_entry_attr(ino).is_some() {
             return Ok(None);
         }
-        let prepared = self
+        let mut prepared = self
             .prepare_foreground_read(ino, offset, RAM_READAHEAD_CHUNK_BYTES)
             .await?;
+        prepared.ram_fill = true;
         if prepared.context.placeholder_visible(self, ino) {
             return Ok(None);
         }
@@ -619,8 +654,18 @@ impl StudioVfs {
             .ram_readahead
             .buffers
             .acquire_read_window(prepared.read_len);
-        let written = self
-            .execute_prepared_foreground_read(None, ino, offset, buffer.as_mut(), &prepared, None)
+        let written = crate::fetch::RAM_FILL
+            .scope(
+                (),
+                self.execute_prepared_foreground_read(
+                    None,
+                    ino,
+                    offset,
+                    buffer.as_mut(),
+                    &prepared,
+                    None,
+                ),
+            )
             .await?;
         Ok(Some((buffer.into_bytes(written), file_size)))
     }
@@ -687,6 +732,49 @@ mod tests {
     }
 
     #[test]
+    fn sfs1291_later_wait_does_not_pin_copied_slot_or_credit_failed_hit() {
+        let (fixture, open_file, _runtime) = pending_chunks_fixture("ram-partial-hit");
+        let slots = open_file
+            .ram_readahead()
+            .lock()
+            .slots_for(2 * CHUNK_BYTES, 2 * RAM_READAHEAD_CHUNK_BYTES)
+            .unwrap();
+        slots[0]
+            .state
+            .send_replace(RamChunkState::Ready(Bytes::from(
+                vec![3; RAM_READAHEAD_CHUNK_BYTES],
+            )));
+        let initial = Arc::strong_count(&slots[0]);
+        fixture.runtime().block_on(async {
+            let vfs = fixture.vfs();
+            let mut out = [0; 2];
+            let mut read =
+                Box::pin(vfs.read_from_ram_readahead(&open_file, 3 * CHUNK_BYTES - 1, &mut out));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while slots[1].state.receiver_count() == 0 {
+                    assert!(futures::poll!(&mut read).is_pending());
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(Arc::strong_count(&slots[0]), initial);
+            slots[1].discard();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), read)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                vfs.runtime_stats_snapshot().vfs_read.counters["ram_unique_bytes"].value,
+                0
+            );
+        });
+    }
+
+    #[test]
     fn ram_readahead_seek_discards_existing_loaded_and_pending_slots() {
         let (fixture, open_file, runtime) = pending_chunks_fixture("ram-seek-pending");
         let slots = open_file
@@ -708,6 +796,9 @@ mod tests {
         assert!(matches!(*slots[0].state.borrow(), RamChunkState::Discarded));
         assert!(matches!(*slots[1].state.borrow(), RamChunkState::Discarded));
         assert!(open_file.ram_readahead().lock().chunks.is_empty());
+        let reads = fixture.vfs().runtime_stats_snapshot().vfs_read.counters;
+        assert_eq!(reads["ram_ready_discards"].value, 1);
+        assert_eq!(reads["ram_ready_discard_bytes"].value, 12);
     }
 
     #[test]

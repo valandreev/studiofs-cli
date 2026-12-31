@@ -4263,6 +4263,14 @@ fn ram_readahead_serves_forward_overlapping_reads_from_loaded_chunks() {
         }
         let stats = vfs.ram_readahead_stats();
         assert_eq!(stats.hit_reads, 5, "{stats:?}");
+        let counters = vfs.runtime_stats_snapshot().vfs_read.counters;
+        assert_eq!(counters["demand_calls"].value, 7);
+        assert_eq!(counters["demand_returned_bytes"].value, 28 * mib as u64);
+        assert!(counters["ram_hint_attempts"].value > 0);
+        assert_eq!(counters["demand_hint_attempts"].value, 2);
+        assert_eq!(counters["ram_unique_bytes"].value, 16 * mib as u64);
+        assert_eq!(counters["ram_repeat_bytes"].value, 4 * mib as u64);
+        assert!(counters["demand_ns"].value >= counters["ram_copy_ns"].value);
         assert_eq!(stats.discarded_chunks, 0, "{stats:?}");
         vfs.release_fh(reader).await.unwrap();
     });
@@ -4615,6 +4623,58 @@ fn runtime_stats_surface_is_root_local_parseable_and_not_persisted() {
             .gauges
             .contains_key("metadata_redb_physical_file_bytes")
     );
+}
+
+#[test]
+fn sfs1291_window_use_excludes_original_prefix() {
+    let tmp = runtime_stats_test_tempdir();
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "window-use");
+    rt.block_on(async {
+        let ino = vfs.create(1, b"window", 0, 0, 0o644).unwrap().ino;
+        let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+        vfs.write_fh(fh, ino, 0, &[7; 128]).await.unwrap();
+        for offset in [0, 8, 24, 8, 20, 24] {
+            let mut buf = [0; 8];
+            assert_eq!(
+                vfs.read_into_fh(fh, ino, offset, &mut buf).await.unwrap(),
+                8
+            );
+            assert_eq!(buf, [7; 8]);
+        }
+        let counters = vfs.runtime_stats_snapshot().vfs_read.counters;
+        assert_eq!(
+            vfs.runtime_stats_snapshot().vfs_write.counters["writer_dirty_growth_bytes"].value,
+            128
+        );
+        assert_eq!(counters["window_hit_bytes"].value, 32);
+        assert_eq!(counters["window_unique_bytes"].value, 12);
+        assert_eq!(counters["window_repeat_bytes"].value, 12);
+        assert_eq!(counters["demand_returned_bytes"].value, 48);
+        vfs.release_fh(fh).await.unwrap();
+    });
+}
+
+#[test]
+fn sfs1291_completed_io_excludes_failed_and_eof_bytes() {
+    let tmp = runtime_stats_test_tempdir();
+    let (rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "completed-io");
+    rt.block_on(async {
+        let ino = vfs.create(1, b"short", 0, 0, 0o644).unwrap().ino;
+        assert_eq!(vfs.write(ino, 0, b"abc").await.unwrap(), 3);
+        assert_eq!(vfs.read(ino, 1, 8).await.unwrap().as_ref(), b"bc");
+        assert_eq!(vfs.read_into(ino, 3, &mut [0; 4]).await.unwrap(), 0);
+        assert!(vfs.read(999999, 0, 8).await.is_err());
+        let snapshot = vfs.runtime_stats_snapshot();
+        let reads = snapshot.vfs_read.counters;
+        assert_eq!(reads["demand_calls"].value, 3);
+        assert_eq!(reads["demand_requested_bytes"].value, 20);
+        assert_eq!(reads["demand_returned_bytes"].value, 2);
+        assert_eq!(reads["demand_zero"].value, 1);
+        assert_eq!(reads["demand_short"].value, 1);
+        assert_eq!(reads["demand_errors"].value, 1);
+        assert_eq!(snapshot.vfs_write.counters["returned_write_bytes"].value, 3);
+        assert_eq!(snapshot.vfs_write.counters["accepted_bytes"].value, 0);
+    });
 }
 
 #[test]
