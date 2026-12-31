@@ -4,11 +4,27 @@ StudioFS exposes one cross-platform runtime stats schema for live performance
 readers and benchmark reports. Windows, macOS, and Linux producers should fill
 the same `RuntimeStatsSnapshot` shape from `studiofs-vfs`. Never rename a
 shared counter by platform. Platform prefixes identify distinct native API
-boundaries, such as macFUSE reply delivery and WinFSP future return. Some legacy
-bridge counters default to zero. For new optional observations omit unsupported
-keys. A present zero means the producer observed no work of that kind.
+boundaries, such as macFUSE reply delivery and WinFSP future return.
+Only for optional observations registered by a supporting producer does a
+present zero indicate zero observed activity for that metric. An absent key
+means unknown.
 
 The current schema version is `1`.
+
+## Legacy Linux open-cache counters
+
+Since v0.2.0, every platform exports these 15 counters for schema 1
+compatibility. Outside Linux, their zeros are unsupported placeholders.
+Exclude them from activity comparisons on those platforms, even when both
+snapshots contain the keys.
+
+| Observation | Counter names |
+| --- | --- |
+| Open mode | `bridge.linux_fuse_direct_opens`, `bridge.linux_fuse_kernel_opens` |
+| Cache decision | `bridge.linux_fuse_cache_reuse`, `bridge.linux_fuse_cache_replace`, `bridge.linux_fuse_memory_bypasses` |
+| Policy and handle state | `bridge.linux_fuse_cache_disabled`, `bridge.linux_fuse_cache_write_capable`, `bridge.linux_fuse_cache_unknown_state`, `bridge.linux_fuse_cache_unknown_handle`, `bridge.linux_fuse_cache_non_regular` |
+| Writer state | `bridge.linux_fuse_cache_local_dirty`, `bridge.linux_fuse_cache_active_writer` |
+| Generation | `bridge.linux_fuse_cache_first_observation`, `bridge.linux_fuse_cache_generation_changed`, `bridge.linux_fuse_cache_stable_generation` |
 
 ## Mounted Access
 
@@ -249,8 +265,8 @@ histogram_bucket object_io.get 1000000 4
 
 The supported line kinds are `counter`, `gauge`, `histogram_count`,
 `histogram_sum`, and `histogram_bucket`. Readers must ignore comments and blank
-lines. Schema readers should accept missing newer sections or fields and treat
-them as defaults.
+lines. Schema readers should accept missing newer sections or fields.
+Preserve missing optional observations as unknown when calculating deltas.
 
 ## Interpreting the additive I/O counters (SFS-1291)
 
@@ -380,6 +396,15 @@ Compare matching keys from two snapshots of the same producer. Missing keys
 in either snapshot mean unknown, including older producers. The adapters
 register their own zero counters at construction. Both exclude the synthetic
 stats file. Timing sums overlap with existing VFS and bridge durations.
+
+### Accepted scope for 0.3.7
+
+The owner accepted four measurement limits for this release. Actual streamed
+and peer-received PUT bytes, per-request connection checkout and reuse, exact
+first OS write completion, and per-process physical device I/O remain unknown.
+The existing transport and benchmark workload stay unchanged. Timing the first
+completed OS write would require OS tracing or a different workload. Linux
+reports host block totals only. SFS-1330 retains invalidation attribution.
 
 ### Read handoff
 
