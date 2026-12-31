@@ -251,25 +251,15 @@ impl MetaNamespace for RedbMetaEngine {
             .map_err(|e| MetaError::Storage(e.to_string()))?;
         let remote_filter_enabled =
             Self::remote_namespace_visibility_filter_enabled_in_read_txn(&txn)?;
-        let overlay_dentries = Self::collect_parent_overlay_dentries_from_tables(
-            &current,
-            &base,
-            &tombstones,
-            parent,
-        )?;
-
-        let merged = Self::readdir_merged_from_opened_tables(
-            &base,
-            &current,
-            &tombstones,
-            parent,
-            &overlay_dentries,
-        )?;
+        let (merged, overlay_dentries) =
+            Self::readdir_merged_from_opened_tables(&base, &current, &tombstones, parent)?;
+        if !remote_filter_enabled {
+            return Ok(merged);
+        }
         let mut visible = Vec::with_capacity(merged.len());
         for entry in merged {
             let key = encode_dentry_key(parent, &entry.name);
-            if !remote_filter_enabled
-                || overlay_dentries.contains(&key)
+            if overlay_dentries.contains(&key)
                 || Self::remote_namespace_entry_visible_from_opened_tables(
                     &base_inodes,
                     &current_inodes,

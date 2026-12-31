@@ -154,6 +154,8 @@ impl RedbMetaEngine {
     where
         T: ReadableTable<&'static [u8], &'static [u8]>,
     {
+        #[cfg(test)]
+        super::tests::LISTING_POINTS.set(super::tests::LISTING_POINTS.get() + 1);
         let key = encode_dentry_key(parent, name);
         table
             .get(key.as_slice())
@@ -169,8 +171,21 @@ impl RedbMetaEngine {
     where
         T: ReadableTable<&'static [u8], &'static [u8]>,
     {
-        let prefix = dentry_prefix(parent);
         let mut entries = Vec::new();
+        Self::append_dentries(table, parent, &mut entries, |_| true)?;
+        Ok(entries)
+    }
+
+    fn append_dentries<T>(
+        table: &T,
+        parent: Ino,
+        entries: &mut Vec<DirEntry>,
+        include: impl Fn(&[u8]) -> bool,
+    ) -> MetaResult<()>
+    where
+        T: ReadableTable<&'static [u8], &'static [u8]>,
+    {
+        let prefix = dentry_prefix(parent);
         let range_end = prefix_successor(&prefix);
         let iter = match range_end.as_ref() {
             Some(end) => table.range(prefix.as_slice()..end.as_ref()),
@@ -185,6 +200,11 @@ impl RedbMetaEngine {
             if decoded_parent != parent {
                 break;
             }
+            if !include(key_bytes) {
+                continue;
+            }
+            #[cfg(test)]
+            super::tests::LISTING_DECODES.set(super::tests::LISTING_DECODES.get() + 1);
             let entry_val: DirEntryValue = decode(value.value())?;
             entries.push(DirEntry {
                 name: name.to_vec(),
@@ -193,7 +213,7 @@ impl RedbMetaEngine {
             });
         }
 
-        Ok(entries)
+        Ok(())
     }
 
     pub(super) fn collect_overlay_dentries_from_tables<TCurrent, TBase, TTombstones>(
@@ -237,7 +257,7 @@ impl RedbMetaEngine {
 
     /// Collects overlay dentry keys under `parent` only, so a listing costs
     /// O(entries in this directory) rather than O(dentries in the volume).
-    pub(super) fn collect_parent_overlay_dentries_from_tables<TCurrent, TBase, TTombstones>(
+    fn collect_parent_overlay_dentries_from_tables<TCurrent, TBase, TTombstones>(
         current: &TCurrent,
         base: &TBase,
         tombstones: &TTombstones,
@@ -264,6 +284,8 @@ impl RedbMetaEngine {
             #[cfg(test)]
             super::tests::PARENT_OVERLAY_DENTRY_ROWS.with(|count| count.set(count.get() + 1));
             let key_bytes = key.value();
+            #[cfg(test)]
+            super::tests::LISTING_POINTS.set(super::tests::LISTING_POINTS.get() + 1);
             match base.get(key_bytes)? {
                 Some(base_value) if base_value.value() == value.value() => {}
                 _ => {
@@ -281,6 +303,7 @@ impl RedbMetaEngine {
             let (key, _value) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
             #[cfg(test)]
             super::tests::PARENT_OVERLAY_DENTRY_ROWS.with(|count| count.set(count.get() + 1));
+            decode_dentry_key(key.value())?;
             overlay.insert(key.value().to_vec());
         }
 
@@ -535,73 +558,39 @@ impl RedbMetaEngine {
         current: &TCurrent,
         tombstones: &TTombstones,
         parent: Ino,
-        overlay_dentries: &HashSet<Vec<u8>>,
-    ) -> MetaResult<Vec<DirEntry>>
+    ) -> MetaResult<(Vec<DirEntry>, HashSet<Vec<u8>>)>
     where
         TBase: ReadableTable<&'static [u8], &'static [u8]>,
         TCurrent: ReadableTable<&'static [u8], &'static [u8]>,
         TTombstones: ReadableTable<&'static [u8], u8>,
     {
-        let mut merged = std::collections::BTreeMap::<Vec<u8>, DirEntry>::new();
-        for entry in Self::readdir_from_opened_dentry_table(base, parent)? {
-            merged.insert(entry.name.clone(), entry);
+        let overlay_dentries =
+            Self::collect_parent_overlay_dentries_from_tables(current, base, tombstones, parent)?;
+        // Decode every base row, including shadowed ones. In this transaction
+        // any current row outside the overlay is byte-identical to that base
+        // row, so its key and value have already been validated.
+        let mut merged = Self::readdir_from_opened_dentry_table(base, parent)?;
+        if overlay_dentries.is_empty() {
+            // The fixed parent prefix leaves redb's raw name order intact.
+            return Ok((merged, overlay_dentries));
         }
 
-        let prefix = dentry_prefix(parent);
-        let range_end = prefix_successor(&prefix);
-        let rows = match range_end.as_ref() {
-            Some(end) => tombstones.range(prefix.as_slice()..end.as_ref()),
-            None => tombstones.range(prefix.as_slice()..),
+        // Every overlay key masks base. Reinsert only those present in current,
+        // leaving tombstone-only names absent. Reuse one key buffer per scan.
+        let mut key = dentry_prefix(parent).to_vec();
+        merged.retain(|entry| {
+            key.truncate(8);
+            key.extend_from_slice(&entry.name);
+            !overlay_dentries.contains(&key)
+        });
+        let base_len = merged.len();
+        Self::append_dentries(current, parent, &mut merged, |key| {
+            overlay_dentries.contains(key)
+        })?;
+        if base_len != 0 && merged.len() != base_len {
+            merged.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         }
-        .map_err(|e| MetaError::Storage(e.to_string()))?;
-        for row in rows {
-            let (key, _value) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
-            let (decoded_parent, name) = decode_dentry_key(key.value())?;
-            if decoded_parent != parent {
-                break;
-            }
-            merged.remove(name);
-        }
-
-        for entry in Self::readdir_from_opened_dentry_table(current, parent)? {
-            let key = encode_dentry_key(parent, &entry.name);
-            if overlay_dentries.contains(&key) {
-                merged.insert(entry.name.clone(), entry);
-            }
-        }
-
-        let base_names: std::collections::HashSet<Vec<u8>> =
-            Self::readdir_from_opened_dentry_table(base, parent)?
-                .into_iter()
-                .map(|entry| entry.name)
-                .collect();
-        for key in overlay_dentries {
-            let (overlay_parent, overlay_name) = decode_dentry_key(key)?;
-            if overlay_parent != parent {
-                continue;
-            }
-            if !base_names.contains(overlay_name)
-                && let Some(entry) =
-                    Self::lookup_exact_in_opened_dentry_table(current, parent, overlay_name)?
-            {
-                merged.insert(
-                    overlay_name.to_vec(),
-                    DirEntry {
-                        name: overlay_name.to_vec(),
-                        ino: entry.ino,
-                        kind: entry.kind,
-                    },
-                );
-            }
-            if base_names.contains(overlay_name)
-                && Self::lookup_exact_in_opened_dentry_table(current, parent, overlay_name)?
-                    .is_none()
-            {
-                merged.remove(overlay_name);
-            }
-        }
-
-        Ok(merged.into_values().collect())
+        Ok((merged, overlay_dentries))
     }
 
     pub(super) fn get_attr_from_opened_table<T>(
@@ -935,20 +924,7 @@ impl RedbMetaEngine {
         let tombstones = txn
             .open_table(DENTRY_TOMBSTONES_TABLE)
             .map_err(|e| MetaError::Storage(e.to_string()))?;
-        let overlay_dentries = Self::collect_parent_overlay_dentries_from_tables(
-            &current,
-            &base,
-            &tombstones,
-            parent,
-        )?;
-        let merged = Self::readdir_merged_from_opened_tables(
-            &base,
-            &current,
-            &tombstones,
-            parent,
-            &overlay_dentries,
-        )?;
-        Ok((merged, overlay_dentries))
+        Self::readdir_merged_from_opened_tables(&base, &current, &tombstones, parent)
     }
 
     #[cfg(test)]
