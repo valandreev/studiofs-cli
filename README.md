@@ -34,7 +34,8 @@ deletions and keeps no version history.
 [read-only external S3 storage attachments (BYOS)](docs/byos.md). External
 originals are not included in StudioFS snapshots or backup mirrors. BYOS-enabled
 volumes require 0.3.6+ clients; ordinary volumes keep rolling compatibility.
-The workspace is now at 0.3.7. The [roadmap](docs/roadmap.md#version-037--performance--resource-efficiency)
+The repository workspace version is 0.3.7, which is in progress. The
+[roadmap](docs/roadmap.md#in-progress-037--performance--resource-efficiency)
 tracks its performance and resource-efficiency focus. Ordinary volumes retain
 rolling compatibility; BYOS remains limited to BYOS-enabled volumes and 0.3.6+
 clients.

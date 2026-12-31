@@ -142,7 +142,7 @@ BYOS-enabled volumes require StudioFS 0.3.6 or later on every client. Ordinary
 volumes retain the [rolling compatibility window](persisted-format-compatibility.md).
 See the [BYOS guide](byos.md) for the supported behavior and limitations.
 
-## Version 0.3.7 — Performance & Resource Efficiency
+## In progress: 0.3.7 — Performance & Resource Efficiency
 
 Measure client throughput, playback latency, CPU and memory use, local I/O
 and controller metadata costs across Windows, Linux and macOS. Use those
