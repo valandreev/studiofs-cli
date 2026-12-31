@@ -1,5 +1,181 @@
 use super::*;
 
+type ChunkTable = redb::ReadOnlyTable<&'static [u8], &'static [u8]>;
+
+/// Keep one encoded row per side. redb orders these little-endian keys by bytes,
+/// so neither inode nor chunk numbers can be compared in numeric order.
+struct AttrChunkRows<'a> {
+    rows: redb::Range<'a, &'static [u8], &'static [u8]>,
+    only: Option<Ino>,
+    head: Option<([u8; 16], redb::AccessGuard<'a, &'static [u8]>)>,
+}
+
+impl<'a> AttrChunkRows<'a> {
+    fn open(table: &'a ChunkTable, only: Option<Ino>) -> MetaResult<Self> {
+        let rows = match only {
+            Some(ino) => table.range(regular_file_chunk_prefix(ino).as_slice()..)?,
+            None => table.iter()?,
+        };
+        let mut cursor = Self {
+            rows,
+            only,
+            head: None,
+        };
+        cursor.advance()?;
+        Ok(cursor)
+    }
+
+    fn advance(&mut self) -> MetaResult<()> {
+        self.head = None;
+        if let Some((key, value)) = self.rows.next().transpose()? {
+            let bytes = key.value();
+            if self
+                .only
+                .is_some_and(|ino| !bytes.starts_with(&regular_file_chunk_prefix(ino)))
+            {
+                return Ok(());
+            }
+            let (ino, chunk) = decode_regular_file_chunk_key(bytes)?;
+            self.head = Some((encode_regular_file_chunk_key(ino, chunk), value));
+        }
+        Ok(())
+    }
+
+    fn compare_chunk(
+        &mut self,
+        key: &[u8; 16],
+        bytes: &[u8],
+        chunk: &RegularFileChunkState,
+    ) -> MetaResult<bool> {
+        let prefix = &key[..8];
+        let bound = key.as_slice();
+        let mut extra = false;
+        while let Some((key, value)) = &self.head {
+            if key.as_slice() >= bound {
+                break;
+            }
+            let state = decode_attr_chunk(value.value())?;
+            extra |= key.starts_with(prefix) && !state.slices.is_empty();
+            self.advance()?;
+        }
+        let Some((base_key, base_value)) = &self.head else {
+            return Ok(true);
+        };
+        if base_key != key {
+            return Ok(true);
+        }
+        // Identical bytes already passed the same decoder. Otherwise compare
+        // exactly the data fields used by regular_file_graph_signature.
+        if base_value.value() != bytes {
+            let other = decode_attr_chunk(base_value.value())?;
+            let data = |slice: &SliceRecord| (slice.range, slice.payload);
+            extra |= chunk
+                .slices
+                .values()
+                .map(data)
+                .ne(other.slices.values().map(data));
+        }
+        self.advance()?;
+        Ok(extra)
+    }
+}
+
+fn decode_attr_chunk(bytes: &[u8]) -> MetaResult<RegularFileChunkState> {
+    #[cfg(test)]
+    super::tests::GRAPH_ROWS_DECODED.set(super::tests::GRAPH_ROWS_DECODED.get() + 1);
+    decode(bytes)
+}
+
+/// Compare data signatures for ordinary attribute reads only. Snapshot import
+/// and lifecycle validation retain their independent full graph readers.
+pub(super) struct AttrGraphs {
+    overlay: ChunkTable,
+    base: ChunkTable,
+}
+
+impl AttrGraphs {
+    pub(super) fn open(txn: &ReadTransaction) -> MetaResult<Self> {
+        let storage = |e: redb::TableError| MetaError::Storage(e.to_string());
+        Ok(Self {
+            overlay: txn
+                .open_table(REGULAR_FILE_OVERLAY_TABLE)
+                .map_err(storage)?,
+            base: txn.open_table(REGULAR_FILE_BASE_TABLE).map_err(storage)?,
+        })
+    }
+
+    pub(super) fn differs(&self, ino: Ino) -> MetaResult<bool> {
+        let mut differs = false;
+        self.compare(Some(ino), |_| differs = true)?;
+        Ok(differs)
+    }
+
+    pub(super) fn divergent_inodes(&self) -> MetaResult<HashSet<Ino>> {
+        let mut inodes = HashSet::new();
+        self.compare(None, |ino| {
+            inodes.insert(ino);
+        })?;
+        Ok(inodes)
+    }
+
+    fn compare(&self, only: Option<Ino>, mut divergent: impl FnMut(Ino)) -> MetaResult<()> {
+        use redb::ReadableTableMetadata;
+
+        let Self { overlay, base } = self;
+        let mut current = AttrChunkRows::open(overlay, only)?;
+        if current.head.is_none() {
+            return Ok(());
+        }
+        // A conservative work heuristic, independent of correctness. Avoid one
+        // seek per inode when overlay rows are at least a quarter of base rows.
+        let dense = only.is_none() && overlay.len()? >= base.len()?.div_ceil(4);
+        let mut continuous = dense.then(|| AttrChunkRows::open(base, None)).transpose()?;
+        while let Some((key, _)) = &current.head {
+            let (ino, _) = decode_regular_file_chunk_key(key)?;
+            let prefix = regular_file_chunk_prefix(ino);
+            let mut scoped = None;
+            let mut differs = false;
+            let mut has_data = false;
+            while let Some((key, value)) = &current.head {
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                let chunk = decode_attr_chunk(value.value())?;
+                if !chunk.slices.is_empty() {
+                    has_data = true;
+                    let rows = match continuous.as_mut().or(scoped.as_mut()) {
+                        Some(rows) => rows,
+                        None => scoped.insert(AttrChunkRows::open(base, Some(ino))?),
+                    };
+                    differs |= rows.compare_chunk(key, value.value(), &chunk)?;
+                }
+                current.advance()?;
+            }
+            if has_data && let Some(rows) = continuous.as_mut().or(scoped.as_mut()) {
+                // Consume trailing base chunks even after a mismatch, so errors
+                // in the rest of this inode still propagate.
+                while let Some((key, value)) = &rows.head {
+                    if !key.starts_with(&prefix) {
+                        break;
+                    }
+                    differs |= !decode_attr_chunk(value.value())?.slices.is_empty();
+                    rows.advance()?;
+                }
+                if differs {
+                    divergent(ino);
+                }
+            }
+        }
+        if let Some(mut rows) = continuous {
+            while let Some((_, value)) = &rows.head {
+                decode_attr_chunk(value.value())?;
+                rows.advance()?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl RedbMetaEngine {
     pub(super) fn visit_regular_file_chunk_states_from_txn<F>(
         txn: &redb::ReadTransaction,
@@ -48,6 +224,8 @@ impl RedbMetaEngine {
             let (key, value) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
             let (ino, chunk_id) = decode_regular_file_chunk_key(key.value())?;
             let chunk_state: RegularFileChunkState = decode(value.value())?;
+            #[cfg(test)]
+            super::tests::GRAPH_ROWS_DECODED.set(super::tests::GRAPH_ROWS_DECODED.get() + 1);
             states.entry(ino).or_default().insert(chunk_id, chunk_state);
         }
         Ok(states)
@@ -126,6 +304,8 @@ impl RedbMetaEngine {
                 break;
             }
             let (_decoded_ino, chunk_id) = decode_regular_file_chunk_key(key.value())?;
+            #[cfg(test)]
+            super::tests::GRAPH_ROWS_DECODED.set(super::tests::GRAPH_ROWS_DECODED.get() + 1);
             chunks.insert(chunk_id, decode(value.value())?);
         }
         Ok(chunks)

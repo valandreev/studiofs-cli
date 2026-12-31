@@ -599,14 +599,14 @@ impl<'a> DataReader<'a> {
             }
             candidate_blocks.sort_unstable();
             candidate_blocks.dedup();
-            for block_index in candidate_blocks {
+            for (position, &block_index) in candidate_blocks.iter().enumerate() {
                 if planner.is_complete() {
                     break;
                 }
                 let source = Self::resolve_pending_overlay_block_source(
                     vfs,
                     ino,
-                    block_index,
+                    &candidate_blocks[position..],
                     pending_content_epoch,
                     resolved_regular_file_slices,
                     &mut pending_upload_index,
@@ -678,94 +678,59 @@ impl<'a> DataReader<'a> {
     fn resolve_pending_overlay_block_source(
         vfs: &StudioVfs,
         ino: Ino,
-        block_index: u32,
+        remaining: &[u32],
         pending_content_epoch: Option<u64>,
         resolved: Option<&[ResolvedSliceSpan]>,
         pending_upload_index: &mut Option<crate::vfs::overlay::PendingUploadCatalog>,
         requested: ReadRange,
     ) -> Option<PendingOverlayBlockSource> {
-        let mut source = Self::pending_overlay_block_source_from_index(
-            vfs,
-            ino,
-            block_index,
-            pending_content_epoch,
-            resolved,
-            pending_upload_index.as_ref(),
-            requested,
-        );
-        if source.is_none()
-            && pending_upload_index.is_none()
-            && vfs.cached_store.has_pending_uploads_for_ino(ino)
+        let block_index = *remaining.first()?;
+        // Only the prepared spans are immutable across the lazy queue lookup.
+        // Recheck live ownership each time, even for a previously rejected mapping.
+        let mut rejected_object = None;
+        let mut resolve = |catalog: Option<&crate::vfs::overlay::PendingUploadCatalog>| {
+            let (Some(epoch), Some(spans)) = (pending_content_epoch, resolved) else {
+                return vfs.pending_overlay_block_source(
+                    ino,
+                    block_index,
+                    pending_content_epoch,
+                    catalog,
+                );
+            };
+            let extent = vfs.pending_live_extent_record(ino, block_index, Some(epoch), catalog)?;
+            if rejected_object == Some(extent.object_id) {
+                return None;
+            }
+            if Self::resolved_slices_match_pending_extent(
+                vfs.block_size,
+                block_index,
+                extent.object_id,
+                spans,
+                requested,
+            ) {
+                Some(PendingOverlayBlockSource::Extent(extent.object_id))
+            } else {
+                rejected_object = Some(extent.object_id);
+                None
+            }
+        };
+        let source = resolve(pending_upload_index.as_ref());
+        if source.is_some()
+            || pending_upload_index.is_some()
+            || !vfs.cached_store.has_pending_uploads_for_ino(ino)
         {
-            *pending_upload_index = Some(vfs.snapshot_pending_upload_index_for_inode(ino));
-            source = Self::pending_overlay_block_source_from_index(
-                vfs,
-                ino,
-                block_index,
-                pending_content_epoch,
-                resolved,
-                pending_upload_index.as_ref(),
-                requested,
-            );
+            return source;
         }
-        source
-    }
 
-    fn pending_overlay_block_source_from_index(
-        vfs: &StudioVfs,
-        ino: Ino,
-        block_index: u32,
-        pending_content_epoch: Option<u64>,
-        resolved: Option<&[ResolvedSliceSpan]>,
-        pending_upload_index: Option<&crate::vfs::overlay::PendingUploadCatalog>,
-        requested: ReadRange,
-    ) -> Option<PendingOverlayBlockSource> {
-        if let (Some(epoch), Some(resolved)) = (pending_content_epoch, resolved) {
-            Self::pending_overlay_block_source_from_resolved(
-                vfs,
-                ino,
-                block_index,
-                epoch,
-                pending_upload_index,
-                resolved,
-                requested,
-            )
-        } else {
-            vfs.pending_overlay_block_source(
-                ino,
-                block_index,
-                pending_content_epoch,
-                pending_upload_index,
-            )
-        }
-    }
-
-    fn pending_overlay_block_source_from_resolved(
-        vfs: &StudioVfs,
-        ino: Ino,
-        block_index: u32,
-        pending_content_epoch: u64,
-        pending_upload_index: Option<&crate::vfs::overlay::PendingUploadCatalog>,
-        resolved: &[ResolvedSliceSpan],
-        requested: ReadRange,
-    ) -> Option<PendingOverlayBlockSource> {
-        let extent = vfs.pending_live_extent_record(
-            ino,
-            block_index,
-            Some(pending_content_epoch),
-            pending_upload_index,
-        )?;
-        if Self::resolved_slices_match_pending_extent(
-            vfs.block_size,
-            block_index,
-            extent.object_id,
-            resolved,
-            requested,
-        ) {
-            Some(PendingOverlayBlockSource::Extent(extent.object_id))
-        } else {
-            None
-        }
+        // Candidates are sorted and unique. Include the first block start even
+        // when the requested bytes begin partway through it.
+        let offset = |index: u32| u64::from(index) * u64::from(vfs.block_size);
+        let offsets = offset(block_index)..=offset(*remaining.last()?);
+        let ops = vfs
+            .cached_store
+            .snapshot_pending_uploads_in_range(ino, offsets);
+        *pending_upload_index = Some(crate::vfs::overlay::PendingUploadCatalog::from_ops(ops));
+        resolve(pending_upload_index.as_ref())
     }
 
     fn resolved_slices_match_pending_extent(
@@ -6559,6 +6524,52 @@ pub(super) mod tests {
             assert_eq!(written, 8);
             assert_eq!(&buffer, b"abXYefgh");
         });
+    }
+
+    #[test]
+    fn pending_descriptor_selection_recovers_partial_boundary_blocks_in_one_snapshot() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (_rt, vfs, _) = make_unstarted_test_vfs(&tmp, "pending-range");
+        let size = vfs.block_size;
+        let store = vfs.cached_store();
+        for index in 0..4 {
+            store.submit_upload(41, index * u64::from(size), 100 + index, 2);
+        }
+        store.submit_upload(41, u64::from(size), 201, 3);
+        let spans = [1, 2].map(|index| ResolvedSliceSpan {
+            chunk_id: ChunkId(0),
+            range: SliceRange::new(index * size, (index + 1) * size).unwrap(),
+            source: ResolvedSliceSource::Overlay,
+            slice_id: None,
+            slice_order: None,
+            payload: Some(PayloadRef::new_full(100 + u64::from(index), size)),
+        });
+        let requested = read_range(u64::from(size) + 7, 2 * u64::from(size) + 9);
+        let snapshots = || {
+            store
+                .cache_pipeline_metrics()
+                .upload_queue
+                .snapshot_pending_calls
+        };
+        let before = snapshots();
+        let mut catalog = None;
+        let blocks = [1, 2];
+        for (position, expected) in [101, 102].into_iter().enumerate() {
+            let source = DataReader::resolve_pending_overlay_block_source(
+                &vfs,
+                41,
+                &blocks[position..],
+                Some(2),
+                Some(&spans),
+                &mut catalog,
+                requested,
+            );
+            assert!(
+                matches!(source, Some(super::PendingOverlayBlockSource::Extent(id)) if id == expected)
+            );
+            assert_eq!(catalog.as_ref().unwrap().ops_for_inode(41).len(), 3);
+        }
+        assert_eq!(snapshots() - before, 1);
     }
 
     #[test]

@@ -6869,9 +6869,9 @@ impl StudioVfs {
 
         let pending_uploads: Vec<_> = {
             let deleted_inodes = self.state.upload.deleted_inodes.lock();
-            self.pending_uploads_snapshot()
+            self.cached_store
+                .snapshot_pending_uploads_for_inodes(inos)
                 .into_iter()
-                .filter(|op| inos.contains(&op.ino))
                 .map(|op| {
                     let deleted = deleted_inodes.contains(&op.ino);
                     (op, deleted)

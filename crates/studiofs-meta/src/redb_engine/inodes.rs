@@ -1,3 +1,4 @@
+use super::chunk_state::AttrGraphs;
 use super::*;
 
 const INODE_LIFECYCLE_SCHEMA_VERSION_KEY: &str = "inode_lifecycle_schema_version";
@@ -1639,18 +1640,6 @@ impl RedbMetaEngine {
         Self::collect_overlay_inode_attrs_from_tables(&current, &base, &tombstones)
     }
 
-    pub(super) fn resolve_attr_in_read_snapshot(
-        txn: &redb::ReadTransaction,
-        ino: Ino,
-        overlay_block_inodes: &HashSet<Ino>,
-        overlay_attr_inodes: &HashSet<Ino>,
-    ) -> MetaResult<InodeAttr> {
-        let prefer_current =
-            overlay_attr_inodes.contains(&ino) || overlay_block_inodes.contains(&ino);
-
-        Self::resolve_attr_with_preference_in_read_snapshot(txn, ino, prefer_current)
-    }
-
     pub(super) fn resolve_attr_with_preference_in_read_snapshot(
         txn: &redb::ReadTransaction,
         ino: Ino,
@@ -1679,6 +1668,50 @@ impl RedbMetaEngine {
     pub fn local_overlay_attr_inodes(&self) -> MetaResult<HashSet<Ino>> {
         let txn = self.begin_read_txn()?;
         Self::local_overlay_attr_inodes_from_txn(&txn)
+    }
+}
+
+struct AttrTables {
+    current: redb::ReadOnlyTable<u64, &'static [u8]>,
+    base: redb::ReadOnlyTable<u64, &'static [u8]>,
+    tombstones: redb::ReadOnlyTable<u64, u8>,
+}
+
+impl AttrTables {
+    fn open(txn: &ReadTransaction) -> MetaResult<Self> {
+        fn open_table<V: redb::Value + 'static>(
+            txn: &ReadTransaction,
+            definition: TableDefinition<u64, V>,
+        ) -> MetaResult<redb::ReadOnlyTable<u64, V>> {
+            #[cfg(test)]
+            super::tests::ATTR_TABLE_OPENS.set(super::tests::ATTR_TABLE_OPENS.get() + 1);
+            txn.open_table(definition)
+                .map_err(|e| MetaError::Storage(e.to_string()))
+        }
+
+        Ok(Self {
+            current: open_table(txn, INODES_TABLE)?,
+            base: open_table(txn, BASE_INODES_TABLE)?,
+            tombstones: open_table(txn, INODE_TOMBSTONES_TABLE)?,
+        })
+    }
+
+    fn resolve(
+        &self,
+        ino: Ino,
+        graph_differs: impl FnOnce() -> MetaResult<bool>,
+    ) -> MetaResult<InodeAttr> {
+        if self.tombstones.get(ino)?.is_some() {
+            return Err(MetaError::InodeNotFound(ino));
+        }
+        let current = self.current.get(ino)?;
+        let base = self.base.get(ino)?;
+        let current = current.as_ref().map(|value| value.value());
+        let base = base.as_ref().map(|value| value.value());
+        // Keep graph errors observable exactly when attribute comparison falls through.
+        let prefer_current =
+            RedbMetaEngine::attr_differs_from_base(current, base) || graph_differs()?;
+        RedbMetaEngine::resolve_attr_from_opened_values(base, current, ino, prefer_current)
     }
 }
 
@@ -1761,8 +1794,7 @@ impl MetaInodes for RedbMetaEngine {
 
     fn get_attr(&self, ino: Ino) -> MetaResult<InodeAttr> {
         let txn = self.begin_read_txn()?;
-        let prefer_current = Self::prefer_current_attr_for_inode_from_txn(&txn, ino)?;
-        Self::resolve_attr_with_preference_in_read_snapshot(&txn, ino, prefer_current)
+        AttrTables::open(&txn)?.resolve(ino, || AttrGraphs::open(&txn)?.differs(ino))
     }
 
     fn path_snapshot(&self) -> MetaResult<Box<dyn crate::engine::PathReadSnapshot>> {
@@ -1790,55 +1822,11 @@ impl MetaInodes for RedbMetaEngine {
             return Ok(Vec::new());
         }
         let txn = self.begin_read_txn()?;
-        let current = txn
-            .open_table(INODES_TABLE)
-            .map_err(|e| MetaError::Storage(e.to_string()))?;
-        let base = txn
-            .open_table(BASE_INODES_TABLE)
-            .map_err(|e| MetaError::Storage(e.to_string()))?;
-        let tombstones = txn
-            .open_table(INODE_TOMBSTONES_TABLE)
-            .map_err(|e| MetaError::Storage(e.to_string()))?;
-        let overlay_chunks = txn
-            .open_table(REGULAR_FILE_OVERLAY_TABLE)
-            .map_err(|e| MetaError::Storage(e.to_string()))?;
-        let base_chunks = txn
-            .open_table(REGULAR_FILE_BASE_TABLE)
-            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let tables = AttrTables::open(&txn)?;
+        let graphs = AttrGraphs::open(&txn)?;
         let mut attrs = Vec::with_capacity(inos.len());
         for &ino in inos {
-            if tombstones
-                .get(ino)
-                .map_err(|e| MetaError::Storage(e.to_string()))?
-                .is_some()
-            {
-                continue;
-            }
-            let current = current
-                .get(ino)
-                .map_err(|e| MetaError::Storage(e.to_string()))?;
-            let base = base
-                .get(ino)
-                .map_err(|e| MetaError::Storage(e.to_string()))?;
-            let attr_overlay = Self::attr_differs_from_base(
-                current.as_ref().map(|value| value.value()),
-                base.as_ref().map(|value| value.value()),
-            );
-            let prefer_current = if attr_overlay {
-                true
-            } else {
-                Self::regular_file_overlay_differs_from_base_in_opened_tables(
-                    &overlay_chunks,
-                    &base_chunks,
-                    ino,
-                )?
-            };
-            match Self::resolve_attr_from_opened_values(
-                base.as_ref().map(|value| value.value()),
-                current.as_ref().map(|value| value.value()),
-                ino,
-                prefer_current,
-            ) {
+            match tables.resolve(ino, || graphs.differs(ino)) {
                 Ok(attr) => attrs.push(attr),
                 Err(MetaError::InodeNotFound(_)) => continue,
                 Err(err) => return Err(err),
@@ -1896,14 +1884,16 @@ impl MetaInodes for RedbMetaEngine {
 
     fn list_inode_attrs(&self) -> MetaResult<Vec<InodeAttr>> {
         let txn = self.begin_read_txn()?;
-        let overlay_block_inodes = Self::local_overlay_inodes_from_txn(&txn)?;
-        let overlay_attr_inodes = Self::local_overlay_attr_inodes_from_txn(&txn)?;
+        let overlay_block_inodes = AttrGraphs::open(&txn)?.divergent_inodes()?;
+        let tables = AttrTables::open(&txn)?;
+        let overlay_attr_inodes = Self::collect_overlay_inode_attrs_from_tables(
+            &tables.current,
+            &tables.base,
+            &tables.tombstones,
+        )?;
 
         let mut inos = std::collections::BTreeSet::new();
-        for table_def in [BASE_INODES_TABLE, INODES_TABLE] {
-            let table = txn
-                .open_table(table_def)
-                .map_err(|e| MetaError::Storage(e.to_string()))?;
+        for table in [&tables.base, &tables.current] {
             for row in table
                 .iter()
                 .map_err(|e| MetaError::Storage(e.to_string()))?
@@ -1915,11 +1905,14 @@ impl MetaInodes for RedbMetaEngine {
 
         let mut attrs = Vec::with_capacity(inos.len());
         for ino in inos {
-            match Self::resolve_attr_in_read_snapshot(
-                &txn,
+            let prefer_current =
+                overlay_attr_inodes.contains(&ino) || overlay_block_inodes.contains(&ino);
+            match Self::resolve_attr_from_opened_tables(
+                &tables.base,
+                &tables.current,
+                &tables.tombstones,
                 ino,
-                &overlay_block_inodes,
-                &overlay_attr_inodes,
+                prefer_current,
             ) {
                 Ok(attr) => attrs.push(attr),
                 Err(MetaError::InodeNotFound(_)) => {}

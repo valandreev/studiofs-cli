@@ -439,15 +439,21 @@ where
 
     /// Log a periodic summary line for upload pipeline health.
     pub fn log_stats(&self, pending: usize, pending_age_p95_ms: u64, pending_age_max_ms: u64) {
+        self.log_stats_with_ages(pending, || (pending_age_p95_ms, pending_age_max_ms));
+    }
+
+    pub(crate) fn log_stats_with_ages(&self, pending: usize, sample: impl FnOnce() -> (u64, u64)) {
         if upload_log_is_idle(pending, self.aimd.in_flight()) {
             return;
         }
+        // Let the actual debug callsite filter the scan. Both fields share one sample.
+        let ages = std::cell::LazyCell::new(sample);
         debug!(
             window = format!("{:.1}", self.aimd.window()),
             inflight = self.aimd.in_flight(),
             pending,
-            pending_age_p95_ms,
-            pending_age_max_ms,
+            pending_age_p95_ms = ages.0,
+            pending_age_max_ms = ages.1,
             "upload: {}",
             self.metrics,
         );
@@ -540,6 +546,33 @@ mod tests {
             upload_retry_max_ms: 1,
             upload_request_timeout_secs: 5,
             ..VfsConfig::default()
+        }
+    }
+
+    #[test]
+    fn pending_descriptor_selection_samples_ages_only_for_active_debug_events() {
+        let scheduler = UploadScheduler::new(
+            Arc::new(NonRetryableUploadStore {
+                attempts: AtomicU64::new(0),
+            }),
+            AimdConfig::upload_default(),
+            &upload_test_config(),
+        );
+        for (level, expected) in [(tracing::Level::INFO, 0), (tracing::Level::DEBUG, 1)] {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(level)
+                .with_writer(std::io::sink)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                let mut samples = 0;
+                for pending in [0, 4] {
+                    scheduler.log_stats_with_ages(pending, || {
+                        samples += 1;
+                        (7, 9)
+                    });
+                }
+                assert_eq!(samples, expected);
+            });
         }
     }
 
