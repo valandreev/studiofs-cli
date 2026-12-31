@@ -19,11 +19,10 @@
 
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use std::collections::{BinaryHeap, HashMap, HashSet};
-#[cfg(test)]
-use std::sync::Arc;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 use studiofs_meta::types::Ino;
 
@@ -979,18 +978,13 @@ mod tests {
 
 /// State for a directory whose children are being accessed.
 struct DirPrefetchState {
-    /// All regular-file child inodes from readdir.
-    children: Vec<Ino>,
-    /// How many children we've seen accessed (open/read).
+    index: FrameSequenceIndex,
     seen: usize,
-    /// Which children have been observed through a real foreground access.
-    accessed: HashSet<Ino>,
-    /// Which children have already been scheduled for prefetch.
-    prefetched: HashSet<Ino>,
-    /// Contiguous frame-sequence runs in numeric order.
-    sequences: Vec<Vec<Ino>>,
-    /// child ino -> position inside `sequences`.
-    sequence_positions: HashMap<Ino, FrameSequencePosition>,
+    /// Disjoint available intervals keyed by exclusive end, initially one
+    /// interval spanning both listing order and all numeric runs.
+    available: BTreeMap<usize, usize>,
+    #[cfg(test)]
+    checks: usize,
     /// Stable generation stamp for the current readdir child set.
     readdir_touch: u64,
     /// Monotonic access stamp used for bounded LRU-style eviction.
@@ -1029,16 +1023,84 @@ struct FrameSequenceMember {
     ino: Ino,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct FrameSequencePosition {
-    sequence_idx: usize,
-    member_idx: usize,
+#[derive(Debug, Default)]
+struct ChildPositions {
+    // Listing slot followed by numeric slot when applicable. Aliases can
+    // contribute extra slots, all retired together by inode.
+    slots: smallvec::SmallVec<[usize; 2]>,
+    sequence_end: Option<usize>,
+    accessed: bool,
 }
 
 #[derive(Debug, Default)]
 struct FrameSequenceIndex {
-    sequences: Vec<Vec<Ino>>,
-    positions: HashMap<Ino, FrameSequencePosition>,
+    order: Vec<Ino>,
+    listing_len: usize,
+    positions: HashMap<Ino, ChildPositions>,
+}
+
+impl DirPrefetchState {
+    fn retire(&mut self, ino: Ino) {
+        for &slot in &self.index.positions[&ino].slots {
+            let Some((&end, &start)) = self.available.range(slot + 1..).next() else {
+                continue;
+            };
+            if start > slot {
+                continue;
+            }
+            self.available.remove(&end);
+            if start < slot {
+                self.available.insert(slot, start);
+            }
+            if slot + 1 < end {
+                self.available.insert(end, slot + 1);
+            }
+        }
+    }
+
+    fn release(&mut self, ino: Ino) {
+        let child = &self.index.positions[&ino];
+        if child.accessed {
+            return;
+        }
+        for &slot in &child.slots {
+            let start = self.available.remove(&slot).unwrap_or(slot);
+            if let Some((_, right)) = self.available.range_mut(slot + 1..).next()
+                && *right == slot + 1
+            {
+                *right = start;
+            } else {
+                self.available.insert(slot + 1, start);
+            }
+        }
+    }
+}
+
+/// A single block-zero prediction. Dropping a declined or cancelled batch
+/// restores its slots only in the generation which issued it.
+#[derive(Debug)]
+pub(crate) struct SiblingReservation {
+    tracker: Weak<DirAccessTracker>,
+    dir: Ino,
+    generation: u64,
+    pub(crate) ino: Ino,
+}
+
+impl SiblingReservation {
+    pub(crate) fn complete(mut self) {
+        self.tracker = Weak::new();
+    }
+}
+
+impl Drop for SiblingReservation {
+    fn drop(&mut self) {
+        if let Some(tracker) = self.tracker.upgrade()
+            && let Some(mut state) = tracker.dirs.get_mut(&self.dir)
+            && state.readdir_touch == self.generation
+        {
+            state.release(self.ino);
+        }
+    }
 }
 
 fn parse_frame_sequence_member<'a>(
@@ -1077,7 +1139,19 @@ fn parse_frame_sequence_member<'a>(
 
 fn build_sequence_index<'a>(entries: &[DirAccessEntry<'a>]) -> FrameSequenceIndex {
     let mut groups: HashMap<FrameSequenceKey<'a>, Vec<FrameSequenceMember>> = HashMap::new();
+    let mut index = FrameSequenceIndex {
+        listing_len: entries.len(),
+        order: Vec::with_capacity(entries.len()),
+        positions: HashMap::with_capacity(entries.len()),
+    };
     for entry in entries {
+        index
+            .positions
+            .entry(entry.ino)
+            .or_default()
+            .slots
+            .push(index.order.len());
+        index.order.push(entry.ino);
         if let Some((key, number)) = parse_frame_sequence_member(entry) {
             groups.entry(key).or_default().push(FrameSequenceMember {
                 number,
@@ -1086,7 +1160,6 @@ fn build_sequence_index<'a>(entries: &[DirAccessEntry<'a>]) -> FrameSequenceInde
         }
     }
 
-    let mut index = FrameSequenceIndex::default();
     for members in groups.values_mut() {
         if members.len() < 2 {
             continue;
@@ -1101,21 +1174,16 @@ fn build_sequence_index<'a>(entries: &[DirAccessEntry<'a>]) -> FrameSequenceInde
             }
 
             if run_end - run_start >= 2 {
-                let sequence_idx = index.sequences.len();
-                let sequence: Vec<Ino> = members[run_start..run_end]
-                    .iter()
-                    .map(|member| member.ino)
-                    .collect();
-                for (member_idx, &ino) in sequence.iter().enumerate() {
-                    index.positions.insert(
-                        ino,
-                        FrameSequencePosition {
-                            sequence_idx,
-                            member_idx,
-                        },
-                    );
+                let end = index.order.len() + (run_end - run_start);
+                for member in &members[run_start..run_end] {
+                    let child = index
+                        .positions
+                        .get_mut(&member.ino)
+                        .expect("registered child");
+                    child.slots.push(index.order.len());
+                    child.sequence_end = Some(end);
+                    index.order.push(member.ino);
                 }
-                index.sequences.push(sequence);
             }
             run_start = run_end;
         }
@@ -1205,7 +1273,7 @@ impl DirAccessTracker {
                 if let Some((_, victim)) = self.dirs.remove_if(&victim_dir, |_, state| {
                     state.last_touch == observed_last_touch
                 }) {
-                    for child in &victim.children {
+                    for child in victim.index.positions.keys() {
                         self.remove_child_mapping_if_same(
                             *child,
                             (victim_dir, victim.readdir_touch),
@@ -1267,28 +1335,30 @@ impl DirAccessTracker {
         if let Some((_, prev)) = self.dirs.remove(&dir_ino) {
             #[cfg(test)]
             self.invoke_test_hook();
-            for child in &prev.children {
+            for child in prev.index.positions.keys() {
                 self.remove_child_mapping_if_same(*child, (dir_ino, prev.readdir_touch));
             }
         }
-        let children: Vec<Ino> = entries.iter().map(|entry| entry.ino).collect();
-        let sequence_index = build_sequence_index(&entries);
+        let index = build_sequence_index(&entries);
+        let mut available = BTreeMap::new();
+        if !index.order.is_empty() {
+            available.insert(index.order.len(), 0);
+        }
         self.dirs.insert(
             dir_ino,
             DirPrefetchState {
-                children: children.clone(),
+                index,
                 seen: 0,
-                accessed: HashSet::new(),
-                prefetched: HashSet::new(),
-                sequences: sequence_index.sequences,
-                sequence_positions: sequence_index.positions,
+                available,
+                #[cfg(test)]
+                checks: 0,
                 readdir_touch: touch,
                 last_touch: touch,
             },
         );
         // Register reverse mappings for the latest child set.
-        for &child in &children {
-            self.child_to_dir.insert(child, (dir_ino, touch));
+        for entry in entries {
+            self.child_to_dir.insert(entry.ino, (dir_ino, touch));
         }
         self.evict_lru_if_needed();
     }
@@ -1304,10 +1374,22 @@ impl DirAccessTracker {
 
     /// Called when a child inode is read, with an upper bound on returned inodes.
     pub fn on_child_read_limited(&self, child_ino: Ino, limit: usize) -> Vec<Ino> {
+        self.select(child_ino, limit, |_, _, ino| ino)
+    }
+
+    pub(crate) fn reserve(self: &Arc<Self>, child: Ino, limit: usize) -> Vec<SiblingReservation> {
+        self.select(child, limit, |dir, generation, ino| SiblingReservation {
+            tracker: Arc::downgrade(self),
+            dir,
+            generation,
+            ino,
+        })
+    }
+
+    fn select<T>(&self, child_ino: Ino, limit: usize, make: impl Fn(Ino, u64, Ino) -> T) -> Vec<T> {
         if limit == 0 {
             return Vec::new();
         }
-
         let (dir_ino, mapping_touch) = match self.child_to_dir.get(&child_ino) {
             Some(v) => *v,
             None => return Vec::new(),
@@ -1330,56 +1412,44 @@ impl DirAccessTracker {
         }
         state.last_touch = touch;
 
-        // Already counted this foreground access? Skip.
-        if !state.accessed.insert(child_ino) {
+        let Some(child) = state.index.positions.get_mut(&child_ino) else {
+            return Vec::new();
+        };
+        if child.accessed {
             return Vec::new();
         }
-
-        if let Some(position) = state.sequence_positions.get(&child_ino).copied() {
-            let Some(sequence) = state.sequences.get(position.sequence_idx) else {
+        child.accessed = true;
+        let sequence = child
+            .sequence_end
+            .map(|end| (child.slots.last().copied().expect("frame slot") + 1, end));
+        state.retire(child_ino);
+        let (start, end) = if let Some(bounds) = sequence {
+            bounds
+        } else {
+            state.seen += 1;
+            if state.seen < self.threshold {
                 return Vec::new();
-            };
-            let Some(successors) = sequence.get(position.member_idx.saturating_add(1)..) else {
-                return Vec::new();
-            };
-            // `accessed` contains prior foreground reads from this immutable
-            // readdir snapshot; avoid warming files the caller already touched.
-            let to_prefetch: Vec<Ino> = successors
-                .iter()
-                .copied()
-                .filter(|ino| !state.accessed.contains(ino) && !state.prefetched.contains(ino))
-                .take(limit)
-                .collect();
-            for &ino in &to_prefetch {
-                state.prefetched.insert(ino);
             }
-            return to_prefetch;
+            (0, state.index.listing_len)
+        };
+        let mut result = Vec::new();
+        while result.len() < limit && start < end {
+            let Some((_, &first)) = state.available.range(start + 1..).next() else {
+                break;
+            };
+            let slot = first.max(start);
+            if slot >= end {
+                break;
+            }
+            #[cfg(test)]
+            {
+                state.checks += 1;
+            }
+            let ino = state.index.order[slot];
+            state.retire(ino);
+            result.push(make(dir_ino, mapping_touch, ino));
         }
-
-        state.seen += 1;
-
-        // Not enough children read yet — don't prefetch.
-        if state.seen < self.threshold {
-            return Vec::new();
-        }
-
-        // Threshold met: return all un-prefetched children.
-        // `children` is the original readdir snapshot, so accessed children
-        // remain present here even after foreground reads.
-        let to_prefetch: Vec<Ino> = state
-            .children
-            .iter()
-            .filter(|ino| !state.accessed.contains(ino) && !state.prefetched.contains(ino))
-            .copied()
-            .take(limit)
-            .collect();
-
-        // Mark them all as prefetched.
-        for &ino in &to_prefetch {
-            state.prefetched.insert(ino);
-        }
-
-        to_prefetch
+        result
     }
 
     /// Remove all state for a directory (e.g. when it is deleted).
@@ -1387,7 +1457,7 @@ impl DirAccessTracker {
         if let Some((_, state)) = self.dirs.remove(&dir_ino) {
             #[cfg(test)]
             self.invoke_test_hook();
-            for child in &state.children {
+            for child in state.index.positions.keys() {
                 self.remove_child_mapping_if_same(*child, (dir_ino, state.readdir_touch));
             }
         }
@@ -1417,6 +1487,102 @@ impl DirAccessTracker {
 #[cfg(test)]
 mod dir_prefetch_tests {
     use super::*;
+
+    #[test]
+    fn perf05_order_and_candidate_budget() {
+        for suffix in ["exr", "dpx", "txt"] {
+            for limit in [1, 2, 8] {
+                for reverse in [false, true] {
+                    let tracker = DirAccessTracker::new(2);
+                    let generic = suffix == "txt";
+                    let names: Vec<_> = (0..48u8)
+                        .map(|i| {
+                            if generic {
+                                format!(
+                                    "clip-{}{}.txt",
+                                    char::from(b'a' + i / 24),
+                                    char::from(b'a' + i % 24)
+                                )
+                            } else {
+                                format!("clip_{:04}.{suffix}", i + i / 24)
+                            }
+                        })
+                        .collect();
+                    tracker.on_readdir_entries(
+                        100,
+                        names
+                            .iter()
+                            .enumerate()
+                            .map(|(i, name)| DirAccessEntry::new(i as Ino + 1, name.as_bytes()))
+                            .collect(),
+                    );
+                    let mut used = HashSet::new();
+                    {
+                        let state = tracker.dirs.get(&100).unwrap();
+                        let slots = if generic { 48 } else { 96 };
+                        assert_eq!(state.index.order.len(), slots);
+                        assert_eq!(state.index.positions.len(), 48);
+                        assert_eq!(
+                            state
+                                .index
+                                .positions
+                                .values()
+                                .map(|child| child.slots.len())
+                                .sum::<usize>(),
+                            slots
+                        );
+                        assert_eq!(state.available.len(), 1);
+                    }
+                    for step in 1..=48 {
+                        let ino = if reverse { 49 - step } else { step };
+                        used.insert(ino);
+                        let range = if generic {
+                            1..=48
+                        } else {
+                            ino + 1..=if ino <= 24 { 24 } else { 48 }
+                        };
+                        let expected: Vec<_> = range
+                            .filter(|i| !used.contains(i))
+                            .take(if generic && step == 1 { 0 } else { limit })
+                            .collect();
+                        used.extend(&expected);
+                        assert_eq!(tracker.on_child_read_limited(ino, limit), expected);
+                        assert!(tracker.on_child_read_limited(ino, limit).is_empty());
+                        let mut state = tracker.dirs.get_mut(&100).unwrap();
+                        assert_eq!(
+                            std::mem::take(&mut state.checks),
+                            expected.len(),
+                            "{suffix}, limit {limit}, reverse {reverse}, step {step}"
+                        );
+                        assert!(state.available.len() <= state.index.order.len());
+                    }
+                    assert!(tracker.dirs.get(&100).unwrap().available.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn perf05_generic_retry_preserves_order_and_generation() {
+        let tracker = Arc::new(DirAccessTracker::new(1));
+        tracker.on_readdir(100, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut pending = tracker.reserve(8, 3);
+        assert_eq!(
+            pending.iter().map(|r| r.ino).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(tracker.reserve(8, 3).is_empty());
+        assert_eq!(tracker.on_child_read_limited(7, 1), vec![4]);
+        pending.remove(1).complete();
+        drop(pending);
+        assert_eq!(tracker.on_child_read_limited(6, 2), vec![1, 3]);
+        let old = tracker.reserve(1, 1);
+        assert_eq!(old[0].ino, 5);
+        tracker.on_readdir(100, vec![5, 6, 7]);
+        assert_eq!(tracker.on_child_read_limited(7, 1), vec![5]);
+        drop(old);
+        assert!(tracker.on_child_read(6).is_empty());
+    }
 
     #[test]
     fn test_no_prefetch_before_threshold() {
@@ -1876,8 +2042,7 @@ mod dir_prefetch_tests {
             .collect();
 
         let index = build_sequence_index(&entries);
-        let stored_successor_slots: usize =
-            index.sequences.iter().map(|sequence| sequence.len()).sum();
+        let stored_successor_slots: usize = index.order.len() - index.listing_len;
 
         assert!(
             stored_successor_slots <= entries.len(),
