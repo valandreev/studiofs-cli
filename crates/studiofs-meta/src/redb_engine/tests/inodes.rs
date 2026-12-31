@@ -468,3 +468,102 @@ fn test_decr_counter_unset() {
     let v = engine.decr_counter("noexist", 42).unwrap();
     assert_eq!(v, 0);
 }
+
+thread_local! {
+    pub(super) static ATTR_TABLE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static GRAPH_ROWS_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn ordinary_attr_reads_preserve_precedence_order_and_deletion() {
+    let source = temp_engine();
+    let mut changed = source
+        .create_file(ROOT_INO, b"changed", 1, 2, 0o644)
+        .unwrap();
+    let gone = source.create_file(ROOT_INO, b"gone", 1, 2, 0o644).unwrap();
+    let engine = temp_engine();
+    engine
+        .import_snapshot(&source.export_snapshot().unwrap())
+        .unwrap();
+    changed.mode = 0o600;
+    engine.set_attr(&changed).unwrap();
+    engine.unlink(ROOT_INO, b"gone").unwrap();
+    let local = engine.create_file(ROOT_INO, b"local", 1, 2, 0o640).unwrap();
+    let base = InodeAttr::new_file(42, ROOT_INO, 1, 2, 0o444);
+    engine
+        .apply_replica_events_to_base(&[MetaEvent::SetAttr { attr: base.clone() }])
+        .unwrap();
+    assert!(matches!(engine.get_attr(gone.ino), Err(MetaError::InodeNotFound(i)) if i == gone.ino));
+    let expected = vec![
+        engine.get_attr(ROOT_INO).unwrap(),
+        changed.clone(),
+        local.clone(),
+        base.clone(),
+    ];
+    for attr in &expected {
+        assert_eq!(engine.get_attr(attr.ino).unwrap(), *attr);
+    }
+    assert_eq!(engine.list_inode_attrs().unwrap(), expected);
+    assert_eq!(
+        engine
+            .get_attrs_batch(&[42, gone.ino, local.ino, 99, changed.ino, 42])
+            .unwrap(),
+        vec![base.clone(), local, changed, base]
+    );
+}
+
+#[test]
+fn ordinary_attr_reads_bound_clean_work_and_compare_nonempty_overlay() {
+    let engine = temp_engine();
+    let mut file = engine.create_file(ROOT_INO, b"file", 1, 2, 0o644).unwrap();
+    file.size = 4096;
+    engine.set_attr(&file).unwrap();
+    engine
+        .stage_payload_slice(file.ino, 0, &PayloadRef::new_partial(11, 4096))
+        .unwrap();
+    assert!(
+        engine
+            .mark_regular_file_overlay_object_uploaded_if_matches(file.ino, 0, 11)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .publish_regular_file_overlay_to_base_if_matches(file.ino, 0)
+            .unwrap()
+    );
+    let published = engine.get_attr(file.ino).unwrap();
+    engine
+        .apply_replica_events_to_base(&[MetaEvent::SetAttr {
+            attr: published.clone(),
+        }])
+        .unwrap();
+    let root = engine.get_attr(ROOT_INO).unwrap();
+    GRAPH_ROWS_DECODED.set(0);
+    ATTR_TABLE_OPENS.set(0);
+    assert_eq!(
+        engine.list_inode_attrs().unwrap(),
+        [root.clone(), published.clone()]
+    );
+    let list = (GRAPH_ROWS_DECODED.replace(0), ATTR_TABLE_OPENS.replace(0));
+    assert_eq!(engine.get_attr(file.ino).unwrap(), published);
+    let point = (GRAPH_ROWS_DECODED.replace(0), ATTR_TABLE_OPENS.replace(0));
+    assert_eq!(
+        engine.get_attrs_batch(&[file.ino, ROOT_INO]).unwrap(),
+        [published.clone(), root.clone()]
+    );
+    let batch = (GRAPH_ROWS_DECODED.replace(0), ATTR_TABLE_OPENS.replace(0));
+    assert_eq!([list, point, batch], [(0, 3); 3]);
+
+    engine
+        .stage_payload_slice(file.ino, 0, &PayloadRef::new_partial(12, 4096))
+        .unwrap();
+    assert!(engine.local_overlay_inodes().unwrap().contains(&file.ino));
+    GRAPH_ROWS_DECODED.set(0);
+    assert_eq!(
+        engine.list_inode_attrs().unwrap(),
+        [root, published.clone()]
+    );
+    assert_eq!(GRAPH_ROWS_DECODED.replace(0), 2);
+    assert_eq!(engine.get_attr(file.ino).unwrap(), published);
+    assert_eq!(engine.get_attrs_batch(&[file.ino]).unwrap(), [published]);
+}

@@ -48,6 +48,8 @@ impl RedbMetaEngine {
             let (key, value) = row.map_err(|e| MetaError::Storage(e.to_string()))?;
             let (ino, chunk_id) = decode_regular_file_chunk_key(key.value())?;
             let chunk_state: RegularFileChunkState = decode(value.value())?;
+            #[cfg(test)]
+            super::tests::GRAPH_ROWS_DECODED.set(super::tests::GRAPH_ROWS_DECODED.get() + 1);
             states.entry(ino).or_default().insert(chunk_id, chunk_state);
         }
         Ok(states)
@@ -126,6 +128,8 @@ impl RedbMetaEngine {
                 break;
             }
             let (_decoded_ino, chunk_id) = decode_regular_file_chunk_key(key.value())?;
+            #[cfg(test)]
+            super::tests::GRAPH_ROWS_DECODED.set(super::tests::GRAPH_ROWS_DECODED.get() + 1);
             chunks.insert(chunk_id, decode(value.value())?);
         }
         Ok(chunks)
