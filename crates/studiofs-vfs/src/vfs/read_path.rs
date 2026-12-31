@@ -30,6 +30,7 @@ use tracing::{debug, error, info, trace, warn};
 type ReadRange = IntervalRange;
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 enum ReadSegmentSource {
     Dirty { data: Bytes, block_offset: u64 },
     LocalPayload { object_id: u64, data_offset: u32 },
@@ -41,6 +42,7 @@ enum ReadSegmentSource {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 struct ReadSegment {
     range: ReadRange,
     source: ReadSegmentSource,
@@ -99,7 +101,72 @@ impl ReadClaimBuffers {
     }
 }
 
+/// The proof belongs to this immutable graph and travels with its cache entry.
+/// Locally stable snapshots can share the cache but never establish this proof.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReadSlices<T = Arc<[ResolvedSliceSpan]>> {
+    spans: T,
+    ordered_base: bool,
+}
+
+impl From<Arc<[ResolvedSliceSpan]>> for ReadSlices {
+    fn from(spans: Arc<[ResolvedSliceSpan]>) -> Self {
+        Self {
+            spans,
+            ordered_base: false,
+        }
+    }
+}
+
+impl ReadSlices {
+    fn view(&self) -> ReadSlices<&[ResolvedSliceSpan]> {
+        ReadSlices {
+            spans: &self.spans,
+            ordered_base: self.ordered_base,
+        }
+    }
+
+    fn published(spans: Arc<[ResolvedSliceSpan]>) -> Self {
+        let ordered_base = Self::is_ordered_base(&spans);
+        Self {
+            spans,
+            ordered_base,
+        }
+    }
+
+    fn is_ordered_base(spans: &[ResolvedSliceSpan]) -> bool {
+        let mut previous_end = 0;
+        spans.iter().all(|span| {
+            let range = match span.source {
+                ResolvedSliceSource::Base => validated_mapping(span).ok().map(|(range, _)| range),
+                ResolvedSliceSource::Hole | ResolvedSliceSource::BaseTombstone
+                    if span.payload.is_none() && span.range.end <= DEFAULT_CHUNK_SIZE =>
+                {
+                    span.chunk_id
+                        .0
+                        .checked_mul(u64::from(DEFAULT_CHUNK_SIZE))
+                        .and_then(|base| {
+                            ReadRange::new(
+                                base.checked_add(span.range.start.into())?,
+                                base.checked_add(span.range.end.into())?,
+                            )
+                        })
+                }
+                _ => None,
+            };
+            let Some(range) = range else { return false };
+            let ordered = range.start() >= previous_end;
+            previous_end = range.end();
+            ordered
+        })
+    }
+}
+
 struct ReadDataPlanner {
+    #[cfg(test)]
+    span_visits: usize,
+    #[cfg(test)]
+    interval_visits: usize,
     requested: ReadRange,
     unresolved: ReadRangeList,
     segments: Vec<ReadSegment>,
@@ -150,6 +217,10 @@ impl ReadDataPlanner {
         let requested = ReadRange::new(offset, read_end)?;
         Some(Self {
             requested,
+            #[cfg(test)]
+            span_visits: 0,
+            #[cfg(test)]
+            interval_visits: 0,
             unresolved: smallvec![requested],
             segments: Vec::new(),
             claim_buffers: ReadClaimBuffers::new(),
@@ -161,6 +232,10 @@ impl ReadDataPlanner {
     }
 
     fn claim_range(&mut self, candidate: ReadRange) {
+        #[cfg(test)]
+        {
+            self.interval_visits += self.unresolved.len();
+        }
         Self::claim_unresolved_ranges(&mut self.unresolved, candidate, &mut self.claim_buffers);
     }
 
@@ -168,6 +243,82 @@ impl ReadDataPlanner {
     fn claim_resolved_metadata(mut self, resolved: &[ResolvedSliceSpan]) -> Self {
         self.claim_resolved_metadata_in_place(resolved).unwrap();
         self
+    }
+
+    fn claim_prepared(&mut self, snapshot: ReadSlices<&[ResolvedSliceSpan]>) -> VfsResult<()> {
+        let resolved = snapshot.spans;
+        if !snapshot.ordered_base {
+            return self.claim_resolved_metadata_in_place(resolved);
+        }
+
+        // The entire window was validated before admission. Its absolute ends
+        // increase, so a seek can skip the prefix, including any explicit holes.
+        let Some(first_gap) = self.unresolved.first() else {
+            return Ok(());
+        };
+        let first = resolved.partition_point(|span| {
+            #[cfg(test)]
+            {
+                self.span_visits += 1;
+            }
+            chunk_start_offset(span.chunk_id, DEFAULT_CHUNK_SIZE) + u64::from(span.range.end)
+                <= first_gap.start()
+        });
+        // Subtraction preserves ordered, disjoint gaps, even when earlier
+        // sources competed for the same bytes. Never revisit their ownership.
+        // Keep a mapping at the cursor if it extends across a claimed region.
+        let spans = resolved[first..].iter();
+        #[cfg(test)]
+        let spans = spans.inspect(|_| self.span_visits += 1);
+        let mut bases = spans
+            .take_while(|span| {
+                chunk_start_offset(span.chunk_id, DEFAULT_CHUNK_SIZE) + u64::from(span.range.start)
+                    < self.requested.end()
+            })
+            .filter(|span| span.source == ResolvedSliceSource::Base)
+            .peekable();
+        for gap in self.unresolved.drain(..) {
+            let mut cursor = gap.start();
+            while let Some(span) = bases.peek() {
+                #[cfg(test)]
+                {
+                    self.interval_visits += 1;
+                }
+                let (range, mut payload) = validated_mapping(span)?;
+                if range.start() >= gap.end() {
+                    break;
+                }
+                if range.end() <= gap.end() {
+                    bases.next();
+                }
+                let Some(overlap) = range.intersection(gap) else {
+                    continue;
+                };
+                if let Some(hole) = ReadRange::new(cursor, overlap.start()) {
+                    self.segments.push(ReadSegment {
+                        range: hole,
+                        source: ReadSegmentSource::Zero,
+                    });
+                }
+                payload.offset += (overlap.start() - range.start()) as u32;
+                payload.length = (overlap.end() - overlap.start()) as u32;
+                self.segments.push(ReadSegment {
+                    range: overlap,
+                    source: ReadSegmentSource::Base { payload },
+                });
+                cursor = overlap.end();
+                if cursor == gap.end() {
+                    break;
+                }
+            }
+            if let Some(tail) = ReadRange::new(cursor, gap.end()) {
+                self.segments.push(ReadSegment {
+                    range: tail,
+                    source: ReadSegmentSource::Zero,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn claim_resolved_metadata_in_place(
@@ -193,6 +344,10 @@ impl ReadDataPlanner {
         F: Fn(PayloadRef) -> ReadSegmentSource + Copy,
     {
         for span in resolved {
+            #[cfg(test)]
+            {
+                self.span_visits += 1;
+            }
             if self.is_complete() {
                 break;
             }
@@ -248,6 +403,11 @@ impl ReadDataPlanner {
     }
 }
 
+enum WriterClaims<'a> {
+    Copied(&'a [WriterStackReadClaim]),
+    Snapshot(&'a [WriterStackReadClaim]),
+}
+
 struct DataReader<'a> {
     demand_prefix: usize,
     vfs: &'a StudioVfs,
@@ -255,7 +415,7 @@ struct DataReader<'a> {
     offset: u64,
     length: u64,
     pending_content_epoch: Option<u64>,
-    resolved_regular_file_slices: Option<&'a [ResolvedSliceSpan]>,
+    resolved_regular_file_slices: Option<ReadSlices<&'a [ResolvedSliceSpan]>>,
     #[cfg(feature = "local-demand")]
     origin: ReadOrigin,
     allow_partial_remote_read: bool,
@@ -277,7 +437,10 @@ impl<'a> DataReader<'a> {
             offset,
             length,
             pending_content_epoch,
-            resolved_regular_file_slices,
+            resolved_regular_file_slices: resolved_regular_file_slices.map(|spans| ReadSlices {
+                spans,
+                ordered_base: false,
+            }),
             demand_prefix: 0,
             #[cfg(feature = "local-demand")]
             origin: ReadOrigin::Maintenance,
@@ -297,7 +460,9 @@ impl<'a> DataReader<'a> {
                 .state
                 .writer_stack
                 .copy_read_spans_into(self.ino, self.offset, buffer);
-        let mut segments = self.build_segments_excluding(&writer_stack_claims).await?;
+        let mut segments = self
+            .build_segments_excluding(WriterClaims::Copied(&writer_stack_claims))
+            .await?;
         segments.sort_by_key(|segment| segment.range.start());
         Self::log_debug_target_segments(self.vfs, self.ino, self.offset, self.length, &segments);
         // Claims are generated inside this read range; track the furthest byte
@@ -389,7 +554,9 @@ impl<'a> DataReader<'a> {
                 .state
                 .writer_stack
                 .snapshot_read_claims(self.ino, self.offset, self.length);
-        let mut segments = self.build_segments_excluding(&writer_stack_claims).await?;
+        let mut segments = self
+            .build_segments_excluding(WriterClaims::Snapshot(&writer_stack_claims))
+            .await?;
         segments.sort_by_key(|segment| segment.range.start());
         Self::fetch_remote_blocks(self.vfs, &segments, RemoteFetchMode::BestEffortPrefetch).await
     }
@@ -467,12 +634,13 @@ impl<'a> DataReader<'a> {
                 .state
                 .writer_stack
                 .snapshot_read_claims(self.ino, self.offset, self.length);
-        self.build_segments_excluding(&writer_stack_claims).await
+        self.build_segments_excluding(WriterClaims::Snapshot(&writer_stack_claims))
+            .await
     }
 
     async fn build_segments_excluding(
         &self,
-        writer_stack_claims: &[WriterStackReadClaim],
+        writer_stack_claims: WriterClaims<'_>,
     ) -> VfsResult<Vec<ReadSegment>> {
         Self::build_segments_with(
             self.vfs,
@@ -492,8 +660,8 @@ impl<'a> DataReader<'a> {
         offset: u64,
         length: u64,
         pending_content_epoch: Option<u64>,
-        resolved_regular_file_slices: Option<&[ResolvedSliceSpan]>,
-        writer_stack_claims: &[WriterStackReadClaim],
+        resolved_regular_file_slices: Option<ReadSlices<&[ResolvedSliceSpan]>>,
+        writer_stack_claims: WriterClaims<'_>,
     ) -> VfsResult<Vec<ReadSegment>> {
         if length == 0 {
             return Ok(Vec::new());
@@ -505,6 +673,10 @@ impl<'a> DataReader<'a> {
         })?;
         let mut pending_upload_index = None;
 
+        let (writer_stack_claims, copied) = match writer_stack_claims {
+            WriterClaims::Copied(claims) => (claims, true),
+            WriterClaims::Snapshot(claims) => (claims, false),
+        };
         for claim in writer_stack_claims {
             if planner.is_complete() {
                 break;
@@ -514,7 +686,16 @@ impl<'a> DataReader<'a> {
             };
             planner.claim_range(dirty_range);
         }
+        // Only exact subtraction proves full coverage. Finish planning here,
+        // leaving read_into's normal checks and accounting in place.
+        if planner.is_complete() {
+            return Ok(planner.finish());
+        }
 
+        #[cfg(test)]
+        {
+            vfs.state.read.read_snapshot_calls.lock().0 += 1;
+        }
         let dirty_spans = vfs.snapshot_pending_dirty_slice_read_spans(ino, offset, length);
         for dirty in dirty_spans {
             if planner.is_complete() {
@@ -550,6 +731,10 @@ impl<'a> DataReader<'a> {
             }
         }
 
+        #[cfg(test)]
+        {
+            vfs.state.read.read_snapshot_calls.lock().1 += 1;
+        }
         let pending_payload_spans =
             vfs.snapshot_pending_local_dirty_block_read_spans(ino, offset, length);
         for dirty in pending_payload_spans {
@@ -607,7 +792,7 @@ impl<'a> DataReader<'a> {
                     ino,
                     &candidate_blocks[position..],
                     pending_content_epoch,
-                    resolved_regular_file_slices,
+                    resolved_regular_file_slices.map(|snapshot| snapshot.spans),
                     &mut pending_upload_index,
                     planner.requested,
                 );
@@ -655,7 +840,7 @@ impl<'a> DataReader<'a> {
 
         if !planner.is_complete() {
             if let Some(resolved) = resolved_regular_file_slices {
-                planner.claim_resolved_metadata_in_place(resolved)?;
+                planner.claim_prepared(resolved)?;
             } else {
                 let is_scratch = vfs.is_scratch_inode(ino)?;
                 let meta = vfs.meta.clone();
@@ -667,7 +852,26 @@ impl<'a> DataReader<'a> {
                     }
                 })
                 .await?;
-                planner.claim_resolved_metadata_in_place(&resolved)?;
+                #[cfg(test)]
+                let before = planner.interval_visits;
+                // Only this post-claim lookup can prove the remaining base.
+                // Borrow it for this read without admitting or reusing a plan.
+                let ordered_base = copied
+                    && !writer_stack_claims.is_empty()
+                    && !is_scratch
+                    && ReadSlices::is_ordered_base(&resolved);
+                planner.claim_prepared(ReadSlices {
+                    spans: &resolved,
+                    ordered_base,
+                })?;
+                #[cfg(test)]
+                if !writer_stack_claims.is_empty() {
+                    *vfs.state.read.fresh_plan_visits.lock() = Some((
+                        resolved.len(),
+                        planner.span_visits,
+                        planner.interval_visits - before,
+                    ));
+                }
             }
         }
 
@@ -831,18 +1035,23 @@ impl<'a> DataReader<'a> {
         for object_id in local_pending {
             vfs.local_payload_backend.advise_will_need(object_id);
         }
-        if remote_blocks.is_empty() {
+        // Assembly handles the last demand object regardless of residency.
+        // Count distinct committed objects only after issuing pending hints.
+        if remote_blocks.is_empty()
+            || (matches!(mode, RemoteFetchMode::ForegroundColdRead) && remote_blocks.len() == 1)
+        {
             return Ok(true);
         }
         let local_io = vfs.foreground_local_io_permit(1).await?;
-        if matches!(mode, RemoteFetchMode::BestEffortPrefetch) {
-            for object_id in remote_blocks.keys() {
-                if run_local_cache_io(|| vfs.local_payload_backend.contains(*object_id)).0 {
-                    vfs.local_payload_backend.advise_will_need(*object_id);
-                }
+        remote_blocks.retain(|object_id, _| {
+            if matches!(mode, RemoteFetchMode::BestEffortPrefetch)
+                && run_local_cache_io(|| vfs.local_payload_backend.contains(*object_id)).0
+            {
+                vfs.local_payload_backend.advise_will_need(*object_id);
+                return false;
             }
-        }
-        remote_blocks.retain(|object_id, _| !vfs.has_local_payload(*object_id));
+            !vfs.has_local_payload(*object_id)
+        });
         drop(local_io);
         if remote_blocks.is_empty() {
             return Ok(true);
@@ -939,6 +1148,13 @@ impl<'a> DataReader<'a> {
         let mut index = 0usize;
         let prefetched_runs =
             Self::read_committed_local_runs_concurrently(vfs, offset, segments, buffer).await;
+        // Never retry a failed parallel run as a combined serial read.
+        let mut independent_until = if prefetched_runs.is_some() {
+            segments.len()
+        } else {
+            0
+        };
+        let prefetched_runs = prefetched_runs.as_deref().unwrap_or_default();
         while index < segments.len() {
             let segment = &segments[index];
             let destination_offset = |position: u64| {
@@ -967,13 +1183,38 @@ impl<'a> DataReader<'a> {
                     object_id,
                     block_offset,
                 } => {
-                    let dst = &mut buffer[dst_start..dst_end];
                     let block_offset = usize::try_from(*block_offset).map_err(|_| {
                         VfsError::Other(format!(
                             "pending extent offset does not fit usize: object_id={}, offset={}",
                             object_id, block_offset
                         ))
                     })?;
+                    if index >= independent_until && !self.restore_local_only {
+                        let (end, dst_limit) = Self::local_extent_read_run(
+                            segments,
+                            index,
+                            offset,
+                            buffer.len(),
+                            true,
+                        );
+                        // On a miss or short read retry each segment independently.
+                        // A staged copy must never replace an earlier primary hit.
+                        independent_until = end;
+                        if end > index + 1
+                            && Self::read_primary_extent_run(
+                                vfs,
+                                *object_id,
+                                block_offset,
+                                &mut buffer[dst_start..dst_limit],
+                            )
+                            .await?
+                        {
+                            written = written.max(dst_limit);
+                            index = end;
+                            continue;
+                        }
+                    }
+                    let dst = &mut buffer[dst_start..dst_end];
                     // Extents served by the concurrent pre-pass are already in `buffer`.
                     let read = if prefetched_runs.binary_search(&index).is_ok() {
                         Some(dst.len())
@@ -1036,6 +1277,32 @@ impl<'a> DataReader<'a> {
         Ok(written)
     }
 
+    async fn read_primary_extent_run(
+        vfs: &StudioVfs,
+        object_id: u64,
+        block_offset: usize,
+        dst: &mut [u8],
+    ) -> VfsResult<bool> {
+        if vfs.upload_hot_get(object_id).is_some() {
+            return Ok(false);
+        }
+        let _local_io = vfs.foreground_local_io_permit(1).await?;
+        let (read, timing) = run_local_cache_io(|| {
+            vfs.local_payload_backend
+                .read_into(object_id, block_offset, dst)
+        });
+        vfs.record_local_cache_io_timing(timing);
+        vfs.state
+            .metrics
+            .io
+            .direct(read, dst.len(), timing.backend_io_ns);
+        if read != Some(dst.len()) {
+            return Ok(false);
+        }
+        vfs.record_foreground_local_payload_read(dst.len() as u64, timing.backend_io_ns);
+        Ok(true)
+    }
+
     /// Local-dirty / pending-extent segments read through the same
     /// `payload_store_read_into_async` call as the serial branch.
     fn local_extent_source(segment: &ReadSegment) -> Option<(u64, u32)> {
@@ -1059,6 +1326,7 @@ impl<'a> DataReader<'a> {
         start_index: usize,
         read_offset: u64,
         buffer_len: usize,
+        require_same_source: bool,
     ) -> (usize, usize) {
         let first = &segments[start_index];
         let (object_id, first_offset) = Self::local_extent_source(first).unwrap_or_default();
@@ -1073,7 +1341,9 @@ impl<'a> DataReader<'a> {
             };
             let next_dst_start = next.range.start().saturating_sub(read_offset) as usize;
             let next_dst_end = next.range.end().saturating_sub(read_offset) as usize;
-            if next_object != object_id
+            if (require_same_source
+                && std::mem::discriminant(&next.source) != std::mem::discriminant(&first.source))
+                || next_object != object_id
                 || next.range.start() != file_end
                 || u64::from(next_block_offset) != next_offset
                 || next_dst_start != dst_end
@@ -1103,7 +1373,16 @@ impl<'a> DataReader<'a> {
         offset: u64,
         segments: &[ReadSegment],
         buffer: &mut [u8],
-    ) -> Vec<usize> {
+    ) -> Option<Vec<usize>> {
+        // Disjoint runs cannot outnumber segments or cover more than the
+        // effective destination, even before hot uploads are excluded.
+        if segments.len() < PARALLEL_LOCAL_READ_MIN_RUNS
+            || buffer.len() < PARALLEL_LOCAL_READ_MIN_BYTES
+        {
+            return None;
+        }
+        #[cfg(test)]
+        tests::PLANS.set(tests::PLANS.get() + 1);
         let mut runs: Vec<PlannedLocalRun> = Vec::new();
         let mut total_bytes = 0usize;
         let mut index = 0usize;
@@ -1129,7 +1408,7 @@ impl<'a> DataReader<'a> {
                 }
                 (None, Some((object_id, extent_offset))) => {
                     let (run_end, run_dst_end) =
-                        Self::local_extent_read_run(segments, index, offset, buffer.len());
+                        Self::local_extent_read_run(segments, index, offset, buffer.len(), false);
                     (object_id, extent_offset, run_end, run_dst_end)
                 }
                 (None, None) => unreachable!("filtered above"),
@@ -1138,7 +1417,7 @@ impl<'a> DataReader<'a> {
             index = run_end;
             if runs.last().is_some_and(|last| dst_start < last.dst_end) {
                 // Overlapping destinations cannot be split into disjoint slices.
-                return Vec::new();
+                return Some(Vec::new());
             }
             let Ok(block_offset) = usize::try_from(payload_offset) else {
                 continue;
@@ -1158,13 +1437,13 @@ impl<'a> DataReader<'a> {
         }
         if runs.len() < PARALLEL_LOCAL_READ_MIN_RUNS || total_bytes < PARALLEL_LOCAL_READ_MIN_BYTES
         {
-            return Vec::new();
+            return None;
         }
 
         // The serial path reads these runs itself, under its own permits.
         let concurrent_reads = runs.len().min(PARALLEL_LOCAL_READ_MAX_THREADS) as u32;
         let Ok(_local_io) = vfs.foreground_local_io_permit(concurrent_reads).await else {
-            return Vec::new();
+            return Some(Vec::new());
         };
         let mut jobs = Vec::with_capacity(runs.len());
         let mut rest = &mut *buffer;
@@ -1230,7 +1509,7 @@ impl<'a> DataReader<'a> {
                 resolved.extend(job.segments.clone());
             }
         }
-        resolved
+        Some(resolved)
     }
 
     fn note_prefetched_object_read(vfs: &StudioVfs, object_id: u64, read: usize) {
@@ -1421,7 +1700,7 @@ impl<'a> DataReader<'a> {
 struct ReadMetadata {
     attr: InodeAttr,
     /// `None` when slice resolution was deferred to the data reader.
-    resolved_slices: Option<Arc<[ResolvedSliceSpan]>>,
+    resolved_slices: Option<ReadSlices>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1454,7 +1733,7 @@ pub(super) struct PreparedForegroundRead {
     pub(super) restore_local_only: bool,
     pub(super) context: ReadRequestContext,
     /// `None` when the inode had local pending state during preparation.
-    pub(super) resolved_slices: Option<Arc<[ResolvedSliceSpan]>>,
+    pub(super) resolved_slices: Option<ReadSlices>,
     pub(super) read_len: usize,
 }
 
@@ -1522,7 +1801,7 @@ impl<'a> ReadMetadataResolver<'a> {
         if let Some(attr) = self.ignored_attr() {
             return Ok(ReadMetadata {
                 attr,
-                resolved_slices: Some(Arc::from(Vec::<ResolvedSliceSpan>::new())),
+                resolved_slices: Some(ReadSlices::from(Arc::from([]))),
             });
         }
         if let Some(attr) = self.dirty_attr_async().await? {
@@ -1554,7 +1833,7 @@ impl<'a> ReadMetadataResolver<'a> {
         buffer_len: u64,
         dirty_attr_present: bool,
         resolution: SliceResolution,
-    ) -> VfsResult<Option<Arc<[ResolvedSliceSpan]>>> {
+    ) -> VfsResult<Option<ReadSlices>> {
         if resolution == SliceResolution::DeferLocalPending
             && self
                 .vfs
@@ -1845,10 +2124,10 @@ impl<'a> ReadMetadataResolver<'a> {
         offset: u64,
         buffer_len: u64,
         dirty_attr_present: bool,
-    ) -> VfsResult<Arc<[ResolvedSliceSpan]>> {
+    ) -> VfsResult<ReadSlices> {
         let read_len = self.read_len_for_attr(attr, offset, buffer_len);
         if read_len == 0 {
-            return Ok(Arc::from(Vec::<ResolvedSliceSpan>::new()));
+            return Ok(ReadSlices::from(Arc::from([])));
         }
         if self.vfs.is_scratch_inode(self.ino)? {
             let ino = self.ino;
@@ -1864,7 +2143,7 @@ impl<'a> ReadMetadataResolver<'a> {
                 }
                 Err(err) => return Err(err),
             };
-            return Ok(Arc::from(resolved));
+            return Ok(ReadSlices::from(Arc::from(resolved)));
         }
         let dirty_attr_cacheable =
             dirty_attr_present && !self.vfs.inode_has_dirty_writer_stack(self.ino);
@@ -1882,7 +2161,7 @@ impl<'a> ReadMetadataResolver<'a> {
                 }
                 Err(err) => return Err(err),
             };
-            return Ok(Arc::from(resolved));
+            return Ok(ReadSlices::from(Arc::from(resolved)));
         }
 
         let cache_key = if dirty_attr_cacheable {
@@ -1892,12 +2171,13 @@ impl<'a> ReadMetadataResolver<'a> {
         };
         if let Some(key) = cache_key {
             let requested_end = offset.saturating_add(read_len);
-            if let Some(cached) = self.vfs.state.read.published_read_plan_cache_get(
+            if let Some(mut cached) = self.vfs.state.read.published_read_plan_cache_get(
                 self.ino,
                 key,
                 offset,
                 requested_end,
             ) {
+                cached.ordered_base &= !dirty_attr_present;
                 return Ok(cached);
             }
 
@@ -1921,20 +2201,27 @@ impl<'a> ReadMetadataResolver<'a> {
                 }
                 Err(err) => return Err(err),
             };
-            let resolved = Arc::<[ResolvedSliceSpan]>::from(resolved);
+            let spans = Arc::<[ResolvedSliceSpan]>::from(resolved);
+            let mut resolved = if dirty_attr_present {
+                ReadSlices::from(spans)
+            } else {
+                ReadSlices::published(spans)
+            };
             #[cfg(test)]
             self.vfs
                 .state
                 .read
                 .run_before_published_read_plan_cache_put_for_test();
-            self.vfs.put_published_read_plan_if_observed(
+            if !self.vfs.put_published_read_plan_if_observed(
                 self.ino,
                 key,
                 offset,
                 cache_end,
                 resolved.clone(),
                 self.attr_observation,
-            );
+            ) {
+                resolved.ordered_base = false;
+            }
             return Ok(resolved);
         }
         let ino = self.ino;
@@ -1944,7 +2231,7 @@ impl<'a> ReadMetadataResolver<'a> {
         })
         .await
         {
-            Ok(resolved) => Ok(Arc::from(resolved)),
+            Ok(resolved) => Ok(ReadSlices::from(Arc::from(resolved))),
             Err(VfsError::Meta(MetaError::InodeNotFound(_))) => Err(self.stale_inode_not_found()),
             Err(err) => Err(err),
         }
@@ -2260,7 +2547,7 @@ impl StudioVfs {
         let resolved_slices = resolved.resolved_slices.ok_or_else(|| {
             VfsError::Other("eager read metadata resolution deferred its slices".to_owned())
         })?;
-        Ok((resolved.attr, resolved_slices))
+        Ok((resolved.attr, resolved_slices.spans))
     }
 
     pub(super) async fn prepare_foreground_read(
@@ -2302,7 +2589,7 @@ impl StudioVfs {
                 attr_upload_state = ?context.attr.upload_state,
                 attr_content_epoch = context.attr.content_epoch,
                 attr_committed_content_epoch = context.attr.committed_content_epoch,
-                resolved_slice_count = resolved_slices.as_ref().map(|slices| slices.len()),
+                resolved_slice_count = resolved_slices.as_ref().map(|slices| slices.spans.len()),
                 "debug target prepare_foreground_read resolved metadata"
             );
         }
@@ -2399,7 +2686,7 @@ impl StudioVfs {
         };
         // Pending bytes may move into metadata after preparation; claim local spans
         // before resolving the remaining graph so that handoff cannot become a hole.
-        let resolved_slices = prepared.resolved_slices.as_deref().filter(|_| {
+        let resolved_slices = prepared.resolved_slices.as_ref().filter(|_| {
             prepared.context.pending_content_epoch.is_none()
                 && !self.has_local_pending_regular_file_state(
                     ino,
@@ -2412,8 +2699,9 @@ impl StudioVfs {
             offset,
             read_len as u64,
             prepared.context.pending_content_epoch,
-            resolved_slices,
+            None,
         );
+        data_reader.resolved_regular_file_slices = resolved_slices.map(ReadSlices::view);
         data_reader.allow_partial_remote_read = allow_partial_remote_read;
         data_reader.restore_local_only = prepared.restore_local_only;
         if !prepared.restore_local_only && !prepared.ram_fill {
@@ -4564,6 +4852,155 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn published_plan_sparse_seeks_across_handles() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "published-sparse-seeks");
+        let _guard = rt.enter();
+        rt.block_on(async {
+            let ino = vfs.create(ROOT_INO, b"sparse", 0, 0, 0o644).unwrap().ino;
+            let mut expected = [0; 64];
+            for start in [4, 16, 20, 60] {
+                let bytes = [start as u8, 2, 3, 4];
+                expected[start..start + 4].copy_from_slice(&bytes);
+                vfs.write(ino, start as u64, &bytes).await.unwrap();
+            }
+            vfs.flush(ino).await.unwrap();
+            let (epoch, blocks) = mark_all_overlay_objects_uploaded(&vfs, &meta, ino);
+            publish_current_file_graph(&meta, ino, epoch, &blocks);
+            vfs.cancel_pending_uploads_for_inode(ino);
+            vfs.state.namespace.dirty_attrs.lock().remove(&ino);
+            vfs.invalidate_attr_read_cache([ino]);
+            let a = vfs.open_file(ino, OpenFlags::RDONLY, false).unwrap();
+            let b = vfs.open_file(ino, OpenFlags::RDONLY, false).unwrap();
+            let prepared = vfs.prepare_foreground_read(ino, 0, 12).await.unwrap();
+            let first = prepared.resolved_slices.unwrap();
+            assert!(first.ordered_base);
+            let cached = vfs
+                .prepare_foreground_read(ino, 17, 12)
+                .await
+                .unwrap()
+                .resolved_slices
+                .unwrap();
+            assert!(cached.ordered_base && Arc::ptr_eq(&first.spans, &cached.spans));
+            let dirty = ReadMetadataResolver::new(&vfs, ino)
+                .resolve_slices_for_attr(&prepared.context.attr, 17, 12, true)
+                .await
+                .unwrap();
+            assert!(!dirty.ordered_base && Arc::ptr_eq(&first.spans, &dirty.spans));
+            for (fh, offset) in [(a, 0), (b, 62), (a, 17), (b, 8), (a, 64), (b, 3)] {
+                let mut out = [0xaa; 12];
+                let n = vfs
+                    .read_into_fh(fh, ino, offset as u64, &mut out)
+                    .await
+                    .unwrap() as usize;
+                assert_eq!(n, out.len().min(expected.len() - offset));
+                assert_eq!(&out[..n], &expected[offset..offset + n]);
+                assert!(out[n..].iter().all(|&byte| byte == 0xaa));
+            }
+            vfs.release_fh(a).await.unwrap();
+            vfs.release_fh(b).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn published_plan_ordered_gaps_preserve_prior_claims() {
+        let mut spans = published_fragments(8);
+        spans.insert(
+            1,
+            ResolvedSliceSpan {
+                chunk_id: ChunkId(0),
+                range: SliceRange::new(4, 8).unwrap(),
+                source: ResolvedSliceSource::Hole,
+                slice_id: None,
+                slice_order: None,
+                payload: None,
+            },
+        );
+        let snapshot = super::ReadSlices::published(spans.clone().into());
+        assert!(snapshot.ordered_base);
+        for claims in [
+            vec![],
+            vec![read_range(2, 9)],
+            vec![read_range(2, 3), read_range(5, 7), read_range(9, 10)],
+        ] {
+            let mut reference = ReadDataPlanner::new(1, 14).unwrap();
+            let mut actual = ReadDataPlanner::new(1, 14).unwrap();
+            for range in claims {
+                reference.claim_range(range);
+                actual.claim_range(range);
+            }
+            // Count only metadata traversal after higher-priority claims.
+            actual.interval_visits = 0;
+            reference.claim_resolved_metadata_in_place(&spans).unwrap();
+            actual.claim_prepared(snapshot.view()).unwrap();
+            assert!(
+                actual.span_visits <= 13,
+                "span visits {}",
+                actual.span_visits
+            );
+            assert!(actual.interval_visits <= 7);
+            let mut expected = reference.finish();
+            expected.sort_by_key(|s| s.range.start());
+            let mut result = actual.finish();
+            result.sort_by_key(|s| s.range.start());
+            assert_eq!(result, expected);
+        }
+        spans.swap(0, 2);
+        assert!(!super::ReadSlices::published(spans.clone().into()).ordered_base);
+        spans.swap(0, 2);
+        spans[0].source = ResolvedSliceSource::Overlay;
+        assert!(!super::ReadSlices::published(spans.into()).ordered_base);
+    }
+
+    fn published_fragments(stride: u32) -> Vec<ResolvedSliceSpan> {
+        (0..32)
+            .map(|i| ResolvedSliceSpan {
+                chunk_id: ChunkId(0),
+                range: SliceRange::new(i * stride, i * stride + 4).unwrap(),
+                source: ResolvedSliceSource::Base,
+                slice_id: Some(SliceId(u64::from(i))),
+                slice_order: Some(SliceOrder(u64::from(i))),
+                payload: Some(PayloadRef {
+                    object_id: u64::from(i + 1),
+                    offset: 12 + i,
+                    length: 4,
+                    flags: MetaBlockFlags::PARTIAL_BLOCK,
+                }),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn published_plan_bounds_fragment_and_gap_visits() {
+        for stride in [8, 4] {
+            let spans = published_fragments(stride);
+            let snapshot = super::ReadSlices::published(spans.clone().into());
+            assert!(snapshot.ordered_base);
+            for (offset, len) in [(0, 32 * stride), (30 * stride + 1, 2), (5, 9)] {
+                let planner = || ReadDataPlanner::new(offset.into(), len.into()).unwrap();
+                let reference = planner().claim_resolved_metadata(&spans);
+                let mut actual = planner();
+                actual.claim_prepared(snapshot.view()).unwrap();
+                let visits = (actual.span_visits, actual.interval_visits);
+                if stride == 8 && offset == 0 {
+                    assert_eq!(
+                        (reference.span_visits, reference.interval_visits),
+                        (64, 497)
+                    );
+                    assert!(visits.0 <= 38 && visits.1 == 32, "visits {visits:?}");
+                }
+                let mut expected = reference.finish();
+                expected.sort_by_key(|s| s.range.start());
+                let mut result = actual.finish();
+                result.sort_by_key(|s| s.range.start());
+                assert_eq!(result, expected);
+                assert!(visits.1 <= result.len() + 1, "visits {visits:?}");
+                assert!(visits.0 <= result.len() + 8, "visits {visits:?}");
+            }
+        }
+    }
+
+    #[test]
     fn data_planner_builds_metadata_segments_without_vfs_reads() {
         let overlay_payload = PayloadRef {
             object_id: 7,
@@ -6186,6 +6623,131 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn local_schedule_serial_extents_respect_source_and_offsets() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta, backend) = gated_test_vfs(&tmp, "serial-extents");
+        backend.put(71, b"0123456789", false).unwrap();
+        let segments: Vec<_> = [1, 3, 5, 7, 0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, start)| {
+                let pos = 100 + i as u64 * 2;
+                ReadSegment {
+                    range: read_range(pos, pos + 2),
+                    source: if i < 2 {
+                        ReadSegmentSource::LocalPayload {
+                            object_id: 71,
+                            data_offset: start,
+                        }
+                    } else {
+                        ReadSegmentSource::PendingExtent {
+                            object_id: 71,
+                            block_offset: start,
+                        }
+                    },
+                }
+            })
+            .collect();
+        let mut out = [0; 10];
+        let reader = DataReader::new(&vfs, ROOT_INO, 100, 10, None, None);
+        assert_eq!(
+            rt.block_on(reader.assemble_into(&segments, &mut out))
+                .unwrap(),
+            10
+        );
+        assert_eq!(&out, b"1234567801");
+        assert_eq!(backend.read_into_calls(), 3);
+        assert_eq!(
+            vfs.runtime_stats_snapshot().cache.counters["direct_read_bytes"].value,
+            10
+        );
+    }
+
+    #[test]
+    fn local_schedule_single_object_demand_still_fans_out_across_runs() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta, backend) = gated_test_vfs(&tmp, "packed-demand");
+        let half = super::PARALLEL_LOCAL_READ_MIN_BYTES / 2;
+        let mut data = vec![1; half * 2];
+        data[half..].fill(2);
+        backend.put(72, &data, false).unwrap();
+        let segments = [0, half].map(|start| {
+            let mut payload = PayloadRef::new_full(72, half as u32);
+            payload.offset = (half - start) as u32;
+            ReadSegment {
+                range: read_range(start as u64, (start + half) as u64),
+                source: ReadSegmentSource::Base { payload },
+            }
+        });
+        rt.block_on(DataReader::fetch_missing_remote_blocks(&vfs, &segments))
+            .unwrap();
+        let mut out = vec![0; data.len()];
+        let reader = DataReader::new(&vfs, ROOT_INO, 0, out.len() as u64, None, None);
+        rt.block_on(reader.assemble_into(&segments, &mut out))
+            .unwrap();
+        data.rotate_left(half);
+        assert_eq!(out, data);
+        assert_eq!(backend.read_into_calls(), 2);
+        assert_eq!(backend.read_thread_count(), 2);
+        assert_eq!(backend.contains_gate.entered(), 0);
+    }
+
+    #[test]
+    fn local_schedule_prefetch_probes_and_advises_local_object_once() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta, backend) = gated_test_vfs(&tmp, "local-advice");
+        backend.put(73, b"abc", false).unwrap();
+        let segments = [ReadSegment {
+            range: read_range(0, 3),
+            source: ReadSegmentSource::Base {
+                payload: PayloadRef::new_full(73, 3),
+            },
+        }];
+        assert!(
+            rt.block_on(DataReader::fetch_remote_blocks(
+                &vfs,
+                &segments,
+                RemoteFetchMode::BestEffortPrefetch
+            ))
+            .unwrap()
+        );
+        assert_eq!(backend.advise_will_need_calls(), 1);
+        assert_eq!(backend.contains_gate.entered(), 1);
+    }
+
+    #[test]
+    fn local_schedule_skips_planning_below_either_minimum() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta, _) = gated_test_vfs(&tmp, "skip-plan");
+        let mut out = vec![0; super::PARALLEL_LOCAL_READ_MIN_BYTES];
+        let segments = [0, 1].map(|i| ReadSegment {
+            range: read_range(i, i + 1),
+            source: ReadSegmentSource::PendingExtent {
+                object_id: i,
+                block_offset: 0,
+            },
+        });
+        PLANS.set(0);
+        rt.block_on(DataReader::read_committed_local_runs_concurrently(
+            &vfs,
+            0,
+            &segments,
+            &mut out[..2],
+        ));
+        rt.block_on(DataReader::read_committed_local_runs_concurrently(
+            &vfs,
+            0,
+            &segments[..1],
+            &mut out,
+        ));
+        assert_eq!(PLANS.get(), 0);
+    }
+
+    thread_local! {
+        pub(super) static PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
     fn committed_adjacent_local_segments_use_one_backend_read() {
         let tmp = studiofs_test_support::workspace_target_tempdir("test-");
         let (rt, mut vfs, _meta) = make_unstarted_test_vfs(&tmp, "assemble-adjacent-read-plan");
@@ -6719,7 +7281,7 @@ pub(super) mod tests {
             );
             let prepared = super::PreparedForegroundRead {
                 ram_fill: false,
-                resolved_slices: Some(stale_slices),
+                resolved_slices: Some(stale_slices.into()),
                 ..deferred
             };
 
@@ -7034,6 +7596,127 @@ pub(super) mod tests {
                     && segment.range.start() < 4
                     && segment.range.end() > 2
             }));
+        });
+    }
+
+    #[test]
+    fn partial_writer_handle_merges_fresh_published_spans() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "fresh-partial-writer");
+        let _guard = rt.enter();
+        rt.block_on(async {
+            let ino = vfs.create(ROOT_INO, b"partial", 0, 0, 0o644).unwrap().ino;
+            let mut expected = [0; 60];
+            let mut slices = Vec::new();
+            for start in (0..60_u32).step_by(8) {
+                let bytes = [1, start as u8, 3, 4];
+                expected[start as usize..start as usize + 4].copy_from_slice(&bytes);
+                let id = 93_400 + u64::from(start);
+                vfs.payload_store_put_async(id, Bytes::copy_from_slice(&bytes), false)
+                    .await
+                    .unwrap();
+                slices.push(SliceRecord {
+                    slice_id: SliceId(id),
+                    order: SliceOrder(id),
+                    range: SliceRange::new(start, start + 4).unwrap(),
+                    payload: Some(PayloadRef::new_partial(id, 4)),
+                    payload_state: PayloadRefState::Published,
+                });
+            }
+            let mut attr = meta.get_attr(ino).unwrap();
+            attr.size = 60;
+            attr.committed_size = 60;
+            attr.committed_content_epoch = attr.content_epoch;
+            attr.upload_state = MetaUploadState::Ready;
+            meta.set_attr(&attr).unwrap();
+            meta.apply_replica_aux_state(&[
+                studiofs_meta::events::MetaEvent::PublishRegularFileBaseSlices {
+                    ino,
+                    chunk_slices: vec![(ChunkId(0), slices)],
+                },
+            ])
+            .unwrap();
+            vfs.state.namespace.dirty_attrs.lock().remove(&ino);
+            vfs.invalidate_attr_read_cache([ino]);
+            let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+            for start in [9, 26] {
+                vfs.write_fh_with_local_sync_policy(
+                    fh,
+                    ino,
+                    start,
+                    b"local",
+                    LocalSyncPolicy::Opportunistic,
+                )
+                .await
+                .unwrap();
+                expected[start as usize..start as usize + 5].copy_from_slice(b"local");
+            }
+            let prepared = vfs.prepare_foreground_read(ino, 1, 64).await.unwrap();
+            assert!(prepared.resolved_slices.is_none());
+            // Snapshot-only planning retains the original two-pass resolver.
+            DataReader::new(
+                &vfs,
+                ino,
+                1,
+                59,
+                prepared.context.pending_content_epoch,
+                None,
+            )
+            .build_segments()
+            .await
+            .unwrap();
+            let reference = vfs.state.read.fresh_plan_visits.lock().take().unwrap();
+            assert_eq!(reference, (15, 30, 35));
+            let mut out = [0xaa; 64];
+            let n = vfs.read_into_fh(fh, ino, 1, &mut out).await.unwrap() as usize;
+            assert_eq!(n, 59);
+            assert_eq!(&out[..n], &expected[1..]);
+            assert_eq!(&out[n..], &[0xaa; 5]);
+            let (count, spans, intervals) = vfs
+                .state
+                .read
+                .fresh_plan_visits
+                .lock()
+                .expect("fresh partial writer lookup");
+            assert_eq!(count, reference.0);
+            // These visits cover the merge after one full proof pass.
+            assert!(
+                intervals <= count + 3,
+                "{count} spans, {spans} visits, {intervals} intervals"
+            );
+            assert!(spans <= count + 6, "{spans} visits for {count} spans");
+            vfs.release_fh(fh).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn writer_coverage_skips_snapshots_only_for_complete_reads() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _) = make_unstarted_test_vfs(&tmp, "writer-coverage");
+        rt.block_on(async {
+            let ino = vfs.create(ROOT_INO, b"coverage", 0, 0, 0o644).unwrap().ino;
+            let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+            vfs.write_fh_with_local_sync_policy(
+                fh,
+                ino,
+                2,
+                b"hello",
+                LocalSyncPolicy::Opportunistic,
+            )
+            .await
+            .unwrap();
+            for (offset, expected, calls) in
+                [(0, &b"\0\0hello"[..], (1, 1)), (2, &b"hello"[..], (0, 0))]
+            {
+                *vfs.state.read.read_snapshot_calls.lock() = (0, 0);
+                let mut out = [0xaa; 9];
+                let n = vfs.read_into_fh(fh, ino, offset, &mut out).await.unwrap() as usize;
+                assert_eq!(n, expected.len());
+                assert_eq!(&out[..n], expected);
+                assert!(out[n..].iter().all(|&b| b == 0xaa));
+                assert_eq!(*vfs.state.read.read_snapshot_calls.lock(), calls);
+            }
+            vfs.release_fh(fh).await.unwrap();
         });
     }
 
