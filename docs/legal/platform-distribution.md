@@ -17,7 +17,7 @@ change.
 | Linux | libfuse3 `libfuse3.so.3` or `libfuse3.so.4` ([minimums](../releases.md#install-the-platform-requirements)) | Dynamically linked via the C shim in `studiofs-linux-fuse` | LGPL-2.1 (`lib/`, `include/`); GPL-2.0 utilities | **System package.** Never vendored or statically linked (ADR 0008). |
 | Linux | Session D-Bus and a StatusNotifierItem desktop host | KSNI tray service; no GTK3/GLib/AppIndicator library dependency | Rust crate terms in the reviewed inventory; desktop services installed separately | **System services.** Never bundled. |
 | macOS | macFUSE `libfuse.2.dylib` + kernel extension | Dynamically linked; kernel extension reached through `mount_macfuse` | macFUSE license (BSD-3-Clause + no commercial bundling); libfuse LGPL | **Separate install by the user.** Never bundled, downloaded, or installed automatically. |
-| macOS | macFUSE `MFMount.framework` (FSKit backend) | Linked only when present at build time; experimental | macFUSE package license; component terms not separately published | **Excluded from 0.2.0 release binaries.** Opt-in developer builds only. |
+| macOS | macFUSE `MFMount.framework` (FSKit backend) | Removed from active builds | macFUSE package license; component terms not separately published | **Excluded from 0.2.0 release binaries.** |
 
 StudioFS release artifacts for 0.2.0 are standalone `studiofs` executables
 (plus StudioFS license and notice files). They contain no FUSE, macFUSE, or
@@ -170,18 +170,13 @@ Observed on 2026-10-22 with `cargo build --locked -p studiofs --release` in an
   macFUSE's `/usr/local/lib/libfuse.2.dylib`. Mounting goes through macFUSE's
   closed-source kernel extension and `mount_macfuse` helper, which StudioFS
   does not link or distribute.
-- Experimental FSKit backend (`STUDIOFS_MOUNT_BACKEND=fskit`): when
-  `MFMount.framework` exists under `STUDIOFS_MFMOUNT_FRAMEWORK_DIR` (default
-  `/Library/Filesystems/macfuse.fs/Contents/Frameworks`) at build time, the
-  build script sets `cfg(studiofs_fskit)` and `src/fskit.rs` links
-  `#[link(name = "MFMount", kind = "framework")]` as a load-time dependency.
-  Without it, the backend compiles to an `Unsupported` error.
-- Observed on macOS with macFUSE 5.5.0 installed: a default release build
-  (`target/release/studiofs`) links both
+- Historical linkage evidence before removal of the experimental backend:
+  on macOS with macFUSE 5.5.0 installed, a default release build
+  (`target/release/studiofs`) linked both
   `/usr/local/lib/libfuse.2.dylib` and
   `/Library/Filesystems/macfuse.fs/Contents/Frameworks/MFMount.framework/Versions/A/MFMount`.
   A build with `STUDIOFS_MFMOUNT_FRAMEWORK_DIR` pointed at an empty directory
-  links only `/usr/local/lib/libfuse.2.dylib` (`otool -L`).
+  linked only `/usr/local/lib/libfuse.2.dylib` (`otool -L`).
 
 ### Upstream terms
 
@@ -216,10 +211,8 @@ Observed on 2026-10-22 with `cargo build --locked -p studiofs --release` in an
   dynamic linking is compatible with GPL-3.0-only. The notice file names
   macFUSE and libfuse.
 - **FSKit/MFMount is excluded from 0.2.0 release binaries** (confirmed by
-  the maintainer on 2026-10-22). Release builds
-  must set `STUDIOFS_MFMOUNT_FRAMEWORK_DIR` to a directory without
-  `MFMount.framework`, and the release gate below must show no `MFMount`
-  load command. Developers may still build FSKit locally.
+  the maintainer on 2026-10-22). The release gate below must continue to
+  show no `MFMount` load command.
 - **Escalation (blocks shipping FSKit, not 0.2.0):** linking a GPL-3.0-only
   binary to `MFMount.framework` needs either (a) upstream confirmation that
   `MFMount.framework` is under a GPL-compatible license without clause 4, or
@@ -295,7 +288,8 @@ otool -L studiofs | grep -E 'fuse|MFMount'                     # only libfuse.2.
   reported evidence gaps before release packaging.
 - SFS-854: run the release gate checks above on the actual artifacts; the
   Windows `dumpbin` check is not yet run on a release build.
-- FSKit escalation above, before `STUDIOFS_MOUNT_BACKEND=fskit` ships.
+- Before any future reactivation of FSKit, resolve the MFMount licensing
+  questions described above.
 
 ## Sources (retrieved 2026-10-22)
 

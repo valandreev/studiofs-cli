@@ -60,7 +60,7 @@ evidence remain applicable; a new release still requires its own validation.
 | Workstream | Focus | Canonical references and tracking |
 | --- | --- | --- |
 | Local-first correctness and recovery | Preserve same-mount visibility, local durability, background publication, and recovery under crash, disk-full, remote outages, and multi-client activity. | [I/O contract](local-first-rust-contract.md), [validation matrix](local-first-validation-matrix.md), [PG sync contract](pg-sync-contract.md); established validation families local validation and baseline audit. |
-| Platform bridges | Stabilize Windows WinFSP, legacy macFUSE, and Linux libfuse3 using native mounted evidence and application workloads. FSKit remains experimental and deferred. | [Platform bridges](platform-bridges.md), [Linux parity ADR](adr/0004-linux-mount-targets-platform-bridge-parity.md), [Linux release gate](local-first-validation-matrix.md#linux-platform-release-gate); completed baselines Linux parity and Linux platform release gate. |
+| Platform bridges | Stabilize Windows WinFSP, legacy macFUSE, and Linux libfuse3 using native mounted evidence and application workloads. | [Platform bridges](platform-bridges.md), [Linux parity ADR](adr/0004-linux-mount-targets-platform-bridge-parity.md), [Linux release gate](local-first-validation-matrix.md#linux-platform-release-gate); completed baselines Linux parity and Linux platform release gate. |
 | Performance and responsiveness | Measure latency, throughput, CPU, RSS, cache behavior, and upload backlog on comparable hosts and real media workloads. | [Benchmark methodology](perf/benchmark-methodology.md), [benchmark validation](perf/benchmark-validation.md); baseline families performance report, throughput, and Windows metadata. |
 | Public distribution | Complete licensing, provenance, dependency notices, and native driver distribution checks before public release. | [Contributing](contributing.md); [native distribution terms](legal/platform-distribution.md). |
 
@@ -103,13 +103,13 @@ imply that every platform gate has been rerun for the current revision.
   supported standalone Valkey/Redis-compatible servers. Provider capabilities
   must be checked, not assumed. Valkey capacity/sizing and server support
   limitations remain in the [operator guide](redis-operations.md).
-- **FSKit:** the experimental macFUSE FSKit backend remains deferred.
-  The [bridge document](platform-bridges.md#macos-backend-selection) records
-  upstream limitations on crash/restart and mounted operations. After the
-  upstream blockers are resolved, revalidate lifecycle and mounted semantics,
-  evaluate the planned zero-copy path, and compare native benchmarks before a
-  GO/NO-GO decision. Default promotion and removal of legacy macFUSE are
-  gated follow-ups; legacy macFUSE stays the default meanwhile.
+- **FSKit** remains deferred because kernel caches can hide remote changes.
+  Low-level macFUSE remains the supported bridge. After a stable upstream
+  release supports invalidation, port selected archived code and tests onto
+  an isolated branch from current main and reconcile current VFS contracts.
+  Require two-client visibility within the macFUSE bound (including cached
+  misses), native lifecycle checks, a passing `postgres-outage` run and a
+  GO/NO-GO review before enabling the backend.
 
 ## Storage and recovery in 0.3.5
 

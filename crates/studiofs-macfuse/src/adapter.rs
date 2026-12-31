@@ -1311,20 +1311,6 @@ impl StudioVfsAdapter {
         Ok((attr, open, guard))
     }
 
-    #[cfg(studiofs_fskit)]
-    pub(crate) fn create_for_fskit(
-        &self,
-        caller: MacFuseCaller,
-        parent: u64,
-        name: &[u8],
-        mode: mode_t,
-        flags: i32,
-    ) -> Result<(InodeAttr, OpenReply), i32> {
-        let attr = self.create_attr(caller, parent, name, mode)?;
-        let open = self.open_created_attr(&attr, flags)?;
-        Ok((attr, open))
-    }
-
     fn create_attr(
         &self,
         caller: MacFuseCaller,
@@ -1861,78 +1847,6 @@ impl StudioVfsAdapter {
                     .vfs
                     .record_fuse_read_callback(size_usize, started.elapsed(), true);
                 Err(vfs_err_to_errno(&error))
-            }
-        }
-    }
-
-    #[cfg(studiofs_fskit)]
-    pub(crate) async fn read_for_fskit(
-        &self,
-        ino: u64,
-        file_handle: u64,
-        offset: u64,
-        size: u32,
-        cancellation: CancellationToken,
-    ) -> Result<PooledReadBuffer, i32> {
-        let state = ReadExecutionState {
-            vfs: Arc::clone(&self.vfs),
-            shared: Arc::clone(&self.shared),
-            runtime_stats_handles: Arc::clone(&self.runtime_stats_handles),
-        };
-        let size = read_execution_size(size, self.read_queue_byte_limit);
-        let started = Instant::now();
-        let cancellation = ReadCancellationToken {
-            token: cancellation,
-        };
-        let mut read_guard = AsyncReadTaskGuard::new(size, &state.shared, &state.vfs);
-        if cancellation.is_cancelled() {
-            read_guard.finish_with(AsyncReadOutcome::Canceled);
-            return Err(MACFUSE_READ_INTERRUPTED_ERRNO);
-        }
-        let _permit = match acquire_read_admission(
-            &state.shared.read_admission,
-            size,
-            &read_guard.shared.read_diagnostics,
-            &cancellation,
-        )
-        .await
-        {
-            Ok(permit) => permit,
-            Err(errno) => {
-                let outcome = if errno == MACFUSE_READ_INTERRUPTED_ERRNO {
-                    AsyncReadOutcome::Canceled
-                } else {
-                    AsyncReadOutcome::Failed
-                };
-                read_guard.finish_with(outcome);
-                return Err(errno);
-            }
-        };
-        match Self::perform_read(
-            &state,
-            ReadExecutionRequest {
-                ino,
-                file_handle,
-                offset,
-                size,
-            },
-            started,
-            cancellation,
-        )
-        .await
-        {
-            Ok(bytes) => {
-                read_guard.finish_with(AsyncReadOutcome::Completed);
-                Ok(bytes)
-            }
-            Err(errno) => {
-                let outcome = if errno == MACFUSE_READ_INTERRUPTED_ERRNO {
-                    AsyncReadOutcome::Canceled
-                } else {
-                    AsyncReadOutcome::Failed
-                };
-                read_guard.finish_with(outcome);
-                Err(errno)
             }
         }
     }
@@ -2694,21 +2608,6 @@ impl CallbackState {
     /// later read-only opens would select direct I/O.
     pub(crate) fn stop_background_work(&self) {
         self.adapter.available_memory.shutdown();
-    }
-
-    #[cfg(all(test, studiofs_fskit, feature = "fskit-tests"))]
-    pub(crate) fn poison_reply_tracker_for_test(&self) {
-        poison_reply_tracker(&self.adapter.reply_tasks);
-    }
-
-    #[cfg(studiofs_fskit)]
-    pub(crate) fn adapter(&self) -> Arc<StudioVfsAdapter> {
-        Arc::clone(&self.adapter)
-    }
-
-    #[cfg(studiofs_fskit)]
-    pub(crate) fn track_reply_task(&self) -> ReplyTaskGuard {
-        self.adapter.reply_tasks.track()
     }
 }
 
@@ -5244,7 +5143,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_placeholder_macfuse_and_fskit_directory_handles() {
+    fn snapshot_placeholder_macfuse_directory_handles() {
         let fixture = ContractVfsFixture::new("mac-snapshot").unwrap();
         let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let vfs = fixture.snapshot_for_bridge(expired.clone()).unwrap();
@@ -5945,7 +5844,6 @@ mod tests {
             );
         }
         for ino in [root, file] {
-            // The FSKit BKUPTIME / CHGTIME path has no VFS attributes.
             assert_eq!(
                 state
                     .adapter

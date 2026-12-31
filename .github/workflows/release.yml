@@ -122,13 +122,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config fuse3 libfuse3-dev
-      - name: Install macFUSE headers and exclude MFMount
+      - name: Install macFUSE headers
         if: runner.os == 'macOS'
         run: |
           echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
           brew install --cask macfuse
-          mkdir -p "$RUNNER_TEMP/no-mfmount"
-          echo "STUDIOFS_MFMOUNT_FRAMEWORK_DIR=$RUNNER_TEMP/no-mfmount" >> "$GITHUB_ENV"
       - name: Verify local redb ownership and probes
         shell: bash
         run: |

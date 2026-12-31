@@ -152,8 +152,8 @@ loader must first start StudioFS. See [Linux archive selection](releases.md)
 for ABI requirements. Versions follow the [platform requirements](releases.md#install-the-platform-requirements).
 Windows checks the file version of the architecture-specific WinFsp DLL that
 StudioFS loaded, not the installed package. macOS follows
-`STUDIOFS_MOUNT_BACKEND`, checking the legacy helper, macFUSE version and `allow_other` policy
-or FSKit build support and access to `/Volumes`. Extension approval can remain
+`STUDIOFS_MOUNT_BACKEND`, checking the macFUSE helper, version and `allow_other`
+policy. Unsupported selectors fail the check. Extension approval can remain
 unknown. A component older than the minimum that can still work is a warning.
 A newer major version, or one that cannot be read, is unknown. Doctor cannot check
 glibc or the Visual C++ runtime because StudioFS does not start without them.

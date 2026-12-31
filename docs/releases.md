@@ -195,8 +195,7 @@ The last column names the file that owns each value.
 
 The installers report unverified major versions (WinFsp 3.x, macFUSE 6.x, FUSE 4.x).
 `studiofs doctor` returns `unknown` when it encounters one. On macOS the installer
-checks the default legacy macFUSE requirements. Doctor skips the macFUSE version
-check for the experimental FSKit backend.
+checks the low-level macFUSE requirements.
 
 The FUSE and macFUSE checks compare numeric versions. They can treat a prerelease
 such as `3.10.2-rc1` the same as `3.10.2`, just as they accept distribution revisions
@@ -267,13 +266,6 @@ sudo apt-get install pkg-config libfuse3-dev
 ```
 
 macOS builders need the headers from the separately installed macFUSE package.
-Disable MFMount discovery before building, even when the framework is installed:
-
-```bash
-mkdir -p target/no-mfmount
-export STUDIOFS_MFMOUNT_FRAMEWORK_DIR="$PWD/target/no-mfmount"
-```
-
 On a native machine matching the chosen download, replace `<target>` with the
 table's Rust target triple (not the download suffix):
 

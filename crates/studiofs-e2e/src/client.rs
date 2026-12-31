@@ -2648,7 +2648,7 @@ pub(crate) fn mount_point_is_active(path: &Path) -> io::Result<bool> {
 
 #[cfg(target_os = "macos")]
 fn macos_mount_is_active(mount_point: &Path) -> io::Result<bool> {
-    // A stale FSKit vnode can block fs::metadata forever after its worker exits.
+    // A stale mount vnode can block fs::metadata forever after its worker exits.
     // Read the mount table instead, and keep the probe itself bounded.
     let output =
         run_macos_command_with_timeout("/sbin/mount", &[], None, MACOS_MOUNT_TABLE_TIMEOUT)?;

@@ -9,19 +9,6 @@ StudioFS runs Linux PR verification automatically in GitHub Actions
 (`.github/workflows/linux.yml`). The macOS, Windows, and smoke workflows are manual-only and can be started from the GitHub Actions UI
 when hosted signal is useful.
 
-For the native FSKit invalidation and rejected-open regressions, dispatch
-Rust CI with `fskit_only` enabled. This runs the focused macOS tests with
-MFMount.framework and skips the workspace and Windows jobs. It requires no
-mounted filesystem. Leave the option off for the usual verification matrix.
-
-FSKit work is [deferred](roadmap.md), so its unit tests are excluded from the
-default `studiofs-macfuse` test run. All-features Clippy still compiles them.
-Run them on macOS with `MFMount.framework` installed:
-
-```bash
-cargo test -p studiofs-macfuse --features fskit-tests --lib fskit
-```
-
 The authoritative matrix — what each job checks, what is not covered
 automatically, and the compile/unit/smoke distinctions — lives in
 [docs/contributing.md](contributing.md#verification-matrix).
@@ -525,8 +512,8 @@ Linux requires libfuse3, a usable `/dev/fuse` and `fusermount3`. Unix
 runs also require `xargs -0` and `stat`. On Windows run the same scenario
 with the two `.exe` paths and `--platform windows-winfsp`. For macOS smoke,
 [configure the mount root](#real-mounted-e2e-runner-contract) and use
-`--platform macos-fuse`. The scenario selects macFUSE. FSKit does not
-qualify. Only an actual pass and successful cleanup on each native host
+`--platform macos-fuse`. The scenario selects macFUSE.
+Only an actual pass and successful cleanup on each native host
 count for that platform.
 
 Inspect `report.json`, `cleanup.json` and
@@ -1728,8 +1715,6 @@ explicitly accepted:
 - The full `release-gate` scenario step (`e2e_gate.py --step scenarios`) and
   the packaged, signed macOS release archive of 0.2.6. The repository rules
   exclude full suites without an explicit request.
-- The FSKit backend (`STUDIOFS_MOUNT_BACKEND=fskit`). It is opt-in and out of
-  scope for this issue.
 - An internal-disk run. Repository, caches and client roots were on an
   external USB APFS volume, so the latency numbers do not transfer to an
   internal SSD.
@@ -3649,7 +3634,6 @@ subscriber and requires an explicitly selected unused WinFSP drive.
 | Dump/Load recovery integration suite | `cargo test -p studiofs --test dump_load_test -- --ignored --nocapture --test-threads=1` |
 | Linux libfuse3 mount | `cargo test -p studiofs-linux-fuse mounted_ -- --ignored --nocapture --test-threads=1` |
 | macFUSE read/cache report fields | `cargo test -p studiofs-macfuse repeated_read_report_records_callback_distribution_and_cache_interpretation -- --nocapture` |
-| macFUSE FSKit native mount sanity | `STUDIOFS_FSKIT_MOUNT_ROOT=/Volumes/studiofs/target/fskit-validation cargo test -p studiofs-macfuse --features fskit-mount-sanity --test fskit_mount_sanity fskit_ -- --ignored --nocapture --test-threads=1` |
 | WinFSP bridge unit + smoke | `cargo test -p studiofs-winfsp -- --nocapture` and `$env:STUDIOFS_RUN_PLATFORM_BRIDGE_MOUNT_TESTS='1'; $env:STUDIOFS_WINFSP_TEST_MOUNT_POINT='Z:'; cargo test -p studiofs-winfsp --test mount_sanity -- --ignored --nocapture --test-threads=1` |
 
 ### Local-first VFS fast checks (no S3)
@@ -3767,38 +3751,6 @@ dummy-endpoint contract.
 See [docs/smoke-test-strategy.md](smoke-test-strategy.md) for the
 complete smoke-test strategy, CI integration, and self-hosted runner contract.
 
-### macOS FSKit native mount sanity
-
-The native FSKit scenarios live in
-`crates/studiofs-macfuse/tests/fskit_mount_sanity.rs`. They are compiled only
-when macOS, `MFMount.framework`, and the explicit `fskit-mount-sanity` Cargo
-feature are available. They are marked `#[ignore]` because they require a real
-host mount. Run them explicitly with a mount root on an internal volume:
-
-```bash
-STUDIOFS_FSKIT_MOUNT_ROOT=/Volumes/studiofs/target/fskit-validation \
-cargo test -p studiofs-macfuse --features fskit-mount-sanity \
-  --test fskit_mount_sanity fskit_ -- \
-  --ignored --nocapture --test-threads=1
-```
-
-The feature is intentionally opt-in while the macFUSE/FSKit lifecycle issue
-is being resolved, so the workspace-wide ignored test command does not start
-these native scenarios.
-
-The three scenarios cover FSKit read/unmount, pre-cancelled mount cleanup, and
-local hardlink unlink semantics. Each test uses a PID-scoped mountpoint and
-bounded worker cleanup; a worker that remains alive after the cleanup window
-fails the isolated native test process instead of being detached. The live
-channel invalidator check is a non-mounted library test and proves delivery of
-inode, attribute, and entry notification frames separately from native mount
-evidence.
-
-Do not use a removable `/Volumes/Storage` root as native evidence: macOS TCC
-can deny `fskitd` there even when the Rust process can access the checkout.
-These checks validate the macOS bridge only; they do not validate Windows or
-the remaining foreign create/update/rename/unlink parity matrix.
-
 ### Real mounted E2E runner contract
 
 The real E2E runner lives in the `studiofs-e2e` workspace crate and must follow
@@ -3818,9 +3770,7 @@ STUDIOFS_E2E_MOUNT_ROOT=/Volumes/studiofs
 The runner creates one child per logical client below that root, while logs,
 metadata, and reports remain in `target/e2e-runs/<run-id>`. A process
 environment value may override the `.env` value for one run. The configured
-root must be an absolute path on an internal volume; do not use a removable
-`/Volumes/Storage` path as native FSKit evidence because macOS TCC can deny
-`fskitd` there.
+root must be an absolute path on an internal volume.
 
 Initial runner commands:
 
@@ -3928,7 +3878,7 @@ result. The scenario verifies A's `.DS_Store` write through the open file
 and checks that B does not list the file. Finder can unlink it independently,
 so the VFS tests cover name retention after close. AppleDouble creation in
 the native trash container is unsupported. This scenario covers macFUSE
-filesystem operations. Finder UI and FSKit need their own acceptance runs.
+filesystem operations. Finder UI needs their own acceptance runs.
 
 On macOS with macFUSE and Docker Compose, configure the internal mount root
 as described above. The app launching the runner needs macOS privacy
@@ -4017,12 +3967,9 @@ enforcement and helper progress reporting.
 
 On macOS, mounted readiness and stale-mount cleanup read the `/sbin/mount`
 table through a bounded helper instead of calling `stat` on the candidate
-FSKit mountpoint. A stale FSKit vnode can block filesystem metadata calls after
+mountpoint. A stale vnode can block filesystem metadata calls after
 its worker exits; such a timeout remains a failed run and is not treated as a
-clean mount. Graceful FSKit teardown uses the MFMount channel interrupt before
-the normal unmount path. macFUSE 5.3.3 can still leave the handoff stuck after
-an abrupt client kill; if `/sbin/mount`, `umount`, or `diskutil unmount` blocks,
-reboot the host before another native run and retain the failed report.
+clean mount.
 
 On Linux and macOS, a write-capable mount is ready only after the native mount
 is active and the client's mount record reports `live`. A fresh client serves

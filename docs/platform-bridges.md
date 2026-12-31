@@ -15,7 +15,7 @@ records current behavior and the separate promotion requirements.
 │   studiofs-winfsp    │     │   studiofs-macfuse    │
 │   (Windows only)     │     │   (macOS only)        │
 ├──────────────────────┤     ├──────────────────────┤
-│  winfsp crate (0.13) │     │  low-level + FSKit   │
+│  winfsp crate (0.13) │     │  low-level macFUSE   │
 │  FileSystemContext    │     │  callback transports │
 ├──────────────────────┤     ├──────────────────────┤
 │     StudioVfs        │     │     StudioVfs         │
@@ -180,12 +180,7 @@ the native trash containers follow the volume's retention setting.
 
 The default macOS backend is the existing low-level macFUSE bridge. Select it
 explicitly with `STUDIOFS_MOUNT_BACKEND=legacy` or
-`STUDIOFS_MOUNT_BACKEND=macfuse`. The experimental native FSKit transport is
-opt-in:
-
-```bash
-STUDIOFS_MOUNT_BACKEND=fskit studiofs mount <volume> /Volumes/<name>
-```
+`STUDIOFS_MOUNT_BACKEND=macfuse`. The deferred `fskit` selector fails without fallback.
 
 The legacy backend uses libfuse2's `fuse_session_loop_mt`: macFUSE manages
 concurrent native callback workers, so a blocked local callback allows unrelated
@@ -223,62 +218,6 @@ offsets. Enumerations that overlap on one shared handle share its snapshot, so a
 rewind by one of them can shift the offsets of the other across a namespace
 change.
 
-The FSKit path uses macFUSE `MFMount.framework` and does not open `/dev/fuse` or
-call the legacy libfuse session/reply APIs. It reuses the existing
-`StudioVfsAdapter`, keeps the received message alive until its reply is sent,
-interrupts the channel for signals and explicit unmount, and drains callback
-workers before releasing the channel. The selected backend name is included in
-mount diagnostics/status as `macFUSE-FSKit`.
-
-This path is intentionally opt-in: mount points must be below `/Volumes`, macOS
-15.4+ and macFUSE 5.5+ (5.x) are required, and the framework must be installed
-under `/Library/Filesystems/macfuse.fs/Contents/Frameworks` or the parent path
-supplied through `STUDIOFS_MFMOUNT_FRAMEWORK_DIR`; if it is not available, the
-package still builds the legacy bridge and rejects the FSKit selector as
-unsupported. The bridge now installs a concrete kernel invalidator that sends
-FUSE `INVAL_INODE` and `INVAL_ENTRY` frames through the existing MFMount
-channel, including separate full-inode, attribute-only, and directory-entry
-payloads. The existing `novncache` and per-handle direct-I/O choices remain
-explicit cache safeguards; FSKit invalidation is no longer a logging-only
-fallback. Hardlink requests are translated through the shared
-`StudioVfsAdapter` in both macFUSE operation transports. Positioned FSKit
-`getxattr` reads preserve the legacy `position`, size-query, `ENOATTR`, and
-`ERANGE` contract. Potentially waiting `rmdir` callbacks run as tracked blocking
-reply tasks. Symlink replies use tracked async tasks: each local metadata attempt
-runs on the blocking pool, while a deferred parent is awaited through VFS
-notification with a five-second deadline and request/shutdown cancellation. The
-wait ends when any deferred operation on the parent inode settles, so a parent
-create that commits ahead of queued attribute updates retries immediately.
-Neither wait occupies the FSKit dispatcher loop. Each mount's signal watcher
-blocks on its own wake stream for stop and unmount requests, and also observes
-the process-lifetime stream written by the async-signal-safe shutdown handler;
-signal bytes stay readable while shutdown is requested, so concurrent watchers
-cannot consume one another's wakeups. The zero-copy negotiation and
-the remaining full semantic parity matrix
-remain separate follow-up work.
-
-Native FSKit mount sanity is kept out of the default library gate as an
-ignored, opt-in integration test. Run it only with the `fskit-mount-sanity`
-Cargo feature, an approved provider, and an internal volume mount root, for
-example:
-
-```bash
-STUDIOFS_FSKIT_MOUNT_ROOT=/Volumes/studiofs/target/fskit-validation \
-cargo test -p studiofs-macfuse --features fskit-mount-sanity \
-  --test fskit_mount_sanity fskit_ -- \
-  --ignored --nocapture --test-threads=1
-```
-
-The test binary owns only PID-scoped mountpoints and polls the FSKit worker
-after requesting unmount. A worker that misses the fixed cleanup window makes
-the isolated native test process fail with a diagnostic; it is never detached.
-The library live-channel regression proves that the concrete invalidator sends
-inode, attribute, and entry frames, while the ignored tests are the separate
-proof of mounted behavior. Removable roots such as `/Volumes/Storage` may be
-blocked by macOS TCC for `fskitd`; such a run is not a passing FSKit result.
-Windows validation is outside this macOS test boundary, and the remaining
-foreign create/update/rename/unlink parity matrix remains a follow-up.
-
 Mounted multi-client parity runs use the existing `studiofs-e2e` contour. Set
 the host-specific root in the repository `.env`:
 
@@ -288,23 +227,11 @@ STUDIOFS_E2E_MOUNT_ROOT=/Volumes/studiofs
 
 The runner mounts each client below `<root>/<client>/<volume>` and keeps
 artifacts under `target/e2e-runs/<run-id>`. `STUDIOFS_E2E_MOUNT_ROOT` in the
-process environment may override `.env` for a one-off run. Run the same
-scenario selection once with `STUDIOFS_MOUNT_BACKEND=legacy` and once with
-`STUDIOFS_MOUNT_BACKEND=fskit`; the backend selector is intentionally separate
-from the mount-root setting.
+process environment may override `.env` for a one-off run.
 
 On macOS, the mounted runner uses a bounded `/sbin/mount` table probe for
-readiness and stale-mount cleanup. It does not `stat` an FSKit mountpoint after
+readiness and stale-mount cleanup. It does not `stat` a mountpoint after
 worker termination, because a stale vnode can block that call indefinitely.
-
-Graceful FSKit teardown now interrupts the MFMount receive wait and performs
-the native unmount on the regular session path. This does not make abrupt
-process termination safe: on macFUSE 5.3.3 a killed FSKit client can leave a
-stale mount handoff in the kernel and make `/sbin/mount`, `umount`, or
-`diskutil unmount` block until reboot. Such a crash/restart run is a failed
-native validation, not a skipped or passing scenario. The full mounted parity
-matrix must therefore be rerun from a clean host after the macFUSE handoff is
-fixed or upgraded.
 
 ## WinFSP Bridge (`studiofs-winfsp`)
 
@@ -802,7 +729,7 @@ fallback process. Run the focused mounted `SIGKILL` regression with:
 | Linux requested `max_read` / `max_readahead` | up to 4 MiB; negotiated values are recorded |
 | macOS `fsname` | `"studiofs"` |
 | macOS `auto_unmount` | Yes |
-| `allow_other` | Legacy macFUSE: yes when the kext permits the mounter (root, `admin_group` member, or `tunables.allow_other=1`); macOS FSKit: not requested; Linux: opt-in via `studiofs mount --allow-other` or `studiofs settings --allow-other` (off by default) |
+| `allow_other` | Legacy macFUSE: yes when the kext permits the mounter (root, `admin_group` member, or `tunables.allow_other=1`); Linux: opt-in via `studiofs mount --allow-other` or `studiofs settings --allow-other` (off by default) |
 | Linux `default_permissions` | Yes, also with `allow_other` |
 | Kernel `max_write` | macOS: `131072` bytes by default |
 | Kernel `max_read` | macOS mount option: `4194304` bytes |
@@ -819,12 +746,11 @@ fallback process. Run the focused mounted `SIGKILL` regression with:
 The legacy bridge disables vnode name caching with `novncache` and does not
 opt into `negative_vncache`. Entry notifications are therefore disabled at the
 legacy transport boundary because the mount options disable name caching.
-On macFUSE 5.4.0, even notifications for names already resolved by lookup and
-readdir return `ENOENT` with this policy, and MFMount logs each failed send.
+In tests on macFUSE 5.4.0, entry notifications returned `ENOENT` under this
+policy even for names already resolved by lookup and readdir.
 Inode data/attribute notifications remain enabled. StudioFS-local dentry/cache
 retirement and namespace/ACL epochs are unchanged, and fresh directory handles
-still enumerate the current local view. The experimental FSKit notification
-path is unchanged. Changing the legacy name-cache policy requires revalidating
+still enumerate the current local view. Changing the legacy name-cache policy requires revalidating
 entry notification behavior and mounted namespace convergence.
 
 macOS FUSE keeps the Unified Buffer Cache and kernel readahead enabled for
@@ -1009,7 +935,7 @@ Evidence per platform (mounted acceptance is separate from unit tests):
 | --- | --- | --- |
 | Windows WinFSP | Shell `SHFileOperation` recycling, namespace-10 listing, `undelete` restore, file/directory Clear, partial Clear, collision and remote-only retry probes on a local-redb mount (`winfsp_native_trash_*` in `crates/studiofs-winfsp/tests/mount_sanity.rs`) | Interactive Explorer UI; a mounted WinFSP + PostgreSQL multi-client run |
 | Linux FUSE | `gio trash`, filesystem listing/restore/Clear (`mounted_linux_gio_trash_retains_lists_restores_and_clears`); GVFS `trash:///` list, `gio trash --restore` and per-item delete through `expunged`; PG/S3 two-client, S3-outage crash replay, cold bootstrap and janitor GC E2E scenarios | Nautilus or any graphical file manager; `gio trash --empty` itself (its per-item delete is covered); GVFS while PG or S3 is down |
-| macOS macFUSE | `.Trashes/<uid>` move, two-client listing, remote payload read, restore, restart and recursive `unlink`/`rmdir` Clear, plus client-local `.DS_Store`, on PG/S3 (`mounted-macos-recoverable-trash-two-client`) | Finder UI (Move to Trash, Put Back, Empty Trash); FSKit transport; macFUSE runs while PG or S3 is down |
+| macOS macFUSE | `.Trashes/<uid>` move, two-client listing, remote payload read, restore, restart and recursive `unlink`/`rmdir` Clear, plus client-local `.DS_Store`, on PG/S3 (`mounted-macos-recoverable-trash-two-client`) | Finder UI (Move to Trash, Put Back, Empty Trash); macFUSE runs while PG or S3 is down |
 
 All native layouts project the same shared retained receipts and payloads:
 
@@ -1017,7 +943,7 @@ All native layouts project the same shared retained receipts and payloads:
 | --- | --- |
 | WinFSP | `$RECYCLE.BIN` with generated `$I` records and `$R` payload views |
 | Linux FUSE | `.Trash-<mount uid>/files` and generated `info/<name>.trashinfo` |
-| macFUSE / experimental FSKit | `.Trashes/<mount uid>` |
+| macFUSE | `.Trashes/<mount uid>` |
 
 Only the active platform's trash root appears in the volume root. Per-user
 folder names identify the local OS layout, not independent shared trash stores.
@@ -1087,7 +1013,7 @@ and per-item delete are proven by the two-client scenario below; Nautilus is not
 
 The mounted Linux check uses its own mount and isolated HOME/XDG directories;
 it never empties the host trash. macOS compilation and native Finder restore /
-Clear acceptance for legacy macFUSE and FSKit require a macOS host. Shared VFS
+Clear acceptance for legacy macFUSE require a macOS host. Shared VFS
 tests and Linux FUSE acceptance do not establish those macOS gates.
 
 For real PostgreSQL/S3 multi-client acceptance, use the registered
@@ -1188,7 +1114,7 @@ normal Finder interaction and full AppleDouble read/write semantics.
 
 Darwin `st_flags` (`chflags`, Finder hidden state) are a mount-local overlay in
 the macFUSE adapter, not persisted metadata. `.DS_Store` gets `UF_HIDDEN` on
-lookup/create/rename. `setattr`, `setattr_x`, and FSKit `SETATTR` record the
+lookup/create/rename. `setattr` and `setattr_x` record the
 requested flags only after the VFS update (or `getattr` for flag-only requests)
 succeeds; a request without the FLAGS bit, including an empty mask, leaves the
 overlay unchanged. Flag changes return `EROFS` on read-only mounts. Overlays
@@ -1246,7 +1172,7 @@ converge through public mountpoint reads and metadata calls.
 
 ### POSIX caller permissions
 
-Linux libfuse3, legacy macFUSE and the experimental FSKit mount use
+Linux libfuse3 and macFUSE use
 `default_permissions`. The native kernel selects owner, primary or
 supplementary group, or other mode bits using the caller's credentials and
 the attributes returned by StudioFS. Directory search requires execute
@@ -1259,12 +1185,9 @@ a member of `vfs.generic.macfuse.tunables.admin_group` (default `80`, the
 `admin` group), or any user when `vfs.generic.macfuse.tunables.allow_other` is
 `1`. Otherwise the kext would fail the whole mount with `EPERM`, so the bridge
 omits the option, logs a warning, and only the mounter can reach the mount.
-Group membership comes from the process `getgroups` list. The FSKit/MFMount
-path does not request `allow_other`. Legacy macFUSE `create`, `mkdir`,
+Group membership comes from the process `getgroups` list. macFUSE `create`, `mkdir`,
 `mknod` and `symlink` record the requesting caller's uid/gid from
-`fuse_req_ctx`, and FSKit records the uid/gid from the request header, so a
-foreign caller owns what it creates.
-FSKit rejects unexpected userspace access requests with `EACCES`.
+`fuse_req_ctx`, so a foreign caller owns what it creates.
 
 Native acceptance is a shared 17-row access(2) table, run as a non-root
 caller with at least one supplementary group:
@@ -1330,17 +1253,6 @@ to its low-level session parser. A separate native test requires `R_OK` and
 `F_OK` to succeed and `W_OK` to fail with `EROFS` on a writable inode.
 The shared test uses unique directories under the configured workspace target
 root and preserves the initial assertion failure after joining the mount worker.
-
-The MFMount path has an opt-in native permission test:
-
-    cargo test -p studiofs-macfuse --features fskit-mount-sanity --test posix_access mounted_mfmount_access -- --ignored --nocapture --test-threads=1
-
-This check requires successful native MFMount/provider startup; a startup
-failure is not evidence about permission decisions.
-
-MFMount/experimental FSKit receives the same read-only policy through
-`rdonly` in its mount options. Native MFMount acceptance remains gated on
-successful provider/channel startup; option tests alone do not prove access(2).
 
 ## WinFSP local cache stalls
 

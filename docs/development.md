@@ -18,7 +18,7 @@ studiofs-cli/
   │   ├── studiofs-data/      # S3 object I/O
   │   ├── studiofs-cache/     # L1/L2 cache
   │   ├── studiofs-vfs/       # filesystem core
-  │   ├── studiofs-macfuse/   # macOS low-level + experimental FSKit bridge
+  │   ├── studiofs-macfuse/   # macOS low-level macFUSE bridge
   │   ├── studiofs-linux-fuse/# Linux libfuse3 low-level bridge
   │   ├── studiofs-winfsp/    # Windows bridge
   │   └── studiofs-e2e/       # real mounted E2E runner
@@ -68,11 +68,7 @@ GitHub Actions jobs that compile `studiofs` fetch full history and tags for this
 reason.
 
 On macOS, `crates/studiofs-macfuse` requires real macFUSE headers for Cargo
-builds and tests. The experimental FSKit path links `MFMount.framework` when it
-is installed; otherwise the legacy bridge remains available and selecting FSKit
-returns an unsupported-backend error. Set `STUDIOFS_MFMOUNT_FRAMEWORK_DIR` to
-the framework parent directory when the installation is outside the default
-macFUSE location. The C shim includes an editor-only compatibility header so
+builds and tests. The C shim includes an editor-only compatibility header so
 workspace diagnostics stay usable when `fuse_lowlevel.h` is absent, but the
 actual legacy build still requires headers discoverable via `pkg-config fuse` or
 standard Homebrew include locations.

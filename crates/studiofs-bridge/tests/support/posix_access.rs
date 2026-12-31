@@ -6,33 +6,16 @@ use studiofs_vfs::contract_harness::{CONTRACT_ROOT_INO, ContractVfsFixture};
 #[test]
 #[ignore = "requires a native FUSE mount and a non-root caller with supplementary groups"]
 fn mounted_access_selects_the_callers_permission_class() {
-    run_access_checks(false, false);
+    run_access_checks(false);
 }
 
 #[test]
 #[ignore = "requires a native FUSE mount"]
 fn mounted_read_only_access_rejects_write() {
-    run_access_checks(true, false);
+    run_access_checks(true);
 }
 
-#[cfg(target_os = "macos")]
-mod mfmount_acceptance {
-    #[cfg(feature = "fskit-mount-sanity")]
-    #[test]
-    #[ignore = "requires the native MFMount backend"]
-    fn mounted_mfmount_access_selects_the_callers_permission_class() {
-        super::run_access_checks(false, true);
-    }
-
-    #[cfg(feature = "fskit-mount-sanity")]
-    #[test]
-    #[ignore = "requires the native MFMount backend"]
-    fn mounted_mfmount_read_only_access_rejects_write() {
-        super::run_access_checks(true, true);
-    }
-}
-
-fn run_access_checks(read_only: bool, mfmount: bool) {
+fn run_access_checks(read_only: bool) {
     // SAFETY: These credential queries have no pointer arguments.
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     assert_ne!(uid, 0, "root bypasses ordinary permission classes");
@@ -232,15 +215,7 @@ fn run_access_checks(read_only: bool, mfmount: bool) {
         ready_tx.send(()).expect("report ready mount");
     });
     #[cfg(target_os = "macos")]
-    let worker = std::thread::spawn(move || {
-        if mfmount {
-            studiofs_macfuse::mount_with_fskit_request(request)
-        } else {
-            studiofs_macfuse::mount_with_request(request)
-        }
-    });
-    #[cfg(target_os = "linux")]
-    let _ = mfmount;
+    let worker = std::thread::spawn(move || studiofs_macfuse::mount_with_request(request));
     #[cfg(target_os = "linux")]
     let worker = std::thread::spawn(move || studiofs_linux_fuse::mount_with_request(request));
     let result = std::panic::catch_unwind(|| {
