@@ -127,8 +127,16 @@ impl ReadSlices {
     }
 
     fn published(spans: Arc<[ResolvedSliceSpan]>) -> Self {
+        let ordered_base = Self::is_ordered_base(&spans);
+        Self {
+            spans,
+            ordered_base,
+        }
+    }
+
+    fn is_ordered_base(spans: &[ResolvedSliceSpan]) -> bool {
         let mut previous_end = 0;
-        let ordered_base = spans.iter().all(|span| {
+        spans.iter().all(|span| {
             let range = match span.source {
                 ResolvedSliceSource::Base => validated_mapping(span).ok().map(|(range, _)| range),
                 ResolvedSliceSource::Hole | ResolvedSliceSource::BaseTombstone
@@ -150,11 +158,7 @@ impl ReadSlices {
             let ordered = range.start() >= previous_end;
             previous_end = range.end();
             ordered
-        });
-        Self {
-            spans,
-            ordered_base,
-        }
+        })
     }
 }
 
@@ -399,6 +403,11 @@ impl ReadDataPlanner {
     }
 }
 
+enum WriterClaims<'a> {
+    Copied(&'a [WriterStackReadClaim]),
+    Snapshot(&'a [WriterStackReadClaim]),
+}
+
 struct DataReader<'a> {
     demand_prefix: usize,
     vfs: &'a StudioVfs,
@@ -451,7 +460,9 @@ impl<'a> DataReader<'a> {
                 .state
                 .writer_stack
                 .copy_read_spans_into(self.ino, self.offset, buffer);
-        let mut segments = self.build_segments_excluding(&writer_stack_claims).await?;
+        let mut segments = self
+            .build_segments_excluding(WriterClaims::Copied(&writer_stack_claims))
+            .await?;
         segments.sort_by_key(|segment| segment.range.start());
         Self::log_debug_target_segments(self.vfs, self.ino, self.offset, self.length, &segments);
         // Claims are generated inside this read range; track the furthest byte
@@ -543,7 +554,9 @@ impl<'a> DataReader<'a> {
                 .state
                 .writer_stack
                 .snapshot_read_claims(self.ino, self.offset, self.length);
-        let mut segments = self.build_segments_excluding(&writer_stack_claims).await?;
+        let mut segments = self
+            .build_segments_excluding(WriterClaims::Snapshot(&writer_stack_claims))
+            .await?;
         segments.sort_by_key(|segment| segment.range.start());
         Self::fetch_remote_blocks(self.vfs, &segments, RemoteFetchMode::BestEffortPrefetch).await
     }
@@ -621,12 +634,13 @@ impl<'a> DataReader<'a> {
                 .state
                 .writer_stack
                 .snapshot_read_claims(self.ino, self.offset, self.length);
-        self.build_segments_excluding(&writer_stack_claims).await
+        self.build_segments_excluding(WriterClaims::Snapshot(&writer_stack_claims))
+            .await
     }
 
     async fn build_segments_excluding(
         &self,
-        writer_stack_claims: &[WriterStackReadClaim],
+        writer_stack_claims: WriterClaims<'_>,
     ) -> VfsResult<Vec<ReadSegment>> {
         Self::build_segments_with(
             self.vfs,
@@ -647,7 +661,7 @@ impl<'a> DataReader<'a> {
         length: u64,
         pending_content_epoch: Option<u64>,
         resolved_regular_file_slices: Option<ReadSlices<&[ResolvedSliceSpan]>>,
-        writer_stack_claims: &[WriterStackReadClaim],
+        writer_stack_claims: WriterClaims<'_>,
     ) -> VfsResult<Vec<ReadSegment>> {
         if length == 0 {
             return Ok(Vec::new());
@@ -659,6 +673,10 @@ impl<'a> DataReader<'a> {
         })?;
         let mut pending_upload_index = None;
 
+        let (writer_stack_claims, copied) = match writer_stack_claims {
+            WriterClaims::Copied(claims) => (claims, true),
+            WriterClaims::Snapshot(claims) => (claims, false),
+        };
         for claim in writer_stack_claims {
             if planner.is_complete() {
                 break;
@@ -834,7 +852,26 @@ impl<'a> DataReader<'a> {
                     }
                 })
                 .await?;
-                planner.claim_resolved_metadata_in_place(&resolved)?;
+                #[cfg(test)]
+                let before = planner.interval_visits;
+                // Only this post-claim lookup can prove the remaining base.
+                // Borrow it for this read without admitting or reusing a plan.
+                let ordered_base = copied
+                    && !writer_stack_claims.is_empty()
+                    && !is_scratch
+                    && ReadSlices::is_ordered_base(&resolved);
+                planner.claim_prepared(ReadSlices {
+                    spans: &resolved,
+                    ordered_base,
+                })?;
+                #[cfg(test)]
+                if !writer_stack_claims.is_empty() {
+                    *vfs.state.read.fresh_plan_visits.lock() = Some((
+                        resolved.len(),
+                        planner.span_visits,
+                        planner.interval_visits - before,
+                    ));
+                }
             }
         }
 
@@ -7359,6 +7396,96 @@ pub(super) mod tests {
                     && segment.range.start() < 4
                     && segment.range.end() > 2
             }));
+        });
+    }
+
+    #[test]
+    fn partial_writer_handle_merges_fresh_published_spans() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "fresh-partial-writer");
+        let _guard = rt.enter();
+        rt.block_on(async {
+            let ino = vfs.create(ROOT_INO, b"partial", 0, 0, 0o644).unwrap().ino;
+            let mut expected = [0; 60];
+            let mut slices = Vec::new();
+            for start in (0..60_u32).step_by(8) {
+                let bytes = [1, start as u8, 3, 4];
+                expected[start as usize..start as usize + 4].copy_from_slice(&bytes);
+                let id = 93_400 + u64::from(start);
+                vfs.payload_store_put_async(id, Bytes::copy_from_slice(&bytes), false)
+                    .await
+                    .unwrap();
+                slices.push(SliceRecord {
+                    slice_id: SliceId(id),
+                    order: SliceOrder(id),
+                    range: SliceRange::new(start, start + 4).unwrap(),
+                    payload: Some(PayloadRef::new_partial(id, 4)),
+                    payload_state: PayloadRefState::Published,
+                });
+            }
+            let mut attr = meta.get_attr(ino).unwrap();
+            attr.size = 60;
+            attr.committed_size = 60;
+            attr.committed_content_epoch = attr.content_epoch;
+            attr.upload_state = MetaUploadState::Ready;
+            meta.set_attr(&attr).unwrap();
+            meta.apply_replica_aux_state(&[
+                studiofs_meta::events::MetaEvent::PublishRegularFileBaseSlices {
+                    ino,
+                    chunk_slices: vec![(ChunkId(0), slices)],
+                },
+            ])
+            .unwrap();
+            vfs.state.namespace.dirty_attrs.lock().remove(&ino);
+            vfs.invalidate_attr_read_cache([ino]);
+            let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+            for start in [9, 26] {
+                vfs.write_fh_with_local_sync_policy(
+                    fh,
+                    ino,
+                    start,
+                    b"local",
+                    LocalSyncPolicy::Opportunistic,
+                )
+                .await
+                .unwrap();
+                expected[start as usize..start as usize + 5].copy_from_slice(b"local");
+            }
+            let prepared = vfs.prepare_foreground_read(ino, 1, 64).await.unwrap();
+            assert!(prepared.resolved_slices.is_none());
+            // Snapshot-only planning retains the original two-pass resolver.
+            DataReader::new(
+                &vfs,
+                ino,
+                1,
+                59,
+                prepared.context.pending_content_epoch,
+                None,
+            )
+            .build_segments()
+            .await
+            .unwrap();
+            let reference = vfs.state.read.fresh_plan_visits.lock().take().unwrap();
+            assert_eq!(reference, (15, 30, 35));
+            let mut out = [0xaa; 64];
+            let n = vfs.read_into_fh(fh, ino, 1, &mut out).await.unwrap() as usize;
+            assert_eq!(n, 59);
+            assert_eq!(&out[..n], &expected[1..]);
+            assert_eq!(&out[n..], &[0xaa; 5]);
+            let (count, spans, intervals) = vfs
+                .state
+                .read
+                .fresh_plan_visits
+                .lock()
+                .expect("fresh partial writer lookup");
+            assert_eq!(count, reference.0);
+            // These visits cover the merge after one full proof pass.
+            assert!(
+                intervals <= count + 3,
+                "{count} spans, {spans} visits, {intervals} intervals"
+            );
+            assert!(spans <= count + 6, "{spans} visits for {count} spans");
+            vfs.release_fh(fh).await.unwrap();
         });
     }
 
