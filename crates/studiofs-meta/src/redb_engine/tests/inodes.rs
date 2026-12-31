@@ -567,3 +567,136 @@ fn ordinary_attr_reads_bound_clean_work_and_compare_nonempty_overlay() {
     assert_eq!(engine.get_attr(file.ino).unwrap(), published);
     assert_eq!(engine.get_attrs_batch(&[file.ino]).unwrap(), [published]);
 }
+
+#[test]
+fn ordinary_attr_reads_stream_mirrored_checkpoint() {
+    let source = temp_engine();
+    let mut inos = Vec::new();
+    for id in 1..=3 {
+        let file = source
+            .create_file(ROOT_INO, format!("file-{id}").as_bytes(), 0, 0, 0o644)
+            .unwrap();
+        source
+            .stage_payload_slice(file.ino, 0, &PayloadRef::new_partial(id, 4096))
+            .unwrap();
+        assert!(
+            source
+                .mark_regular_file_overlay_object_uploaded_if_matches(file.ino, 0, id)
+                .unwrap()
+        );
+        assert!(
+            source
+                .publish_regular_file_overlay_to_base_if_matches(file.ino, 0)
+                .unwrap()
+        );
+        inos.push(file.ino);
+    }
+    let checkpoint = source
+        .begin_serving_checkpoint_snapshot()
+        .unwrap()
+        .export_serving_checkpoint()
+        .unwrap();
+    let engine = temp_engine();
+    engine.import_serving_checkpoint(&checkpoint).unwrap();
+    let expected = engine.list_inode_attrs().unwrap();
+    assert_eq!(expected.len(), 4);
+    assert!(engine.local_overlay_inodes().unwrap().is_empty());
+    GRAPH_ROWS_DECODED.set(0);
+    assert_eq!(engine.get_attr(inos[0]).unwrap(), expected[1]);
+    let point = GRAPH_ROWS_DECODED.replace(0);
+    assert_eq!(
+        engine.get_attrs_batch(&[inos[2], inos[0]]).unwrap(),
+        [expected[3].clone(), expected[1].clone()]
+    );
+    let batch = GRAPH_ROWS_DECODED.replace(0);
+    assert_eq!(engine.list_inode_attrs().unwrap(), expected);
+    assert_eq!((point, batch, GRAPH_ROWS_DECODED.replace(0)), (1, 2, 3));
+}
+
+#[test]
+fn ordinary_attr_reads_seek_sparse_overlay_inodes() {
+    let engine = temp_engine();
+    let mut expected = Vec::new();
+    for id in 1..=8 {
+        let file = engine
+            .create_file(ROOT_INO, format!("sparse-{id}").as_bytes(), 0, 0, 0o644)
+            .unwrap();
+        engine
+            .stage_payload_slice(file.ino, 0, &PayloadRef::new_partial(id, 4096))
+            .unwrap();
+        assert!(
+            engine
+                .mark_regular_file_overlay_object_uploaded_if_matches(file.ino, 0, id)
+                .unwrap()
+        );
+        assert!(
+            engine
+                .publish_regular_file_overlay_to_base_if_matches(file.ino, 0)
+                .unwrap()
+        );
+        expected.push(engine.get_attr(file.ino).unwrap());
+    }
+    let target = expected[3].ino;
+    engine
+        .stage_payload_slice(target, 0, &PayloadRef::new_partial(42, 4096))
+        .unwrap();
+    assert_eq!(
+        engine.local_overlay_inodes().unwrap(),
+        HashSet::from([target])
+    );
+    expected.insert(0, engine.get_attr(ROOT_INO).unwrap());
+    GRAPH_ROWS_DECODED.set(0);
+    assert_eq!(engine.list_inode_attrs().unwrap(), expected);
+    assert_eq!(GRAPH_ROWS_DECODED.replace(0), 2);
+}
+
+#[test]
+fn ordinary_attr_reads_match_full_divergence_in_key_order() {
+    let engine = temp_engine();
+    let chunk = |id, object| {
+        let mut state = RegularFileChunkState::default();
+        state.insert_slice(SliceRecord::new(
+            SliceId(id),
+            SliceOrder(id),
+            SliceRange::new(0, 4096).unwrap(),
+            PayloadRef::new_partial(object, 4096),
+        ));
+        state
+    };
+    // Chunk 256 sorts before chunk 1 in the persisted little-endian byte order.
+    let first = (ChunkId(256), chunk(1, 11));
+    let second = (ChunkId(1), chunk(2, 12));
+    let both = [first.clone(), second.clone()];
+    let mut inos = Vec::new();
+    for (name, overlay, base) in [
+        ("base-only", vec![], both.to_vec()),
+        (
+            "same-data",
+            vec![(ChunkId(256), chunk(7, 11)), second.clone()],
+            both.to_vec(),
+        ),
+        ("before", vec![second.clone()], both.to_vec()),
+        ("after", vec![first.clone()], both.to_vec()),
+        ("extra", both.to_vec(), vec![second.clone()]),
+        (
+            "changed",
+            vec![(ChunkId(256), chunk(1, 13)), second.clone()],
+            both.to_vec(),
+        ),
+        ("overlay-only", both.to_vec(), vec![]),
+    ] {
+        let file = engine
+            .create_file(ROOT_INO, name.as_bytes(), 0, 0, 0o644)
+            .unwrap();
+        set_regular_file_chunk_rows(&engine, file.ino, &overlay, &base);
+        inos.push(file.ino);
+    }
+    let expected = engine.local_overlay_inodes().unwrap();
+    assert_eq!(expected, inos[2..].iter().copied().collect());
+    let txn = engine.begin_read_txn().unwrap();
+    let graphs = super::chunk_state::AttrGraphs::open(&txn).unwrap();
+    assert_eq!(graphs.divergent_inodes().unwrap(), expected);
+    for ino in inos {
+        assert_eq!(graphs.differs(ino).unwrap(), expected.contains(&ino));
+    }
+}

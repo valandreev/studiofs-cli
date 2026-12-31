@@ -1,3 +1,4 @@
+use super::chunk_state::AttrGraphs;
 use super::*;
 
 const INODE_LIFECYCLE_SCHEMA_VERSION_KEY: &str = "inode_lifecycle_schema_version";
@@ -1793,9 +1794,7 @@ impl MetaInodes for RedbMetaEngine {
 
     fn get_attr(&self, ino: Ino) -> MetaResult<InodeAttr> {
         let txn = self.begin_read_txn()?;
-        AttrTables::open(&txn)?.resolve(ino, || {
-            Self::regular_file_overlay_differs_from_base_in_read_txn(&txn, ino)
-        })
+        AttrTables::open(&txn)?.resolve(ino, || AttrGraphs::open(&txn)?.differs(ino))
     }
 
     fn path_snapshot(&self) -> MetaResult<Box<dyn crate::engine::PathReadSnapshot>> {
@@ -1824,21 +1823,10 @@ impl MetaInodes for RedbMetaEngine {
         }
         let txn = self.begin_read_txn()?;
         let tables = AttrTables::open(&txn)?;
-        let overlay_chunks = txn
-            .open_table(REGULAR_FILE_OVERLAY_TABLE)
-            .map_err(|e| MetaError::Storage(e.to_string()))?;
-        let base_chunks = txn
-            .open_table(REGULAR_FILE_BASE_TABLE)
-            .map_err(|e| MetaError::Storage(e.to_string()))?;
+        let graphs = AttrGraphs::open(&txn)?;
         let mut attrs = Vec::with_capacity(inos.len());
         for &ino in inos {
-            match tables.resolve(ino, || {
-                Self::regular_file_overlay_differs_from_base_in_opened_tables(
-                    &overlay_chunks,
-                    &base_chunks,
-                    ino,
-                )
-            }) {
+            match tables.resolve(ino, || graphs.differs(ino)) {
                 Ok(attr) => attrs.push(attr),
                 Err(MetaError::InodeNotFound(_)) => continue,
                 Err(err) => return Err(err),
@@ -1895,22 +1883,8 @@ impl MetaInodes for RedbMetaEngine {
     }
 
     fn list_inode_attrs(&self) -> MetaResult<Vec<InodeAttr>> {
-        use redb::ReadableTableMetadata;
-
         let txn = self.begin_read_txn()?;
-        // Only listing can omit the base scan when there is nothing to compare.
-        // Snapshot import and recovery still use the full divergence check.
-        let overlay = txn
-            .open_table(REGULAR_FILE_OVERLAY_TABLE)
-            .map_err(|e| MetaError::Storage(e.to_string()))?;
-        let overlay_block_inodes = if overlay.is_empty()? {
-            // Retain table-open errors even though no base payload rows are needed.
-            txn.open_table(REGULAR_FILE_BASE_TABLE)
-                .map_err(|e| MetaError::Storage(e.to_string()))?;
-            HashSet::new()
-        } else {
-            Self::local_overlay_inodes_from_txn(&txn)?
-        };
+        let overlay_block_inodes = AttrGraphs::open(&txn)?.divergent_inodes()?;
         let tables = AttrTables::open(&txn)?;
         let overlay_attr_inodes = Self::collect_overlay_inode_attrs_from_tables(
             &tables.current,
