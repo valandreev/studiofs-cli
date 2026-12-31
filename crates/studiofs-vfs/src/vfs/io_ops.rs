@@ -46,6 +46,18 @@ fn direct_foreground_read_len(prepared_read_len: usize, caller_buffer_len: usize
 impl StudioVfs {
     /// Read file data at the given offset.
     pub async fn read(&self, ino: Ino, offset: u64, size: u32) -> VfsResult<Bytes> {
+        let requested = size as u64;
+        let started = std::time::Instant::now();
+        let result = self.read_inner(ino, offset, size).await;
+        self.state.metrics.io.read(
+            requested,
+            result.as_ref().ok().map(|b| b.len() as u64),
+            started.elapsed(),
+        );
+        result
+    }
+
+    async fn read_inner(&self, ino: Ino, offset: u64, size: u32) -> VfsResult<Bytes> {
         self.reject_snapshot_root(ino)?;
         self.reject_private_store_ino(ino)?;
         if super::byos::contains(ino) {
@@ -120,6 +132,18 @@ impl StudioVfs {
     /// On success, every byte up to the returned length is overwritten, including zero-filled holes.
     /// On error, the buffer may be partially modified; its contents must not be used as a read result.
     pub async fn read_into(&self, ino: Ino, offset: u64, buffer: &mut [u8]) -> VfsResult<u32> {
+        let requested = buffer.len() as u64;
+        let started = std::time::Instant::now();
+        let result = self.read_into_inner(ino, offset, buffer).await;
+        self.state.metrics.io.read(
+            requested,
+            result.as_ref().ok().copied().map(u64::from),
+            started.elapsed(),
+        );
+        result
+    }
+
+    async fn read_into_inner(&self, ino: Ino, offset: u64, buffer: &mut [u8]) -> VfsResult<u32> {
         self.reject_snapshot_root(ino)?;
         self.reject_private_store_ino(ino)?;
         if super::byos::contains(ino) {
@@ -211,8 +235,10 @@ impl StudioVfs {
         }
         let open_file = fh.and_then(|handle| self.handle_table.get(handle));
         if let Some(open_file) = &open_file
-            && let Some(read) = open_file.read_window_hit(ino, offset, buffer)
+            && let Some(read) =
+                open_file.read_window_hit(ino, offset, buffer, &self.state.metrics.io)
         {
+            self.state.metrics.io.window_hit_bytes.add(u64::from(read));
             return Ok(read);
         }
         let read_window_token = open_file.as_ref().and_then(|open_file| {
@@ -292,9 +318,14 @@ impl StudioVfs {
                 )
                 .await?;
             let read = buffer.len().min(written);
+            self.state
+                .metrics
+                .io
+                .window_extra_bytes
+                .add((written - read) as u64);
             buffer[..read].copy_from_slice(&window.as_ref()[..read]);
             if let Some(open_file) = &open_file {
-                open_file.replace_read_window(ino, offset, window.into_bytes(written));
+                open_file.replace_read_window(ino, offset, window.into_bytes(written), read);
             }
             read
         };
@@ -469,6 +500,26 @@ impl StudioVfs {
     /// Allows callers to choose how strongly the caller wants the write materialized
     /// before completion while sharing the same write path as `write()`.
     pub async fn write_with_local_sync_policy(
+        &self,
+        ino: Ino,
+        offset: u64,
+        data: &[u8],
+        local_sync_policy: LocalSyncPolicy,
+    ) -> VfsResult<u32> {
+        let requested = data.len() as u64;
+        let started = std::time::Instant::now();
+        let result = self
+            .write_with_local_sync_policy_inner(ino, offset, data, local_sync_policy)
+            .await;
+        self.state.metrics.io.write(
+            requested,
+            result.as_ref().ok().copied().map(u64::from),
+            started.elapsed(),
+        );
+        result
+    }
+
+    pub(super) async fn write_with_local_sync_policy_inner(
         &self,
         ino: Ino,
         offset: u64,

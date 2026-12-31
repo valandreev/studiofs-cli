@@ -57,6 +57,7 @@ pub use path_status::{
     DEFAULT_SUBTREE_NODE_BUDGET, PathByteCounts, PathSyncDetail, PathSyncState, PathSyncStatus,
     SubtreeEntry, SubtreeStatus,
 };
+pub(crate) mod io_observation;
 mod prefetch;
 mod ram_readahead;
 mod read_context;
@@ -2835,6 +2836,7 @@ async fn run_epoch_finalization_until_shutdown<T>(
 }
 
 struct MetricsState {
+    io: Arc<io_observation::IoCounters>,
     materialize_batch_stats: MaterializeBatchStats,
     ignored_entries: OrderedMutex<IgnoredEntryRegistry>,
     next_ignored_ino: AtomicU64,
@@ -3052,6 +3054,7 @@ struct MetricsState {
 impl MetricsState {
     fn new() -> Self {
         Self {
+            io: Arc::default(),
             materialize_batch_stats: MaterializeBatchStats::default(),
             ignored_entries: OrderedMutex::new(IgnoredEntryRegistry::default(), LockTier::Metrics),
             next_ignored_ino: AtomicU64::new(FIRST_IGNORED_INO),
@@ -7139,6 +7142,10 @@ impl StudioVfs {
                 .read_into(object_id, data_offset, out)
         });
         self.record_local_cache_io_timing(timing);
+        self.state
+            .metrics
+            .io
+            .direct(result, out.len(), timing.backend_io_ns);
         let primary_read = if let Some(read) = result {
             if read > out.len() {
                 return Err(VfsError::Other(format!(

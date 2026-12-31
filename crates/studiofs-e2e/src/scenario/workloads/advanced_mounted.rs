@@ -347,11 +347,25 @@ impl Scenario for AdvancedMountedScenario {
             .as_ref()
             .map(|oracle| oracle.matched)
             .unwrap_or(true);
-        let long_history_matches = summary
-            .long_history_validation
-            .as_ref()
-            .map(|validation| validation.matched)
-            .unwrap_or_else(|| summary.long_history.is_none());
+        let long_history_matches = if matches!(
+            self.kind,
+            AdvancedMountedKind::ColdObserverLongHistory
+                | AdvancedMountedKind::StaleRemountColdDiscoverCatchup
+        ) {
+            let expected = self.kind.client_names();
+            let compared = &summary.final_validator.compared_clients;
+            compared.len() == expected.len()
+                && expected
+                    .iter()
+                    .all(|name| compared.iter().any(|client| client == name))
+                && summary.long_history.is_some()
+                && summary
+                    .long_history_validation
+                    .as_ref()
+                    .is_some_and(|validation| validation.matched)
+        } else {
+            summary.long_history.is_none()
+        };
         let large_history_matches = summary
             .large_history
             .as_ref()
@@ -369,7 +383,7 @@ impl Scenario for AdvancedMountedScenario {
             && large_history_matches
             && invalidation_dropout_matches
             && sparse_ranges_match(self.kind, summary.sparse_ranges.as_ref());
-        let validation = json!({
+        let mut validation = json!({
             "scenario": self.kind.name(),
             "run_id": context.run_id,
             "seed": context.seed,
@@ -387,6 +401,10 @@ impl Scenario for AdvancedMountedScenario {
             "invalidation_dropout": summary.invalidation_dropout,
             "symlink_attributes": summary.symlink_attributes,
         });
+        if summary.long_history.is_some() || summary.large_history.is_some() {
+            validation["performance_evidence"] =
+                evidence::history_evidence(context, &summary, validation_passed);
+        }
         fs::write(
             context.scenario_dir.join("validation.json"),
             serde_json::to_vec_pretty(&validation)?,
@@ -507,7 +525,26 @@ pub(in crate::scenario) struct ColdObserverSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::scenario) struct HistoryFile {
+    size: u64,
+    sha256: String,
+}
+
+impl HistoryFile {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            size: bytes.len() as u64,
+            sha256: bytes_sha256(bytes),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::scenario) struct LongHistorySummary {
+    workload_ms: Option<u64>,
+    initial_media: HistoryFile,
+    pub(in crate::scenario) expected_files: std::collections::BTreeMap<String, HistoryFile>,
+    pub(in crate::scenario) expected_directories: Vec<String>,
     pub(in crate::scenario) bounded_operation_count: usize,
     pub(in crate::scenario) expected_present_paths: Vec<String>,
     pub(in crate::scenario) expected_absent_paths: Vec<String>,
@@ -571,6 +608,8 @@ impl InvalidationDropoutSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::scenario) struct AdvancedMountedSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::scenario) final_validation_ms: Option<u64>,
     pub(in crate::scenario) scenario: String,
     pub(in crate::scenario) bootstrap: Option<VolumeBootstrapSummary>,
     pub(in crate::scenario) clients: usize,
@@ -609,6 +648,12 @@ pub(in crate::scenario) struct AdvancedMountedExecution {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::scenario) struct LargeHistorySummary {
+    #[serde(default)]
+    sampled_cold_applied_rows: Option<u64>,
+    #[serde(default)]
+    fixture_seed_ms: Option<u64>,
+    #[serde(default)]
+    cold_live_ms: Option<u64>,
     pub(in crate::scenario) mutation_count: usize,
     /// Expected workload count reported only after the post-writer marker and
     /// stable remote-head catch-up; status does not expose an exact operation counter.
@@ -719,6 +764,7 @@ mod tests {
     }
 }
 
+mod evidence;
 mod finish;
 mod hotspot;
 mod invalidation_symlink;

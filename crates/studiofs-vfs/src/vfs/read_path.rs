@@ -249,6 +249,7 @@ impl ReadDataPlanner {
 }
 
 struct DataReader<'a> {
+    demand_prefix: usize,
     vfs: &'a StudioVfs,
     ino: Ino,
     offset: u64,
@@ -277,6 +278,7 @@ impl<'a> DataReader<'a> {
             length,
             pending_content_epoch,
             resolved_regular_file_slices,
+            demand_prefix: 0,
             #[cfg(feature = "local-demand")]
             origin: ReadOrigin::Maintenance,
             allow_partial_remote_read: false,
@@ -320,6 +322,22 @@ impl<'a> DataReader<'a> {
                 std::io::ErrorKind::UnexpectedEof,
                 "incomplete file read",
             )));
+        }
+        if self.demand_prefix > 0 && self.vfs.fetch_scheduler.has_speculation() {
+            let end = self.offset.saturating_add(self.demand_prefix as u64);
+            for segment in &segments {
+                if segment.range.start() >= end {
+                    break;
+                }
+                if let Some(payload) = Self::committed_segment_payload(segment) {
+                    let len = segment.range.end().min(end) - segment.range.start();
+                    self.vfs.fetch_scheduler.consume_speculation(
+                        payload.object_id,
+                        u64::from(payload.offset),
+                        len,
+                    );
+                }
+            }
         }
         // Attribute only the actual caller prefix, after successful assembly.
         #[cfg(feature = "local-demand")]
@@ -1217,6 +1235,10 @@ impl<'a> DataReader<'a> {
             let started = Instant::now();
             job.read = backend.read_into(job.object_id, job.block_offset, job.dst);
             job.io_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            vfs.state
+                .metrics
+                .io
+                .direct(job.read, job.dst.len(), job.io_ns);
         };
         // One blocking section for the whole fan-out; the calling thread reads the
         // first run of each wave itself.
@@ -1473,6 +1495,7 @@ impl MetadataRefreshDecision {
 }
 
 pub(super) struct PreparedForegroundRead {
+    pub(super) ram_fill: bool,
     pub(super) restore_local_only: bool,
     pub(super) context: ReadRequestContext,
     /// `None` when the inode had local pending state during preparation.
@@ -2329,6 +2352,7 @@ impl StudioVfs {
             );
         }
         Ok(PreparedForegroundRead {
+            ram_fill: false,
             restore_local_only: false,
             context,
             resolved_slices,
@@ -2389,6 +2413,12 @@ impl StudioVfs {
         // Restore queues required objects only after releasing its source gates.
         // Speculative read-ahead could race that recovery and consume queue space.
         if !prepared.restore_local_only {
+            let io = &self.state.metrics.io;
+            if prepared.ram_fill {
+                io.ram_hint_attempts.inc();
+            } else {
+                io.demand_hint_attempts.inc();
+            }
             self.enqueue_prefetch_hint(
                 ino,
                 access.stream_id,
@@ -2431,6 +2461,10 @@ impl StudioVfs {
         );
         data_reader.allow_partial_remote_read = allow_partial_remote_read;
         data_reader.restore_local_only = prepared.restore_local_only;
+        if !prepared.restore_local_only && !prepared.ram_fill {
+            data_reader.demand_prefix =
+                speculative_read.map_or(read_len, |(_, len)| len.min(read_len));
+        }
         // Only read_into_fh_session supplies a mounted handle. Inode-only
         // reads, retained copies and RAM fills stay maintenance by default.
         #[cfg(feature = "local-demand")]
@@ -3210,6 +3244,114 @@ pub(super) mod tests {
                 vfs.cached_store.get(second_object_id).unwrap(),
                 second_payload
             );
+
+            // A separate packed object maps overlapping offsets into two
+            // file blocks. Only successful handle reads consume the prefetch.
+            let packed = object_id + 2;
+            let key = format_object_fragment_key(
+                &format!("{}/objects", data_config.volume_name),
+                packed,
+                0,
+            );
+            data_store
+                .put_by_key(
+                    &key,
+                    create_object_buffer(Bytes::copy_from_slice(&payload[..64])).unwrap(),
+                )
+                .await
+                .unwrap();
+            let ino = vfs
+                .create(ROOT_INO, b"packed.bin", 1000, 1000, 0o644)
+                .unwrap()
+                .ino;
+            let mut attr = meta.get_attr(ino).unwrap();
+            let block = u64::from(DEFAULT_BLOCK_SIZE);
+            attr.size = block + 12;
+            attr.committed_size = attr.size;
+            attr.upload_state = MetaUploadState::Ready;
+            meta.set_attr(&attr).unwrap();
+            for (index, offset) in [(0, 8), (1, 12)] {
+                let mut part = PayloadRef::new_partial(packed, 12);
+                part.offset = offset;
+                meta.stage_payload_slice(ino, index, &part).unwrap();
+            }
+            vfs.state.namespace.attr_read_cache.lock().remove(ino);
+            let fh = vfs
+                .open_file(ino, crate::vfs::OpenFlags::RDONLY, false)
+                .unwrap();
+            DataReader::new(&vfs, ino, 0, block + 12, None, None)
+                .prefetch_only()
+                .await
+                .unwrap();
+            let stats = || vfs.runtime_stats_snapshot().cache.counters;
+            assert_eq!(stats()["prefetch_loaded_bytes"].value, 64);
+            assert_eq!(stats()["prefetch_unique_bytes"].value, 0);
+            for (offset, start, n) in [
+                (block + 2, 14, 6),
+                (3, 11, 6),
+                (block + 2, 14, 6),
+                (block + 10, 22, 2),
+            ] {
+                let mut buf = [0; 6];
+                assert_eq!(
+                    vfs.read_into_fh(fh, ino, offset, &mut buf).await.unwrap() as usize,
+                    n
+                );
+                assert_eq!(&buf[..n], &payload[start..start + n]);
+            }
+            assert_eq!(stats()["prefetch_unique_bytes"].value, 11);
+            assert_eq!(stats()["prefetch_repeat_bytes"].value, 9);
+            vfs.release_fh(fh).await.unwrap();
+
+            // Exercise the real RAM producer with a cold object. Its secondary
+            // hint and remote attempt must leave demand counters unchanged.
+            let cold = packed + 1;
+            let key = format_object_fragment_key(
+                &format!("{}/objects", data_config.volume_name),
+                cold,
+                0,
+            );
+            data_store
+                .put_by_key(&key, create_object_buffer(second_payload.clone()).unwrap())
+                .await
+                .unwrap();
+            let ino = vfs
+                .create(ROOT_INO, b"ram.bin", 1000, 1000, 0o644)
+                .unwrap()
+                .ino;
+            let mut attr = meta.get_attr(ino).unwrap();
+            attr.size = second_payload.len() as u64;
+            attr.committed_size = attr.size;
+            attr.upload_state = MetaUploadState::Ready;
+            meta.set_attr(&attr).unwrap();
+            meta.stage_payload_slice(
+                ino,
+                0,
+                &PayloadRef::new_partial(cold, second_payload.len() as u32),
+            )
+            .unwrap();
+            vfs.state.namespace.attr_read_cache.lock().remove(ino);
+            let before = vfs.runtime_stats_snapshot();
+            assert_eq!(vfs.test_read_ram_chunk(ino).await, second_payload);
+            let after = vfs.runtime_stats_snapshot();
+            for (opening, closing, name, delta) in [
+                (&before.object_io, &after.object_io, "ram_fill_attempts", 1),
+                (
+                    &before.object_io,
+                    &after.object_io,
+                    "foreground_attempts",
+                    0,
+                ),
+                (&before.vfs_read, &after.vfs_read, "ram_hint_attempts", 1),
+                (&before.vfs_read, &after.vfs_read, "demand_hint_attempts", 0),
+                (&before.vfs_read, &after.vfs_read, "demand_calls", 0),
+            ] {
+                assert_eq!(
+                    closing.counters[name].value,
+                    opening.counters[name].value + delta,
+                    "{name}"
+                );
+            }
         });
     }
 
@@ -6035,6 +6177,12 @@ pub(super) mod tests {
                 .await
                 .expect("assemble data reader output");
             assert_eq!(written, 4);
+            let counters = vfs.runtime_stats_snapshot().cache.counters;
+            assert_eq!(counters["direct_read_bytes"].value, 4);
+            assert_eq!(
+                counters["direct_read_calls"].value,
+                counting_backend.read_into_calls()
+            );
             assert_eq!(&buffer, b"2345");
             assert_eq!(
                 counting_backend.get_calls(),
@@ -6535,6 +6683,7 @@ pub(super) mod tests {
                 "new file should have one hole covering the prepared range: {stale_slices:?}"
             );
             let prepared = super::PreparedForegroundRead {
+                ram_fill: false,
                 resolved_slices: Some(stale_slices),
                 ..deferred
             };

@@ -815,6 +815,27 @@ fn build_sample(
             ));
             continue;
         };
+        if current.generated_unix_ms <= previous.generated_unix_ms
+            || current.schema_version != previous.schema_version
+        {
+            warnings.push(format!(
+                "no advancing compatible snapshot for section '{section_name}'"
+            ));
+            sections.insert(*section_name, PerfSectionSample::default());
+            continue;
+        }
+        if before.counters.len() != after.counters.len()
+            || after.counters.iter().any(|(name, metric)| {
+                before
+                    .counters
+                    .get(name)
+                    .is_none_or(|opening| opening.unit != metric.unit)
+            })
+        {
+            warnings.push(format!(
+                "incomplete counter interval for section '{section_name}'"
+            ));
+        }
         if section_is_empty(after) {
             warnings.push(format!("missing stats for section '{section_name}'"));
         }
@@ -863,7 +884,14 @@ fn build_section_sample(
     let mut sample = PerfSectionSample::default();
 
     for (name, metric) in &current.counters {
-        let previous_value = previous.counters.get(name).map_or(0, |metric| metric.value);
+        let Some(opening) = previous
+            .counters
+            .get(name)
+            .filter(|start| start.unit == metric.unit)
+        else {
+            continue;
+        };
+        let previous_value = opening.value;
         let delta = reset_aware_delta(previous_value, metric.value);
         sample.counters.insert(
             name.clone(),
@@ -889,6 +917,9 @@ fn build_section_sample(
     if matches!(verbosity, PerfVerbosity::Verbose) {
         for (name, histogram) in &current.latencies {
             let previous_histogram = previous.latencies.get(name);
+            if previous_histogram.is_none_or(|h| h.unit != histogram.unit) {
+                continue;
+            }
             sample.latencies.insert(
                 name.clone(),
                 build_latency_sample(previous_histogram, histogram),
@@ -1079,42 +1110,47 @@ fn dstat_row(sample: &PerfSample) -> DstatRow {
     let metadata = sample.sections.get("metadata");
     let system = sample.sections.get("system");
 
+    let callbacks = [
+        "read_callbacks",
+        "write_callbacks",
+        "flush_callbacks",
+        "cleanup_callbacks",
+        "close_callbacks",
+    ]
+    .into_iter()
+    .map(|key| counter_rate(bridge, key))
+    .sum::<Option<f64>>();
+    let cache_read = counter_rate(cache, "read_bytes")
+        .zip(counter_rate(bridge, "os_cache_miss_read_bytes"))
+        .map(|(a, b)| a.max(b));
     DstatRow {
-        cpu: format_cpu(gauge_value(system, "cpu_percent_x10")),
-        mem: format_bytes(gauge_value(system, "rss_bytes")),
-        buf: format_bytes(gauge_value(cache, "dirty_bytes")),
-        fuse_ops: format_rate(
-            counter_rate(bridge, "read_callbacks")
-                + counter_rate(bridge, "write_callbacks")
-                + counter_rate(bridge, "flush_callbacks")
-                + counter_rate(bridge, "cleanup_callbacks")
-                + counter_rate(bridge, "close_callbacks"),
-        ),
+        cpu: display_metric(gauge_value(system, "cpu_percent_x10"), format_cpu),
+        mem: display_metric(gauge_value(system, "rss_bytes"), format_bytes),
+        buf: display_metric(gauge_value(cache, "dirty_bytes"), format_bytes),
+        fuse_ops: display_metric(callbacks, format_rate),
         fuse_lat: format_latency_ms(latency_avg(bridge, "callback")),
-        fuse_read: format_bytes_rate(counter_rate(vfs_read, "requested_bytes")),
-        fuse_write: format_bytes_rate(counter_rate(vfs_write, "accepted_bytes")),
-        meta_ops: format_rate(counter_rate(metadata, "commit_calls")),
+        fuse_read: display_metric(counter_rate(vfs_read, "requested_bytes"), format_bytes_rate),
+        fuse_write: display_metric(counter_rate(vfs_write, "accepted_bytes"), format_bytes_rate),
+        meta_ops: display_metric(counter_rate(metadata, "commit_calls"), format_rate),
         meta_lat: format_latency_ms(latency_avg(metadata, "commit")),
-        cache_hit: format_rate(counter_rate(cache, "hit_calls")),
-        cache_read: format_bytes_rate(
-            counter_rate(cache, "read_bytes").max(counter_rate(bridge, "os_cache_miss_read_bytes")),
-        ),
-        cache_write: format_bytes_rate(counter_rate(vfs_write, "accepted_bytes")),
-        object_get: format_bytes_rate(counter_rate(object, "get_bytes")),
-        object_put: format_bytes_rate(counter_rate(object, "put_bytes")),
+        cache_hit: display_metric(counter_rate(cache, "hit_calls"), format_rate),
+        cache_read: display_metric(cache_read, format_bytes_rate),
+        cache_write: display_metric(counter_rate(vfs_write, "accepted_bytes"), format_bytes_rate),
+        object_get: display_metric(counter_rate(object, "get_bytes"), format_bytes_rate),
+        object_put: display_metric(counter_rate(object, "put_bytes"), format_bytes_rate),
     }
 }
 
-fn counter_rate(section: Option<&PerfSectionSample>, name: &str) -> f64 {
-    section
-        .and_then(|section| section.counters.get(name))
-        .map_or(0.0, |metric| metric.rate_per_sec)
+fn display_metric<T>(value: Option<T>, format: fn(T) -> String) -> String {
+    value.map_or_else(|| "-".into(), format)
 }
 
-fn gauge_value(section: Option<&PerfSectionSample>, name: &str) -> u64 {
-    section
-        .and_then(|section| section.gauges.get(name))
-        .map_or(0, |metric| metric.value)
+fn counter_rate(section: Option<&PerfSectionSample>, name: &str) -> Option<f64> {
+    Some(section?.counters.get(name)?.rate_per_sec)
+}
+
+fn gauge_value(section: Option<&PerfSectionSample>, name: &str) -> Option<u64> {
+    Some(section?.gauges.get(name)?.value)
 }
 
 fn latency_avg(section: Option<&PerfSectionSample>, name: &str) -> Option<f64> {
@@ -1139,7 +1175,7 @@ fn format_bytes_rate(value: f64) -> String {
 
 fn format_latency_ms(value_ns: Option<f64>) -> String {
     let Some(value_ns) = value_ns else {
-        return "0".to_string();
+        return "-".to_string();
     };
     let value_ms = value_ns / 1_000_000.0;
     if value_ms == 0.0 {
@@ -1343,6 +1379,12 @@ mod tests {
             "write_callbacks".to_string(),
             scalar(20 * multiplier, "count"),
         );
+        for key in ["flush_callbacks", "cleanup_callbacks", "close_callbacks"] {
+            snapshot
+                .bridge
+                .counters
+                .insert(key.into(), scalar(0, "count"));
+        }
         snapshot.bridge.latencies.insert(
             "callback".to_string(),
             RuntimeLatencyHistogram {
@@ -1675,6 +1717,41 @@ mod tests {
     }
 
     #[test]
+    fn sfs1291_missing_opening_counter_has_no_interval_rate() {
+        let mut after = RuntimeStatsSection::default();
+        insert_counter(&mut after, "demand_returned_bytes", "bytes", 123);
+        let sample = build_section_sample(
+            &RuntimeStatsSection::default(),
+            &after,
+            1.0,
+            PerfVerbosity::Normal,
+        );
+        assert!(!sample.counters.contains_key("demand_returned_bytes"));
+    }
+
+    #[test]
+    fn sfs1291_incomplete_counter_interval_warns() {
+        let mut before = snapshot_at(1, 1, 0);
+        before.vfs_read.counters.clear();
+        let options = PerfOptions {
+            mountpoint: None,
+            interval: Duration::from_secs(1),
+            count: Some(1),
+            schema: false,
+            sections: vec!["vfs_read"],
+            verbosity: PerfVerbosity::Normal,
+            output: PerfOutput::Table,
+        };
+        let sample = build_sample(&before, &snapshot_at(2, 5, 0), &options);
+        assert!(
+            sample
+                .warnings
+                .iter()
+                .any(|w| w.contains("incomplete") && w.contains("vfs_read"))
+        );
+    }
+
+    #[test]
     fn build_sample_computes_counter_rates_and_gauges_from_interval_delta() {
         let options = PerfOptions {
             mountpoint: Some(PathBuf::from("Z:")),
@@ -1774,6 +1851,7 @@ mod tests {
         );
 
         assert_eq!(sample.interval_ms, 250);
+        assert!(sample.sections["vfs_read"].counters.is_empty());
     }
 
     #[test]
@@ -1953,7 +2031,7 @@ mod tests {
     }
 
     #[test]
-    fn table_output_formats_zeroes_for_unavailable_dstat_columns() {
+    fn sfs1291_table_output_marks_unavailable_dstat_columns() {
         let options = PerfOptions {
             mountpoint: Some(PathBuf::from("Z:")),
             interval: Duration::from_secs(1),
@@ -1975,8 +2053,12 @@ mod tests {
         write_sample(&mut out, &mut err, &sample, &options, &mut table_state).expect("write table");
         let output = String::from_utf8(out).expect("table is utf8");
 
-        assert!(output.contains("0.0%"));
-        assert!(output.lines().any(|line| line.starts_with("    0.0%")));
+        assert!(output.lines().any(|line| {
+            line.split_whitespace()
+                .filter(|cell| *cell != "|")
+                .collect::<Vec<_>>()
+                == vec!["-"; 14]
+        }));
     }
 
     #[test]

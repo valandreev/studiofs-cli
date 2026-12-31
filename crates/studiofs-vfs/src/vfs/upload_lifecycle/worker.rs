@@ -2253,6 +2253,19 @@ pub(crate) struct UploadLifecycleWorker {
     >,
 }
 
+// Travel with the permit even when the spawned future is never polled.
+struct ObservedPermit {
+    _permit: OwnedSemaphorePermit,
+    started: Instant,
+    io: Arc<super::super::io_observation::IoCounters>,
+}
+impl Drop for ObservedPermit {
+    fn drop(&mut self) {
+        self.io.worker_permit_ns.time(self.started.elapsed());
+        self.io.worker_permits.inc();
+    }
+}
+
 struct ActiveUploadWorkerGuard<'a> {
     counter: &'a AtomicUsize,
 }
@@ -2336,6 +2349,11 @@ impl UploadLifecycleWorker {
                 );
                 let Some(permit) = permits.clone().try_acquire_owned().ok() else {
                     break;
+                };
+                let permit = ObservedPermit {
+                    _permit: permit,
+                    started: Instant::now(),
+                    io: self.vfs.state.metrics.io.clone(),
                 };
                 // Begin ownership before removing the item from the ready
                 // queue so sync-safety cannot miss the queue-to-worker handoff.
@@ -2683,7 +2701,7 @@ impl UploadLifecycleWorker {
     async fn run_single_upload(
         &self,
         op: PendingUpload,
-        _permit: OwnedSemaphorePermit,
+        _permit: ObservedPermit,
         _activity: super::super::SyncSafetyActivityGuard,
     ) {
         if self.vfs.uploader_shutdown_requested() {
@@ -2708,7 +2726,11 @@ impl UploadLifecycleWorker {
         let _active_worker =
             ActiveUploadWorkerGuard::new(&self.vfs.state.upload.active_upload_workers);
         let outcome = self.processor.process_upload(op.clone()).await;
+        if outcome != UploadOutcome::Completed {
+            self.vfs.state.metrics.io.worker_other_outcomes.inc();
+        }
         if outcome == UploadOutcome::Completed {
+            self.vfs.state.metrics.io.worker_completed.inc();
             self.vfs.state.file_session.note_background_transition(
                 op.ino,
                 FileSessionOperation::Upload,
@@ -5538,6 +5560,11 @@ mod tests {
                 .unwrap()
                 .unwrap();
         });
+        let counters = vfs.runtime_stats_snapshot().upload_queue.counters;
+        assert!(counters["worker_permits"].value >= 1);
+        assert_eq!(counters["worker_completed"].value, 0);
+        assert!(counters["worker_other_outcomes"].value >= 1);
+        assert!(counters["worker_permit_ns"].value > 0);
     }
 
     #[test]

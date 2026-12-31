@@ -473,14 +473,45 @@ pub(crate) struct MountedPortableProfileReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub(crate) struct PhaseTimingReport {
+    pub(crate) operations: u64,
+    pub(crate) bytes: u64,
+    pub(crate) total_ms: f64,
+    pub(crate) p50_ms: f64,
+    pub(crate) p95_ms: f64,
+    pub(crate) p99_ms: f64,
+    pub(crate) worst_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub(crate) struct PhaseWorkReport {
+    pub(crate) process_boundaries_complete: bool,
+    pub(crate) started_unix_ms: Option<u64>,
+    pub(crate) wall_ms: Option<f64>,
+    pub(crate) runner_cpu_ms: Option<f64>,
+    pub(crate) application_io: Option<PhaseTimingReport>,
+    pub(crate) create: Option<PhaseTimingReport>,
+    pub(crate) first_nonempty_write_buffered_acceptance: Option<PhaseTimingReport>,
+    pub(crate) handle_drop: Option<PhaseTimingReport>,
+
+    pub(crate) generation: Option<PhaseTimingReport>,
+    pub(crate) verification: Option<PhaseTimingReport>,
+    pub(crate) flush: Option<PhaseTimingReport>,
+    pub(crate) sync_all: Option<PhaseTimingReport>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct MountedPortablePhaseProfileReport {
+    pub(crate) cpu_seconds_per_gib: Option<f64>,
+    #[serde(flatten)]
+    pub(crate) work: PhaseWorkReport,
     pub(crate) phase: String,
     pub(crate) process: MountedPortableProcessReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) allocator: Option<MountedPortableAllocatorReport>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub(crate) struct MountedPortableProcessReport {
     pub(crate) mount_pid: u32,
     pub(crate) sample_count: u64,
@@ -1288,7 +1319,17 @@ fn runtime_stats_section_delta(
 ) -> RuntimeStatsSectionDeltaReport {
     let mut report = RuntimeStatsSectionDeltaReport::default();
     for (name, metric) in &after.counters {
-        let before_value = before.counters.get(name).map_or(0, |metric| metric.value);
+        let Some(opening) = before
+            .counters
+            .get(name)
+            .filter(|start| start.unit == metric.unit)
+        else {
+            warnings.push(format!(
+                "no matching opening counter for {section_name}.{name} during {label}"
+            ));
+            continue;
+        };
+        let before_value = opening.value;
         if metric.value < before_value {
             warnings.push(format!(
                 "runtime stats reset detected for {section_name}.{name} during {label}; delta uses the post-reset value"
@@ -1315,11 +1356,20 @@ fn runtime_stats_section_delta(
         );
     }
     for (name, histogram) in &after.latencies {
-        let before_histogram = before.latencies.get(name);
-        let count_before = before_histogram.map_or(0, |histogram| histogram.count);
-        let sum_before = before_histogram.map_or(0, |histogram| histogram.sum);
+        let Some(before_histogram) = before
+            .latencies
+            .get(name)
+            .filter(|opening| opening.unit == histogram.unit)
+        else {
+            warnings.push(format!(
+                "no matching opening histogram for {section_name}.{name} during {label}"
+            ));
+            continue;
+        };
+        let count_before = before_histogram.count;
+        let sum_before = before_histogram.sum;
         let histogram_reset = runtime_stats_latency_reset(
-            before_histogram.map_or(&[][..], |histogram| histogram.buckets.as_slice()),
+            before_histogram.buckets.as_slice(),
             histogram.buckets.as_slice(),
             count_before,
             histogram.count,
@@ -1332,7 +1382,7 @@ fn runtime_stats_section_delta(
             ));
         }
         let buckets = runtime_stats_latency_bucket_deltas(
-            before_histogram.map_or(&[][..], |histogram| histogram.buckets.as_slice()),
+            before_histogram.buckets.as_slice(),
             histogram.buckets.as_slice(),
             histogram_reset,
         );
@@ -1905,6 +1955,51 @@ mod tests {
             value,
             unit: unit.into(),
         }
+    }
+
+    #[test]
+    fn sfs1291_unmatched_latency_is_unknown() {
+        let mut before = RuntimeStatsSnapshot::default();
+        let mut after = before.clone();
+        after.generated_unix_ms = 1;
+        after.object_io.latencies.insert(
+            "get".into(),
+            RuntimeLatencyHistogram {
+                count: 2,
+                sum: 40,
+                unit: "ns".into(),
+                buckets: vec![],
+            },
+        );
+        for unit in [None, Some("ms")] {
+            if let Some(unit) = unit {
+                let mut h = after.object_io.latencies["get"].clone();
+                h.unit = unit.into();
+                before.object_io.latencies.insert("get".into(), h);
+            }
+            let delta = runtime_stats_delta("read", &before, &after);
+            assert!(!delta.sections["object_io"].latencies.contains_key("get"));
+        }
+    }
+
+    #[test]
+    fn sfs1291_missing_opening_counter_has_no_phase_delta() {
+        let before = RuntimeStatsSnapshot {
+            generated_unix_ms: 1,
+            ..Default::default()
+        };
+        let mut after = before.clone();
+        after.generated_unix_ms = 2;
+        after
+            .vfs_read
+            .counters
+            .insert("demand_returned_bytes".into(), scalar(123, "bytes"));
+        let delta = runtime_stats_delta("read", &before, &after);
+        assert!(
+            !delta.sections["vfs_read"]
+                .counters
+                .contains_key("demand_returned_bytes")
+        );
     }
 
     #[test]

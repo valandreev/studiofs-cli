@@ -51,15 +51,18 @@ pub fn client_tls_config() -> std::io::Result<ClientConfig> {
 }
 
 pub(crate) fn s3_transport() -> opendal::Result<HttpTransporter> {
-    build_transport(false)
+    build_transport(false, None)
 }
 
 /// Signed control requests must never follow a redirect to another resource.
 pub(crate) fn tier_transport() -> opendal::Result<HttpTransporter> {
-    build_transport(true)
+    build_transport(true, None)
 }
 
-fn build_transport(no_redirect: bool) -> opendal::Result<HttpTransporter> {
+pub(crate) fn build_transport(
+    no_redirect: bool,
+    stats: Option<std::sync::Arc<crate::observations::Observations>>,
+) -> opendal::Result<HttpTransporter> {
     let default_redirect = reqwest::redirect::Policy::default();
     let tls = client_tls_config().map_err(|error| {
         Error::new(ErrorKind::ConfigInvalid, "could not load S3 TLS roots").set_source(error)
@@ -85,6 +88,7 @@ fn build_transport(no_redirect: bool) -> opendal::Result<HttpTransporter> {
         })?;
     Ok(HttpTransporter::new(S3ResponseGuard(
         ReqwestTransport::new(client),
+        stats,
     )))
 }
 
@@ -92,7 +96,10 @@ fn is_https_downgrade(previous: Option<&url::Url>, next: &url::Url) -> bool {
     previous.is_some_and(|url| url.scheme() == "https") && next.scheme() == "http"
 }
 
-struct S3ResponseGuard(ReqwestTransport);
+struct S3ResponseGuard(
+    ReqwestTransport,
+    Option<std::sync::Arc<crate::observations::Observations>>,
+);
 
 // A DeleteObjects result can contain 1,000 XML-escaped keys and error details.
 const DELETE_ACK_LIMIT: usize = 8 * 1024 * 1024;
@@ -123,7 +130,53 @@ impl HttpTransport for S3ResponseGuard {
                 .keys()
                 .any(|name| name.as_str().starts_with("x-amz-copy-source-if-"));
 
-        let response = self.0.fetch(request).await?;
+        let response = if let Some(stats) = &self.1 {
+            use crate::observations::HeaderWait;
+            use std::sync::atomic::Ordering::Relaxed;
+            match *request.method() {
+                Method::GET => {
+                    stats.http_get_attempts.fetch_add(1, Relaxed);
+                    let timer = HeaderWait::new(
+                        &stats.http_get_headers_ns,
+                        &stats.http_get_header_cancelled,
+                    );
+                    let response = self.0.fetch(request).await;
+                    timer.returned();
+                    response
+                        .inspect_err(|_| {
+                            stats.http_get_header_errors.fetch_add(1, Relaxed);
+                        })?
+                        .map(|body| stats.observe_body(body))
+                }
+                Method::PUT => {
+                    stats.http_put_attempts.fetch_add(1, Relaxed);
+                    // ReqwestTransport owns streaming after dispatch. Buffer
+                    // size cannot tell how many bytes reached the peer.
+                    stats
+                        .http_put_submitted_bytes
+                        .fetch_add(request.body().len() as u64, Relaxed);
+                    let timer = HeaderWait::new(
+                        &stats.http_put_headers_ns,
+                        &stats.http_put_header_cancelled,
+                    );
+                    let response = self.0.fetch(request).await;
+                    timer.returned();
+                    match &response {
+                        Err(_) => &stats.http_put_header_errors,
+                        Ok(r) if r.status().is_success() => &stats.http_put_success_headers,
+                        Ok(_) => &stats.http_put_rejected_headers,
+                    }
+                    .fetch_add(1, Relaxed);
+                    response?
+                }
+                _ => {
+                    stats.http_other_attempts.fetch_add(1, Relaxed);
+                    self.0.fetch(request).await?
+                }
+            }
+        } else {
+            self.0.fetch(request).await?
+        };
         let validate_delete = response.status() == StatusCode::OK && delete_request.is_some();
         // DeleteObjects can carry per-object ETag conditions in its XML body.
         let classify_conflict =
@@ -385,6 +438,75 @@ mod tests {
                 "{response}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sfs1291_header_terminal_observations() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let stats = std::sync::Arc::new(crate::observations::Observations::default());
+            let transport = build_transport(false, Some(stats.clone())).unwrap();
+            for (method, status) in [
+                (Method::GET, None),
+                (Method::GET, Some("")),
+                (Method::PUT, None),
+                (Method::PUT, Some("")),
+                (Method::PUT, Some("200 OK")),
+                (Method::PUT, Some("503 Busy")),
+            ] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let payload = if method == Method::PUT { "abc" } else { "" };
+                let request = Request::builder()
+                    .method(method)
+                    .uri(format!("http://{}/", listener.local_addr().unwrap()))
+                    .header(header::CONTENT_LENGTH, payload.len())
+                    .body(Buffer::from(payload))
+                    .unwrap();
+                let mut fetch = Box::pin(transport.fetch(request));
+                let receive = async {
+                    let (mut conn, _) = listener.accept().await.unwrap();
+                    let mut header = Vec::new();
+                    while !header.ends_with(b"\r\n\r\n") {
+                        header.push(conn.read_u8().await.unwrap());
+                    }
+                    let mut body = vec![0; payload.len()];
+                    conn.read_exact(&mut body).await.unwrap();
+                    assert_eq!(body, payload.as_bytes());
+                    conn
+                };
+                let mut conn = tokio::select! {c=receive=>c,_=&mut fetch=>panic!("early response")};
+                match status {
+                    None => drop(fetch),
+                    Some("") => {
+                        drop(conn);
+                        assert!(fetch.await.is_err());
+                    }
+                    Some(code) => {
+                        conn.write_all(
+                            format!(
+                                "HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(fetch.await.unwrap().status().is_success(), code == "200 OK");
+                    }
+                }
+            }
+            let m = stats.snapshot();
+            for method in ["get", "put"] {
+                for suffix in ["header_cancelled", "header_errors"] {
+                    assert_eq!(m.get(format!("http_{method}_{suffix}").as_str()), Some(&1));
+                }
+                assert!(m[format!("http_{method}_headers_ns").as_str()] > 0);
+            }
+            assert_eq!(m["http_put_submitted_bytes"], 12);
+            assert_eq!(m["http_put_success_headers"], 1);
+            assert_eq!(m["http_put_rejected_headers"], 1);
+        })
+        .await
+        .unwrap();
     }
 
     async fn fetch_s3_fixture(

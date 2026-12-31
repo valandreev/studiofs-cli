@@ -9,6 +9,7 @@ use crate::envelope::{
     SfecHeaderLayout,
 };
 use crate::object::{ObjectHeader, create_object_buffer, validate_object_payload_size};
+use crate::observations::{CODEC, elapsed};
 use crate::payload_throttle::PayloadThrottle;
 use crate::snapshot_key::{SnapshotArtifactKey, SnapshotArtifactPrefix};
 use bytes::{Buf, Bytes};
@@ -576,16 +577,35 @@ pub(crate) async fn run_crypto_blocking<T: Send + 'static>(
     max_workers: usize,
     operation: impl FnOnce(usize) -> DataResult<T> + Send + 'static,
 ) -> DataResult<T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let stats = CODEC.try_with(Arc::clone).ok();
+    let waiting = std::time::Instant::now();
     let first = Arc::clone(admission)
         .acquire_owned()
         .await
         .expect("crypto admission semaphore is never closed");
+    let admitted = std::time::Instant::now();
+    if let Some(stats) = &stats {
+        stats.codec_permit_ns.fetch_add(
+            u64::try_from(admitted.duration_since(waiting).as_nanos()).unwrap_or(u64::MAX),
+            Relaxed,
+        );
+    }
     let admission = Arc::clone(admission);
     // `spawn_blocking` tasks cannot be aborted once running, so CPU pressure is
     // bounded by admission above rather than by a per-task timeout.
     match task::spawn_blocking(move || {
         let _permit = first;
-        with_idle_workers(&admission, max_workers, operation)
+        if let Some(stats) = &stats {
+            stats.codec_queue_ns.fetch_add(elapsed(admitted), Relaxed);
+            stats.codec_jobs.fetch_add(1, Relaxed);
+        }
+        let started = std::time::Instant::now();
+        let result = with_idle_workers(&admission, max_workers, operation);
+        if let Some(stats) = stats {
+            stats.codec_compute_ns.fetch_add(elapsed(started), Relaxed);
+        }
+        result
     })
     .await
     {
@@ -687,6 +707,8 @@ pub struct DataStore {
     payload_throttle: Arc<PayloadThrottle>,
     compression_policy_reader: Option<CompressionPolicyReader>,
     compression_stats: Arc<Mutex<CompressionStats>>,
+    observations: Arc<crate::observations::Observations>,
+    test_operator: bool,
 }
 
 fn is_ip_endpoint(endpoint: &str) -> bool {
@@ -851,17 +873,20 @@ impl DataStore {
             default_concurrent_limit,
         );
 
+        let observations = Arc::new(crate::observations::Observations::default());
+        let transport = crate::http::build_transport(false, Some(observations.clone()))?;
         let operator = if let Some(holder) = &config.rotating_credentials {
             let transport = HttpTransporter::new(RotatingS3Transport {
                 holder: holder.clone(),
                 signer: RequestSigner::new("s3", region),
                 signing_context: Context::new(),
-                inner: crate::http::s3_transport()?,
+                inner: transport,
             });
             Operator::new(builder)?
                 .with_context(OperationContext::new().with_http_transport(transport))
         } else {
-            crate::http::s3_operator(builder)?
+            Operator::new(builder)?
+                .with_context(OperationContext::new().with_http_transport(transport))
         };
         let base = operator
             // TimeoutLayer MUST come before RetryLayer (see opendal docs).
@@ -909,6 +934,8 @@ impl DataStore {
             payload_throttle,
             compression_policy_reader: None,
             compression_stats: Arc::new(Mutex::new(CompressionStats::default())),
+            observations,
+            test_operator: false,
         })
     }
 
@@ -927,6 +954,8 @@ impl DataStore {
             payload_throttle: Arc::new(PayloadThrottle::default()),
             compression_policy_reader: None,
             compression_stats: Arc::new(Mutex::new(CompressionStats::default())),
+            observations: Arc::default(),
+            test_operator: true,
         })
     }
 
@@ -946,6 +975,15 @@ impl DataStore {
             Some(reader) => reader(),
             None => Ok(CompressionPolicy::off()),
         }
+    }
+
+    /// Cumulative observations for this pool. A supplied test operator has no HTTP instrumentation.
+    pub fn io_observations(&self) -> std::collections::BTreeMap<&'static str, u64> {
+        let mut counters = self.observations.snapshot();
+        if self.test_operator {
+            counters.retain(|name, _| !name.starts_with("http_"));
+        }
+        counters
     }
 
     /// Return the counters shared by this client's read/write connection pools.
@@ -977,7 +1015,12 @@ impl DataStore {
             false
         };
         let start = std::time::Instant::now();
-        let result = crate::compression::decode_object_with_checksum(data).await;
+        let result = CODEC
+            .scope(
+                self.observations.clone(),
+                crate::compression::decode_object_with_checksum(data),
+            )
+            .await;
         if is_v3 {
             self.record_decompression(start.elapsed());
         }
@@ -1247,31 +1290,35 @@ impl DataStore {
         let key = key.to_string();
         let crypto = self.crypto.clone();
         let stages = admission.clone();
-        run_crypto_blocking(admission, 1, move |_| {
-            let compressed = compress_fragment_admitted(payload, policy, &stages)?;
-            let outcome = compressed
-                .raw_reason()
-                .map_or(FragmentUploadOutcome::V3, FragmentUploadOutcome::Raw);
-            let (stfs_buf, frame_size) = match compressed.fragment {
-                EncodedFragment::V3(buf) => (buf, SMALL_SFEC_FRAME_SIZE),
-                EncodedFragment::StoreRaw { payload, .. } => {
-                    (create_object_buffer(payload)?, DEFAULT_SFEC_FRAME_SIZE)
-                }
-            };
-            let mut prepared = seal_stfs_buffer_blocking(
-                &crypto,
-                &key,
-                stfs_buf,
-                logical_len,
-                frame_size,
-                &stages,
-                #[cfg(test)]
-                before_seal,
-            )?;
-            prepared.compression_outcome = Some(outcome);
-            Ok(prepared)
-        })
-        .await
+        CODEC
+            .scope(
+                self.observations.clone(),
+                run_crypto_blocking(admission, 1, move |_| {
+                    let compressed = compress_fragment_admitted(payload, policy, &stages)?;
+                    let outcome = compressed
+                        .raw_reason()
+                        .map_or(FragmentUploadOutcome::V3, FragmentUploadOutcome::Raw);
+                    let (stfs_buf, frame_size) = match compressed.fragment {
+                        EncodedFragment::V3(buf) => (buf, SMALL_SFEC_FRAME_SIZE),
+                        EncodedFragment::StoreRaw { payload, .. } => {
+                            (create_object_buffer(payload)?, DEFAULT_SFEC_FRAME_SIZE)
+                        }
+                    };
+                    let mut prepared = seal_stfs_buffer_blocking(
+                        &crypto,
+                        &key,
+                        stfs_buf,
+                        logical_len,
+                        frame_size,
+                        &stages,
+                        #[cfg(test)]
+                        before_seal,
+                    )?;
+                    prepared.compression_outcome = Some(outcome);
+                    Ok(prepared)
+                }),
+            )
+            .await
     }
 
     #[cfg(test)]
@@ -1284,18 +1331,22 @@ impl DataStore {
     ) -> DataResult<PreparedPayload> {
         let key = key.to_string();
         let crypto = self.crypto.clone();
-        run_crypto_blocking(&CRYPTO_ADMISSION, 1, move |_| {
-            seal_stfs_buffer_blocking(
-                &crypto,
-                &key,
-                stfs_buf,
-                logical_len,
-                frame_size,
-                &CRYPTO_ADMISSION,
-                || {},
+        CODEC
+            .scope(
+                self.observations.clone(),
+                run_crypto_blocking(&CRYPTO_ADMISSION, 1, move |_| {
+                    seal_stfs_buffer_blocking(
+                        &crypto,
+                        &key,
+                        stfs_buf,
+                        logical_len,
+                        frame_size,
+                        &CRYPTO_ADMISSION,
+                        || {},
+                    )
+                }),
             )
-        })
-        .await
+            .await
     }
 
     /// Charge one prepared object's full encrypted size before its network request.
@@ -1629,7 +1680,12 @@ impl DataStore {
             }
         }
         let decode_start = std::time::Instant::now();
-        let result = crate::compression::decompress_v3_range(mapping, Bytes::from(stored)).await;
+        let result = CODEC
+            .scope(
+                self.observations.clone(),
+                crate::compression::decompress_v3_range(mapping, Bytes::from(stored)),
+            )
+            .await;
         self.record_decompression(decode_start.elapsed());
         let payload = result?;
         let stats = RemoteObjectReadStats {
@@ -1648,13 +1704,17 @@ impl DataStore {
     ) -> DataResult<Bytes> {
         let key = key.to_owned();
         let crypto = self.crypto.clone();
-        run_crypto_blocking(&CRYPTO_ADMISSION, 1, move |_| {
-            crypto
-                .cipher
-                .decrypt_range(header_bytes, ciphertext, &key, range)
-                .map_err(DataError::from)
-        })
-        .await
+        CODEC
+            .scope(
+                self.observations.clone(),
+                run_crypto_blocking(&CRYPTO_ADMISSION, 1, move |_| {
+                    crypto
+                        .cipher
+                        .decrypt_range(header_bytes, ciphertext, &key, range)
+                        .map_err(DataError::from)
+                }),
+            )
+            .await
     }
 
     /// Delete a generic object from S3.
@@ -1926,30 +1986,38 @@ impl DataStore {
         let key = key.to_string();
         let crypto = self.crypto.clone();
         let max_workers = crypto_worker_hint(plaintext.len());
-        run_crypto_blocking(&CRYPTO_ADMISSION, max_workers, move |workers| {
-            crypto
-                .cipher
-                .encrypt_object(
-                    plaintext,
-                    &key,
-                    crypto.key_id,
-                    crypto::DEFAULT_ENCRYPTION_FRAME_SIZE as u32,
-                    workers,
-                )
-                .map_err(DataError::from)
-        })
-        .await
+        CODEC
+            .scope(
+                self.observations.clone(),
+                run_crypto_blocking(&CRYPTO_ADMISSION, max_workers, move |workers| {
+                    crypto
+                        .cipher
+                        .encrypt_object(
+                            plaintext,
+                            &key,
+                            crypto.key_id,
+                            crypto::DEFAULT_ENCRYPTION_FRAME_SIZE as u32,
+                            workers,
+                        )
+                        .map_err(DataError::from)
+                }),
+            )
+            .await
     }
 
     async fn decrypt_payload(&self, key: &str, ciphertext: Buffer) -> DataResult<Buffer> {
         let key = key.to_string();
         let crypto = self.crypto.clone();
         let max_workers = decrypt_worker_hint(&ciphertext);
-        run_crypto_blocking(&CRYPTO_ADMISSION, max_workers, move |workers| {
-            let plaintext = crypto.cipher.decrypt_object(ciphertext, &key, workers)?;
-            Ok(Buffer::from(plaintext))
-        })
-        .await
+        CODEC
+            .scope(
+                self.observations.clone(),
+                run_crypto_blocking(&CRYPTO_ADMISSION, max_workers, move |workers| {
+                    let plaintext = crypto.cipher.decrypt_object(ciphertext, &key, workers)?;
+                    Ok(Buffer::from(plaintext))
+                }),
+            )
+            .await
     }
 }
 
@@ -2280,6 +2348,12 @@ mod tests {
             .unwrap();
             server.abort();
             let _ = server.await;
+            let observations = store.observations.snapshot();
+            assert_eq!(observations["http_get_attempts"], if retry { 2 } else { 1 });
+            assert_eq!(
+                observations["http_get_body_bytes"],
+                body.len() as u64 + if retry { 2 } else { 0 }
+            );
             if retry {
                 assert_eq!(result.unwrap().to_bytes(), "ok", "{body}");
             } else {
@@ -2543,6 +2617,9 @@ mod tests {
             let plaintext_len = object.len();
             let write_stats = store.put_by_key_with_stats(key, object).await.unwrap();
             let (object, stats) = store.get_payload_by_key_with_stats(key).await.unwrap();
+            let observations = store.observations.snapshot();
+            assert!(observations["codec_jobs"] >= 2);
+            assert!(observations["codec_compute_ns"] > 0);
             assert_eq!(read_object(object).unwrap(), payload);
             assert_eq!(stats.encrypted_bytes, write_stats.encrypted_bytes);
             assert_eq!(stats.plaintext_bytes, plaintext_len as u64);

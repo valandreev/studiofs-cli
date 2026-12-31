@@ -69,6 +69,8 @@ pub(in crate::scenario) struct LargeHistoryFixtureSummary {
     pub(in crate::scenario) checkpoint_version: u64,
     pub(in crate::scenario) batch_count: u64,
     pub(in crate::scenario) remote_head_version: u64,
+    #[serde(default)]
+    pub(in crate::scenario) serialized_checkpoint_bytes: u64,
     pub(in crate::scenario) checkpoint_payload_bytes: u64,
     pub(in crate::scenario) event_payload_bytes: u64,
     pub(in crate::scenario) elapsed_ms: u64,
@@ -590,6 +592,7 @@ async fn seed_large_history_fixture_async(
                 "large-history PostgreSQL fixture produced a negative remote head version",
             ))
         })?,
+        serialized_checkpoint_bytes: checkpoint_bytes.len() as u64,
         checkpoint_payload_bytes,
         event_payload_bytes,
         elapsed_ms: 0,

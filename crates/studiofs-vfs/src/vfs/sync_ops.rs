@@ -174,7 +174,7 @@ impl StudioVfs {
         #[cfg(test)]
         self.fail_landing_zone_replay_for_test(_replayed_segments)?;
 
-        self.write_with_local_sync_policy(
+        self.write_with_local_sync_policy_inner(
             item.segment.ino,
             item.segment.offset,
             &item.data,
@@ -1884,6 +1884,24 @@ impl StudioVfs {
         offset: u64,
         buffer: &mut [u8],
     ) -> VfsResult<u32> {
+        let requested = buffer.len() as u64;
+        let started = std::time::Instant::now();
+        let result = self.read_into_fh_inner(fh, ino, offset, buffer).await;
+        self.state.metrics.io.read(
+            requested,
+            result.as_ref().ok().copied().map(u64::from),
+            started.elapsed(),
+        );
+        result
+    }
+
+    async fn read_into_fh_inner(
+        self: &Arc<Self>,
+        fh: u64,
+        ino: Ino,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> VfsResult<u32> {
         self.reject_snapshot_root(ino)?;
         if super::byos::contains(ino) {
             return self
@@ -1994,6 +2012,27 @@ impl StudioVfs {
     /// The `local_sync_policy` controls whether this write must establish strict local
     /// durability ordering with concurrent flush/fsync operations on the same inode.
     pub async fn write_fh_with_local_sync_policy(
+        &self,
+        fh: u64,
+        ino: Ino,
+        offset: u64,
+        data: &[u8],
+        local_sync_policy: LocalSyncPolicy,
+    ) -> VfsResult<u32> {
+        let requested = data.len() as u64;
+        let started = std::time::Instant::now();
+        let result = self
+            .write_fh_with_local_sync_policy_inner(fh, ino, offset, data, local_sync_policy)
+            .await;
+        self.state.metrics.io.write(
+            requested,
+            result.as_ref().ok().copied().map(u64::from),
+            started.elapsed(),
+        );
+        result
+    }
+
+    async fn write_fh_with_local_sync_policy_inner(
         &self,
         fh: u64,
         ino: Ino,
@@ -2185,6 +2224,33 @@ impl StudioVfs {
         data: VfsWritePayload<'_>,
         local_sync_policy: LocalSyncPolicy,
     ) -> VfsResult<u32> {
+        let requested = data.len() as u64;
+        let started = std::time::Instant::now();
+        let result = self
+            .write_fh_payload_with_deferred_materialize_inner(
+                fh,
+                ino,
+                offset,
+                data,
+                local_sync_policy,
+            )
+            .await;
+        self.state.metrics.io.write(
+            requested,
+            result.as_ref().ok().copied().map(u64::from),
+            started.elapsed(),
+        );
+        result
+    }
+
+    async fn write_fh_payload_with_deferred_materialize_inner(
+        self: &Arc<Self>,
+        fh: u64,
+        ino: Ino,
+        offset: u64,
+        data: VfsWritePayload<'_>,
+        local_sync_policy: LocalSyncPolicy,
+    ) -> VfsResult<u32> {
         self.reject_external_mutation(ino)?;
         let _sync_safety_activity = self.state.sync_safety_activity.begin();
         // ── Hard backpressure safety valve ───────────────────────────────
@@ -2199,7 +2265,7 @@ impl StudioVfs {
                 // Slow-path durability backpressure may copy owned payloads;
                 // keeping memory bounded wins over preserving zero-copy here.
                 return self
-                    .write_fh_with_local_sync_policy(
+                    .write_fh_with_local_sync_policy_inner(
                         fh,
                         ino,
                         offset,
@@ -2248,7 +2314,7 @@ impl StudioVfs {
                 // Slow-path durability backpressure may copy owned payloads;
                 // keeping memory bounded wins over preserving zero-copy here.
                 return self
-                    .write_fh_with_local_sync_policy(
+                    .write_fh_with_local_sync_policy_inner(
                         fh,
                         ino,
                         offset,

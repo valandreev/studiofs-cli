@@ -11,6 +11,7 @@ pub mod http;
 /// OpenDAL-backed object listing and mutation used by the standalone janitor.
 pub mod janitor;
 pub mod object;
+mod observations;
 pub mod payload_throttle;
 pub mod snapshot_key;
 pub mod store;

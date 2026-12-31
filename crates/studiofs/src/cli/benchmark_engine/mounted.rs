@@ -1,6 +1,6 @@
+use super::result::PhaseWorkReport;
 use crate::cli::WRITE_PATH_OBSERVABILITY_FILE;
 use anyhow::{Context, Result, anyhow, bail};
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
 use std::sync::{
@@ -137,8 +137,10 @@ struct MeasuredMountedPhaseResult {
     runtime_stats_after_write: Option<RuntimeStatsSnapshot>,
     runtime_stats_before_read: Option<RuntimeStatsSnapshot>,
     runtime_stats_after_read: Option<RuntimeStatsSnapshot>,
+    runtime_stats_after_drain: Option<RuntimeStatsSnapshot>,
     runtime_stats_after_first_read: Option<RuntimeStatsSnapshot>,
     runtime_stats_after_hot_read: Option<RuntimeStatsSnapshot>,
+    runtime_stats_after_large_hot: Option<RuntimeStatsSnapshot>,
     runtime_stats_after_pseudo_random_read: Option<RuntimeStatsSnapshot>,
     runtime_stats_after_sequential_medium_read: Option<RuntimeStatsSnapshot>,
     runtime_stats_after_stat: Option<RuntimeStatsSnapshot>,
@@ -164,22 +166,15 @@ struct PublicBenchReadPhaseTelemetry {
     sequential_medium_read: TimedPhaseTelemetry,
 }
 
-struct PublicBenchReadPhaseResult {
-    telemetry: PublicBenchReadPhaseTelemetry,
-    runtime_stats_after_first_read: Option<RuntimeStatsSnapshot>,
-    runtime_stats_after_hot_read: Option<RuntimeStatsSnapshot>,
-    runtime_stats_after_pseudo_random_read: Option<RuntimeStatsSnapshot>,
-    runtime_stats_after_sequential_medium_read: Option<RuntimeStatsSnapshot>,
-    runtime_stats_warnings: Vec<String>,
-}
-
 struct RuntimeStatsPhaseSnapshots<'a> {
     whole_run_before: &'a RuntimeStatsSnapshot,
     after_write: &'a Option<RuntimeStatsSnapshot>,
     before_read: &'a Option<RuntimeStatsSnapshot>,
     after_read: &'a Option<RuntimeStatsSnapshot>,
+    after_drain: &'a Option<RuntimeStatsSnapshot>,
     after_first_read: &'a Option<RuntimeStatsSnapshot>,
     after_hot_read: &'a Option<RuntimeStatsSnapshot>,
+    after_large_hot: &'a Option<RuntimeStatsSnapshot>,
     after_pseudo_random_read: &'a Option<RuntimeStatsSnapshot>,
     after_sequential_medium_read: &'a Option<RuntimeStatsSnapshot>,
     after_stat: &'a Option<RuntimeStatsSnapshot>,
@@ -261,17 +256,58 @@ impl MountedMemoryAccumulator {
 
 #[derive(Clone)]
 struct MountedPortablePhaseControl {
-    phase_tx: watch::Sender<String>,
+    phase_tx: tokio::sync::mpsc::Sender<PhaseBoundary>,
+}
+
+struct PhaseBoundary {
+    next: String,
+    completed: Option<PhaseWorkReport>,
+    ready: tokio::sync::oneshot::Sender<()>,
 }
 
 impl MountedPortablePhaseControl {
-    fn set_phase(&self, phase: &str) {
-        let _ = self.phase_tx.send(phase.to_string());
+    async fn set_phase(&self, phase: &str) -> Result<()> {
+        self.transition(phase, None).await
+    }
+
+    async fn finish(&self, telemetry: &PhaseTelemetry) -> Result<()> {
+        self.transition("", Some(telemetry.work_report())).await
+    }
+
+    async fn transition(&self, next: &str, completed: Option<PhaseWorkReport>) -> Result<()> {
+        let (ready, ack) = tokio::sync::oneshot::channel();
+        self.phase_tx
+            .send(PhaseBoundary {
+                next: next.to_owned(),
+                completed,
+                ready,
+            })
+            .await
+            .map_err(|_| anyhow!("mounted sampler stopped"))?;
+        ack.await.context("mounted sampler missed phase boundary")
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PhaseClock {
+    wall: Instant,
+    unix_ms: u64,
+    runner_cpu: Option<Duration>,
+}
+
+impl PhaseClock {
+    fn now() -> Self {
+        Self {
+            wall: Instant::now(),
+            unix_ms: unix_ms_now(),
+            runner_cpu: process_cpu_time(),
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 struct MountedProcessTelemetrySample {
+    observed: PhaseClock,
     rss_bytes: u64,
     virtual_memory_bytes: u64,
     cpu_usage_percent: f64,
@@ -337,21 +373,21 @@ impl MountedPortableProcessAccumulator {
             cpu_usage_percent_avg: Some(self.cpu_usage_percent_sum / self.sample_count as f64),
             cpu_usage_percent_peak: Some(self.cpu_usage_percent_peak),
             cpu_time_ms_delta: match (self.first_cpu_time_ms, self.last_cpu_time_ms) {
-                (Some(first), Some(last)) => Some(last.saturating_sub(first)),
+                (Some(first), Some(last)) if self.sample_count >= 2 => last.checked_sub(first),
                 _ => None,
             },
             disk_read_bytes_delta: match (
                 self.first_disk_read_bytes_total,
                 self.last_disk_read_bytes_total,
             ) {
-                (Some(first), Some(last)) => Some(last.saturating_sub(first)),
+                (Some(first), Some(last)) if self.sample_count >= 2 => last.checked_sub(first),
                 _ => None,
             },
             disk_write_bytes_delta: match (
                 self.first_disk_write_bytes_total,
                 self.last_disk_write_bytes_total,
             ) {
-                (Some(first), Some(last)) => Some(last.saturating_sub(first)),
+                (Some(first), Some(last)) if self.sample_count >= 2 => last.checked_sub(first),
                 _ => None,
             },
         })
@@ -385,6 +421,7 @@ impl MountedPortableAllocatorAccumulator {
 
 #[derive(Default)]
 struct MountedPortablePhaseAccumulator {
+    work: PhaseWorkReport,
     process: MountedPortableProcessAccumulator,
     allocator: MountedPortableAllocatorAccumulator,
 }
@@ -392,6 +429,7 @@ struct MountedPortablePhaseAccumulator {
 impl MountedPortablePhaseAccumulator {
     fn new(mount_pid: u32) -> Self {
         Self {
+            work: Default::default(),
             process: MountedPortableProcessAccumulator::new(mount_pid),
             allocator: MountedPortableAllocatorAccumulator::default(),
         }
@@ -401,7 +439,7 @@ impl MountedPortablePhaseAccumulator {
 struct MountedPortableTelemetryAccumulator {
     process: MountedPortableProcessAccumulator,
     allocator: MountedPortableAllocatorAccumulator,
-    phases: BTreeMap<String, MountedPortablePhaseAccumulator>,
+    phases: Vec<(String, MountedPortablePhaseAccumulator)>,
 }
 
 impl MountedPortableTelemetryAccumulator {
@@ -409,40 +447,75 @@ impl MountedPortableTelemetryAccumulator {
         Self {
             process: MountedPortableProcessAccumulator::new(mount_pid),
             allocator: MountedPortableAllocatorAccumulator::default(),
-            phases: BTreeMap::new(),
+            phases: Vec::new(),
         }
     }
 
     fn observe_process(&mut self, phase: &str, sample: &MountedProcessTelemetrySample) {
         self.process.observe(sample);
-        self.phases
-            .entry(phase.to_string())
-            .or_insert_with(|| MountedPortablePhaseAccumulator::new(self.process.mount_pid))
-            .process
-            .observe(sample);
+        if let Some(acc) = self.phase(phase) {
+            acc.process.observe(sample);
+        }
+    }
+
+    fn phase(&mut self, phase: &str) -> Option<&mut MountedPortablePhaseAccumulator> {
+        if phase.is_empty() {
+            return None;
+        }
+        if self.phases.last().is_none_or(|(name, _)| name != phase) {
+            self.phases.push((
+                phase.to_owned(),
+                MountedPortablePhaseAccumulator::new(self.process.mount_pid),
+            ));
+        }
+        self.phases.last_mut().map(|(_, acc)| acc)
     }
 
     fn observe_allocator(&mut self, phase: &str, stats: &VfsPortableAllocatorStats) {
         self.allocator.observe(stats);
-        self.phases
-            .entry(phase.to_string())
-            .or_insert_with(|| MountedPortablePhaseAccumulator::new(self.process.mount_pid))
-            .allocator
-            .observe(stats);
+        if let Some(acc) = self.phase(phase) {
+            acc.allocator.observe(stats);
+        }
     }
 
     fn into_report(self) -> Option<MountedPortableProfileReport> {
-        let process = self.process.into_report()?;
+        if self.process.sample_count == 0 && self.phases.is_empty() {
+            return None;
+        }
+        let mount_pid = self.process.mount_pid;
+        let unknown = || MountedPortableProcessReport {
+            mount_pid,
+            ..Default::default()
+        };
+        let process = self.process.into_report().unwrap_or_else(unknown);
         let phases = self
             .phases
             .into_iter()
-            .filter_map(|(phase, accumulator)| {
-                let process = accumulator.process.into_report()?;
-                Some(MountedPortablePhaseProfileReport {
+            .map(|(phase, accumulator)| {
+                let mut process = accumulator.process.into_report().unwrap_or_else(unknown);
+                // Interior samples cannot represent a full phase when either edge was missed.
+                if !accumulator.work.process_boundaries_complete {
+                    process = MountedPortableProcessReport {
+                        sample_count: process.sample_count,
+                        ..unknown()
+                    };
+                }
+                process.cpu_usage_percent_avg = process
+                    .cpu_time_ms_delta
+                    .zip(accumulator.work.wall_ms)
+                    .filter(|(_, wall)| *wall > 0.)
+                    .map(|(ms, wall)| 100. * ms as f64 / wall);
+                MountedPortablePhaseProfileReport {
+                    cpu_seconds_per_gib: process
+                        .cpu_time_ms_delta
+                        .zip(accumulator.work.application_io.as_ref())
+                        .filter(|(_, io)| io.bytes > 0)
+                        .map(|(ms, io)| ms as f64 / 1000. * (1u64 << 30) as f64 / io.bytes as f64),
+                    work: accumulator.work,
                     phase,
                     process,
                     allocator: accumulator.allocator.into_report(),
-                })
+                }
             })
             .collect();
         Some(MountedPortableProfileReport {
@@ -473,7 +546,17 @@ impl MountedProfileAccumulator {
         self.portable.observe_process(phase, sample);
     }
 
-    fn observe_snapshot(&mut self, phase: &str, snapshot: &VfsWritePathObservabilitySnapshot) {
+    fn observe_snapshot(
+        &mut self,
+        phase: &str,
+        started: u64,
+        snapshot: &VfsWritePathObservabilitySnapshot,
+    ) {
+        if snapshot.publisher_pid != self.portable.process.mount_pid
+            || !fresh_at(snapshot.generated_unix_ms, started, unix_ms_now())
+        {
+            return;
+        }
         self.memory.observe_dirty_pressure(
             snapshot.dirty_pressure.total_dirty_bytes as u64,
             snapshot.dirty_pressure.dirty_limit_bytes as u64,
@@ -531,7 +614,6 @@ impl MountedWritebackTimelineAccumulator {
             .generated_unix_ms
             .saturating_sub(previous.generated_unix_ms);
         if delta_ms == 0 {
-            self.previous = Some(snapshot.clone());
             return;
         }
 
@@ -544,7 +626,7 @@ impl MountedWritebackTimelineAccumulator {
         if self
             .active
             .as_ref()
-            .is_some_and(|active| active.elapsed_ms != bucket_end_ms)
+            .is_some_and(|active| active.elapsed_ms != bucket_end_ms || active.phase != phase)
             && let Some(active) = self.active.take()
         {
             self.samples.push(active.into_sample());
@@ -779,9 +861,12 @@ fn sample_mount_process(
             .with_cpu()
             .with_disk_usage(),
     );
+    // Timestamp the completed refresh before inspecting or forwarding its counters.
+    let observed = PhaseClock::now();
     system.process(pid).map(|process| {
         let disk_usage = process.disk_usage();
         MountedProcessTelemetrySample {
+            observed,
             rss_bytes: process.memory(),
             virtual_memory_bytes: process.virtual_memory(),
             cpu_usage_percent: process.cpu_usage() as f64,
@@ -818,22 +903,37 @@ fn unix_ms_now() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
+// Timestamps are truncated to milliseconds. Equality cannot prove publication after the boundary.
+fn fresh_at(generated: u64, started: u64, now: u64) -> bool {
+    generated > started
+        && generated <= now
+        && now - generated <= WRITE_PATH_SNAPSHOT_FRESH_TIMEOUT.as_millis() as u64
+}
+
+async fn read_snapshot_after(
+    path: &Path,
+    publisher_pid: u32,
+    started_ms: u64,
+) -> Result<Option<VfsWritePathObservabilitySnapshot>> {
+    Ok(read_write_path_observability_snapshot(path, publisher_pid)
+        .await?
+        .filter(|s| fresh_at(s.generated_unix_ms, started_ms, unix_ms_now())))
+}
+
 async fn read_fresh_write_path_observability_snapshot(
     metrics_path: &Path,
     expected_publisher_pid: u32,
-    min_generated_unix_ms: u64,
+    started_ms: u64,
 ) -> Result<Option<VfsWritePathObservabilitySnapshot>> {
     let deadline = Instant::now() + WRITE_PATH_SNAPSHOT_FRESH_TIMEOUT;
     loop {
         if let Some(snapshot) =
-            read_write_path_observability_snapshot(metrics_path, expected_publisher_pid).await?
-            && snapshot.generated_unix_ms >= min_generated_unix_ms
+            read_snapshot_after(metrics_path, expected_publisher_pid, started_ms).await?
         {
             return Ok(Some(snapshot));
         }
         if Instant::now() >= deadline {
-            return read_write_path_observability_snapshot(metrics_path, expected_publisher_pid)
-                .await;
+            return Ok(None);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -865,24 +965,51 @@ fn spawn_mounted_profile_sampler(
     MountedPortablePhaseControl,
     tokio::task::JoinHandle<MountedProfileAccumulator>,
 ) {
+    spawn_mounted_profile_sampler_with(
+        mount_pid,
+        metrics_path,
+        sample_mount_process,
+        |path, pid| async move { read_write_path_observability_snapshot(&path, pid).await },
+    )
+}
+
+fn spawn_mounted_profile_sampler_with<
+    F: Future<Output = Result<Option<VfsWritePathObservabilitySnapshot>>> + Send,
+>(
+    mount_pid: u32,
+    metrics_path: Option<&Path>,
+    mut sample: impl FnMut(&mut Option<System>, Pid) -> Option<MountedProcessTelemetrySample>
+    + Send
+    + 'static,
+    mut read_snapshot: impl FnMut(std::path::PathBuf, u32) -> F + Send + 'static,
+) -> (
+    watch::Sender<bool>,
+    MountedPortablePhaseControl,
+    tokio::task::JoinHandle<MountedProfileAccumulator>,
+) {
     let pid = Pid::from_u32(mount_pid);
     let metrics_path = metrics_path.map(Path::to_path_buf);
     let (stop_tx, mut stop_rx) = watch::channel(false);
-    let (phase_tx, phase_rx) = watch::channel("measured".to_string());
+    let (phase_tx, mut phase_rx) = tokio::sync::mpsc::channel::<PhaseBoundary>(1);
     let phase_control = MountedPortablePhaseControl { phase_tx };
+    let mut started = PhaseClock::now();
     let handle = tokio::spawn(async move {
         let mut system = System::new().ok();
         let mut accumulator = MountedProfileAccumulator::new(mount_pid);
         let mut warned_metrics_error = false;
 
+        let mut phase = String::new();
+        let mut opening_observed = false;
+
         loop {
-            let phase = phase_rx.borrow().clone();
-            if let Some(process_sample) = sample_mount_process(&mut system, pid) {
+            if let Some(process_sample) = sample(&mut system, pid) {
                 accumulator.observe_process(&phase, &process_sample);
             }
             if let Some(metrics_path) = metrics_path.as_deref() {
-                match read_write_path_observability_snapshot(metrics_path, mount_pid).await {
-                    Ok(Some(snapshot)) => accumulator.observe_snapshot(&phase, &snapshot),
+                match read_snapshot(metrics_path.to_owned(), mount_pid).await {
+                    Ok(Some(snapshot)) => {
+                        accumulator.observe_snapshot(&phase, started.unix_ms, &snapshot)
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         if !warned_metrics_error {
@@ -905,19 +1032,53 @@ fn spawn_mounted_profile_sampler(
                         break;
                     }
                 }
+                Some(boundary) = phase_rx.recv() => {
+                    // Acknowledge only after sampling both sides, even for sub-interval work.
+                    let closing = sample(&mut system, pid);
+                    let ended = closing.as_ref().map_or_else(PhaseClock::now, |s| s.observed);
+                    if let Some(closing) = &closing {
+                        accumulator.observe_process(&phase, closing);
+                    }
+                    if let Some(acc) = accumulator.portable.phase(&phase) {
+                        acc.work = boundary.completed.unwrap_or_default();
+                        acc.work.process_boundaries_complete = opening_observed && closing.is_some();
+                        acc.work.started_unix_ms = Some(started.unix_ms);
+                        acc.work.wall_ms = ended.wall.checked_duration_since(started.wall)
+                            .map(|wall|wall.as_secs_f64()*1000.);
+                        acc.work.runner_cpu_ms = started.runner_cpu.zip(ended.runner_cpu)
+                            .and_then(|(start,end)|end.checked_sub(start))
+                            .map(|cpu|cpu.as_secs_f64()*1000.);
+                    }
+                    if let Some(path) = metrics_path.as_deref()
+                        && let Ok(Some(snapshot)) = read_snapshot(path.to_owned(), mount_pid).await
+                    {
+                        accumulator.observe_snapshot(&phase, started.unix_ms, &snapshot);
+                    }
+                    // Both ends use the clocks carried by their process observations.
+                    phase = boundary.next;
+                    let opening = if phase.is_empty() { None } else { sample(&mut system, pid) };
+                    opening_observed = opening.is_some();
+                    started = opening.as_ref().map_or_else(PhaseClock::now, |s| s.observed);
+                    accumulator.writeback_timeline.previous = None;
+                    if let Some(opening) = opening {
+                        accumulator.observe_process(&phase, &opening);
+                    }
+                    let _ = boundary.ready.send(());
+                }
                 _ = tokio::time::sleep(MOUNTED_MEMORY_SAMPLE_INTERVAL) => {}
             }
         }
 
-        let phase = phase_rx.borrow().clone();
-        if let Some(process_sample) = sample_mount_process(&mut system, pid) {
+        if let Some(process_sample) = sample(&mut system, pid) {
             accumulator.observe_process(&phase, &process_sample);
+            if let Some(acc) = accumulator.portable.phase(&phase) {
+                acc.work.process_boundaries_complete = opening_observed;
+            }
         }
         if let Some(metrics_path) = metrics_path.as_deref()
-            && let Ok(Some(snapshot)) =
-                read_write_path_observability_snapshot(metrics_path, mount_pid).await
+            && let Ok(Some(snapshot)) = read_snapshot(metrics_path.to_owned(), mount_pid).await
         {
-            accumulator.observe_snapshot(&phase, &snapshot);
+            accumulator.observe_snapshot(&phase, started.unix_ms, &snapshot);
         }
 
         accumulator
@@ -962,7 +1123,7 @@ where
 {
     let (mounted_profile_stop, phase_control, mounted_profile_handle) =
         spawn_mounted_profile_sampler(mount_pid, metrics_path);
-    let result = work(phase_control).await;
+    let result = Box::pin(work(phase_control)).await;
     let _ = mounted_profile_stop.send(true);
     let (mounted_memory, mounted_portable_profile, mounted_writeback_timeline) =
         mounted_profile_handle
@@ -1005,10 +1166,14 @@ async fn scan_pending_uploads(
     expected_publisher_pid: u32,
     upload_dir: Option<&Path>,
 ) -> Result<usize> {
-    if let Some(metrics_path) = metrics_path
-        && let Some(snapshot) =
-            read_write_path_observability_snapshot(metrics_path, expected_publisher_pid).await?
-    {
+    if let Some(path) = metrics_path {
+        let snapshot = read_write_path_observability_snapshot(path, expected_publisher_pid)
+            .await?
+            .filter(|snapshot| {
+                unix_ms_now().abs_diff(snapshot.generated_unix_ms)
+                    <= WRITE_PATH_SNAPSHOT_FRESH_TIMEOUT.as_millis() as u64
+            })
+            .context("live mount upload queue unavailable or stale")?;
         return Ok(snapshot.pending_uploads);
     }
 
@@ -1016,7 +1181,7 @@ async fn scan_pending_uploads(
         return scan_legacy_pending_upload_artifacts(upload_dir).await;
     }
 
-    Ok(0)
+    bail!("upload queue unavailable")
 }
 
 async fn wait_for_pending_upload_target(
@@ -1028,9 +1193,22 @@ async fn wait_for_pending_upload_target(
     timeout: Duration,
 ) -> Result<PendingUploadObservation> {
     let start = Instant::now();
+    let started_ms = unix_ms_now();
     loop {
-        let pending_uploads =
-            scan_pending_uploads(metrics_path, expected_publisher_pid, upload_dir).await?;
+        let pending_uploads = if let Some(path) = metrics_path {
+            let Some(snapshot) =
+                read_snapshot_after(path, expected_publisher_pid, started_ms).await?
+            else {
+                if start.elapsed() >= timeout {
+                    bail!("no fresh mount snapshot for upload {}", target.label());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            snapshot.pending_uploads
+        } else {
+            scan_pending_uploads(None, expected_publisher_pid, upload_dir).await?
+        };
         if target.matches(pending_uploads, required_pending_uploads) {
             return Ok(PendingUploadObservation {
                 target,
@@ -1075,32 +1253,6 @@ fn build_mounted_write_path_window(
         return None;
     }
     Some(MountedWritePathWindowReport { before, after })
-}
-
-fn append_mounted_writeback_timeline(
-    target: &mut Option<MountedWritebackTimelineReport>,
-    extra: Option<MountedWritebackTimelineReport>,
-) {
-    let Some(mut extra) = extra else {
-        return;
-    };
-    if extra.samples.is_empty() {
-        return;
-    }
-    let Some(target) = target else {
-        *target = Some(extra);
-        return;
-    };
-
-    let offset_ms = target
-        .samples
-        .last()
-        .map(|sample| sample.elapsed_ms)
-        .unwrap_or_default();
-    for sample in &mut extra.samples {
-        sample.elapsed_ms = sample.elapsed_ms.saturating_add(offset_ms);
-    }
-    target.samples.append(&mut extra.samples);
 }
 
 fn snapshot_delta_u64(
@@ -1287,19 +1439,14 @@ fn build_write_path_gate_report(
     workload: &WorkloadPlan,
     writes: &OpReport,
     reads: &OpReport,
-    profile: Option<&BenchmarkProfileReport>,
     portable_profile: Option<&MountedPortableProfileReport>,
     diagnostics: Option<&MountedWriteDiagnosticsReport>,
     comparison: Option<&MountedLocalFirstReadComparisonReport>,
 ) -> WritePathGateReport {
-    let cpu_percent = portable_profile
-        .and_then(|profile| profile.process.cpu_usage_percent_avg)
-        .or_else(|| profile.map(|profile| profile.cpu_profile.cpu_utilization_percent));
-    let write_phase_cpu_percent = portable_phase_cpu_percent(portable_profile, PHASE_WRITE)
-        .or_else(|| profile.map(|profile| profile.cpu_profile.write_phase_cpu_percent));
+    let cpu_percent = portable_profile.and_then(|profile| profile.process.cpu_usage_percent_avg);
+    let write_phase_cpu_percent = portable_phase_cpu_percent(portable_profile, PHASE_WRITE);
     let read_phase_cpu_percent =
-        portable_phase_cpu_percent(portable_profile, PHASE_DURING_UPLOAD_READ)
-            .or_else(|| profile.map(|profile| profile.cpu_profile.read_phase_cpu_percent));
+        portable_phase_cpu_percent(portable_profile, PHASE_DURING_UPLOAD_READ);
     let dirty_backlog = WritePathGateBacklogReport {
         dirty_bytes_peak: diagnostics.and_then(|report| report.dirty_bytes_peak),
         staged_bytes_peak: diagnostics.and_then(|report| report.staged_bytes_peak),
@@ -1724,6 +1871,7 @@ struct MountedReadPlan {
 
 #[derive(Clone, Copy)]
 struct MountedWriteOptions {
+    sync_all: bool,
     chunk_size: usize,
     run_seed: u64,
 }
@@ -1770,7 +1918,7 @@ fn mounted_read_plan(file_size: u64, read_size: u64, full_file_read: bool) -> Mo
         bytes_to_read: if full_file_read {
             file_size
         } else {
-            read_size.min(file_size).max(1)
+            read_size.min(file_size)
         },
         chunk_size: mounted_read_chunk_size(read_size),
     }
@@ -1905,19 +2053,50 @@ async fn write_deterministic_file_with_buffer(
     seed: u64,
     max_chunk_size: usize,
     scratch: &mut Vec<u8>,
+    sync_all: bool,
+    telemetry: &mut PhaseTelemetry,
 ) -> Result<()> {
+    let generation = Instant::now();
     let chunks = deterministic_write_chunks(total_size, max_chunk_size);
     let max_len = chunks.iter().map(|(_, len)| *len).max().unwrap_or_default();
     fill_deterministic_bytes(scratch, max_len, seed);
+    telemetry
+        .generation
+        .record(generation.elapsed(), max_len as u64);
+    let io = Instant::now();
+    let mut completed = 0;
     let mut out = fs::File::create(path)
         .await
         .with_context(|| format!("create {}", path.display()))?;
+    telemetry.create.record(io.elapsed(), 0);
     for (_, len) in chunks {
+        // Tokio may defer OS write errors until another write or flush.
+        // Time only buffered acceptance of the first nonempty chunk.
+        let first = (completed == 0 && len > 0).then(Instant::now);
         out.write_all(&scratch[..len])
             .await
             .with_context(|| format!("write {}", path.display()))?;
+        if let Some(first) = first {
+            telemetry
+                .first_nonempty_write_buffered_acceptance
+                .record(first.elapsed(), len as u64);
+        }
+        completed += len as u64;
     }
+    anyhow::ensure!(completed == total_size, "incomplete benchmark write");
+    telemetry.application_io.record(io.elapsed(), completed);
+    let flush = Instant::now();
     out.flush().await?;
+    telemetry.flush.record(flush.elapsed(), 0);
+    if sync_all {
+        let sync = Instant::now();
+        out.sync_all().await?;
+        telemetry.sync_all.record(sync.elapsed(), 0);
+    }
+    // Tokio may defer the OS close. Measure only release of our handle.
+    let release = Instant::now();
+    drop(out);
+    telemetry.handle_drop.record(release.elapsed(), 0);
     Ok(())
 }
 
@@ -1999,6 +2178,7 @@ async fn read_file_with_plan(
         MountedReadValidationMode::Full,
     )
     .await
+    .map(|result| result.bytes)
 }
 
 #[cfg(windows)]
@@ -2024,6 +2204,23 @@ async fn open_read_file_for_plan(path: &Path, plan: MountedReadPlan) -> Result<f
         .with_context(|| format!("open {}", path.display()))
 }
 
+struct ReadMeasurement {
+    bytes: u64,
+    io: Duration,
+    verification: Duration,
+    verified_bytes: u64,
+}
+
+impl ReadMeasurement {
+    fn record(self, telemetry: &mut PhaseTelemetry) -> u64 {
+        telemetry.application_io.record(self.io, self.bytes);
+        telemetry
+            .verification
+            .record(self.verification, self.verified_bytes);
+        self.bytes
+    }
+}
+
 async fn read_file_with_plan_using_buffer(
     path: &Path,
     plan: MountedReadPlan,
@@ -2032,11 +2229,10 @@ async fn read_file_with_plan_using_buffer(
     buffer: &mut Vec<u8>,
     validation_cache: &mut MountedReadValidationCache,
     validation_mode: MountedReadValidationMode,
-) -> Result<u64> {
+) -> Result<ReadMeasurement> {
+    let start = Instant::now();
     let mut input = open_read_file_for_plan(path, plan).await?;
-    if plan.bytes_to_read == 0 {
-        return Ok(0);
-    }
+
     if start_offset > 0 {
         input
             .seek(std::io::SeekFrom::Start(start_offset))
@@ -2044,27 +2240,41 @@ async fn read_file_with_plan_using_buffer(
             .with_context(|| format!("seek {}", path.display()))?;
     }
 
+    let mut io = start.elapsed();
     buffer.resize(plan.chunk_size, 0);
+    let prepare = Instant::now();
     let expected_cycle = validation_cache.expected_cycle(validation);
+    let mut verification = prepare.elapsed();
+    let mut verified_bytes = 0;
     let mut remaining = plan.bytes_to_read;
     let mut offset = start_offset;
     while remaining > 0 {
         let len = remaining.min(plan.chunk_size as u64) as usize;
+        let read = Instant::now();
         input
             .read_exact(&mut buffer[..len])
             .await
             .with_context(|| format!("read {}", path.display()))?;
+        io += read.elapsed();
         let should_validate = match validation_mode {
             MountedReadValidationMode::Full => true,
             MountedReadValidationMode::FirstChunk => offset == start_offset,
         };
         if should_validate {
+            let verify = Instant::now();
             validate_deterministic_read_chunk(path, &buffer[..len], offset, expected_cycle)?;
+            verification += verify.elapsed();
+            verified_bytes += len as u64;
         }
         remaining -= len as u64;
         offset = offset.saturating_add(len as u64);
     }
-    Ok(plan.bytes_to_read)
+    Ok(ReadMeasurement {
+        bytes: offset - start_offset,
+        io,
+        verification,
+        verified_bytes,
+    })
 }
 
 async fn run_mounted_write_phase(
@@ -2076,6 +2286,7 @@ async fn run_mounted_write_phase(
     let progress = ProgressBar::start("StudioFS test write", order.len());
     let counter = progress.counter();
     let write_options = MountedWriteOptions {
+        sync_all: params.media_streams,
         chunk_size: mounted_write_chunk_size(params.block_size),
         run_seed: deterministic_run_seed(&params.run_id),
     };
@@ -2388,6 +2599,7 @@ async fn run_mounted_stat_phase(
                         item.size
                     );
                 }
+                telemetry.application_io.record(elapsed, 0);
                 telemetry.record_operation(PhaseOperationLog {
                     operation_index: op_index as u64,
                     work_index,
@@ -2499,6 +2711,8 @@ async fn run_filesystem_writes(
                     deterministic_write_seed(item, write_options.run_seed),
                     write_options.chunk_size,
                     &mut scratch,
+                    write_options.sync_all,
+                    &mut telemetry,
                 )
                 .await
                 .with_context(|| format!("write {}", item.path.display()))?;
@@ -2594,7 +2808,8 @@ async fn run_filesystem_reads(
                     read_options.validation_mode,
                 )
                 .await
-                .with_context(|| format!("read {}", item.path.display()))?;
+                .with_context(|| format!("read {}", item.path.display()))?
+                .record(&mut telemetry);
                 let elapsed = start.elapsed();
                 let class = classify_size(
                     item.size,
@@ -2690,7 +2905,8 @@ async fn run_filesystem_read_operations(
                     read_options.validation_mode,
                 )
                 .await
-                .with_context(|| format!("read {}", item.path.display()))?;
+                .with_context(|| format!("read {}", item.path.display()))?
+                .record(&mut telemetry);
                 let elapsed = start.elapsed();
                 let class = classify_size(
                     item.size,
@@ -2756,6 +2972,8 @@ async fn run_filesystem_writes_sequential_streams(
                     deterministic_write_seed(item, write_options.run_seed),
                     write_options.chunk_size,
                     &mut scratch,
+                    write_options.sync_all,
+                    &mut telemetry,
                 )
                 .await
                 .with_context(|| format!("write {}", item.path.display()))?;
@@ -2840,7 +3058,8 @@ async fn run_filesystem_reads_sequential_streams(
                     read_options.validation_mode,
                 )
                 .await
-                .with_context(|| format!("read {}", item.path.display()))?;
+                .with_context(|| format!("read {}", item.path.display()))?
+                .record(&mut telemetry);
                 let elapsed = start.elapsed();
                 let class = classify_size(
                     item.size,
@@ -2942,42 +3161,23 @@ fn build_runtime_stats_phase_deltas(
         );
     }
 
-    let mut previous_read_snapshot = snapshots
-        .after_read
-        .as_ref()
-        .or(snapshots.before_read.as_ref());
+    let mut previous = snapshots.after_read.as_ref();
     for (phase, snapshot) in [
-        (PHASE_FIRST_READ, snapshots.after_first_read.as_ref()),
-        (PHASE_HOT_READ, snapshots.after_hot_read.as_ref()),
-        (
-            PHASE_PSEUDO_RANDOM_READ,
-            snapshots.after_pseudo_random_read.as_ref(),
-        ),
+        (PHASE_STAT, snapshots.after_stat),
+        (PHASE_UPLOAD_DRAIN_WAIT, snapshots.after_drain),
+        (PHASE_FIRST_READ, snapshots.after_first_read),
+        (PHASE_HOT_READ, snapshots.after_hot_read),
+        ("large-hot-read", snapshots.after_large_hot),
+        (PHASE_PSEUDO_RANDOM_READ, snapshots.after_pseudo_random_read),
         (
             PHASE_SEQUENTIAL_MEDIUM_READ,
-            snapshots.after_sequential_medium_read.as_ref(),
+            snapshots.after_sequential_medium_read,
         ),
     ] {
-        if let (Some(before), Some(after)) = (previous_read_snapshot, snapshot) {
+        if let (Some(before), Some(after)) = (previous, snapshot) {
             push_runtime_stats_phase_delta(&mut phases, phase, before, after);
         }
-        if snapshot.is_some() {
-            previous_read_snapshot = snapshot;
-        }
-    }
-
-    let stat_before = snapshots
-        .after_sequential_medium_read
-        .as_ref()
-        .or(snapshots.after_pseudo_random_read.as_ref())
-        .or(snapshots.after_hot_read.as_ref())
-        .or(snapshots.after_first_read.as_ref())
-        .or(snapshots.after_read.as_ref())
-        .or(snapshots.before_read.as_ref())
-        .or(snapshots.after_write.as_ref())
-        .unwrap_or(snapshots.whole_run_before);
-    if let Some(after_stat) = snapshots.after_stat.as_ref() {
-        push_runtime_stats_phase_delta(&mut phases, PHASE_STAT, stat_before, after_stat);
+        previous = snapshot.as_ref();
     }
 
     phases
@@ -2989,6 +3189,9 @@ fn push_runtime_stats_phase_delta(
     before: &RuntimeStatsSnapshot,
     after: &RuntimeStatsSnapshot,
 ) {
+    if after.generated_unix_ms <= before.generated_unix_ms {
+        return;
+    }
     phases.push(RuntimeStatsPhaseDeltaReport {
         phase: phase.to_string(),
         delta: runtime_stats_delta(phase, before, after),
@@ -3067,11 +3270,11 @@ pub(crate) async fn run_mounted_end_to_end(
         let cache_upload_dir_ref = &cache_upload_dir;
         let write_path_observability_path_ref = &write_path_observability_path;
         let runtime_stats_path_ref = &runtime_stats_path;
-        let (measured, mounted_memory, mounted_portable_profile, mounted_writeback_timeline) =
+        let (measured_run, mounted_memory, mounted_portable_profile, mounted_writeback_timeline) =
             sample_mounted_profile_during(
                 mount_pid,
-                write_path_observability_path.as_deref(),
-                move |portable_profile| async move {
+                write_path_observability_path_ref.as_deref(),
+                |portable_profile| async move {
                     let mut runtime_stats_warnings = Vec::new();
                     let started = Instant::now();
                     let started_cpu = process_cpu_time();
@@ -3083,8 +3286,8 @@ pub(crate) async fn run_mounted_end_to_end(
                         phase = "e2e-write",
                         "cache benchmark phase start"
                     );
+                    portable_profile.set_phase(PHASE_WRITE).await?;
                     let write_phase_started_unix_ms = unix_ms_now();
-                    portable_profile.set_phase(PHASE_WRITE);
                     let writes_wall_start = Instant::now();
                     let writes_cpu_start = process_cpu_time();
                     let (writes, writes_by_stream) = run_mounted_write_phase(
@@ -3100,6 +3303,7 @@ pub(crate) async fn run_mounted_end_to_end(
                             process_cpu_time().map(|end_cpu| end_cpu.saturating_sub(start_cpu))
                         })
                         .unwrap_or_default();
+                    portable_profile.finish(&writes).await?;
                     let runtime_stats_after_write = capture_runtime_stats_snapshot(
                         runtime_stats_path_ref,
                         "write phase",
@@ -3119,6 +3323,7 @@ pub(crate) async fn run_mounted_end_to_end(
                         None => None,
                     };
 
+                    portable_profile.set_phase("upload-transition").await?;
                     let during_upload_observation =
                         if let Some(upload_dir) = cache_upload_dir_ref.as_deref() {
                             Some(
@@ -3148,7 +3353,7 @@ pub(crate) async fn run_mounted_end_to_end(
                         phase = "e2e-read",
                         "cache benchmark phase start"
                     );
-                    portable_profile.set_phase(PHASE_DURING_UPLOAD_READ);
+                    portable_profile.set_phase(PHASE_DURING_UPLOAD_READ).await?;
                     let reads_wall_start = Instant::now();
                     let reads_cpu_start = process_cpu_time();
                     let (reads, reads_by_stream) = run_mounted_read_phase(
@@ -3164,6 +3369,7 @@ pub(crate) async fn run_mounted_end_to_end(
                             process_cpu_time().map(|end_cpu| end_cpu.saturating_sub(start_cpu))
                         })
                         .unwrap_or_default();
+                    portable_profile.finish(&reads).await?;
                     let runtime_stats_after_read = capture_runtime_stats_snapshot(
                         runtime_stats_path_ref,
                         "during-upload-read phase",
@@ -3177,7 +3383,7 @@ pub(crate) async fn run_mounted_end_to_end(
                         phase = "e2e-stat",
                         "cache benchmark phase start"
                     );
-                    portable_profile.set_phase(PHASE_STAT);
+                    portable_profile.set_phase(PHASE_STAT).await?;
                     let stats_wall_start = Instant::now();
                     let stats = run_mounted_stat_phase(
                         workload_files_ref.clone(),
@@ -3187,6 +3393,7 @@ pub(crate) async fn run_mounted_end_to_end(
                     )
                     .await?;
                     let stats_wall = stats_wall_start.elapsed();
+                    portable_profile.finish(&stats).await?;
                     let runtime_stats_after_stat = capture_runtime_stats_snapshot(
                         runtime_stats_path_ref,
                         "stat phase",
@@ -3201,7 +3408,7 @@ pub(crate) async fn run_mounted_end_to_end(
                         })
                         .unwrap_or_default();
 
-                    Ok::<_, anyhow::Error>(MeasuredMountedPhaseResult {
+                    let mut measured = MeasuredMountedPhaseResult {
                         started,
                         started_at,
                         writes,
@@ -3218,8 +3425,10 @@ pub(crate) async fn run_mounted_end_to_end(
                         runtime_stats_after_write,
                         runtime_stats_before_read,
                         runtime_stats_after_read,
+                        runtime_stats_after_drain: None,
                         runtime_stats_after_first_read: None,
                         runtime_stats_after_hot_read: None,
+                        runtime_stats_after_large_hot: None,
                         runtime_stats_after_pseudo_random_read: None,
                         runtime_stats_after_sequential_medium_read: None,
                         runtime_stats_after_stat,
@@ -3228,108 +3437,98 @@ pub(crate) async fn run_mounted_end_to_end(
                         total_cpu,
                         during_upload_observation,
                         public_read_phases: None,
-                    })
-                },
-            )
-            .await?;
-        let mut measured = measured;
-        let report_snapshot_started_unix_ms = unix_ms_now();
-        let mut measured_write_path_after_for_report =
-            match write_path_observability_path.as_deref() {
-                Some(path) => {
-                    read_fresh_write_path_observability_snapshot(
-                        path,
-                        mount_pid,
-                        report_snapshot_started_unix_ms,
-                    )
-                    .await?
-                }
-                None => None,
-            };
-        let measured_write_path_after_write_for_report = measured
-            .write_path_after_write
-            .clone()
-            .or_else(|| measured_write_path_after_for_report.clone());
-        let mut mounted_writeback_timeline = mounted_writeback_timeline;
-
-        let profile = params.profile.then_some(BenchmarkProfileReport {
-            enabled: true,
-            profile_mode: "pyroscope".to_string(),
-            cpu_profile: CpuProfileReport {
-                total_wall_ms: measured.total_wall.as_secs_f64() * 1000.0,
-                total_cpu_ms: measured.total_cpu.as_secs_f64() * 1000.0,
-                cpu_utilization_percent: cpu_utilization_percent(
-                    measured.total_cpu,
-                    measured.total_wall,
-                ),
-                write_phase_cpu_percent: cpu_utilization_percent(
-                    measured.writes_cpu,
-                    measured.writes_wall,
-                ),
-                read_phase_cpu_percent: cpu_utilization_percent(
-                    measured.reads_cpu,
-                    measured.reads_wall,
-                ),
-            },
-            endpoint: None,
-            artifacts: Vec::new(),
-            warnings: Vec::new(),
-        });
-        let local_first_read_comparison = match (cache_path, cache_upload_dir.as_deref()) {
-            (Some(cache_path), Some(upload_dir)) => {
-                let during_phase = MountedLocalFirstReadPhaseReport {
-                    phase: PHASE_DURING_UPLOAD_READ.to_string(),
-                    wait_target: measured
-                        .during_upload_observation
-                        .as_ref()
-                        .map(|observation| observation.target.label().to_string())
-                        .unwrap_or_else(|| PendingUploadTarget::Active.label().to_string()),
-                    target_state_observed: measured
-                        .during_upload_observation
-                        .as_ref()
-                        .map(|observation| observation.observed)
-                        .unwrap_or(false),
-                    valid_for_target: measured
-                        .during_upload_observation
-                        .as_ref()
-                        .map(|observation| observation.observed)
-                        .unwrap_or(false),
-                    required_pending_uploads: measured
-                        .during_upload_observation
-                        .as_ref()
-                        .map(|observation| observation.required_pending_uploads)
-                        .unwrap_or(params.during_upload_min_pending),
-                    wait_ms: measured
-                        .during_upload_observation
-                        .as_ref()
-                        .map(|observation| observation.waited.as_secs_f64() * 1000.0)
-                        .unwrap_or_default(),
-                    pending_uploads_before: measured
-                        .during_upload_observation
-                        .as_ref()
-                        .map(|observation| observation.pending_uploads)
-                        .unwrap_or_default(),
-                    pending_uploads_after: scan_pending_uploads(
-                        write_path_observability_path.as_deref(),
-                        mount_pid,
-                        Some(upload_dir),
-                    )
-                    .await?,
-                    validation_message: measured
-                        .during_upload_observation
-                        .as_ref()
-                        .and_then(pending_upload_validation_message),
-                    results: phase_telemetry_to_report(&measured.reads, measured.reads_wall),
-                };
-                let cache_path_for_log = upload_dir.parent().unwrap_or(upload_dir);
-                let metrics_path = write_path_observability_path.as_deref();
-                let post_workload_files = workload_files.clone();
-                let ((comparison, final_snapshot, public_read_phases), _, _, drain_timeline) =
-                    sample_mounted_profile_during(
-                        mount_pid,
-                        metrics_path,
-                        |portable_profile| async move {
-                            let mut public_runtime_stats_warnings = Vec::new();
+                    };
+                    let report_snapshot_started_unix_ms = unix_ms_now();
+                    let mut measured_write_path_after_for_report =
+                        match write_path_observability_path_ref.as_deref() {
+                            Some(path) => {
+                                read_fresh_write_path_observability_snapshot(
+                                    path,
+                                    mount_pid,
+                                    report_snapshot_started_unix_ms,
+                                )
+                                .await?
+                            }
+                            None => None,
+                        };
+                    let profile = params.profile.then_some(BenchmarkProfileReport {
+                        enabled: true,
+                        profile_mode: "pyroscope".to_string(),
+                        cpu_profile: CpuProfileReport {
+                            total_wall_ms: measured.total_wall.as_secs_f64() * 1000.0,
+                            total_cpu_ms: measured.total_cpu.as_secs_f64() * 1000.0,
+                            cpu_utilization_percent: cpu_utilization_percent(
+                                measured.total_cpu,
+                                measured.total_wall,
+                            ),
+                            write_phase_cpu_percent: cpu_utilization_percent(
+                                measured.writes_cpu,
+                                measured.writes_wall,
+                            ),
+                            read_phase_cpu_percent: cpu_utilization_percent(
+                                measured.reads_cpu,
+                                measured.reads_wall,
+                            ),
+                        },
+                        endpoint: None,
+                        artifacts: Vec::new(),
+                        warnings: Vec::new(),
+                    });
+                    let paths = (cache_path, cache_upload_dir_ref.as_deref());
+                    let local_first_read_comparison = match paths {
+                        (Some(cache_path), Some(upload_dir)) => {
+                            let during_phase = MountedLocalFirstReadPhaseReport {
+                                phase: PHASE_DURING_UPLOAD_READ.to_string(),
+                                wait_target: measured
+                                    .during_upload_observation
+                                    .as_ref()
+                                    .map(|observation| observation.target.label().to_string())
+                                    .unwrap_or_else(|| {
+                                        PendingUploadTarget::Active.label().to_string()
+                                    }),
+                                target_state_observed: measured
+                                    .during_upload_observation
+                                    .as_ref()
+                                    .map(|observation| observation.observed)
+                                    .unwrap_or(false),
+                                valid_for_target: measured
+                                    .during_upload_observation
+                                    .as_ref()
+                                    .map(|observation| observation.observed)
+                                    .unwrap_or(false),
+                                required_pending_uploads: measured
+                                    .during_upload_observation
+                                    .as_ref()
+                                    .map(|observation| observation.required_pending_uploads)
+                                    .unwrap_or(params.during_upload_min_pending),
+                                wait_ms: measured
+                                    .during_upload_observation
+                                    .as_ref()
+                                    .map(|observation| observation.waited.as_secs_f64() * 1000.0)
+                                    .unwrap_or_default(),
+                                pending_uploads_before: measured
+                                    .during_upload_observation
+                                    .as_ref()
+                                    .map(|observation| observation.pending_uploads)
+                                    .unwrap_or_default(),
+                                pending_uploads_after: scan_pending_uploads(
+                                    write_path_observability_path_ref.as_deref(),
+                                    mount_pid,
+                                    Some(upload_dir),
+                                )
+                                .await?,
+                                validation_message: measured
+                                    .during_upload_observation
+                                    .as_ref()
+                                    .and_then(pending_upload_validation_message),
+                                results: phase_telemetry_to_report(
+                                    &measured.reads,
+                                    measured.reads_wall,
+                                ),
+                            };
+                            let cache_path_for_log = upload_dir.parent().unwrap_or(upload_dir);
+                            let metrics_path = write_path_observability_path_ref.as_deref();
+                            let post_workload_files = workload_files_ref.clone();
                             let pending_upload_scan = PendingUploadScanContext {
                                 metrics_path,
                                 expected_publisher_pid: mount_pid,
@@ -3345,7 +3544,7 @@ pub(crate) async fn run_mounted_end_to_end(
                                 pending_uploads_before,
                                 "cache benchmark waiting for upload idle"
                             );
-                            portable_profile.set_phase(PHASE_UPLOAD_DRAIN_WAIT);
+                            portable_profile.set_phase(PHASE_UPLOAD_DRAIN_WAIT).await?;
                             let idle_observation = wait_for_pending_upload_target(
                                 metrics_path,
                                 mount_pid,
@@ -3355,6 +3554,13 @@ pub(crate) async fn run_mounted_end_to_end(
                                 Duration::from_secs(60),
                             )
                             .await?;
+                            portable_profile.set_phase("").await?;
+                            measured.runtime_stats_after_drain = capture_runtime_stats_snapshot(
+                                runtime_stats_path_ref,
+                                "after_drain",
+                                &mut measured.runtime_stats_warnings,
+                            )
+                            .await;
                             let drain_phase = MountedLocalFirstReadPhaseReport {
                                 phase: PHASE_UPLOAD_DRAIN_WAIT.to_string(),
                                 wait_target: idle_observation.target.label().to_string(),
@@ -3381,7 +3587,7 @@ pub(crate) async fn run_mounted_end_to_end(
                                 upload_dir = %upload_dir.display(),
                                 "cache benchmark phase start"
                             );
-                            portable_profile.set_phase(PHASE_FIRST_READ);
+                            portable_profile.set_phase(PHASE_FIRST_READ).await?;
                             let first_read = run_mounted_read_operations_with_pending_uploads(
                                 "StudioFS bench first read",
                                 params,
@@ -3395,12 +3601,14 @@ pub(crate) async fn run_mounted_end_to_end(
                                 pending_upload_scan,
                             )
                             .await?;
-                            let runtime_stats_after_first_read = capture_runtime_stats_snapshot(
-                                runtime_stats_path_ref,
-                                "first-read phase",
-                                &mut public_runtime_stats_warnings,
-                            )
-                            .await;
+                            portable_profile.finish(&first_read.telemetry).await?;
+                            measured.runtime_stats_after_first_read =
+                                capture_runtime_stats_snapshot(
+                                    runtime_stats_path_ref,
+                                    "first-read phase",
+                                    &mut measured.runtime_stats_warnings,
+                                )
+                                .await;
                             let first_phase = MountedLocalFirstReadPhaseReport {
                                 phase: PHASE_FIRST_READ.to_string(),
                                 wait_target: idle_observation.target.label().to_string(),
@@ -3425,7 +3633,7 @@ pub(crate) async fn run_mounted_end_to_end(
                                 phase = "e2e-hot-read",
                                 "cache benchmark phase start"
                             );
-                            portable_profile.set_phase(PHASE_HOT_READ);
+                            portable_profile.set_phase(PHASE_HOT_READ).await?;
                             let hot_read = run_mounted_read_operations_with_pending_uploads(
                                 "StudioFS bench hot read",
                                 params,
@@ -3439,10 +3647,11 @@ pub(crate) async fn run_mounted_end_to_end(
                                 pending_upload_scan,
                             )
                             .await?;
-                            let runtime_stats_after_hot_read = capture_runtime_stats_snapshot(
+                            portable_profile.finish(&hot_read.telemetry).await?;
+                            measured.runtime_stats_after_hot_read = capture_runtime_stats_snapshot(
                                 runtime_stats_path_ref,
                                 "hot-read phase",
-                                &mut public_runtime_stats_warnings,
+                                &mut measured.runtime_stats_warnings,
                             )
                             .await;
 
@@ -3458,6 +3667,9 @@ pub(crate) async fn run_mounted_end_to_end(
                                     run = run_index + 1,
                                     "cache benchmark phase start"
                                 );
+                                portable_profile
+                                    .set_phase(&format!("large-hot-read-{}", run_index + 1))
+                                    .await?;
                                 large_hot_reads.push(
                                     run_mounted_read_operations(
                                         "StudioFS bench large hot read",
@@ -3472,7 +3684,17 @@ pub(crate) async fn run_mounted_end_to_end(
                                     )
                                     .await?,
                                 );
+                                portable_profile
+                                    .finish(&large_hot_reads[run_index].telemetry)
+                                    .await?;
                             }
+                            measured.runtime_stats_after_large_hot =
+                                capture_runtime_stats_snapshot(
+                                    runtime_stats_path_ref,
+                                    "after_large_hot",
+                                    &mut measured.runtime_stats_warnings,
+                                )
+                                .await;
                             let large_hot_read_pending_uploads_after =
                                 pending_upload_scan.scan().await?;
                             let mut large_hot_read_best4 =
@@ -3488,7 +3710,7 @@ pub(crate) async fn run_mounted_end_to_end(
                                 phase = "e2e-pseudo-random-read",
                                 "cache benchmark phase start"
                             );
-                            portable_profile.set_phase(PHASE_PSEUDO_RANDOM_READ);
+                            portable_profile.set_phase(PHASE_PSEUDO_RANDOM_READ).await?;
                             let pseudo_random_read =
                                 run_mounted_read_operations_with_pending_uploads(
                                     "StudioFS bench pseudo-random read",
@@ -3503,11 +3725,14 @@ pub(crate) async fn run_mounted_end_to_end(
                                     pending_upload_scan,
                                 )
                                 .await?;
-                            let runtime_stats_after_pseudo_random_read =
+                            portable_profile
+                                .finish(&pseudo_random_read.telemetry)
+                                .await?;
+                            measured.runtime_stats_after_pseudo_random_read =
                                 capture_runtime_stats_snapshot(
                                     runtime_stats_path_ref,
                                     "pseudo-random-read phase",
-                                    &mut public_runtime_stats_warnings,
+                                    &mut measured.runtime_stats_warnings,
                                 )
                                 .await;
 
@@ -3517,7 +3742,9 @@ pub(crate) async fn run_mounted_end_to_end(
                                 phase = "e2e-sequential-medium-read",
                                 "cache benchmark phase start"
                             );
-                            portable_profile.set_phase(PHASE_SEQUENTIAL_MEDIUM_READ);
+                            portable_profile
+                                .set_phase(PHASE_SEQUENTIAL_MEDIUM_READ)
+                                .await?;
                             let sequential_medium_read =
                                 run_mounted_read_operations_with_pending_uploads(
                                     "StudioFS bench sequential medium read",
@@ -3532,72 +3759,63 @@ pub(crate) async fn run_mounted_end_to_end(
                                     pending_upload_scan,
                                 )
                                 .await?;
-                            let runtime_stats_after_sequential_medium_read =
+                            portable_profile
+                                .finish(&sequential_medium_read.telemetry)
+                                .await?;
+                            measured.runtime_stats_after_sequential_medium_read =
                                 capture_runtime_stats_snapshot(
                                     runtime_stats_path_ref,
                                     "sequential-medium-read phase",
-                                    &mut public_runtime_stats_warnings,
+                                    &mut measured.runtime_stats_warnings,
                                 )
                                 .await;
 
-                            let public_read_phase_result = PublicBenchReadPhaseResult {
-                                telemetry: PublicBenchReadPhaseTelemetry {
-                                    first_read,
-                                    hot_read,
-                                    large_hot_read_best4,
-                                    pseudo_random_read,
-                                    sequential_medium_read,
-                                },
-                                runtime_stats_after_first_read,
-                                runtime_stats_after_hot_read,
-                                runtime_stats_after_pseudo_random_read,
-                                runtime_stats_after_sequential_medium_read,
-                                runtime_stats_warnings: public_runtime_stats_warnings,
+                            let public_read_phases = PublicBenchReadPhaseTelemetry {
+                                first_read,
+                                hot_read,
+                                large_hot_read_best4,
+                                pseudo_random_read,
+                                sequential_medium_read,
                             };
                             let mut comparison_phases =
                                 vec![during_phase, drain_phase, first_phase];
                             comparison_phases.extend(public_read_phase_reports(
                                 &idle_observation,
-                                &public_read_phase_result.telemetry,
+                                &public_read_phases,
                             ));
 
-                            let final_snapshot = match metrics_path {
+                            measured_write_path_after_for_report = match metrics_path {
                                 Some(path) => {
-                                    read_write_path_observability_snapshot(path, mount_pid).await?
+                                    read_fresh_write_path_observability_snapshot(
+                                        path,
+                                        mount_pid,
+                                        unix_ms_now(),
+                                    )
+                                    .await?
                                 }
                                 None => None,
                             };
-
-                            Ok::<_, anyhow::Error>((
-                                MountedLocalFirstReadComparisonReport {
-                                    cache_path: cache_path.display().to_string(),
-                                    upload_dir: upload_dir.display().to_string(),
-                                    phases: comparison_phases,
-                                },
-                                final_snapshot,
-                                public_read_phase_result,
-                            ))
-                        },
-                    )
-                    .await?;
-                append_mounted_writeback_timeline(&mut mounted_writeback_timeline, drain_timeline);
-                measured_write_path_after_for_report = final_snapshot;
-                measured.runtime_stats_after_first_read =
-                    public_read_phases.runtime_stats_after_first_read;
-                measured.runtime_stats_after_hot_read =
-                    public_read_phases.runtime_stats_after_hot_read;
-                measured.runtime_stats_after_pseudo_random_read =
-                    public_read_phases.runtime_stats_after_pseudo_random_read;
-                measured.runtime_stats_after_sequential_medium_read =
-                    public_read_phases.runtime_stats_after_sequential_medium_read;
-                measured
-                    .runtime_stats_warnings
-                    .extend(public_read_phases.runtime_stats_warnings);
-                measured.public_read_phases = Some(public_read_phases.telemetry);
-                Some(comparison)
-            }
-            _ => None,
-        };
+                            measured.public_read_phases = Some(public_read_phases);
+                            Some(MountedLocalFirstReadComparisonReport {
+                                cache_path: cache_path.display().to_string(),
+                                upload_dir: upload_dir.display().to_string(),
+                                phases: comparison_phases,
+                            })
+                        }
+                        _ => None,
+                    };
+                    Ok(Box::new((
+                        measured,
+                        profile,
+                        local_first_read_comparison,
+                        measured_write_path_after_for_report,
+                    )))
+                },
+            )
+            .await?;
+        let (measured, profile, local_first_read_comparison, measured_write_path_after_for_report) =
+            *measured_run;
+        let measured_write_path_after_write_for_report = measured.write_path_after_write.clone();
         let mounted_write_path_window = build_mounted_write_path_window(
             measured_write_path_before,
             measured_write_path_after_write_for_report.clone(),
@@ -3654,7 +3872,6 @@ pub(crate) async fn run_mounted_end_to_end(
                 &workload,
                 &writes_report,
                 &reads_report,
-                profile.as_ref(),
                 mounted_portable_profile.as_ref(),
                 mounted_write_diagnostics.as_ref(),
                 local_first_read_comparison.as_ref(),
@@ -3675,8 +3892,10 @@ pub(crate) async fn run_mounted_end_to_end(
                     after_write: &measured.runtime_stats_after_write,
                     before_read: &measured.runtime_stats_before_read,
                     after_read: &measured.runtime_stats_after_read,
+                    after_drain: &measured.runtime_stats_after_drain,
                     after_first_read: &measured.runtime_stats_after_first_read,
                     after_hot_read: &measured.runtime_stats_after_hot_read,
+                    after_large_hot: &measured.runtime_stats_after_large_hot,
                     after_pseudo_random_read: &measured.runtime_stats_after_pseudo_random_read,
                     after_sequential_medium_read: &measured
                         .runtime_stats_after_sequential_medium_read,
@@ -3837,6 +4056,7 @@ mod tests {
             profile: false,
             full_file_reads: false,
             write_path_gate: false,
+            media_streams: false,
             run_id: "test-run".to_string(),
         }
     }
@@ -3871,8 +4091,7 @@ mod tests {
         let writes = op_report(64.0 * 1024.0 * 1024.0);
         let reads = op_report(32.0 * 1024.0 * 1024.0);
 
-        let report =
-            build_write_path_gate_report(&workload, &writes, &reads, None, None, None, None);
+        let report = build_write_path_gate_report(&workload, &writes, &reads, None, None, None);
 
         assert_eq!(report.payload_file_count, 1);
         assert_eq!(report.payload_file_bytes, 64 * 1024);
@@ -3925,11 +4144,15 @@ mod tests {
             allocator: None,
             phases: vec![
                 MountedPortablePhaseProfileReport {
+                    cpu_seconds_per_gib: None,
+                    work: Default::default(),
                     phase: PHASE_WRITE.to_string(),
                     process: process_report(Some(61.0)),
                     allocator: None,
                 },
                 MountedPortablePhaseProfileReport {
+                    cpu_seconds_per_gib: None,
+                    work: Default::default(),
                     phase: PHASE_DURING_UPLOAD_READ.to_string(),
                     process: process_report(Some(47.0)),
                     allocator: None,
@@ -3941,7 +4164,6 @@ mod tests {
             &workload,
             &op_report(128.0 * 1024.0 * 1024.0),
             &op_report(96.0 * 1024.0 * 1024.0),
-            None,
             Some(&portable_profile),
             None,
             None,
@@ -4355,8 +4577,10 @@ mod tests {
             after_write: &Some(after_write),
             before_read: &Some(before_read),
             after_read: &Some(after_read),
+            after_drain: &None,
             after_first_read: &None,
             after_hot_read: &None,
+            after_large_hot: &None,
             after_pseudo_random_read: &None,
             after_sequential_medium_read: &None,
             after_stat: &Some(after_stat),
@@ -4373,7 +4597,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_stats_phase_deltas_use_last_snapshot_before_stat_when_after_read_missing() {
+    fn runtime_stats_phase_deltas_omit_stat_when_after_read_missing() {
         let whole_run_before = runtime_snapshot_at(100);
         let after_write = runtime_snapshot_at(200);
         let before_read = runtime_snapshot_at(350);
@@ -4384,8 +4608,10 @@ mod tests {
             after_write: &Some(after_write),
             before_read: &Some(before_read),
             after_read: &None,
+            after_drain: &None,
             after_first_read: &None,
             after_hot_read: &None,
+            after_large_hot: &None,
             after_pseudo_random_read: &None,
             after_sequential_medium_read: &None,
             after_stat: &Some(after_stat),
@@ -4393,12 +4619,11 @@ mod tests {
 
         assert_eq!(phases[0].phase, PHASE_WRITE);
         assert_eq!(phases[1].phase, "upload-transition");
-        assert_eq!(phases[2].phase, PHASE_STAT);
-        assert_eq!(phases[2].delta.interval_ms, 150);
+        assert_eq!(phases.len(), 2);
     }
 
     #[test]
-    fn runtime_stats_phase_deltas_use_whole_run_start_before_stat_when_intermediate_missing() {
+    fn runtime_stats_phase_deltas_omit_stat_when_intermediate_missing() {
         let whole_run_before = runtime_snapshot_at(100);
         let after_stat = runtime_snapshot_at(500);
 
@@ -4407,15 +4632,16 @@ mod tests {
             after_write: &None,
             before_read: &None,
             after_read: &None,
+            after_drain: &None,
             after_first_read: &None,
             after_hot_read: &None,
+            after_large_hot: &None,
             after_pseudo_random_read: &None,
             after_sequential_medium_read: &None,
             after_stat: &Some(after_stat),
         });
 
-        assert_eq!(phases[0].phase, PHASE_STAT);
-        assert_eq!(phases[0].delta.interval_ms, 400);
+        assert!(phases.is_empty());
     }
 
     fn single_file_workload() -> WorkloadPlan {
@@ -4455,6 +4681,7 @@ mod tests {
     ) {
         let snapshot = VfsWritePathObservabilitySnapshot {
             publisher_pid,
+            generated_unix_ms: unix_ms_now(),
             dirty_pressure: VfsWritePathDirtyPressureStats {
                 total_dirty_bytes,
                 dirty_limit_bytes,
@@ -4476,6 +4703,7 @@ mod tests {
     ) {
         let snapshot = VfsWritePathObservabilitySnapshot {
             publisher_pid,
+            generated_unix_ms: unix_ms_now(),
             allocator: Some(VfsPortableAllocatorStats {
                 current_bytes,
                 peak_bytes,
@@ -4504,6 +4732,18 @@ mod tests {
         assert!(snapshot.is_none());
     }
 
+    // The fixture must publish strictly after the acknowledged phase start.
+    async fn await_next_publish_timestamp() {
+        let boundary = unix_ms_now();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while unix_ms_now() <= boundary {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("publication clock did not advance");
+    }
+
     #[tokio::test]
     async fn sample_mounted_memory_during_scopes_collection_to_measured_run() {
         let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
@@ -4513,15 +4753,14 @@ mod tests {
         write_snapshot(&metrics_path, mount_pid, 64, 1024).await;
         let (_, mounted_memory) =
             sample_mounted_memory_during(mount_pid, Some(&metrics_path), || async {
+                await_next_publish_timestamp().await;
                 write_snapshot_with_pressure(&metrics_path, mount_pid, 256, 1024, 0, 512).await;
-                tokio::time::sleep(MOUNTED_MEMORY_SAMPLE_INTERVAL * 2).await;
                 Ok::<_, anyhow::Error>(())
             })
             .await
             .expect("sample measured run");
 
         write_snapshot(&metrics_path, mount_pid, 4096, 1024).await;
-        tokio::time::sleep(MOUNTED_MEMORY_SAMPLE_INTERVAL * 2).await;
 
         let mounted_memory = mounted_memory.expect("mounted memory");
         assert_eq!(mounted_memory.dirty_bytes_peak, Some(256));
@@ -4560,9 +4799,17 @@ mod tests {
         let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
         let path = temp.path().join("benchmark_file_000000.bin");
         let mut scratch = Vec::new();
-        write_deterministic_file_with_buffer(&path, 4096 + 257, 123, 1024, &mut scratch)
-            .await
-            .expect("write deterministic test payload");
+        write_deterministic_file_with_buffer(
+            &path,
+            4096 + 257,
+            123,
+            1024,
+            &mut scratch,
+            false,
+            &mut PhaseTelemetry::default(),
+        )
+        .await
+        .expect("write deterministic test payload");
 
         let bytes_read = read_file_with_plan(
             &path,
@@ -4584,9 +4831,17 @@ mod tests {
         let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
         let path = temp.path().join("benchmark_file_000000.bin");
         let mut scratch = Vec::new();
-        write_deterministic_file_with_buffer(&path, 4096, 123, 1024, &mut scratch)
-            .await
-            .expect("write deterministic test payload");
+        write_deterministic_file_with_buffer(
+            &path,
+            4096,
+            123,
+            1024,
+            &mut scratch,
+            false,
+            &mut PhaseTelemetry::default(),
+        )
+        .await
+        .expect("write deterministic test payload");
         let mut bytes = fs::read(&path).await.expect("read deterministic payload");
         bytes[2048] ^= 0xFF;
         fs::write(&path, bytes).await.expect("write corrupt tail");
@@ -4608,7 +4863,7 @@ mod tests {
         .await
         .expect("sampled validation should only check the first chunk");
 
-        assert_eq!(bytes_read, 4096);
+        assert_eq!(bytes_read.bytes, 4096);
     }
 
     #[tokio::test]
@@ -4681,12 +4936,12 @@ mod tests {
             mount_pid,
             Some(&metrics_path),
             move |profile| async move {
-                profile.set_phase(PHASE_WRITE);
+                profile.set_phase(PHASE_WRITE).await?;
+                await_next_publish_timestamp().await;
                 write_snapshot_with_allocator(metrics_path_ref, mount_pid, 256, 512).await;
-                tokio::time::sleep(MOUNTED_MEMORY_SAMPLE_INTERVAL * 2).await;
-                profile.set_phase(PHASE_DURING_UPLOAD_READ);
+                profile.set_phase(PHASE_DURING_UPLOAD_READ).await?;
+                await_next_publish_timestamp().await;
                 write_snapshot_with_allocator(metrics_path_ref, mount_pid, 128, 1024).await;
-                tokio::time::sleep(MOUNTED_MEMORY_SAMPLE_INTERVAL * 2).await;
                 Ok::<_, anyhow::Error>(())
             },
         )
@@ -5066,6 +5321,37 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn sfs1291_buffered_first_write_acceptance_counts_only_the_first_chunk() {
+        let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
+        for size in [10, 0] {
+            let mut work = PhaseTelemetry::default();
+            write_deterministic_file_with_buffer(
+                &temp.path().join("output"),
+                size,
+                0,
+                4,
+                &mut Vec::new(),
+                false,
+                &mut work,
+            )
+            .await
+            .unwrap();
+            let row = serde_json::to_value(work.work_report()).unwrap();
+            let acceptance = &row["first_nonempty_write_buffered_acceptance"];
+            if size == 0 {
+                assert!(acceptance.is_null());
+            } else {
+                assert_eq!(acceptance["operations"], 1);
+                assert_eq!(acceptance["bytes"], 4);
+            }
+            assert!(row.get("first_nonempty_write").is_none());
+            assert_eq!(row["application_io"]["bytes"], size);
+            assert_eq!(row["flush"]["operations"], 1);
+            assert!(row["sync_all"].is_null());
+        }
+    }
+
     #[test]
     fn deterministic_write_chunks_cover_file_without_full_file_buffer() {
         let chunks = deterministic_write_chunks(10, 4);
@@ -5325,5 +5611,480 @@ mod tests {
 
         assert_eq!(diagnostics.payload_accounted_bytes_delta, gib);
         assert_eq!(diagnostics.known_local_write_amplification, Some(1.0));
+    }
+
+    #[tokio::test]
+    async fn sfs1293_short_phases_have_ordered_process_boundaries() {
+        let (_, _, profile, _) =
+            sample_mounted_profile_during(std::process::id(), None, |control| async move {
+                control.set_phase(PHASE_WRITE).await?;
+                control.set_phase(PHASE_UPLOAD_DRAIN_WAIT).await?;
+                control.set_phase(PHASE_FIRST_READ).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let phases = profile.unwrap().phases;
+        assert_eq!(
+            phases.iter().map(|p| p.phase.as_str()).collect::<Vec<_>>(),
+            [PHASE_WRITE, PHASE_UPLOAD_DRAIN_WAIT, PHASE_FIRST_READ]
+        );
+        assert!(
+            phases
+                .iter()
+                .all(|p| p.process.sample_count >= 2 && p.process.rss_bytes_peak.is_some())
+        );
+    }
+
+    #[test]
+    fn sfs1293_single_sample_and_reset_are_unknown() {
+        let mut acc = MountedPortableProcessAccumulator::new(1);
+        let mut sample = MountedProcessTelemetrySample {
+            observed: PhaseClock::now(),
+            rss_bytes: 1,
+            virtual_memory_bytes: 1,
+            cpu_usage_percent: 0.,
+            cpu_time_ms: 5,
+            disk_read_bytes_total: 0,
+            disk_write_bytes_total: 0,
+        };
+        acc.observe(&sample);
+        assert_eq!(acc.into_report().unwrap().cpu_time_ms_delta, None);
+        for (end, expected) in [(4, None), (5, Some(0)), (8, Some(3))] {
+            let mut acc = MountedPortableProcessAccumulator::new(1);
+            sample.cpu_time_ms = 5;
+            acc.observe(&sample);
+            sample.cpu_time_ms = end;
+            acc.observe(&sample);
+            assert_eq!(acc.into_report().unwrap().cpu_time_ms_delta, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn sfs1293_stale_idle_is_not_drain_proof() {
+        let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
+        let metrics = temp.path().join("metrics");
+        fs::write(
+            &metrics,
+            serde_json::to_vec(&VfsWritePathObservabilitySnapshot {
+                publisher_pid: 42,
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        for pid in [42, 43] {
+            let result = wait_for_pending_upload_target(
+                Some(&metrics),
+                pid,
+                Some(temp.path()),
+                PendingUploadTarget::Idle,
+                0,
+                Duration::ZERO,
+            )
+            .await;
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn sfs1293_runtime_order_and_gaps() {
+        let phases = build_runtime_stats_phase_deltas(RuntimeStatsPhaseSnapshots {
+            whole_run_before: &runtime_snapshot_at(100),
+            after_write: &Some(runtime_snapshot_at(100)),
+            before_read: &Some(runtime_snapshot_at(110)),
+            after_read: &Some(runtime_snapshot_at(120)),
+            after_stat: &Some(runtime_snapshot_at(130)),
+            after_drain: &None,
+            after_first_read: &Some(runtime_snapshot_at(160)),
+            after_hot_read: &Some(runtime_snapshot_at(170)),
+            after_large_hot: &None,
+            after_pseudo_random_read: &None,
+            after_sequential_medium_read: &Some(runtime_snapshot_at(200)),
+        });
+        assert_eq!(
+            phases.iter().map(|p| p.phase.as_str()).collect::<Vec<_>>(),
+            [
+                "upload-transition",
+                PHASE_DURING_UPLOAD_READ,
+                PHASE_STAT,
+                PHASE_HOT_READ
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn sfs1293_application_io_excludes_runner_work() {
+        let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
+        let config = benchmark_config_with_block_size(1024);
+        let report = run_mounted_end_to_end(
+            &config,
+            std::process::id(),
+            "fixture",
+            temp.path(),
+            &temp.path().join("work"),
+            None,
+        )
+        .await
+        .unwrap();
+        let json = serde_json::to_value(report.mounted_portable_profile.unwrap()).unwrap();
+        for (phase, runner) in [
+            (PHASE_WRITE, "generation"),
+            (PHASE_DURING_UPLOAD_READ, "verification"),
+        ] {
+            let row = json["phases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["phase"] == phase)
+                .expect("phase");
+            assert_eq!(row["application_io"]["bytes"], 4096);
+            assert_eq!(row["application_io"]["operations"], 1);
+            assert!(row["application_io"]["worst_ms"].is_number());
+            assert!(row["cpu_seconds_per_gib"].is_number());
+            assert_eq!(row[runner]["operations"], 1);
+            if phase == PHASE_WRITE {
+                assert_eq!(
+                    row["first_nonempty_write_buffered_acceptance"]["operations"],
+                    1
+                );
+                assert_eq!(row["create"]["operations"], 1);
+                assert_eq!(row["handle_drop"]["operations"], 1);
+                assert_eq!(row["flush"]["operations"], 1);
+                assert!(row["sync_all"].is_null());
+            }
+        }
+    }
+
+    #[test]
+    fn sfs1293_missing_process_preserves_work_without_fabricating_cpu() {
+        let mut portable = MountedPortableTelemetryAccumulator::new(42);
+        let mut work = PhaseTelemetry::default();
+        work.application_io.record(Duration::from_millis(7), 123);
+        portable.phase(PHASE_WRITE).unwrap().work = work.work_report();
+        let report = portable
+            .into_report()
+            .expect("retain application measurements");
+        let phase = &report.phases[0];
+        assert_eq!(phase.process.sample_count, 0);
+        assert_eq!(phase.process.cpu_time_ms_delta, None);
+        assert_eq!(phase.process.rss_bytes_peak, None);
+        assert_eq!(phase.cpu_seconds_per_gib, None);
+        assert_eq!(phase.work.application_io.as_ref().unwrap().bytes, 123);
+    }
+
+    #[tokio::test]
+    async fn sfs1293_media_sync_and_runner_cpu_are_separate() {
+        let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
+        let mut config = benchmark_config_with_block_size(1024);
+        config.media_streams = true;
+        config.sequential_streams = true;
+        config.full_file_reads = true;
+        config.io_depth = 4;
+        config.concurrency = 4;
+        config.sizes = super::super::workload::WorkloadSizeInput::ExplicitList(vec![4097; 4]);
+        let report = run_mounted_end_to_end(
+            &config,
+            std::process::id(),
+            "fixture",
+            temp.path(),
+            &temp.path().join("work"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.stream_results.unwrap().len(), 4);
+        let json = serde_json::to_value(report.mounted_portable_profile.unwrap()).unwrap();
+        let write = &json["phases"][0];
+        assert_eq!(write["flush"]["operations"], 4);
+        assert_eq!(write["sync_all"]["operations"], 4);
+        assert_eq!(write["application_io"]["bytes"], 16388);
+        assert!(write["runner_cpu_ms"].is_number());
+        assert!(write["wall_ms"].is_number());
+    }
+
+    #[tokio::test]
+    async fn sfs1293_missing_live_queue_is_not_zero() {
+        let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
+        let metrics = temp.path().join("metrics");
+        assert!(
+            scan_pending_uploads(Some(&metrics), 42, Some(temp.path()))
+                .await
+                .is_err()
+        );
+        write_snapshot(&metrics, 43, 0, 0).await;
+        assert!(
+            scan_pending_uploads(Some(&metrics), 42, Some(temp.path()))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn sfs1293_expected_bytes_include_partial_last_cycle() {
+        let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
+        let path = temp.path().join("sample");
+        let mut telemetry = PhaseTelemetry::default();
+        write_deterministic_file_with_buffer(
+            &path,
+            11,
+            123,
+            8,
+            &mut Vec::new(),
+            false,
+            &mut telemetry,
+        )
+        .await
+        .unwrap();
+        // Independently calculated little-endian XorShift64 vector for seed 123.
+        assert_eq!(
+            fs::read(&path).await.unwrap(),
+            [184, 43, 59, 229, 172, 129, 169, 76, 184, 43, 59]
+        );
+    }
+
+    #[test]
+    fn sfs1293_review_timestamp_must_advance() {
+        assert!(!fresh_at(99, 100, 101));
+        assert!(!fresh_at(100, 100, 101));
+        assert!(fresh_at(101, 100, 101));
+        assert!(!fresh_at(102, 100, 101));
+    }
+
+    #[tokio::test]
+    async fn sfs1293_review_fresh_upload_snapshot_requires_same_publisher() {
+        let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
+        let path = temp.path().join("metrics");
+        for pending in [0, 1] {
+            let generated = unix_ms_now();
+            let snapshot = VfsWritePathObservabilitySnapshot {
+                publisher_pid: 42,
+                generated_unix_ms: generated,
+                pending_uploads: pending,
+                ..Default::default()
+            };
+            fs::write(&path, serde_json::to_vec(&snapshot).unwrap())
+                .await
+                .unwrap();
+            assert!(
+                read_snapshot_after(&path, 42, generated)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                read_snapshot_after(&path, 43, generated - 1)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let fresh = read_snapshot_after(&path, 42, generated - 1)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(fresh.pending_uploads, pending);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sfs1293_review_delayed_boundary_excludes_gap_from_short_phase() {
+        let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
+        let counter = Arc::new(AtomicUsize::new(0));
+        let observed = counter.clone();
+        let mut reads = 0;
+        let (stop, control, handle) = spawn_mounted_profile_sampler_with(
+            42,
+            Some(&temp.path().join("metrics")),
+            move |_, _| {
+                let tick = observed.load(Ordering::SeqCst) as u64;
+                Some(MountedProcessTelemetrySample {
+                    observed: PhaseClock::now(),
+                    cpu_time_ms: tick * 50,
+                    rss_bytes: 1000 - tick * 100,
+                    virtual_memory_bytes: 0,
+                    cpu_usage_percent: 0.,
+                    disk_read_bytes_total: 0,
+                    disk_write_bytes_total: 0,
+                })
+            },
+            move |_, _| {
+                let boundary = matches!(reads, 1 | 3 | 5);
+                reads += 1;
+                let counter = counter.clone();
+                async move {
+                    tokio::task::yield_now().await;
+                    if boundary {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(None)
+                }
+            },
+        );
+        control.set_phase(PHASE_WRITE).await.unwrap();
+        control.set_phase(PHASE_FIRST_READ).await.unwrap();
+        control.set_phase("").await.unwrap();
+        stop.send(true).unwrap();
+        let report = handle.await.unwrap().portable.into_report().unwrap();
+        assert_eq!(report.phases.len(), 2);
+        assert_eq!(report.phases[0].phase, PHASE_WRITE);
+        assert_eq!(report.phases[1].phase, PHASE_FIRST_READ);
+        assert_eq!(report.phases[1].process.cpu_time_ms_delta, Some(0));
+        assert_eq!(report.phases[1].process.rss_bytes_peak, Some(800));
+        assert_eq!(report.process.cpu_time_ms_delta, Some(150));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sfs1293_delta_clock_tracks_process_observation() {
+        let base = Instant::now();
+        let mut elapsed = 0;
+        let mut calls = 0;
+        let (stop, control, handle) = spawn_mounted_profile_sampler_with(
+            42,
+            None,
+            move |_, _| {
+                let time = elapsed;
+                // Initial poll, close unnamed interval, then open write. Advance
+                // both counters after this observation but before returning it.
+                if calls == 2 {
+                    elapsed += 50;
+                }
+                calls += 1;
+                Some(MountedProcessTelemetrySample {
+                    observed: PhaseClock {
+                        wall: base + Duration::from_millis(time),
+                        unix_ms: 100 + time,
+                        runner_cpu: Some(Duration::from_millis(time)),
+                    },
+                    cpu_time_ms: time,
+                    rss_bytes: 1,
+                    virtual_memory_bytes: 0,
+                    cpu_usage_percent: 0.,
+                    disk_read_bytes_total: 0,
+                    disk_write_bytes_total: 0,
+                })
+            },
+            |_, _| async { Ok(None) },
+        );
+        control.set_phase(PHASE_WRITE).await.unwrap();
+        control.set_phase("").await.unwrap();
+        stop.send(true).unwrap();
+        let report = handle.await.unwrap().portable.into_report().unwrap();
+        let write = &report.phases[0];
+        assert_eq!(write.process.cpu_time_ms_delta, Some(50));
+        assert_eq!(write.work.wall_ms, Some(50.));
+        assert_eq!(write.work.runner_cpu_ms, Some(50.));
+        assert_eq!(write.work.started_unix_ms, Some(100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sfs1293_delta_sampler_snapshot_freshness() {
+        // With time paused: initial poll, opening boundary, periodic poll,
+        // then either shutdown or closing boundary.
+        for (label, target, close) in [
+            ("periodic", 2, false),
+            ("boundary", 3, true),
+            ("shutdown", 3, false),
+        ] {
+            for (offset, pid, expected) in [(0, 42, None), (1, 42, Some(256)), (1, 43, None)] {
+                let started = unix_ms_now() - 1;
+                let mut reads = 0;
+                let (stop, control, handle) = spawn_mounted_profile_sampler_with(
+                    42,
+                    Some(Path::new("fixture")),
+                    move |_, _| {
+                        Some(MountedProcessTelemetrySample {
+                            observed: PhaseClock {
+                                unix_ms: started,
+                                ..PhaseClock::now()
+                            },
+                            cpu_time_ms: 0,
+                            rss_bytes: 1,
+                            virtual_memory_bytes: 0,
+                            cpu_usage_percent: 0.,
+                            disk_read_bytes_total: 0,
+                            disk_write_bytes_total: 0,
+                        })
+                    },
+                    move |_, _| {
+                        let selected = reads == target;
+                        reads += 1;
+                        async move {
+                            Ok(selected.then(|| VfsWritePathObservabilitySnapshot {
+                                publisher_pid: pid,
+                                generated_unix_ms: started + offset,
+                                dirty_pressure: VfsWritePathDirtyPressureStats {
+                                    total_dirty_bytes: 256,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }))
+                        }
+                    },
+                );
+                control.set_phase(PHASE_WRITE).await.unwrap();
+                if close {
+                    control.set_phase("").await.unwrap();
+                }
+                stop.send(true).unwrap();
+                let memory = handle.await.unwrap().memory.into_report().unwrap();
+                assert_eq!(
+                    memory.dirty_bytes_peak, expected,
+                    "{label} offset={offset} pid={pid}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sfs1293_missing_process_boundary_invalidates_partial_phase() {
+        // Initial poll, unnamed close, write open, two polls, write close.
+        for missing in [2, 5] {
+            let mut call = 0;
+            let (ready, polled) = tokio::sync::oneshot::channel();
+            let mut ready = Some(ready);
+            let (stop, control, handle) = spawn_mounted_profile_sampler_with(
+                42,
+                None,
+                move |_, _| {
+                    let index = call;
+                    call += 1;
+                    if index == 4 {
+                        ready.take().unwrap().send(()).unwrap();
+                    }
+                    (index != missing).then(|| MountedProcessTelemetrySample {
+                        observed: PhaseClock::now(),
+                        cpu_time_ms: index * 10,
+                        rss_bytes: 256,
+                        virtual_memory_bytes: 0,
+                        cpu_usage_percent: 0.,
+                        disk_read_bytes_total: 0,
+                        disk_write_bytes_total: 0,
+                    })
+                },
+                |_, _| async { Ok(None) },
+            );
+            control.set_phase(PHASE_WRITE).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), polled)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut work = PhaseTelemetry::default();
+            work.application_io.record(Duration::from_millis(1), 4096);
+            control.finish(&work).await.unwrap();
+            stop.send(true).unwrap();
+            let report = handle.await.unwrap().portable.into_report().unwrap();
+            let row = &report.phases[0];
+            assert_eq!(row.process.sample_count, 3);
+            assert_eq!(row.process.cpu_time_ms_delta, None);
+            assert_eq!(row.process.cpu_usage_percent_avg, None);
+            assert_eq!(row.cpu_seconds_per_gib, None);
+            assert_eq!(row.process.rss_bytes_peak, None);
+            assert_eq!(row.work.application_io.as_ref().unwrap().bytes, 4096);
+            assert_eq!(
+                serde_json::to_value(row).unwrap()["process_boundaries_complete"],
+                false
+            );
+        }
     }
 }

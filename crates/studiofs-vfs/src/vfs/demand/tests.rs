@@ -63,7 +63,7 @@ fn demand_requires_accepted_handle_bytes_and_known_payload() {
         // A cached handle window has no immutable payload stamp. A hit must
         // not be credited to a guessed generation, even for the same inode.
         let handle = vfs.get_open_file(reader).unwrap();
-        handle.replace_read_window(ino, 0, bytes::Bytes::copy_from_slice(&data));
+        handle.replace_read_window(ino, 0, bytes::Bytes::copy_from_slice(&data), 0);
         assert_eq!(
             vfs.read_into_fh(reader, ino, 0, &mut out).await.unwrap(),
             4096

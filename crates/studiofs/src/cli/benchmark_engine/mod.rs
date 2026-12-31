@@ -57,6 +57,7 @@ pub(crate) struct BenchmarkConfig {
     pub(crate) profile: bool,
     pub(crate) full_file_reads: bool,
     pub(crate) write_path_gate: bool,
+    pub(crate) media_streams: bool,
     pub(crate) run_id: String,
 }
 
