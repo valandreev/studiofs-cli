@@ -2124,7 +2124,7 @@ struct PublishedReadPlanCacheEntry {
     key: PublishedReadPlanCacheKey,
     start: u64,
     end: u64,
-    resolved_slices: Arc<[studiofs_meta::schema::ResolvedSliceSpan]>,
+    resolved_slices: read_path::ReadSlices,
 }
 
 struct ReadState {
@@ -2225,7 +2225,7 @@ impl ReadState {
         key: PublishedReadPlanCacheKey,
         start: u64,
         end: u64,
-    ) -> Option<Arc<[studiofs_meta::schema::ResolvedSliceSpan]>> {
+    ) -> Option<read_path::ReadSlices> {
         let mut cache = self.published_read_plan_cache.lock();
         let entries = cache.get_mut(&ino)?;
         let index = entries
@@ -2243,8 +2243,9 @@ impl ReadState {
         key: PublishedReadPlanCacheKey,
         start: u64,
         end: u64,
-        resolved_slices: Arc<[studiofs_meta::schema::ResolvedSliceSpan]>,
+        resolved_slices: impl Into<read_path::ReadSlices>,
     ) {
+        let resolved_slices = resolved_slices.into();
         let mut cache = self.published_read_plan_cache.lock();
         let mut entries = cache.pop(&ino).unwrap_or_default();
         if let Some(index) = entries

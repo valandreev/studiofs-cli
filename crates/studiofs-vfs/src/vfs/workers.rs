@@ -1787,16 +1787,17 @@ impl StudioVfs {
         key: super::PublishedReadPlanCacheKey,
         start: u64,
         end: u64,
-        resolved_slices: Arc<[studiofs_meta::schema::ResolvedSliceSpan]>,
+        resolved_slices: super::read_path::ReadSlices,
         expected: super::AttrReadObservation,
-    ) {
+    ) -> bool {
         let cache = self.state.namespace.attr_read_cache.lock();
         if expected.global_generation == u64::MAX || cache.observation(ino) != expected {
-            return;
+            return false;
         }
         self.state
             .read
             .published_read_plan_cache_put(ino, key, start, end, resolved_slices);
+        true
     }
 
     pub(super) fn invalidate_attr_read_cache_if_observed(
