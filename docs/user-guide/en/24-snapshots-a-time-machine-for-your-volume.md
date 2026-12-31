@@ -9,6 +9,8 @@ This time machine has a very practical purpose: find the file you need and copy 
 
 A snapshot captures the volume's state from the shared metadata in PostgreSQL, Valkey, or Redis. It covers **the entire volume**, rather than a selected folder. Its contents are tied to data in object storage.
 
+**BYOS is an exception.** A snapshot does not save files from attached external S3 storage. It records where the folder was attached, but its contents are unavailable in the snapshot. Keep and back up those originals separately at the source. See [BYOS limitations](../../byos.md#snapshots).
+
 The distinction we already know matters here: locally saved changes may not yet have been published for other clients. A snapshot does not automatically gather everything in your computer's local cache. Before an important checkpoint, save your work in the application and wait for data uploads and metadata synchronization to finish. If a project consists of several related files, let the application finish writing them; if necessary, close the project and agree on a pause with your colleagues.
 
 **A snapshot does not turn saving a project with multiple files into one indivisible operation.** If the application is in the middle of rewriting its parts, the captured state may not be usable in that application.

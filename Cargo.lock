@@ -4889,7 +4889,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "studiofs"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4957,14 +4957,14 @@ dependencies = [
 
 [[package]]
 name = "studiofs-backup-ntfs"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "studiofs-bridge"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "libc",
  "parking_lot",
@@ -4975,7 +4975,7 @@ dependencies = [
 
 [[package]]
 name = "studiofs-cache"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "bytes",
  "libc",
@@ -4995,7 +4995,7 @@ dependencies = [
 
 [[package]]
 name = "studiofs-data"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "aws-sdk-s3",
  "aws-smithy-http-client",
@@ -5040,7 +5040,7 @@ dependencies = [
 
 [[package]]
 name = "studiofs-e2e"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -5074,7 +5074,7 @@ dependencies = [
 
 [[package]]
 name = "studiofs-linux-fuse"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "bytes",
  "cc",
@@ -5091,7 +5091,7 @@ dependencies = [
 
 [[package]]
 name = "studiofs-macfuse"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "cc",
  "dashmap",
@@ -5113,7 +5113,7 @@ dependencies = [
 
 [[package]]
 name = "studiofs-meta"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -5152,7 +5152,7 @@ dependencies = [
 
 [[package]]
 name = "studiofs-scenario"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -5163,7 +5163,7 @@ dependencies = [
 
 [[package]]
 name = "studiofs-test-support"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "redb 5.0.1",
  "tempfile",
@@ -5174,7 +5174,7 @@ dependencies = [
 
 [[package]]
 name = "studiofs-vfs"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "aws-sdk-s3",
  "aws-smithy-http-client",
@@ -5213,7 +5213,7 @@ dependencies = [
 
 [[package]]
 name = "studiofs-winfsp"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "dotenvy",
  "futures",
