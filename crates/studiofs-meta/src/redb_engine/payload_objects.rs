@@ -534,13 +534,16 @@ impl MetaPayloadObjects for RedbMetaEngine {
                 }
                 if changed {
                     let chunk_slices: Vec<_> = chunk_state.slices.values().cloned().collect();
-                    Self::set_regular_file_chunk_state_in_txn(
+                    // The epoch-checked overlay was read in this write transaction.
+                    // Only payload_state changed, leaving every slice in place.
+                    Self::set_regular_file_chunk_state_with_upload_metrics_in_txn(
                         &txn,
                         REGULAR_FILE_OVERLAY_TABLE,
                         true,
                         ino,
                         chunk_id,
                         chunk_slices.as_slice(),
+                        Some(chunk_state.fragmentation),
                     )?;
                     changed_chunk_slices.push((chunk_id, chunk_slices));
                 }

@@ -1,5 +1,40 @@
 use super::*;
 
+// Snapshot imports can supply counters. Disjoint ranges shadow no bytes
+// regardless of slice order or whether the newer slice is a tombstone.
+fn verified_disjoint_metrics(
+    slices: &[crate::schema::SliceRecord],
+    counters: ChunkFragmentationCounters,
+) -> bool {
+    if counters.overlapping_slices != 0 || counters.fragmented_bytes != 0 {
+        return false;
+    }
+    let mut live = 0usize;
+    let mut previous_end = 0;
+    let mut ordered = true;
+    for slice in slices {
+        if slice.range.is_empty() {
+            return false;
+        }
+        live += usize::from(slice.payload.is_some());
+        ordered &= previous_end <= slice.range.start;
+        previous_end = slice.range.end;
+    }
+    if counters.live_slices as usize != live
+        || counters.tombstone_slices as usize != slices.len() - live
+    {
+        return false;
+    }
+    if ordered {
+        return true;
+    }
+
+    // Keep creation order intact for the stored chunk and its event.
+    let mut ranges: Vec<_> = slices.iter().map(|slice| slice.range).collect();
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges.windows(2).all(|pair| pair[0].end <= pair[1].start)
+}
+
 type ChunkTable = redb::ReadOnlyTable<&'static [u8], &'static [u8]>;
 
 /// Keep one encoded row per side. redb orders these little-endian keys by bytes,
@@ -416,6 +451,13 @@ impl RedbMetaEngine {
     pub(super) fn regular_file_chunk_state_from_slices(
         chunk_slices: &[crate::schema::SliceRecord],
     ) -> MetaResult<RegularFileChunkState> {
+        Self::build_regular_file_chunk_state(chunk_slices, None)
+    }
+
+    fn build_regular_file_chunk_state(
+        chunk_slices: &[crate::schema::SliceRecord],
+        uploaded: Option<ChunkFragmentationCounters>,
+    ) -> MetaResult<RegularFileChunkState> {
         let mut state = RegularFileChunkState::default();
         let mut max_slice_id: Option<SliceId> = None;
         let mut max_slice_order: Option<SliceOrder> = None;
@@ -450,7 +492,14 @@ impl RedbMetaEngine {
             ),
             None => SliceOrder(0),
         };
-        state.refresh_fragmentation_metrics();
+        if let Some(counters) = uploaded
+            && state.slices.len() == chunk_slices.len()
+            && verified_disjoint_metrics(chunk_slices, counters)
+        {
+            state.fragmentation = counters;
+        } else {
+            state.refresh_fragmentation_metrics();
+        }
         Ok(state)
     }
 
@@ -461,6 +510,26 @@ impl RedbMetaEngine {
         ino: Ino,
         chunk_id: ChunkId,
         chunk_slices: &[crate::schema::SliceRecord],
+    ) -> MetaResult<Option<RegularFileChunkState>> {
+        Self::set_regular_file_chunk_state_with_upload_metrics_in_txn(
+            txn,
+            table_def,
+            track_pending_compaction,
+            ino,
+            chunk_id,
+            chunk_slices,
+            None,
+        )
+    }
+
+    pub(super) fn set_regular_file_chunk_state_with_upload_metrics_in_txn(
+        txn: &redb::WriteTransaction,
+        table_def: TableDefinition<&[u8], &[u8]>,
+        track_pending_compaction: bool,
+        ino: Ino,
+        chunk_id: ChunkId,
+        chunk_slices: &[crate::schema::SliceRecord],
+        uploaded: Option<ChunkFragmentationCounters>,
     ) -> MetaResult<Option<RegularFileChunkState>> {
         let key = encode_regular_file_chunk_key(ino, chunk_id);
         let mut table = txn
@@ -482,7 +551,7 @@ impl RedbMetaEngine {
             return Ok(None);
         }
 
-        let state = Self::regular_file_chunk_state_from_slices(chunk_slices)?;
+        let state = Self::build_regular_file_chunk_state(chunk_slices, uploaded)?;
         let encoded = encode(&state)?;
         table
             .insert(key.as_slice(), encoded.as_slice())

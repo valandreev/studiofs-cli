@@ -1239,6 +1239,11 @@ pub struct RegularFileChunkState {
     pub fragmentation: ChunkFragmentationCounters,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FRAGMENTATION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl RegularFileChunkState {
     fn insert_covered_range(covered: &mut Vec<SliceRange>, range: SliceRange) {
         if range.is_empty() {
@@ -1266,6 +1271,8 @@ impl RegularFileChunkState {
 
     /// Recompute the per-chunk fragmentation counters from the current slice set.
     pub fn fragmentation_metrics(&self) -> ChunkFragmentationCounters {
+        #[cfg(test)]
+        FRAGMENTATION_CALLS.set(FRAGMENTATION_CALLS.get() + 1);
         let mut slices: Vec<&SliceRecord> = self.slices.values().collect();
         slices.sort_unstable_by(|left, right| {
             right

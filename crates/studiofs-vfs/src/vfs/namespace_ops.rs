@@ -3123,7 +3123,9 @@ impl StudioVfs {
             .filter(|e| e.kind == FileType::RegularFile && !scratch_entry_inos.contains(&e.ino))
             .map(|e| DirAccessEntry::new(e.ino, &e.name))
             .collect();
-        if !file_children.is_empty() {
+        if file_children.is_empty() {
+            self.dir_prefetch.evict_dir(ino);
+        } else {
             self.dir_prefetch.on_readdir_entries(ino, file_children);
         }
 

@@ -880,6 +880,135 @@ fn regular_file_overlay_batch_rolls_back_on_middle_failure() {
     assert_eq!(engine.metadata_write_observability().batch.failures, 1);
 }
 
+fn upload_test_chunk(engine: &RedbMetaEngine, ino: Ino) -> RegularFileChunkState {
+    let txn = engine.begin_write_txn().unwrap();
+    RedbMetaEngine::regular_file_chunk_states_for_inode_in_write_txn(
+        &txn,
+        REGULAR_FILE_OVERLAY_TABLE,
+        ino,
+    )
+    .unwrap()
+    .remove(&ChunkId(0))
+    .unwrap()
+}
+
+#[test]
+fn upload_status_fragmentation_matches_reference_after_geometry_changes() {
+    use crate::schema::FRAGMENTATION_CALLS;
+
+    let engine = temp_engine();
+    let mut attr = engine
+        .create_file(ROOT_INO, b"upload-geometry", 1000, 1000, 0o644)
+        .unwrap();
+    let ino = attr.ino;
+    attr.size = 8192;
+    attr.content_epoch = 7;
+    for (object, start, expected_refreshes) in [(101, 0, 0), (102, 4096, 0), (103, 2048, 1)] {
+        let mut slice = local_payload_slice(object);
+        slice.range = SliceRange::new(start, start + 4096).unwrap();
+        FRAGMENTATION_CALLS.set(0);
+        engine
+            .flush_regular_file_overlay_slices_with_attr(
+                ino,
+                &[(ChunkId(0), vec![slice])],
+                Some(&attr),
+            )
+            .unwrap();
+        assert_eq!(FRAGMENTATION_CALLS.get(), 1);
+        let mut expected = upload_test_chunk(&engine, ino);
+        assert_eq!(expected.fragmentation, expected.fragmentation_metrics());
+        expected.slices.values_mut().last().unwrap().payload_state = PayloadRefState::Uploaded;
+        expected.refresh_fragmentation_metrics();
+
+        FRAGMENTATION_CALLS.set(0);
+        assert!(
+            engine
+                .mark_regular_file_overlay_object_uploaded_if_matches(ino, 7, object)
+                .unwrap()
+        );
+        let calls = FRAGMENTATION_CALLS.get();
+        assert_eq!(upload_test_chunk(&engine, ino), expected);
+        assert_eq!(calls, expected_refreshes, "object {object}");
+    }
+}
+
+fn assert_disjoint_upload_reuses_metrics(offsets: [u32; 3], tombstone: bool) {
+    use crate::schema::FRAGMENTATION_CALLS;
+
+    let engine = temp_engine();
+    let mut attr = engine
+        .create_file(ROOT_INO, b"disjoint", 1000, 1000, 0o644)
+        .unwrap();
+    let ino = attr.ino;
+    attr.size = 12288;
+    attr.content_epoch = 7;
+    let slices = offsets
+        .into_iter()
+        .map(|start| {
+            let range = SliceRange::new(start, start + 4096).unwrap();
+            if tombstone && start == 4096 {
+                SliceRecord::tombstone(SliceId::default(), SliceOrder::default(), range)
+            } else {
+                let mut slice = local_payload_slice(101 + u64::from(start));
+                slice.range = range;
+                slice
+            }
+        })
+        .collect();
+    engine
+        .flush_regular_file_overlay_slices_with_attr(ino, &[(ChunkId(0), slices)], Some(&attr))
+        .unwrap();
+    let mut expected = upload_test_chunk(&engine, ino);
+    assert_eq!(
+        expected
+            .slices
+            .values()
+            .map(|s| s.range.start)
+            .collect::<Vec<_>>(),
+        offsets
+    );
+    assert_eq!(
+        expected.fragmentation.tombstone_slices,
+        u32::from(tombstone)
+    );
+    assert!(
+        !engine
+            .mark_regular_file_overlay_object_uploaded_if_matches(ino, 6, 101)
+            .unwrap()
+    );
+    assert_eq!(upload_test_chunk(&engine, ino), expected);
+    expected
+        .slices
+        .values_mut()
+        .find(|s| s.range.start == 0)
+        .unwrap()
+        .payload_state = PayloadRefState::Uploaded;
+    expected.refresh_fragmentation_metrics();
+    FRAGMENTATION_CALLS.set(0);
+    assert!(
+        engine
+            .mark_regular_file_overlay_object_uploaded_if_matches(ino, 7, 101)
+            .unwrap()
+    );
+    let calls = FRAGMENTATION_CALLS.get();
+    assert_eq!(upload_test_chunk(&engine, ino), expected);
+    assert_eq!(engine.get_attr(ino).unwrap().content_epoch, 7);
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn upload_status_fragmentation_disjoint_out_of_order() {
+    for offsets in [[8192, 0, 4096], [8192, 4096, 0], [0, 8192, 4096]] {
+        assert_disjoint_upload_reuses_metrics(offsets, false);
+    }
+}
+
+#[test]
+fn upload_status_fragmentation_disjoint_tombstone() {
+    assert_disjoint_upload_reuses_metrics([0, 4096, 8192], true);
+    assert_disjoint_upload_reuses_metrics([4096, 8192, 0], true);
+}
+
 #[test]
 fn mark_overlay_objects_uploaded_batches_matching_objects() {
     let engine = temp_engine();

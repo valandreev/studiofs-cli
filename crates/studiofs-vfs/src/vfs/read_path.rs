@@ -380,9 +380,9 @@ impl<'a> DataReader<'a> {
         Ok(written)
     }
 
-    async fn prefetch_only(&self) -> VfsResult<()> {
+    async fn prefetch_only(&self) -> VfsResult<bool> {
         if self.vfs.is_scratch_inode(self.ino)? {
-            return Ok(());
+            return Ok(false);
         }
         let writer_stack_claims =
             self.vfs
@@ -391,8 +391,7 @@ impl<'a> DataReader<'a> {
                 .snapshot_read_claims(self.ino, self.offset, self.length);
         let mut segments = self.build_segments_excluding(&writer_stack_claims).await?;
         segments.sort_by_key(|segment| segment.range.start());
-        Self::populate_missing_remote_blocks(self.vfs, &segments, true).await?;
-        Ok(())
+        Self::fetch_remote_blocks(self.vfs, &segments, RemoteFetchMode::BestEffortPrefetch).await
     }
 
     fn log_debug_target_segments(
@@ -797,31 +796,20 @@ impl<'a> DataReader<'a> {
         ReadDataPlanner::claim_unresolved_ranges(unresolved, candidate, buffers);
     }
 
-    async fn populate_missing_remote_blocks(
-        vfs: &StudioVfs,
-        segments: &[ReadSegment],
-        prefetch: bool,
-    ) -> VfsResult<()> {
-        let mode = if prefetch {
-            RemoteFetchMode::BestEffortPrefetch
-        } else {
-            RemoteFetchMode::ForegroundColdRead
-        };
-        Self::fetch_remote_blocks(vfs, segments, mode).await
-    }
-
     async fn fetch_missing_remote_blocks(
         vfs: &StudioVfs,
         segments: &[ReadSegment],
     ) -> VfsResult<()> {
-        Self::fetch_remote_blocks(vfs, segments, RemoteFetchMode::ForegroundColdRead).await
+        Self::fetch_remote_blocks(vfs, segments, RemoteFetchMode::ForegroundColdRead)
+            .await
+            .map(|_| ())
     }
 
     async fn fetch_remote_blocks(
         vfs: &StudioVfs,
         segments: &[ReadSegment],
         mode: RemoteFetchMode,
-    ) -> VfsResult<()> {
+    ) -> VfsResult<bool> {
         let mut remote_blocks = BTreeMap::new();
         let mut local_pending = BTreeSet::new();
         for segment in segments {
@@ -844,7 +832,7 @@ impl<'a> DataReader<'a> {
             vfs.local_payload_backend.advise_will_need(object_id);
         }
         if remote_blocks.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let local_io = vfs.foreground_local_io_permit(1).await?;
         if matches!(mode, RemoteFetchMode::BestEffortPrefetch) {
@@ -857,14 +845,14 @@ impl<'a> DataReader<'a> {
         remote_blocks.retain(|object_id, _| !vfs.has_local_payload(*object_id));
         drop(local_io);
         if remote_blocks.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         if matches!(mode, RemoteFetchMode::ForegroundColdRead) && remote_blocks.len() <= 1 {
             // Keep single-block foreground cold reads on the legacy assembly
             // path. The eager warmup path is only for multi-block reads where
             // parallelism can hide S3 latency without adding an extra fetch
             // stage to the common 4 MiB callback.
-            return Ok(());
+            return Ok(true);
         }
 
         let concurrency = match mode {
@@ -878,10 +866,12 @@ impl<'a> DataReader<'a> {
         let mut fetches = stream::iter(remote_blocks.into_values())
             .map(|block| async move { Self::fetch_remote_block(vfs, block, mode).await })
             .buffer_unordered(concurrency);
+        // Drain every best-effort fetch even if a sibling cannot be warmed.
+        let mut complete = true;
         while let Some(result) = fetches.next().await {
-            result?;
+            complete &= result?;
         }
-        Ok(())
+        Ok(complete)
     }
 
     fn foreground_cold_read_concurrency(fetch_limit: usize, block_count: usize) -> usize {
@@ -898,7 +888,7 @@ impl<'a> DataReader<'a> {
         vfs: &StudioVfs,
         block: PayloadRef,
         mode: RemoteFetchMode,
-    ) -> VfsResult<()> {
+    ) -> VfsResult<bool> {
         let prefetch = matches!(mode, RemoteFetchMode::BestEffortPrefetch);
         let result = if prefetch {
             vfs.fetch_block_for_ref(&block, true).await
@@ -925,7 +915,7 @@ impl<'a> DataReader<'a> {
                         .prefetched_object_ids
                         .insert(block.object_id);
                 }
-                Ok::<(), VfsError>(())
+                Ok(true)
             }
             Err(error) => {
                 if prefetch {
@@ -934,7 +924,7 @@ impl<'a> DataReader<'a> {
                         error = %error,
                         "data reader prefetch failed; falling back to on-demand resolution"
                     );
-                    Ok::<(), VfsError>(())
+                    Ok(false)
                 } else {
                     Err(VfsError::Fetch(error))
                 }
@@ -2471,6 +2461,7 @@ impl StudioVfs {
             mut block_indices,
             read_context,
             owner_token,
+            mut sibling,
         } = batch;
         if self.shutdown_requested()
             || owner_token.is_some_and(|token| !self.read_ahead_token_is_current(token))
@@ -2479,11 +2470,17 @@ impl StudioVfs {
             return;
         }
 
+        let owner_is_current =
+            || owner_token.is_none_or(|token| self.read_ahead_token_is_current(token));
         let result = async {
-            let owner_is_current =
-                || owner_token.is_none_or(|token| self.read_ahead_token_is_current(token));
-            block_indices
-                .retain(|object_idx| self.readahead.is_prefetch_relevant(ino, *object_idx));
+            // Filtered blocks will no longer reach finish_prefetch_blocks.
+            block_indices.retain(|&block| {
+                let relevant = self.readahead.is_prefetch_relevant(ino, block);
+                if !relevant {
+                    self.readahead.finish_prefetch(ino, block);
+                }
+                relevant
+            });
             if block_indices.is_empty() {
                 return Ok(());
             }
@@ -2498,12 +2495,24 @@ impl StudioVfs {
                 return Ok(());
             }
             if queued_context.size == 0 {
+                // Generic listings have no block zero to warm. A numbered
+                // frame may still be growing, so preserve its retry policy.
+                if !self.shutdown_requested()
+                    && let Some(reservation) = sibling.take_if(|r| !r.numeric)
+                {
+                    reservation.consume();
+                }
                 return Ok(());
             }
             let Some(eof_block) = queued_context.eof_block(self.block_size) else {
                 return Ok(());
             };
-            block_indices.retain(|object_idx| *object_idx <= eof_block);
+            block_indices.retain(|&block| {
+                if block > eof_block {
+                    self.readahead.finish_prefetch(ino, block);
+                }
+                block <= eof_block
+            });
             if block_indices.is_empty() {
                 return Ok(());
             }
@@ -2548,11 +2557,26 @@ impl StudioVfs {
                 if !owner_is_current() {
                     return Ok(());
                 }
-                data_reader.prefetch_only().await?;
+                // Only sibling batches carry a reservation and they contain
+                // exactly block zero. Declined work remains retryable.
+                if data_reader.prefetch_only().await?
+                    && owner_is_current()
+                    && !self.shutdown_requested()
+                    && let Some(reservation) = sibling.take()
+                {
+                    reservation.consume();
+                }
             }
             Ok::<(), VfsError>(())
         }
         .await;
+        if matches!(&result, Err(VfsError::Meta(MetaError::InodeNotFound(missing))) if *missing == ino)
+            && owner_is_current()
+            && !self.shutdown_requested()
+            && let Some(reservation) = sibling.take()
+        {
+            reservation.consume();
+        }
         if let Err(error) = result {
             debug!(
                 ino,
