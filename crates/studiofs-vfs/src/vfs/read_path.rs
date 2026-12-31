@@ -1035,18 +1035,23 @@ impl<'a> DataReader<'a> {
         for object_id in local_pending {
             vfs.local_payload_backend.advise_will_need(object_id);
         }
-        if remote_blocks.is_empty() {
+        // Assembly handles the last demand object regardless of residency.
+        // Count distinct committed objects only after issuing pending hints.
+        if remote_blocks.is_empty()
+            || (matches!(mode, RemoteFetchMode::ForegroundColdRead) && remote_blocks.len() == 1)
+        {
             return Ok(true);
         }
         let local_io = vfs.foreground_local_io_permit(1).await?;
-        if matches!(mode, RemoteFetchMode::BestEffortPrefetch) {
-            for object_id in remote_blocks.keys() {
-                if run_local_cache_io(|| vfs.local_payload_backend.contains(*object_id)).0 {
-                    vfs.local_payload_backend.advise_will_need(*object_id);
-                }
+        remote_blocks.retain(|object_id, _| {
+            if matches!(mode, RemoteFetchMode::BestEffortPrefetch)
+                && run_local_cache_io(|| vfs.local_payload_backend.contains(*object_id)).0
+            {
+                vfs.local_payload_backend.advise_will_need(*object_id);
+                return false;
             }
-        }
-        remote_blocks.retain(|object_id, _| !vfs.has_local_payload(*object_id));
+            !vfs.has_local_payload(*object_id)
+        });
         drop(local_io);
         if remote_blocks.is_empty() {
             return Ok(true);
@@ -1143,6 +1148,13 @@ impl<'a> DataReader<'a> {
         let mut index = 0usize;
         let prefetched_runs =
             Self::read_committed_local_runs_concurrently(vfs, offset, segments, buffer).await;
+        // Never retry a failed parallel run as a combined serial read.
+        let mut independent_until = if prefetched_runs.is_some() {
+            segments.len()
+        } else {
+            0
+        };
+        let prefetched_runs = prefetched_runs.as_deref().unwrap_or_default();
         while index < segments.len() {
             let segment = &segments[index];
             let destination_offset = |position: u64| {
@@ -1171,13 +1183,38 @@ impl<'a> DataReader<'a> {
                     object_id,
                     block_offset,
                 } => {
-                    let dst = &mut buffer[dst_start..dst_end];
                     let block_offset = usize::try_from(*block_offset).map_err(|_| {
                         VfsError::Other(format!(
                             "pending extent offset does not fit usize: object_id={}, offset={}",
                             object_id, block_offset
                         ))
                     })?;
+                    if index >= independent_until && !self.restore_local_only {
+                        let (end, dst_limit) = Self::local_extent_read_run(
+                            segments,
+                            index,
+                            offset,
+                            buffer.len(),
+                            true,
+                        );
+                        // On a miss or short read retry each segment independently.
+                        // A staged copy must never replace an earlier primary hit.
+                        independent_until = end;
+                        if end > index + 1
+                            && Self::read_primary_extent_run(
+                                vfs,
+                                *object_id,
+                                block_offset,
+                                &mut buffer[dst_start..dst_limit],
+                            )
+                            .await?
+                        {
+                            written = written.max(dst_limit);
+                            index = end;
+                            continue;
+                        }
+                    }
+                    let dst = &mut buffer[dst_start..dst_end];
                     // Extents served by the concurrent pre-pass are already in `buffer`.
                     let read = if prefetched_runs.binary_search(&index).is_ok() {
                         Some(dst.len())
@@ -1240,6 +1277,32 @@ impl<'a> DataReader<'a> {
         Ok(written)
     }
 
+    async fn read_primary_extent_run(
+        vfs: &StudioVfs,
+        object_id: u64,
+        block_offset: usize,
+        dst: &mut [u8],
+    ) -> VfsResult<bool> {
+        if vfs.upload_hot_get(object_id).is_some() {
+            return Ok(false);
+        }
+        let _local_io = vfs.foreground_local_io_permit(1).await?;
+        let (read, timing) = run_local_cache_io(|| {
+            vfs.local_payload_backend
+                .read_into(object_id, block_offset, dst)
+        });
+        vfs.record_local_cache_io_timing(timing);
+        vfs.state
+            .metrics
+            .io
+            .direct(read, dst.len(), timing.backend_io_ns);
+        if read != Some(dst.len()) {
+            return Ok(false);
+        }
+        vfs.record_foreground_local_payload_read(dst.len() as u64, timing.backend_io_ns);
+        Ok(true)
+    }
+
     /// Local-dirty / pending-extent segments read through the same
     /// `payload_store_read_into_async` call as the serial branch.
     fn local_extent_source(segment: &ReadSegment) -> Option<(u64, u32)> {
@@ -1263,6 +1326,7 @@ impl<'a> DataReader<'a> {
         start_index: usize,
         read_offset: u64,
         buffer_len: usize,
+        require_same_source: bool,
     ) -> (usize, usize) {
         let first = &segments[start_index];
         let (object_id, first_offset) = Self::local_extent_source(first).unwrap_or_default();
@@ -1277,7 +1341,9 @@ impl<'a> DataReader<'a> {
             };
             let next_dst_start = next.range.start().saturating_sub(read_offset) as usize;
             let next_dst_end = next.range.end().saturating_sub(read_offset) as usize;
-            if next_object != object_id
+            if (require_same_source
+                && std::mem::discriminant(&next.source) != std::mem::discriminant(&first.source))
+                || next_object != object_id
                 || next.range.start() != file_end
                 || u64::from(next_block_offset) != next_offset
                 || next_dst_start != dst_end
@@ -1307,7 +1373,16 @@ impl<'a> DataReader<'a> {
         offset: u64,
         segments: &[ReadSegment],
         buffer: &mut [u8],
-    ) -> Vec<usize> {
+    ) -> Option<Vec<usize>> {
+        // Disjoint runs cannot outnumber segments or cover more than the
+        // effective destination, even before hot uploads are excluded.
+        if segments.len() < PARALLEL_LOCAL_READ_MIN_RUNS
+            || buffer.len() < PARALLEL_LOCAL_READ_MIN_BYTES
+        {
+            return None;
+        }
+        #[cfg(test)]
+        tests::PLANS.set(tests::PLANS.get() + 1);
         let mut runs: Vec<PlannedLocalRun> = Vec::new();
         let mut total_bytes = 0usize;
         let mut index = 0usize;
@@ -1333,7 +1408,7 @@ impl<'a> DataReader<'a> {
                 }
                 (None, Some((object_id, extent_offset))) => {
                     let (run_end, run_dst_end) =
-                        Self::local_extent_read_run(segments, index, offset, buffer.len());
+                        Self::local_extent_read_run(segments, index, offset, buffer.len(), false);
                     (object_id, extent_offset, run_end, run_dst_end)
                 }
                 (None, None) => unreachable!("filtered above"),
@@ -1342,7 +1417,7 @@ impl<'a> DataReader<'a> {
             index = run_end;
             if runs.last().is_some_and(|last| dst_start < last.dst_end) {
                 // Overlapping destinations cannot be split into disjoint slices.
-                return Vec::new();
+                return Some(Vec::new());
             }
             let Ok(block_offset) = usize::try_from(payload_offset) else {
                 continue;
@@ -1362,13 +1437,13 @@ impl<'a> DataReader<'a> {
         }
         if runs.len() < PARALLEL_LOCAL_READ_MIN_RUNS || total_bytes < PARALLEL_LOCAL_READ_MIN_BYTES
         {
-            return Vec::new();
+            return None;
         }
 
         // The serial path reads these runs itself, under its own permits.
         let concurrent_reads = runs.len().min(PARALLEL_LOCAL_READ_MAX_THREADS) as u32;
         let Ok(_local_io) = vfs.foreground_local_io_permit(concurrent_reads).await else {
-            return Vec::new();
+            return Some(Vec::new());
         };
         let mut jobs = Vec::with_capacity(runs.len());
         let mut rest = &mut *buffer;
@@ -1434,7 +1509,7 @@ impl<'a> DataReader<'a> {
                 resolved.extend(job.segments.clone());
             }
         }
-        resolved
+        Some(resolved)
     }
 
     fn note_prefetched_object_read(vfs: &StudioVfs, object_id: u64, read: usize) {
@@ -6545,6 +6620,131 @@ pub(super) mod tests {
                 "committed local hits should use direct partial read_into()"
             );
         });
+    }
+
+    #[test]
+    fn local_schedule_serial_extents_respect_source_and_offsets() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta, backend) = gated_test_vfs(&tmp, "serial-extents");
+        backend.put(71, b"0123456789", false).unwrap();
+        let segments: Vec<_> = [1, 3, 5, 7, 0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, start)| {
+                let pos = 100 + i as u64 * 2;
+                ReadSegment {
+                    range: read_range(pos, pos + 2),
+                    source: if i < 2 {
+                        ReadSegmentSource::LocalPayload {
+                            object_id: 71,
+                            data_offset: start,
+                        }
+                    } else {
+                        ReadSegmentSource::PendingExtent {
+                            object_id: 71,
+                            block_offset: start,
+                        }
+                    },
+                }
+            })
+            .collect();
+        let mut out = [0; 10];
+        let reader = DataReader::new(&vfs, ROOT_INO, 100, 10, None, None);
+        assert_eq!(
+            rt.block_on(reader.assemble_into(&segments, &mut out))
+                .unwrap(),
+            10
+        );
+        assert_eq!(&out, b"1234567801");
+        assert_eq!(backend.read_into_calls(), 3);
+        assert_eq!(
+            vfs.runtime_stats_snapshot().cache.counters["direct_read_bytes"].value,
+            10
+        );
+    }
+
+    #[test]
+    fn local_schedule_single_object_demand_still_fans_out_across_runs() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta, backend) = gated_test_vfs(&tmp, "packed-demand");
+        let half = super::PARALLEL_LOCAL_READ_MIN_BYTES / 2;
+        let mut data = vec![1; half * 2];
+        data[half..].fill(2);
+        backend.put(72, &data, false).unwrap();
+        let segments = [0, half].map(|start| {
+            let mut payload = PayloadRef::new_full(72, half as u32);
+            payload.offset = (half - start) as u32;
+            ReadSegment {
+                range: read_range(start as u64, (start + half) as u64),
+                source: ReadSegmentSource::Base { payload },
+            }
+        });
+        rt.block_on(DataReader::fetch_missing_remote_blocks(&vfs, &segments))
+            .unwrap();
+        let mut out = vec![0; data.len()];
+        let reader = DataReader::new(&vfs, ROOT_INO, 0, out.len() as u64, None, None);
+        rt.block_on(reader.assemble_into(&segments, &mut out))
+            .unwrap();
+        data.rotate_left(half);
+        assert_eq!(out, data);
+        assert_eq!(backend.read_into_calls(), 2);
+        assert_eq!(backend.read_thread_count(), 2);
+        assert_eq!(backend.contains_gate.entered(), 0);
+    }
+
+    #[test]
+    fn local_schedule_prefetch_probes_and_advises_local_object_once() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta, backend) = gated_test_vfs(&tmp, "local-advice");
+        backend.put(73, b"abc", false).unwrap();
+        let segments = [ReadSegment {
+            range: read_range(0, 3),
+            source: ReadSegmentSource::Base {
+                payload: PayloadRef::new_full(73, 3),
+            },
+        }];
+        assert!(
+            rt.block_on(DataReader::fetch_remote_blocks(
+                &vfs,
+                &segments,
+                RemoteFetchMode::BestEffortPrefetch
+            ))
+            .unwrap()
+        );
+        assert_eq!(backend.advise_will_need_calls(), 1);
+        assert_eq!(backend.contains_gate.entered(), 1);
+    }
+
+    #[test]
+    fn local_schedule_skips_planning_below_either_minimum() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _meta, _) = gated_test_vfs(&tmp, "skip-plan");
+        let mut out = vec![0; super::PARALLEL_LOCAL_READ_MIN_BYTES];
+        let segments = [0, 1].map(|i| ReadSegment {
+            range: read_range(i, i + 1),
+            source: ReadSegmentSource::PendingExtent {
+                object_id: i,
+                block_offset: 0,
+            },
+        });
+        PLANS.set(0);
+        rt.block_on(DataReader::read_committed_local_runs_concurrently(
+            &vfs,
+            0,
+            &segments,
+            &mut out[..2],
+        ));
+        rt.block_on(DataReader::read_committed_local_runs_concurrently(
+            &vfs,
+            0,
+            &segments[..1],
+            &mut out,
+        ));
+        assert_eq!(PLANS.get(), 0);
+    }
+
+    thread_local! {
+        pub(super) static PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[test]
