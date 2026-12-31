@@ -491,7 +491,7 @@ pub(crate) struct PhaseWorkReport {
     pub(crate) runner_cpu_ms: Option<f64>,
     pub(crate) application_io: Option<PhaseTimingReport>,
     pub(crate) create: Option<PhaseTimingReport>,
-    pub(crate) first_nonempty_write: Option<PhaseTimingReport>,
+    pub(crate) first_nonempty_write_buffered_acceptance: Option<PhaseTimingReport>,
     pub(crate) handle_drop: Option<PhaseTimingReport>,
 
     pub(crate) generation: Option<PhaseTimingReport>,

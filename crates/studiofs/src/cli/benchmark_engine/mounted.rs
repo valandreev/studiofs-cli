@@ -2070,13 +2070,15 @@ async fn write_deterministic_file_with_buffer(
         .with_context(|| format!("create {}", path.display()))?;
     telemetry.create.record(io.elapsed(), 0);
     for (_, len) in chunks {
+        // Tokio may defer OS write errors until another write or flush.
+        // Time only buffered acceptance of the first nonempty chunk.
         let first = (completed == 0 && len > 0).then(Instant::now);
         out.write_all(&scratch[..len])
             .await
             .with_context(|| format!("write {}", path.display()))?;
         if let Some(first) = first {
             telemetry
-                .first_nonempty_write
+                .first_nonempty_write_buffered_acceptance
                 .record(first.elapsed(), len as u64);
         }
         completed += len as u64;
@@ -5319,6 +5321,37 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn sfs1291_buffered_first_write_acceptance_counts_only_the_first_chunk() {
+        let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
+        for size in [10, 0] {
+            let mut work = PhaseTelemetry::default();
+            write_deterministic_file_with_buffer(
+                &temp.path().join("output"),
+                size,
+                0,
+                4,
+                &mut Vec::new(),
+                false,
+                &mut work,
+            )
+            .await
+            .unwrap();
+            let row = serde_json::to_value(work.work_report()).unwrap();
+            let acceptance = &row["first_nonempty_write_buffered_acceptance"];
+            if size == 0 {
+                assert!(acceptance.is_null());
+            } else {
+                assert_eq!(acceptance["operations"], 1);
+                assert_eq!(acceptance["bytes"], 4);
+            }
+            assert!(row.get("first_nonempty_write").is_none());
+            assert_eq!(row["application_io"]["bytes"], size);
+            assert_eq!(row["flush"]["operations"], 1);
+            assert!(row["sync_all"].is_null());
+        }
+    }
+
     #[test]
     fn deterministic_write_chunks_cover_file_without_full_file_buffer() {
         let chunks = deterministic_write_chunks(10, 4);
@@ -5712,7 +5745,10 @@ mod tests {
             assert!(row["cpu_seconds_per_gib"].is_number());
             assert_eq!(row[runner]["operations"], 1);
             if phase == PHASE_WRITE {
-                assert_eq!(row["first_nonempty_write"]["operations"], 1);
+                assert_eq!(
+                    row["first_nonempty_write_buffered_acceptance"]["operations"],
+                    1
+                );
                 assert_eq!(row["create"]["operations"], 1);
                 assert_eq!(row["handle_drop"]["operations"], 1);
                 assert_eq!(row["flush"]["operations"], 1);

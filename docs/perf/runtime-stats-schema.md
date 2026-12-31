@@ -285,8 +285,12 @@ retain their meanings.
   slice lengths, including gaps. A contained overwrite adds no growth.
   Draining leaves the cumulative value unchanged. This measures neither net
   dirty state nor physical allocation.
-- Mounted deterministic file writes report successful `create` (including open)
-  and `first_nonempty_write` (first nonempty write_all per file) within
+- Mounted deterministic writes sample `create` (including open) and
+  `first_nonempty_write_buffered_acceptance` only when the respective call
+  succeeds. The latter times Tokio accepting the first nonempty chunk through
+  `write_all` per file. Empty files have no acceptance sample. An OS write
+  error may surface on a later write or flush. Acceptance establishes neither
+  OS write completion nor durability. Both samples fall within
   `application_io`. Do not add those times or bytes to the inclusive total.
   `handle_drop` measures release of the runner's handle after flush and any
   sync. The operating system close may occur later.
@@ -307,7 +311,9 @@ retain their meanings.
 - Each family reports `unique_bytes`, `repeat_bytes` and `unclassified_bytes`
   per speculative copy. At most 16 disjoint ranges are tracked per copy. On
   overflow subsequent consumption is unclassified. Object history retains at
-  most 4096 entries and can miss late use after eviction. The three families
+  most 4096 entries and can miss late use after eviction. A successful scrub
+  refetch clears that object's prefetch history, so later demand may go
+  uncredited and measured prefetch usefulness can be understated. The three families
   describe different layers and cannot establish globally unique file bytes.
 
 ### Fetch, local I/O and native timing

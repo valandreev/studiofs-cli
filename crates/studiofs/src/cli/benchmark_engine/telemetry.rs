@@ -238,7 +238,7 @@ pub(crate) struct PhaseTelemetry {
     pub(crate) overall: LatencySamples,
     pub(crate) application_io: LatencySamples,
     pub(crate) create: LatencySamples,
-    pub(crate) first_nonempty_write: LatencySamples,
+    pub(crate) first_nonempty_write_buffered_acceptance: LatencySamples,
     pub(crate) handle_drop: LatencySamples,
     pub(crate) generation: LatencySamples,
     pub(crate) verification: LatencySamples,
@@ -264,7 +264,9 @@ impl PhaseTelemetry {
         super::result::PhaseWorkReport {
             application_io: self.application_io.timing(),
             create: self.create.timing(),
-            first_nonempty_write: self.first_nonempty_write.timing(),
+            first_nonempty_write_buffered_acceptance: self
+                .first_nonempty_write_buffered_acceptance
+                .timing(),
             handle_drop: self.handle_drop.timing(),
             generation: self.generation.timing(),
             verification: self.verification.timing(),
@@ -315,7 +317,8 @@ impl AddAssign<&Self> for PhaseTelemetry {
         self.overall += &other.overall;
         self.application_io += &other.application_io;
         self.create += &other.create;
-        self.first_nonempty_write += &other.first_nonempty_write;
+        self.first_nonempty_write_buffered_acceptance +=
+            &other.first_nonempty_write_buffered_acceptance;
         self.handle_drop += &other.handle_drop;
         self.generation += &other.generation;
         self.verification += &other.verification;
