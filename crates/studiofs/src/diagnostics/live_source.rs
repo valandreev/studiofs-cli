@@ -54,8 +54,7 @@ impl ProcessMetricsSampler {
 impl LiveMountDiagnosticsSource {
     fn collect_health(&self, detailed: bool) -> DiagnosticsHealthSnapshot {
         let generated_unix_ms = now_unix_millis();
-        let synchronization = self.vfs.synchronization_state_snapshot();
-        let sample = self.vfs.sample_write_path(detailed);
+        let (sample, synchronization) = self.vfs.sample_diagnostics(detailed);
         let pending_upload_bytes_complete = Some(sample.pending_upload_bytes_complete);
         DiagnosticsHealthSnapshot {
             byos: self
@@ -163,16 +162,15 @@ impl DiagnosticsDataSource for LiveMountDiagnosticsSource {
             tracing::warn!(%error, "logical quota status unavailable for diagnostics");
             None
         });
-        let scratch_status = self
-            .vfs
-            .scratch_status_snapshot()
+        let (promotion, status) = self.vfs.scratch_diagnostics();
+        let scratch_status = status
             .inspect_err(|error| {
                 tracing::warn!(%error, "scratch status unavailable for diagnostics");
             })
             .ok();
         DiagnosticsRuntimeSnapshot {
             cache_scrub: self.vfs.cache_scrub_snapshot(),
-            scratch_auto_promote: Some(self.vfs.scratch_auto_promote_snapshot()),
+            scratch_auto_promote: Some(promotion),
             scratch_status,
             logical_quota,
             schema_version: DIAGNOSTICS_RUNTIME_SNAPSHOT_SCHEMA_VERSION,

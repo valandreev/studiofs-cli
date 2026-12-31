@@ -377,6 +377,25 @@ pub trait LocalPayloadBackend: Send + Sync {
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::Unsupported).into())
     }
 
+    /// Read a diagnostic batch in input order, retaining misses and duplicate ids.
+    fn object_stats_batch(&self, ids: &[u64]) -> Vec<Option<LocalPayloadObjectStats>> {
+        ids.iter().map(|&id| self.object_stats(id)).collect()
+    }
+
+    /// Visit indexed payloads without updating access order. Discard partial
+    /// aggregates if enumeration fails.
+    fn visit_object_stats(
+        &self,
+        visit: &mut dyn FnMut(u64, LocalPayloadObjectStats),
+    ) -> Result<(), LocalPayloadBackendError> {
+        for id in self.object_ids() {
+            if let Some(stats) = self.object_stats(id) {
+                visit(id, stats);
+            }
+        }
+        Ok(())
+    }
+
     /// Returns all payload object ids known to the backend.
     fn object_ids(&self) -> Vec<u64> {
         Vec::new()

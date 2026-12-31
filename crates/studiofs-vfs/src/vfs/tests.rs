@@ -4734,8 +4734,14 @@ fn runtime_stats_snapshot_does_not_record_foreground_metadata_activity() {
     let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "runtime-stats-activity");
     let generation = vfs.meta.activity_snapshot().activity_generation;
 
-    vfs.runtime_stats_snapshot();
-
+    vfs.cached_store().submit_upload(42, 0, 101, 1);
+    let before = vfs.diagnostics_scan_counts().1;
+    let stats = vfs.runtime_stats_snapshot();
+    assert_eq!(vfs.diagnostics_scan_counts().1 - before, 1);
+    assert_eq!(
+        stats.upload_queue.gauges["pending_bytes"].value,
+        u64::from(vfs.block_size)
+    );
     assert_eq!(vfs.meta.activity_snapshot().activity_generation, generation);
 }
 
@@ -7663,6 +7669,19 @@ fn startup_replay_failed_batch_still_removes_and_counts_healthy_payloads() {
 }
 
 #[test]
+fn diagnostic_top_matches_stable_sort_and_truncation() {
+    let mut top = DiagnosticTop::new(3, |a: &(u32, usize), b| b.0.cmp(&a.0));
+    let mut all = Vec::new();
+    for (index, rank) in [1, 3, 2, 3, 1, 4, 3].into_iter().enumerate() {
+        all.push((rank, index));
+        top.push((rank, index));
+        all.sort_by_key(|item| std::cmp::Reverse(item.0));
+        assert_eq!(top.entries, all[..all.len().min(3)]);
+        assert_eq!(top.omitted, all.len().saturating_sub(3));
+    }
+}
+
+#[test]
 fn zeroio_snapshot_distinguishes_single_store_payload_classes_and_publish_backlog() {
     let tmp = studiofs_test_support::workspace_target_tempdir("test-");
     let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "zeroio-snapshot-classes");
@@ -7700,22 +7719,22 @@ fn zeroio_snapshot_distinguishes_single_store_payload_classes_and_publish_backlo
         publish_current_file_graph(&meta, published.ino, published_epoch, &published_blocks);
 
         let snapshot = vfs.zeroio_runtime_snapshot();
+        assert_eq!(
+            snapshot.cache_bytes.pinned_unpublished_bytes,
+            b"pinned-unpublished-payload".len() as u64
+        );
+        assert_eq!(
+            snapshot.cache_bytes.publish_ready_retained_bytes,
+            b"publish-ready-payload".len() as u64
+        );
+        assert_eq!(
+            snapshot.cache_bytes.published_warm_bytes,
+            b"published-warm-payload".len() as u64
+        );
 
         assert!(
             snapshot.unpublished_files >= 2,
             "expected pinned and publish-ready epochs to remain unpublished"
-        );
-        assert!(
-            snapshot.cache_bytes.pinned_unpublished_bytes > 0,
-            "single-store snapshot must report correctness-critical pinned unpublished bytes"
-        );
-        assert!(
-            snapshot.cache_bytes.publish_ready_retained_bytes > 0,
-            "single-store snapshot must report uploaded-but-unpublished retained bytes"
-        );
-        assert!(
-            snapshot.cache_bytes.published_warm_bytes > 0,
-            "single-store snapshot must report published evictable warm-cache bytes"
         );
         assert!(
             snapshot.publish_ready_backlog_epochs >= 1,
@@ -14214,8 +14233,21 @@ fn foreground_read_scope_records_sample_and_clears_inflight() {
         "dropping the scope should clear the inflight foreground read"
     );
 
+    let recorded = state.upload_fg_read_last_p90_at_ms.load(Ordering::Acquire);
     let (p90_ns, total_samples, window_bytes, window_coverage_ms) =
-        state.foreground_speedometer_snapshot(now_unix_millis(), Duration::from_secs(1));
+        state.foreground_speedometer_snapshot(recorded + 1, Duration::from_secs(1), false);
+    assert_eq!(
+        state.upload_fg_read_last_p90_at_ms.load(Ordering::Acquire),
+        recorded,
+        "diagnostics must not extend the controller's sticky window"
+    );
+    let controller =
+        state.foreground_speedometer_snapshot(recorded + 2, Duration::from_secs(1), true);
+    assert_eq!(controller.0, p90_ns);
+    assert_eq!(
+        state.upload_fg_read_last_p90_at_ms.load(Ordering::Acquire),
+        recorded + 2
+    );
     assert!(
         p90_ns.is_some(),
         "dropping the scope should record latency telemetry"

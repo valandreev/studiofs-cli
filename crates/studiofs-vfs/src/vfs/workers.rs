@@ -2292,7 +2292,7 @@ impl StudioVfs {
 
             let ingress = self.ingress_stats();
             let materialize_batches = self.state.metrics.materialize_batch_stats.snapshot();
-            let foreground_read_protection = self.foreground_read_protection_stats();
+            let foreground_read_protection = self.sample_foreground_reads(true);
             self.adjust_upload_backpressure_from_metrics(
                 foreground_read_protection.p90_latency_ns,
                 foreground_read_protection.dominant_upload_pressure_boost,

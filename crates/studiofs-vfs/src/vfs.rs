@@ -2504,6 +2504,7 @@ impl ReadState {
         &self,
         now_ms: u64,
         window: Duration,
+        refresh_controller: bool,
     ) -> (Option<u64>, usize, u64, u64) {
         let mut ages = Vec::new();
         let mut total_samples = 0usize;
@@ -2533,13 +2534,16 @@ impl ReadState {
             return (sticky_valid.then_some(sticky_p90), 0, 0, 0);
         }
 
-        ages.sort_unstable();
         let p90_idx = ((ages.len() - 1).saturating_mul(90)) / 100;
-        let p90_ns = Some(ages[p90_idx]);
-        self.upload_fg_read_last_p90_ns
-            .store(ages[p90_idx], Ordering::Release);
-        self.upload_fg_read_last_p90_at_ms
-            .store(now_ms, Ordering::Release);
+        let p90 = *ages.select_nth_unstable(p90_idx).1;
+        let p90_ns = Some(p90);
+        // Only the backpressure worker may renew the sticky signal between reads.
+        if refresh_controller {
+            self.upload_fg_read_last_p90_ns
+                .store(p90, Ordering::Release);
+            self.upload_fg_read_last_p90_at_ms
+                .store(now_ms, Ordering::Release);
+        }
         let window_coverage_ms = if total_samples == 0 {
             0
         } else {
@@ -4269,6 +4273,41 @@ type RetainedRestoreHook = Arc<
         + Sync,
 >;
 
+const DIAGNOSTIC_BATCH: usize = 256;
+
+/// Stable prefix of a diagnostic ranking. Equal entries retain encounter order.
+struct DiagnosticTop<T> {
+    entries: Vec<T>,
+    limit: usize,
+    compare: fn(&T, &T) -> std::cmp::Ordering,
+    omitted: usize,
+}
+
+impl<T> DiagnosticTop<T> {
+    fn new(limit: usize, compare: fn(&T, &T) -> std::cmp::Ordering) -> Self {
+        Self {
+            entries: Vec::new(),
+            limit,
+            compare,
+            omitted: 0,
+        }
+    }
+
+    fn push(&mut self, entry: T) {
+        let position = self
+            .entries
+            .partition_point(|item| !(self.compare)(item, &entry).is_gt());
+        if self.entries.len() == self.limit {
+            self.omitted += 1;
+            if position == self.limit {
+                return;
+            }
+            self.entries.pop();
+        }
+        self.entries.insert(position, entry);
+    }
+}
+
 /// Write-path counters and measurement coverage from the same observation.
 pub struct WritePathSample {
     /// Counters shared with the detailed observability API.
@@ -4596,12 +4635,30 @@ impl StudioVfs {
 
     /// Snapshot metadata replication and session synchronization state.
     pub fn synchronization_state_snapshot(&self) -> VfsSynchronizationStateSnapshot {
+        self.synchronization_with_reads(self.foreground_read_protection_stats())
+    }
+
+    /// Collect both sections with one current foreground observation.
+    pub fn sample_diagnostics(
+        &self,
+        detailed: bool,
+    ) -> (WritePathSample, VfsSynchronizationStateSnapshot) {
+        let sample = self.sample_write_path(detailed);
+        let synchronization =
+            self.synchronization_with_reads(sample.snapshot.foreground_reads.clone());
+        (sample, synchronization)
+    }
+
+    fn synchronization_with_reads(
+        &self,
+        foreground_reads: VfsForegroundReadProtectionStats,
+    ) -> VfsSynchronizationStateSnapshot {
         let metadata_backlog = self
             .meta
             .run_sync_maintenance(|meta| meta.replication_backlog());
         VfsSynchronizationStateSnapshot {
             file_sessions: self.file_session_stats(),
-            foreground_reads: self.foreground_read_protection_stats(),
+            foreground_reads,
             pending_metadata_ops: metadata_backlog.pending_ops,
             inflight_metadata_ops: metadata_backlog.inflight_ops,
             coherence: self.coherence_health_snapshot(),
@@ -5032,9 +5089,16 @@ impl StudioVfs {
     }
 
     fn zeroio_object_bytes(&self, object_ids: &[u64]) -> u64 {
+        if let [id] = object_ids {
+            return self
+                .local_payload_backend
+                .object_stats(*id)
+                .map_or(0, |stats| stats.payload_len);
+        }
         object_ids
-            .iter()
-            .filter_map(|object_id| self.local_payload_backend.object_stats(*object_id))
+            .chunks(DIAGNOSTIC_BATCH)
+            .flat_map(|ids| self.local_payload_backend.object_stats_batch(ids))
+            .flatten()
             .map(|stats| stats.payload_len)
             .sum()
     }
@@ -5076,10 +5140,12 @@ impl StudioVfs {
         let backend_non_evictable_bytes = storage_stats
             .current_bytes
             .saturating_sub(storage_stats.evictable_bytes);
-        let pending_uploads = self.pending_uploads_snapshot();
-        let mut pending_uploads_by_inode: HashMap<Ino, Vec<PendingUpload>> = HashMap::new();
-        for op in pending_uploads {
-            pending_uploads_by_inode.entry(op.ino).or_default().push(op);
+        // Retain only the fields used by the drilldown after the queue snapshot.
+        let mut pending_uploads_by_inode: HashMap<Ino, (Vec<u64>, u64)> = HashMap::new();
+        for op in self.pending_uploads_snapshot() {
+            let (ids, age) = pending_uploads_by_inode.entry(op.ino).or_default();
+            ids.push(op.object_id);
+            *age = (*age).max(generated_unix_ms.saturating_sub(op.created_unix_ms));
         }
 
         let pending_epoch_finalizations =
@@ -5233,8 +5299,36 @@ impl StudioVfs {
         };
 
         let mut object_retentions: HashMap<u64, PayloadRetentionClass> = HashMap::new();
-        let mut health_signals = Vec::new();
-        let mut drilldown = Vec::new();
+        let mut health_signals = DiagnosticTop::new(
+            ZEROIO_HEALTH_SIGNAL_LIMIT,
+            |left: &VfsZeroIoHealthSignal, right| {
+                let severity_rank = |severity: &str| match severity {
+                    "error" => 3,
+                    "warn" => 2,
+                    "info" => 1,
+                    _ => 0,
+                };
+                severity_rank(&right.severity)
+                    .cmp(&severity_rank(&left.severity))
+                    .then_with(|| left.code.cmp(&right.code))
+                    .then_with(|| left.ino.cmp(&right.ino))
+            },
+        );
+        let mut drilldown = DiagnosticTop::new(
+            ZEROIO_DIAGNOSTIC_DRILLDOWN_LIMIT,
+            |left: &VfsZeroIoDrilldownEntry, right| {
+                Self::zeroio_status_priority(&right.status)
+                    .cmp(&Self::zeroio_status_priority(&left.status))
+                    .then_with(|| right.repeated_replay_count.cmp(&left.repeated_replay_count))
+                    .then_with(|| {
+                        right
+                            .oldest_pending_upload_age_ms
+                            .cmp(&left.oldest_pending_upload_age_ms)
+                    })
+                    .then_with(|| right.pending_upload_bytes.cmp(&left.pending_upload_bytes))
+                    .then_with(|| left.ino.cmp(&right.ino))
+            },
+        );
 
         for lifecycle in lifecycles {
             let ino = lifecycle.ino;
@@ -5254,25 +5348,12 @@ impl StudioVfs {
                     .or_insert(next);
             }
 
-            let pending_uploads = pending_uploads_by_inode.get(&ino);
-            let pending_upload_count = pending_uploads.map(|uploads| uploads.len()).unwrap_or(0);
-            let pending_upload_bytes = pending_uploads
-                .map(|uploads| {
-                    uploads
-                        .iter()
-                        .filter_map(|op| self.local_payload_backend.object_stats(op.object_id))
-                        .map(|stats| stats.payload_len)
-                        .sum()
-                })
-                .unwrap_or(0);
-            let oldest_pending_upload_age_ms = pending_uploads
-                .and_then(|uploads| {
-                    uploads
-                        .iter()
-                        .map(|op| generated_unix_ms.saturating_sub(op.created_unix_ms))
-                        .max()
-                })
-                .unwrap_or(0);
+            let (pending_upload_count, pending_upload_bytes, oldest_pending_upload_age_ms) =
+                pending_uploads_by_inode
+                    .get(&ino)
+                    .map_or((0, 0, 0), |(ids, age)| {
+                        (ids.len(), self.zeroio_object_bytes(ids), *age)
+                    });
             let publish_ready_queued =
                 pending_epoch_finalizations.contains(&(ino, lifecycle.local_content_epoch));
             let repeated_replay_count = replay_counts
@@ -5340,7 +5421,7 @@ impl StudioVfs {
                     .saturating_add(lifecycle_bytes);
             }
 
-            if let Some(error) = sticky_error.clone() {
+            if sticky_error.is_some() {
                 health_signals.push(VfsZeroIoHealthSignal {
                     severity: "error".to_string(),
                     code: "upload_failure".to_string(),
@@ -5349,7 +5430,6 @@ impl StudioVfs {
                     content_epoch: Some(lifecycle.local_content_epoch),
                     path: None,
                 });
-                let _ = error;
             } else if repeated_replay_count > 1 {
                 health_signals.push(VfsZeroIoHealthSignal {
                     severity: "warn".to_string(),
@@ -5423,47 +5503,71 @@ impl StudioVfs {
             }
         }
 
-        let classified_object_ids: HashSet<u64> = object_retentions.keys().copied().collect();
-        for (&object_id, &retention) in &object_retentions {
-            let Some(stats) = self.local_payload_backend.object_stats(object_id) else {
-                continue;
-            };
-            match retention {
-                PayloadRetentionClass::PinnedUnpublished => {
-                    snapshot.cache_bytes.pinned_unpublished_bytes = snapshot
-                        .cache_bytes
-                        .pinned_unpublished_bytes
-                        .saturating_add(stats.payload_len);
-                }
-                PayloadRetentionClass::PublishReadyRetained => {
-                    snapshot.cache_bytes.publish_ready_retained_bytes = snapshot
-                        .cache_bytes
-                        .publish_ready_retained_bytes
-                        .saturating_add(stats.payload_len);
-                }
-                PayloadRetentionClass::PublishedWarm => {}
-                PayloadRetentionClass::DeletedBeforePublish => {
-                    snapshot.cache_bytes.deleted_before_publish_bytes = snapshot
-                        .cache_bytes
-                        .deleted_before_publish_bytes
-                        .saturating_add(stats.payload_len);
+        let mut classified = object_retentions.keys().copied();
+        let mut ids = Vec::with_capacity(DIAGNOSTIC_BATCH);
+        loop {
+            ids.clear();
+            ids.extend(classified.by_ref().take(DIAGNOSTIC_BATCH));
+            if ids.is_empty() {
+                break;
+            }
+            for (id, stats) in ids
+                .iter()
+                .zip(self.local_payload_backend.object_stats_batch(&ids))
+            {
+                let Some(stats) = stats else { continue };
+                let retention = object_retentions[id];
+                match retention {
+                    PayloadRetentionClass::PinnedUnpublished => {
+                        snapshot.cache_bytes.pinned_unpublished_bytes = snapshot
+                            .cache_bytes
+                            .pinned_unpublished_bytes
+                            .saturating_add(stats.payload_len);
+                    }
+                    PayloadRetentionClass::PublishReadyRetained => {
+                        snapshot.cache_bytes.publish_ready_retained_bytes = snapshot
+                            .cache_bytes
+                            .publish_ready_retained_bytes
+                            .saturating_add(stats.payload_len);
+                    }
+                    PayloadRetentionClass::PublishedWarm => {}
+                    PayloadRetentionClass::DeletedBeforePublish => {
+                        snapshot.cache_bytes.deleted_before_publish_bytes = snapshot
+                            .cache_bytes
+                            .deleted_before_publish_bytes
+                            .saturating_add(stats.payload_len);
+                    }
                 }
             }
         }
-        for object_id in self.local_payload_backend.object_ids() {
-            if classified_object_ids.contains(&object_id) {
-                continue;
+        let mut warm = 0u64;
+        let mut count_warm = |id, stats: studiofs_cache::local::LocalPayloadObjectStats| {
+            if stats.lifecycle == LocalPayloadLifecycleState::Uploaded
+                && !object_retentions.contains_key(&id)
+            {
+                warm = warm.saturating_add(stats.payload_len);
             }
-            let Some(stats) = self.local_payload_backend.object_stats(object_id) else {
-                continue;
-            };
-            if stats.lifecycle == LocalPayloadLifecycleState::Uploaded {
-                snapshot.cache_bytes.published_warm_bytes = snapshot
-                    .cache_bytes
-                    .published_warm_bytes
-                    .saturating_add(stats.payload_len);
+        };
+        if let Err(error) = self
+            .local_payload_backend
+            .visit_object_stats(&mut count_warm)
+        {
+            // A partial page scan cannot stand in for the historical best-effort total.
+            warn!(
+                ?error,
+                "retrying zeroio cache enumeration with individual lookups"
+            );
+            warm = 0;
+            for id in self.local_payload_backend.object_ids() {
+                if !object_retentions.contains_key(&id)
+                    && let Some(stats) = self.local_payload_backend.object_stats(id)
+                    && stats.lifecycle == LocalPayloadLifecycleState::Uploaded
+                {
+                    warm = warm.saturating_add(stats.payload_len);
+                }
             }
         }
+        snapshot.cache_bytes.published_warm_bytes = warm;
 
         let classified_non_evictable = snapshot
             .cache_bytes
@@ -5488,19 +5592,7 @@ impl StudioVfs {
             });
         }
 
-        health_signals.sort_by(|left, right| {
-            let severity_rank = |severity: &str| match severity {
-                "error" => 3,
-                "warn" => 2,
-                "info" => 1,
-                _ => 0,
-            };
-            severity_rank(&right.severity)
-                .cmp(&severity_rank(&left.severity))
-                .then_with(|| left.code.cmp(&right.code))
-                .then_with(|| left.ino.cmp(&right.ino))
-        });
-        health_signals.truncate(ZEROIO_HEALTH_SIGNAL_LIMIT);
+        let mut health_signals = health_signals.entries;
         for signal in &mut health_signals {
             if signal.path.is_none()
                 && let Some(ino) = signal.ino
@@ -5510,22 +5602,8 @@ impl StudioVfs {
         }
         snapshot.health_signals = health_signals;
 
-        drilldown.sort_by(|left, right| {
-            Self::zeroio_status_priority(&right.status)
-                .cmp(&Self::zeroio_status_priority(&left.status))
-                .then_with(|| right.repeated_replay_count.cmp(&left.repeated_replay_count))
-                .then_with(|| {
-                    right
-                        .oldest_pending_upload_age_ms
-                        .cmp(&left.oldest_pending_upload_age_ms)
-                })
-                .then_with(|| right.pending_upload_bytes.cmp(&left.pending_upload_bytes))
-                .then_with(|| left.ino.cmp(&right.ino))
-        });
-        snapshot.drilldown_truncated = drilldown
-            .len()
-            .saturating_sub(ZEROIO_DIAGNOSTIC_DRILLDOWN_LIMIT);
-        drilldown.truncate(ZEROIO_DIAGNOSTIC_DRILLDOWN_LIMIT);
+        snapshot.drilldown_truncated = drilldown.omitted;
+        let mut drilldown = drilldown.entries;
         for entry in &mut drilldown {
             entry.path = self.best_effort_path_for_inode(entry.ino);
         }
@@ -7561,7 +7639,14 @@ impl StudioVfs {
         self.sample_upload_stats(false).0
     }
 
-    fn sample_upload_stats(&self, detailed: bool) -> (VfsUploadStats, bool) {
+    fn sample_upload_stats(
+        &self,
+        detailed: bool,
+    ) -> (
+        VfsUploadStats,
+        bool,
+        studiofs_cache::metrics::CachePipelineMetricsSnapshot,
+    ) {
         let (pending, unknown) = if detailed {
             let summary = self.cached_store.pending_upload_summary();
             let unknown = summary.unknown_len_object_ids.len();
@@ -7569,14 +7654,24 @@ impl StudioVfs {
         } else {
             self.cached_store.pending_upload_totals()
         };
-        (self.collect_upload_stats(pending), unknown == 0)
-    }
-
-    fn collect_upload_stats(
-        &self,
-        pending: studiofs_cache::PendingUploadSummary,
-    ) -> VfsUploadStats {
-        let pending_upload_bytes = self.pending_upload_bytes(&pending);
+        let complete = unknown == 0;
+        // Keep the governor's independent scalar sampling path unchanged.
+        let pending_upload_bytes = if unknown <= 1 || !detailed {
+            self.pending_upload_bytes(&pending)
+        } else {
+            pending
+                .unknown_len_object_ids
+                .chunks(DIAGNOSTIC_BATCH)
+                .flat_map(|ids| {
+                    self.state
+                        .metrics
+                        .upload_length_lookups
+                        .fetch_add(ids.len() as u64, Ordering::Relaxed);
+                    self.local_payload_backend.object_stats_batch(ids)
+                })
+                .map(|stats| stats.map_or(u64::from(self.block_size), |row| row.payload_len))
+                .fold(pending.payload_bytes, u64::saturating_add)
+        };
         let oldest_pending_upload_age_ms = pending
             .oldest_created_unix_ms
             .map_or(0, |created| now_unix_millis().saturating_sub(created));
@@ -7595,7 +7690,7 @@ impl StudioVfs {
         ) = self.payload_limit_status();
 
         let compression = self.data_write.compression_stats();
-        VfsUploadStats {
+        let stats = VfsUploadStats {
             compression_policy: self.data_write.current_compression_policy().ok(),
             compression_stored_logical_ratio: if compression.logical_bytes_uploaded > 0 {
                 Some(
@@ -7669,7 +7764,8 @@ impl StudioVfs {
             upload_ingress_depth: cache_metrics.upload_queue.ingress_depth,
             upload_ingress_capacity: cache_metrics.upload_queue.ingress_capacity,
             upload_ingress_coalesced: cache_metrics.upload_queue.ingress_coalesced,
-        }
+        };
+        (stats, complete, cache_metrics)
     }
 
     /// Change aggregate remote object payload limits for this mount.
@@ -7690,10 +7786,19 @@ impl StudioVfs {
 
     /// Return foreground-read protection and speedometer metrics.
     pub fn foreground_read_protection_stats(&self) -> VfsForegroundReadProtectionStats {
-        let (p90_latency_ns, speedometer_samples, window_bytes, window_coverage_ms) = self
-            .state
-            .read
-            .foreground_speedometer_snapshot(now_unix_millis(), self.upload_fg_read_latency_window);
+        self.sample_foreground_reads(false)
+    }
+
+    fn sample_foreground_reads(
+        &self,
+        refresh_controller: bool,
+    ) -> VfsForegroundReadProtectionStats {
+        let (p90_latency_ns, speedometer_samples, window_bytes, window_coverage_ms) =
+            self.state.read.foreground_speedometer_snapshot(
+                now_unix_millis(),
+                self.upload_fg_read_latency_window,
+                refresh_controller,
+            );
         let throughput_bytes_per_sec = Self::foreground_throughput_bytes_per_sec(
             speedometer_samples,
             window_bytes,
@@ -9892,9 +9997,9 @@ impl StudioVfs {
         let (dirty_slice_count, frozen_slice_count) = self.pending_local_dirty_slice_counts();
         let writer_stack_dirty_bytes = self.state.writer_stack.total_dirty_bytes();
         let total_dirty_bytes = pending_local_dirty_bytes.saturating_add(writer_stack_dirty_bytes);
-        let (upload_stats, pending_upload_bytes_complete) = self.sample_upload_stats(detailed);
+        let (upload_stats, pending_upload_bytes_complete, cache_pipeline_metrics) =
+            self.sample_upload_stats(detailed);
         let foreground_reads = self.foreground_read_protection_stats();
-        let cache_pipeline_metrics = self.cached_store.cache_pipeline_metrics();
         let fetch_metrics = &self.fetch_scheduler.metrics;
         let fetch_cache_hits = fetch_metrics.cache_hits.load(Ordering::Relaxed);
         let fetch_cache_hit_bytes = fetch_metrics.cache_hit_bytes.load(Ordering::Relaxed);

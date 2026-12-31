@@ -171,33 +171,40 @@ struct DaemonSpawnPlan {
     mount_point_env_key: &'static str,
 }
 
+#[derive(Default)]
+struct PublisherStop {
+    requested: Mutex<bool>,
+    wake: parking_lot::Condvar,
+}
+
 struct WritePathObservabilityPublisher {
-    stop: Arc<AtomicBool>,
+    stop: Arc<PublisherStop>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl WritePathObservabilityPublisher {
     fn new(vfs: Arc<StudioVfs>, output_path: PathBuf) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(PublisherStop::default());
         let stop_for_thread = stop.clone();
         let output_path_for_thread = output_path.clone();
         let handle = std::thread::Builder::new()
             .name("studiofs-write-path-observability".to_string())
             .spawn(move || {
-                loop {
-                    if let Err(error) = persist_mount_path_snapshot(&vfs, &output_path_for_thread) {
-                        warn!(
-                            path = %output_path_for_thread.display(),
-                            error = %error,
-                            "failed to persist write-path observability snapshot"
-                        );
-                    }
-
-                    if stop_for_thread.load(Ordering::Acquire) {
-                        break;
-                    }
-                    std::thread::sleep(WRITE_PATH_OBSERVABILITY_INTERVAL);
-                }
+                Self::run(
+                    &stop_for_thread,
+                    || {
+                        if let Err(error) =
+                            persist_mount_path_snapshot(&vfs, &output_path_for_thread)
+                        {
+                            warn!(
+                                path = %output_path_for_thread.display(),
+                                error = %error,
+                                "failed to persist write-path observability snapshot"
+                            );
+                        }
+                    },
+                    || WRITE_PATH_OBSERVABILITY_INTERVAL,
+                );
             });
 
         match handle {
@@ -216,8 +223,22 @@ impl WritePathObservabilityPublisher {
         }
     }
 
+    fn run(stop: &PublisherStop, mut publish: impl FnMut(), interval: impl Fn() -> Duration) {
+        loop {
+            publish();
+            let mut requested = stop.requested.lock();
+            if *requested {
+                break;
+            }
+            // As before, stopping during idle publishes once more before drain.
+            // A stop during publication lets that in-flight sample finish.
+            stop.wake.wait_for(&mut requested, interval());
+        }
+    }
+
     fn stop_and_join(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        *self.stop.requested.lock() = true;
+        self.stop.wake.notify_one();
         if let Some(handle) = self.handle.take()
             && handle.join().is_err()
         {
@@ -3189,6 +3210,43 @@ mod tests {
     use tempfile::TempDir;
 
     use studiofs_meta::RedbMetaEngine;
+
+    #[test]
+    fn publisher_idle_stop_wakes_and_joins() {
+        let stop = Arc::new(PublisherStop::default());
+        let (ready, idle) = mpsc::channel();
+        let (done, joined) = mpsc::channel();
+        let worker = stop.clone();
+        let (published, samples) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            WritePathObservabilityPublisher::run(
+                &worker,
+                || published.send(()).unwrap(),
+                || {
+                    ready.send(()).unwrap();
+                    Duration::from_secs(10)
+                },
+            );
+        });
+        let mut publisher = WritePathObservabilityPublisher {
+            stop,
+            handle: Some(handle),
+        };
+        idle.recv_timeout(Duration::from_secs(2)).unwrap();
+        let stopper = std::thread::spawn(move || {
+            publisher.stop_and_join();
+            let _ = done.send(());
+        });
+        joined
+            .recv_timeout(Duration::from_secs(2))
+            .expect("join should interrupt idle interval");
+        stopper.join().unwrap();
+        assert_eq!(
+            samples.try_iter().count(),
+            2,
+            "initial and final pre-drain snapshots"
+        );
+    }
 
     type BackendInspect = Arc<dyn Fn(&BackendLaunch) -> io::Result<()> + Send + Sync>;
 
