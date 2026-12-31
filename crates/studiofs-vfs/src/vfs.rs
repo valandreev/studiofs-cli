@@ -2150,6 +2150,8 @@ struct ReadState {
     foreground_local_payload_read_io_ns: AtomicU64,
     foreground_local_payload_read_io_max_ns: AtomicU64,
     #[cfg(test)]
+    read_snapshot_calls: Mutex<(usize, usize)>,
+    #[cfg(test)]
     before_published_read_plan_cache_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_retired_payload_recheck: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -2183,6 +2185,8 @@ impl ReadState {
             foreground_local_payload_read_bytes: AtomicU64::new(0),
             foreground_local_payload_read_io_ns: AtomicU64::new(0),
             foreground_local_payload_read_io_max_ns: AtomicU64::new(0),
+            #[cfg(test)]
+            read_snapshot_calls: Mutex::new((0, 0)),
             #[cfg(test)]
             before_published_read_plan_cache_put: Mutex::new(None),
             #[cfg(test)]

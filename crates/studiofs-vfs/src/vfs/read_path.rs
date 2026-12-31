@@ -243,60 +243,76 @@ impl ReadDataPlanner {
 
     fn claim_prepared(&mut self, snapshot: ReadSlices<&[ResolvedSliceSpan]>) -> VfsResult<()> {
         let resolved = snapshot.spans;
-        if !snapshot.ordered_base || self.unresolved.as_slice() != [self.requested] {
+        if !snapshot.ordered_base {
             return self.claim_resolved_metadata_in_place(resolved);
         }
 
         // The entire window was validated before admission. Its absolute ends
         // increase, so a seek can skip the prefix, including any explicit holes.
-        let mut cursor = self.requested.start();
+        let Some(first_gap) = self.unresolved.first() else {
+            return Ok(());
+        };
         let first = resolved.partition_point(|span| {
             #[cfg(test)]
             {
                 self.span_visits += 1;
             }
             chunk_start_offset(span.chunk_id, DEFAULT_CHUNK_SIZE) + u64::from(span.range.end)
-                <= cursor
+                <= first_gap.start()
         });
-        self.unresolved.clear();
-        for span in &resolved[first..] {
-            #[cfg(test)]
-            {
-                self.span_visits += 1;
-            }
-            if chunk_start_offset(span.chunk_id, DEFAULT_CHUNK_SIZE) + u64::from(span.range.start)
-                >= self.requested.end()
-            {
-                break;
-            }
-            // Coalesce holes and tombstones into the gap before the next mapping.
-            if span.source != ResolvedSliceSource::Base {
-                continue;
-            }
-            let (range, mut payload) = validated_mapping(span)?;
-            let overlap = range
-                .intersection(self.requested)
-                .expect("ordered span intersects request");
-            #[cfg(test)]
-            {
-                self.interval_visits += 1;
-            }
-            if let Some(gap) = ReadRange::new(cursor, overlap.start()) {
+        // Subtraction preserves ordered, disjoint gaps, even when earlier
+        // sources competed for the same bytes. Never revisit their ownership.
+        // Keep a mapping at the cursor if it extends across a claimed region.
+        let spans = resolved[first..].iter();
+        #[cfg(test)]
+        let spans = spans.inspect(|_| self.span_visits += 1);
+        let mut bases = spans
+            .take_while(|span| {
+                chunk_start_offset(span.chunk_id, DEFAULT_CHUNK_SIZE) + u64::from(span.range.start)
+                    < self.requested.end()
+            })
+            .filter(|span| span.source == ResolvedSliceSource::Base)
+            .peekable();
+        for gap in self.unresolved.drain(..) {
+            let mut cursor = gap.start();
+            while let Some(span) = bases.peek() {
+                #[cfg(test)]
+                {
+                    self.interval_visits += 1;
+                }
+                let (range, mut payload) = validated_mapping(span)?;
+                if range.start() >= gap.end() {
+                    break;
+                }
+                if range.end() <= gap.end() {
+                    bases.next();
+                }
+                let Some(overlap) = range.intersection(gap) else {
+                    continue;
+                };
+                if let Some(hole) = ReadRange::new(cursor, overlap.start()) {
+                    self.segments.push(ReadSegment {
+                        range: hole,
+                        source: ReadSegmentSource::Zero,
+                    });
+                }
+                payload.offset += (overlap.start() - range.start()) as u32;
+                payload.length = (overlap.end() - overlap.start()) as u32;
                 self.segments.push(ReadSegment {
-                    range: gap,
+                    range: overlap,
+                    source: ReadSegmentSource::Base { payload },
+                });
+                cursor = overlap.end();
+                if cursor == gap.end() {
+                    break;
+                }
+            }
+            if let Some(tail) = ReadRange::new(cursor, gap.end()) {
+                self.segments.push(ReadSegment {
+                    range: tail,
                     source: ReadSegmentSource::Zero,
                 });
             }
-            payload.offset += (overlap.start() - range.start()) as u32;
-            payload.length = (overlap.end() - overlap.start()) as u32;
-            self.segments.push(ReadSegment {
-                range: overlap,
-                source: ReadSegmentSource::Base { payload },
-            });
-            cursor = overlap.end();
-        }
-        if let Some(tail) = ReadRange::new(cursor, self.requested.end()) {
-            self.unresolved.push(tail);
         }
         Ok(())
     }
@@ -652,7 +668,16 @@ impl<'a> DataReader<'a> {
             };
             planner.claim_range(dirty_range);
         }
+        // Only exact subtraction proves full coverage. Finish planning here,
+        // leaving read_into's normal checks and accounting in place.
+        if planner.is_complete() {
+            return Ok(planner.finish());
+        }
 
+        #[cfg(test)]
+        {
+            vfs.state.read.read_snapshot_calls.lock().0 += 1;
+        }
         let dirty_spans = vfs.snapshot_pending_dirty_slice_read_spans(ino, offset, length);
         for dirty in dirty_spans {
             if planner.is_complete() {
@@ -688,6 +713,10 @@ impl<'a> DataReader<'a> {
             }
         }
 
+        #[cfg(test)]
+        {
+            vfs.state.read.read_snapshot_calls.lock().1 += 1;
+        }
         let pending_payload_spans =
             vfs.snapshot_pending_local_dirty_block_read_spans(ino, offset, length);
         for dirty in pending_payload_spans {
@@ -4762,7 +4791,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn published_plan_requires_order_and_an_unclaimed_request() {
+    fn published_plan_ordered_gaps_preserve_prior_claims() {
         let mut spans = published_fragments(8);
         spans.insert(
             1,
@@ -4777,18 +4806,27 @@ pub(super) mod tests {
         );
         let snapshot = super::ReadSlices::published(spans.clone().into());
         assert!(snapshot.ordered_base);
-        for claim in [None, Some(read_range(2, 9))] {
+        for claims in [
+            vec![],
+            vec![read_range(2, 9)],
+            vec![read_range(2, 3), read_range(5, 7), read_range(9, 10)],
+        ] {
             let mut reference = ReadDataPlanner::new(1, 14).unwrap();
             let mut actual = ReadDataPlanner::new(1, 14).unwrap();
-            if let Some(range) = claim {
+            for range in claims {
                 reference.claim_range(range);
                 actual.claim_range(range);
             }
+            // Count only metadata traversal after higher-priority claims.
+            actual.interval_visits = 0;
             reference.claim_resolved_metadata_in_place(&spans).unwrap();
             actual.claim_prepared(snapshot.view()).unwrap();
-            if claim.is_some() {
-                assert_eq!(actual.span_visits, reference.span_visits);
-            }
+            assert!(
+                actual.span_visits <= 13,
+                "span visits {}",
+                actual.span_visits
+            );
+            assert!(actual.interval_visits <= 7);
             let mut expected = reference.finish();
             expected.sort_by_key(|s| s.range.start());
             let mut result = actual.finish();
@@ -7321,6 +7359,37 @@ pub(super) mod tests {
                     && segment.range.start() < 4
                     && segment.range.end() > 2
             }));
+        });
+    }
+
+    #[test]
+    fn writer_coverage_skips_snapshots_only_for_complete_reads() {
+        let tmp = studiofs_test_support::workspace_target_tempdir("test-");
+        let (rt, vfs, _) = make_unstarted_test_vfs(&tmp, "writer-coverage");
+        rt.block_on(async {
+            let ino = vfs.create(ROOT_INO, b"coverage", 0, 0, 0o644).unwrap().ino;
+            let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+            vfs.write_fh_with_local_sync_policy(
+                fh,
+                ino,
+                2,
+                b"hello",
+                LocalSyncPolicy::Opportunistic,
+            )
+            .await
+            .unwrap();
+            for (offset, expected, calls) in
+                [(0, &b"\0\0hello"[..], (1, 1)), (2, &b"hello"[..], (0, 0))]
+            {
+                *vfs.state.read.read_snapshot_calls.lock() = (0, 0);
+                let mut out = [0xaa; 9];
+                let n = vfs.read_into_fh(fh, ino, offset, &mut out).await.unwrap() as usize;
+                assert_eq!(n, expected.len());
+                assert_eq!(&out[..n], expected);
+                assert!(out[n..].iter().all(|&b| b == 0xaa));
+                assert_eq!(*vfs.state.read.read_snapshot_calls.lock(), calls);
+            }
+            vfs.release_fh(fh).await.unwrap();
         });
     }
 
