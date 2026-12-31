@@ -485,6 +485,7 @@ pub(crate) struct PhaseTimingReport {
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub(crate) struct PhaseWorkReport {
+    pub(crate) process_boundaries_complete: bool,
     pub(crate) started_unix_ms: Option<u64>,
     pub(crate) wall_ms: Option<f64>,
     pub(crate) runner_cpu_ms: Option<f64>,

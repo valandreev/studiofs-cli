@@ -493,6 +493,13 @@ impl MountedPortableTelemetryAccumulator {
             .into_iter()
             .map(|(phase, accumulator)| {
                 let mut process = accumulator.process.into_report().unwrap_or_else(unknown);
+                // Interior samples cannot represent a full phase when either edge was missed.
+                if !accumulator.work.process_boundaries_complete {
+                    process = MountedPortableProcessReport {
+                        sample_count: process.sample_count,
+                        ..unknown()
+                    };
+                }
                 process.cpu_usage_percent_avg = process
                     .cpu_time_ms_delta
                     .zip(accumulator.work.wall_ms)
@@ -992,6 +999,7 @@ fn spawn_mounted_profile_sampler_with<
         let mut warned_metrics_error = false;
 
         let mut phase = String::new();
+        let mut opening_observed = false;
 
         loop {
             if let Some(process_sample) = sample(&mut system, pid) {
@@ -1028,11 +1036,12 @@ fn spawn_mounted_profile_sampler_with<
                     // Acknowledge only after sampling both sides, even for sub-interval work.
                     let closing = sample(&mut system, pid);
                     let ended = closing.as_ref().map_or_else(PhaseClock::now, |s| s.observed);
-                    if let Some(closing) = closing {
-                        accumulator.observe_process(&phase, &closing);
+                    if let Some(closing) = &closing {
+                        accumulator.observe_process(&phase, closing);
                     }
                     if let Some(acc) = accumulator.portable.phase(&phase) {
                         acc.work = boundary.completed.unwrap_or_default();
+                        acc.work.process_boundaries_complete = opening_observed && closing.is_some();
                         acc.work.started_unix_ms = Some(started.unix_ms);
                         acc.work.wall_ms = ended.wall.checked_duration_since(started.wall)
                             .map(|wall|wall.as_secs_f64()*1000.);
@@ -1048,6 +1057,7 @@ fn spawn_mounted_profile_sampler_with<
                     // Both ends use the clocks carried by their process observations.
                     phase = boundary.next;
                     let opening = if phase.is_empty() { None } else { sample(&mut system, pid) };
+                    opening_observed = opening.is_some();
                     started = opening.as_ref().map_or_else(PhaseClock::now, |s| s.observed);
                     accumulator.writeback_timeline.previous = None;
                     if let Some(opening) = opening {
@@ -1061,6 +1071,9 @@ fn spawn_mounted_profile_sampler_with<
 
         if let Some(process_sample) = sample(&mut system, pid) {
             accumulator.observe_process(&phase, &process_sample);
+            if let Some(acc) = accumulator.portable.phase(&phase) {
+                acc.work.process_boundaries_complete = opening_observed;
+            }
         }
         if let Some(metrics_path) = metrics_path.as_deref()
             && let Ok(Some(snapshot)) = read_snapshot(metrics_path.to_owned(), mount_pid).await
@@ -5970,6 +5983,58 @@ mod tests {
                     "{label} offset={offset} pid={pid}"
                 );
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sfs1293_missing_process_boundary_invalidates_partial_phase() {
+        // Initial poll, unnamed close, write open, two polls, write close.
+        for missing in [2, 5] {
+            let mut call = 0;
+            let (ready, polled) = tokio::sync::oneshot::channel();
+            let mut ready = Some(ready);
+            let (stop, control, handle) = spawn_mounted_profile_sampler_with(
+                42,
+                None,
+                move |_, _| {
+                    let index = call;
+                    call += 1;
+                    if index == 4 {
+                        ready.take().unwrap().send(()).unwrap();
+                    }
+                    (index != missing).then(|| MountedProcessTelemetrySample {
+                        observed: PhaseClock::now(),
+                        cpu_time_ms: index * 10,
+                        rss_bytes: 256,
+                        virtual_memory_bytes: 0,
+                        cpu_usage_percent: 0.,
+                        disk_read_bytes_total: 0,
+                        disk_write_bytes_total: 0,
+                    })
+                },
+                |_, _| async { Ok(None) },
+            );
+            control.set_phase(PHASE_WRITE).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), polled)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut work = PhaseTelemetry::default();
+            work.application_io.record(Duration::from_millis(1), 4096);
+            control.finish(&work).await.unwrap();
+            stop.send(true).unwrap();
+            let report = handle.await.unwrap().portable.into_report().unwrap();
+            let row = &report.phases[0];
+            assert_eq!(row.process.sample_count, 3);
+            assert_eq!(row.process.cpu_time_ms_delta, None);
+            assert_eq!(row.process.cpu_usage_percent_avg, None);
+            assert_eq!(row.cpu_seconds_per_gib, None);
+            assert_eq!(row.process.rss_bytes_peak, None);
+            assert_eq!(row.work.application_io.as_ref().unwrap().bytes, 4096);
+            assert_eq!(
+                serde_json::to_value(row).unwrap()["process_boundaries_complete"],
+                false
+            );
         }
     }
 }
