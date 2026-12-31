@@ -314,7 +314,15 @@ pub(crate) struct RuntimeStatsLatencyBucketDeltaReport {
 }
 
 #[derive(Debug, Serialize)]
+pub(crate) struct HostBlockDeviceIo {
+    pub(crate) read_bytes: u64,
+    pub(crate) written_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
 pub(crate) struct MountedRuntimeReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) linux_host_block_device_io: Option<HostBlockDeviceIo>,
     pub(crate) mounted_path: String,
     pub(crate) cache_root: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1789,6 +1797,7 @@ pub(crate) fn sample_report() -> BenchmarkReport {
         mounted_memory: None,
         mounted_portable_profile: None,
         mounted_runtime: Some(MountedRuntimeReport {
+            linux_host_block_device_io: None,
             mounted_path: "/mnt/studiofs-benchmark".to_string(),
             cache_root: r"D:\studiofs-bench\vol-123".to_string(),
             metadata_root: Some(r"D:\studiofs-bench".to_string()),

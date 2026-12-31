@@ -2837,6 +2837,8 @@ async fn run_epoch_finalization_until_shutdown<T>(
 
 struct MetricsState {
     io: Arc<io_observation::IoCounters>,
+    mac_reads: std::sync::OnceLock<io_observation::MacReads>,
+    win_reads: std::sync::OnceLock<io_observation::WinReads>,
     materialize_batch_stats: MaterializeBatchStats,
     ignored_entries: OrderedMutex<IgnoredEntryRegistry>,
     next_ignored_ino: AtomicU64,
@@ -3055,6 +3057,8 @@ impl MetricsState {
     fn new() -> Self {
         Self {
             io: Arc::default(),
+            mac_reads: Default::default(),
+            win_reads: Default::default(),
             materialize_batch_stats: MaterializeBatchStats::default(),
             ignored_entries: OrderedMutex::new(IgnoredEntryRegistry::default(), LockTier::Metrics),
             next_ignored_ino: AtomicU64::new(FIRST_IGNORED_INO),

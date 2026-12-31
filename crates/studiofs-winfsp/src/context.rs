@@ -1235,6 +1235,7 @@ impl StudioFsContext {
         ensure_winfsp_runtime_loaded()?;
         let default_sd = create_default_security_descriptor()?;
         let volume_label = load_volume_label(&vfs);
+        vfs.enable_winfsp_read_metrics();
         Ok(Self {
             vfs,
             volume_label,
@@ -1287,6 +1288,7 @@ impl StudioFsContext {
         let default_sd =
             create_default_security_descriptor().expect("default WinFSP security descriptor");
         let volume_label = load_volume_label(&vfs);
+        vfs.enable_winfsp_read_metrics();
         Self {
             vfs,
             volume_label,
@@ -2468,8 +2470,12 @@ impl AsyncFileSystemContext for StudioFsContext {
             if let Some(result) = runtime_stats_read {
                 return result;
             }
-            let _callback = async_callback_tracker.try_enter()?;
-            match vfs.read_into_fh(fh, ino, offset, buffer).await {
+            let admission = async_callback_tracker.try_enter();
+            vfs.record_winfsp_read_admission(callback_start.elapsed(), admission.is_ok());
+            let _callback = admission?;
+            let read = vfs.read_into_fh(fh, ino, offset, buffer).await;
+            let completed = Instant::now();
+            let result = match read {
                 Ok(n) => {
                     vfs.record_winfsp_read_callback_observability(n, callback_start.elapsed());
                     context.record_read_callback(n);
@@ -2483,7 +2489,13 @@ impl AsyncFileSystemContext for StudioFsContext {
                     debug!(ino, fh, offset, requested = buffer.len(), error = %e, "WinFSP read failed");
                     Err(vfs_to_winfsp_err(e))
                 }
-            }
+            };
+            vfs.record_winfsp_read_return(
+                completed.elapsed(),
+                callback_start.elapsed(),
+                result.as_ref().ok().copied(),
+            );
+            result
         }
     }
 
@@ -4540,6 +4552,11 @@ mod tests {
 
         assert_eq!(n, 8);
         assert_eq!(handle.read_callback_snapshot(), (1, 8));
+        let bridge = vfs.runtime_stats_snapshot().bridge.counters;
+        assert_eq!(bridge["winfsp_read_admitted"].value, 1);
+        assert_eq!(bridge["winfsp_read_returns"].value, 1);
+        assert_eq!(bridge["winfsp_read_return_bytes"].value, 8);
+        assert_eq!(bridge["winfsp_read_return_errors"].value, 0);
         let after = vfs.write_path_observability_snapshot().winfsp_callbacks;
         assert_eq!(after.read - before.read, 1);
         assert_eq!(after.read_bytes - before.read_bytes, 8);
@@ -4548,6 +4565,24 @@ mod tests {
             1,
             "handles that keep the OS cache count callback reads as cache misses"
         );
+
+        let read_eof = || {
+            let mut buffer = [0; 8];
+            ctx.rt.block_on(AsyncFileSystemContext::read_async(
+                &ctx,
+                &handle,
+                &mut buffer,
+                8,
+            ))
+        };
+        assert_eq!(read_eof().expect("EOF"), 0);
+        ctx.async_callback_tracker.close();
+        assert!(read_eof().is_err());
+        let bridge = vfs.runtime_stats_snapshot().bridge.counters;
+        assert_eq!(bridge["winfsp_read_admitted"].value, 2);
+        assert_eq!(bridge["winfsp_read_rejected"].value, 1);
+        assert_eq!(bridge["winfsp_read_returns"].value, 2);
+        assert_eq!(bridge["winfsp_read_return_bytes"].value, 8);
 
         ctx.spawn_wait({
             let vfs = vfs.clone();

@@ -2,9 +2,9 @@
 
 StudioFS exposes one cross-platform runtime stats schema for live performance
 readers and benchmark reports. Windows, macOS, and Linux producers should fill
-the same `RuntimeStatsSnapshot` shape from `studiofs-vfs`; platform-specific
-bridges may leave unavailable counters at zero, but must not rename counters by
-platform.
+the same `RuntimeStatsSnapshot` shape from `studiofs-vfs`; some legacy
+bridge counters default to zero. For new optional observations omit unsupported
+keys. A present zero means the producer observed no work of that kind.
 
 The current schema version is `1`.
 
@@ -352,8 +352,9 @@ retain their meanings.
   and `http_put_rejected_headers` counts other statuses before semantic checks.
   `http_put_submitted_bytes` sums request buffer lengths at dispatch, including
   retries, failures and cancellations. The transport owns upload streaming.
-  Actual streamed and peer-received bytes remain unknown. Connection acquisition,
-  reuse and precise object-to-request attribution are unavailable. GET body polling
+  Actual streamed and peer-received bytes remain unknown. Pool checkout,
+  request reuse and precise object-to-request attribution are unavailable.
+  See the connector observations below. GET body polling
   contributes `http_get_receive_ns` and `http_get_body_bytes`, including
   error responses and partial bodies. Stream EOF, stream error and drop before
   either are separate terminal observations. EOF precedes outer length and
@@ -370,3 +371,83 @@ retain their meanings.
   dispatch through synchronous data or error reply and buffer return.
   `linux_read_reply_calls`, `linux_read_reply_errors` and `linux_read_reply_ns`
   cover the data reply alone. The existing callback timer ends before reply.
+
+## Native read and transport observations (SFS-1365)
+
+Compare matching keys from two snapshots of the same producer. Missing keys
+in either snapshot mean unknown, including older producers. The adapters
+register their own zero counters at construction. Both exclude the synthetic
+stats file. Timing sums overlap with existing VFS and bridge durations.
+
+### Read handoff
+
+For ordinary reads in `studiofs-macfuse/src/adapter.rs::queue_read_reply`,
+`bridge.macfuse_read_admission_ns` runs from queue entry through dispatch
+and the byte-permit decision. `macfuse_read_admitted` counts permits and
+`macfuse_read_unadmitted` includes cancellation before acquisition and
+admission errors. The existing async diagnostics isolate contended permit
+waits. Invalid arguments rejected before dispatch are outside this population.
+
+`macfuse_read_reply_calls` and `macfuse_read_reply_ns` cover synchronous
+`Reply::read_buffer` or `Reply::error` through return. `macfuse_read_full_ns`
+starts at queue entry and ends at that same handoff. `macfuse_read_errno_replies`
+counts attempts to send an errno, including interruption. Independently,
+`macfuse_read_reply_errors` counts failed handoffs of either kind.
+`macfuse_read_reply_bytes` credits only successful data replies, including
+short replies at their actual length. A successful API return cannot prove
+application consumption. Fallback replies on task destruction are outside
+these explicit calls. SFS-1330 owns invalidation prequeue age, active-read
+barrier, producer wait, filtering, coalescing and notification delivery.
+
+In `studiofs-winfsp/src/context.rs::read_async`, `bridge.winfsp_read_admission_ns`
+covers callback entry through dispatch and the tracker decision. Counts are
+`winfsp_read_admitted` and `winfsp_read_rejected`. For admitted futures
+`winfsp_read_returns` counts results at the Rust return site,
+`winfsp_read_return_errors` counts errors and `winfsp_read_return_bytes`
+sums successful lengths. `winfsp_read_post_vfs_ns` begins when
+`read_into_fh` returns and `winfsp_read_full_ns` begins at callback entry.
+Both stop before returning the result to WinFSP. Rejected or dropped futures
+contribute no admitted return. The binding owns the subsequent response.
+Use existing `vfs_read.demand_*` for completed VFS work across callers.
+
+### New connection futures and PUT limits
+
+Each instrumented `object_io.read_pool_` or `write_pool_` publishes
+`http_connect_attempts`, `http_connect_successes`, `http_connect_errors`,
+`http_connect_cancelled` and `http_connect_ns`. The reqwest connector layer
+in `studiofs-data/src/http.rs::build_transport` times new connection futures
+through success, error or drop, including DNS and TLS where applicable.
+Connections can race with idle pool entries or serve multiple requests.
+Subtracting attempts from requests cannot establish reuse. Pool checkout
+and per-request reuse require an upstream pool assignment hook.
+
+OpenDAL's reqwest transport 0.59.5 constructs private `HttpBufferBody` in
+`ReqwestTransport::fetch`. `S3ResponseGuard::fetch` sees submitted buffers
+and headers only. Even a cancelled PUT may have reached a peer. Keep streamed,
+partial, retry-specific and peer byte totals unknown. A supported upstream
+body-frame observer could count frames consumed per attempt and on drop.
+Actual peer receipt needs separate receiver evidence. The loopback test
+checks a prefix and a manual retry without changing production retry policy.
+
+### Device and first write boundaries
+
+Mounted benchmark JSON optionally includes
+`mounted_runtime.linux_host_block_device_io.{read_bytes,written_bytes}`.
+The runner samples Linux whole-device sector counters around the measured
+profile, including its setup and teardown. It includes all visible devices
+with a device link and no lower block devices, across all processes. Virtual
+hardware may be present. This measures block-layer traffic. It cannot isolate
+the cache, infer media activity behind a controller or establish durability.
+Compare separately with logical cache work and process accounting.
+`benchmark_engine/device_io.rs` converts 512-byte sectors after matching
+disk sequence IDs. Empty sets, missing required data, over 256 entries,
+device changes, regressions and overflow omit the object. Other platforms
+omit it pending native device samplers with comparable scope.
+
+In `benchmark_engine/mounted.rs::write_deterministic_file_with_buffer`,
+Tokio's `File::poll_write` can return before its blocking write completes.
+The next write or final flush may observe completion later. Neither timestamps
+the first OS write. That field remains absent. A separate opt-in workload
+using an instrumented blocking writer, or external OS completion tracing,
+requires qualification before comparison. Keep the existing create, buffered
+acceptance, flush, sync and handle-drop samples separate.

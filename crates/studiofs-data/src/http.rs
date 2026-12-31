@@ -77,15 +77,21 @@ pub(crate) fn build_transport(
                 return attempt.error("S3 redirect would downgrade HTTPS to HTTP");
             }
             default_redirect.redirect(attempt)
+        }));
+    let client = if let Some(stats) = stats.clone() {
+        client.connector_layer(tower::util::MapFutureLayer::new(move |future| {
+            crate::observations::observe_connect(stats.clone(), future)
         }))
-        .build()
-        .map_err(|error| {
-            Error::new(
-                ErrorKind::ConfigInvalid,
-                "could not construct S3 HTTP client",
-            )
-            .set_source(error.without_url())
-        })?;
+    } else {
+        client
+    };
+    let client = client.build().map_err(|error| {
+        Error::new(
+            ErrorKind::ConfigInvalid,
+            "could not construct S3 HTTP client",
+        )
+        .set_source(error.without_url())
+    })?;
     Ok(HttpTransporter::new(S3ResponseGuard(
         ReqwestTransport::new(client),
         stats,
@@ -502,8 +508,85 @@ mod tests {
                 assert!(m[format!("http_{method}_headers_ns").as_str()] > 0);
             }
             assert_eq!(m["http_put_submitted_bytes"], 12);
+            assert_eq!(m.get("http_connect_attempts"), Some(&6));
+            assert_eq!(m.get("http_connect_successes"), Some(&6));
+            assert_eq!(m.get("http_connect_errors"), Some(&0));
+            assert_eq!(m.get("http_connect_cancelled"), Some(&0));
+            assert!(m["http_connect_ns"] > 0);
             assert_eq!(m["http_put_success_headers"], 1);
             assert_eq!(m["http_put_rejected_headers"], 1);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sfs1365_put_prefix_cancel_and_retry_on_reused_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let stats = std::sync::Arc::new(crate::observations::Observations::default());
+            let transport = build_transport(false, Some(stats.clone())).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let uri = format!("http://{}/", listener.local_addr().unwrap());
+            let put = |size: usize| {
+                transport.fetch(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri(&uri)
+                        .header(header::CONTENT_LENGTH, size)
+                        .body(Buffer::from(vec![7; size]))
+                        .unwrap(),
+                )
+            };
+            async fn receive(conn: &mut tokio::net::TcpStream, len: usize) {
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(conn.read_u8().await.unwrap());
+                }
+                let mut bytes = vec![0; len];
+                conn.read_exact(&mut bytes).await.unwrap();
+                assert!(bytes.iter().all(|&b| b == 7));
+            }
+            // Only the bytes read here are known to have reached the fixture.
+            let mut pending = Box::pin(put(1024 * 1024));
+            let prefix = async {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                receive(&mut conn, 17).await;
+                conn
+            };
+            let conn =
+                tokio::select! { c = prefix => c, _ = &mut pending => panic!("early response") };
+            drop(pending);
+            drop(conn);
+
+            let server = async {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                for code in ["503 Busy", "200 OK"] {
+                    receive(&mut conn, 5).await;
+                    conn.write_all(
+                        format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                }
+            };
+            let client = async {
+                for code in [503, 200] {
+                    let response = put(5).await.unwrap();
+                    assert_eq!(response.status(), code);
+                    read_bounded_body(response.into_body(), 0).await.unwrap();
+                }
+            };
+            tokio::join!(server, client);
+            let m = stats.snapshot();
+            assert_eq!(m["http_connect_attempts"], 2);
+            assert_eq!(m["http_put_attempts"], 3);
+            assert_eq!(m["http_put_submitted_bytes"], 1024 * 1024 + 10);
+            assert_eq!(m["http_put_header_cancelled"], 1);
+            assert_eq!(m["http_put_rejected_headers"], 1);
+            assert_eq!(m["http_put_success_headers"], 1);
+            assert!(!m.contains_key("http_put_streamed_bytes"));
+            assert!(!m.contains_key("http_connection_reuses"));
         })
         .await
         .unwrap();

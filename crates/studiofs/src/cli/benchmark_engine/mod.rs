@@ -5,6 +5,8 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+mod device_io;
 mod mounted;
 mod profiling;
 mod progress;

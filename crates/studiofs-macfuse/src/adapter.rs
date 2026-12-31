@@ -924,6 +924,7 @@ impl StudioVfsAdapter {
             .max(1)
             .min(u32::MAX as usize)
             .min(Semaphore::MAX_PERMITS) as u32;
+        vfs.enable_macfuse_read_metrics();
         let mount_uid = current_uid();
         vfs.set_native_trash_profile(studiofs_vfs::NativeTrashProfile::MacOs { uid: mount_uid });
         Self {
@@ -1859,6 +1860,7 @@ impl StudioVfsAdapter {
         size: u32,
         request: Request,
     ) {
+        let queued = Instant::now();
         let Ok(offset) = u64::try_from(offset) else {
             let _ = Reply::new(request).error(libc::EINVAL);
             return;
@@ -1879,10 +1881,23 @@ impl StudioVfsAdapter {
         self.runtime_handle.spawn(async move {
             let _task = task;
             let mut read_guard = AsyncReadTaskGuard::new(size, &state.shared, &state.vfs);
+            let observer =
+                (!state.vfs.is_runtime_stats_file_ino(ino)).then_some(state.vfs.as_ref());
+            let admission = |admitted| {
+                if let Some(vfs) = observer {
+                    vfs.record_macfuse_read_admission(queued.elapsed(), admitted);
+                }
+            };
             if cancellation.is_cancelled() {
+                admission(false);
                 read_guard.finish_with(AsyncReadOutcome::Canceled);
                 log_callback_error("read", MACFUSE_READ_INTERRUPTED_ERRNO);
-                let _ = Reply::new(request).error(MACFUSE_READ_INTERRUPTED_ERRNO);
+                reply_to_read(
+                    observer,
+                    request,
+                    Err(MACFUSE_READ_INTERRUPTED_ERRNO),
+                    queued,
+                );
                 return;
             }
             let _permit = match acquire_read_admission(
@@ -1893,8 +1908,12 @@ impl StudioVfsAdapter {
             )
             .await
             {
-                Ok(permit) => permit,
+                Ok(permit) => {
+                    admission(true);
+                    permit
+                }
                 Err(errno) => {
+                    admission(false);
                     let outcome = if errno == MACFUSE_READ_INTERRUPTED_ERRNO {
                         AsyncReadOutcome::Canceled
                     } else {
@@ -1911,7 +1930,7 @@ impl StudioVfsAdapter {
                             "macFUSE read admission returned error"
                         );
                     }
-                    let _ = Reply::new(request).error(errno);
+                    reply_to_read(observer, request, Err(errno), queued);
                     return;
                 }
             };
@@ -1932,7 +1951,7 @@ impl StudioVfsAdapter {
             {
                 Ok(bytes) => {
                     read_guard.finish_with(AsyncReadOutcome::Completed);
-                    let _ = Reply::new(request).read_buffer(&bytes);
+                    reply_to_read(observer, request, Ok(&bytes), queued);
                 }
                 Err(errno) => {
                     let outcome = if errno == MACFUSE_READ_INTERRUPTED_ERRNO {
@@ -1951,7 +1970,7 @@ impl StudioVfsAdapter {
                             "macFUSE read callback returned error"
                         );
                     }
-                    let _ = Reply::new(request).error(errno);
+                    reply_to_read(observer, request, Err(errno), queued);
                 }
             }
         });
@@ -5102,6 +5121,27 @@ fn macfuse_set_xattr_flags(name: &[u8], flags: u32) -> u32 {
     }
 }
 
+fn reply_to_read(
+    observer: Option<&StudioVfs>,
+    request: Request,
+    result: Result<&[u8], i32>,
+    queued: Instant,
+) {
+    let started = Instant::now();
+    let status = match result {
+        Ok(bytes) => Reply::new(request).read_buffer(bytes),
+        Err(errno) => Reply::new(request).error(errno),
+    };
+    if let Some(vfs) = observer {
+        vfs.record_macfuse_read_reply(
+            started.elapsed(),
+            queued.elapsed(),
+            result.ok().map(<[u8]>::len),
+            status.is_err(),
+        );
+    }
+}
+
 async fn acquire_read_admission<'a>(
     admission: &'a Semaphore,
     size: u32,
@@ -5140,6 +5180,34 @@ mod tests {
             .expect("create file");
         let adapter = StudioVfsAdapter::new(fixture.vfs(), fixture.runtime().handle().clone());
         (fixture, adapter, attr)
+    }
+
+    #[test]
+    fn sfs1365_reply_status_is_independent_of_read_result() {
+        use crate::low_level::ReplyTestSink;
+        let (_fixture, adapter, _) = file_flags_fixture_file("read-reply");
+        let request = || {
+            Request::from_raw_with_test_sink(
+                RequestCompletion::Error,
+                ReplyTestSink {
+                    error: |_, _| 0,
+                    standard: |_| -libc::EIO,
+                    none: |_| unreachable!(),
+                },
+            )
+        };
+        reply_to_read(Some(&adapter.vfs), request(), Ok(b"data"), Instant::now());
+        reply_to_read(
+            Some(&adapter.vfs),
+            request(),
+            Err(libc::EINTR),
+            Instant::now(),
+        );
+        let bridge = adapter.vfs.runtime_stats_snapshot().bridge.counters;
+        assert_eq!(bridge["macfuse_read_reply_calls"].value, 2);
+        assert_eq!(bridge["macfuse_read_reply_errors"].value, 1);
+        assert_eq!(bridge["macfuse_read_errno_replies"].value, 1);
+        assert_eq!(bridge["macfuse_read_reply_bytes"].value, 0);
     }
 
     #[test]

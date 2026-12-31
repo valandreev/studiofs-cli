@@ -12,6 +12,11 @@ macro_rules! counters {
     }
 }
 counters!(
+    http_connect_attempts,
+    http_connect_ns,
+    http_connect_successes,
+    http_connect_errors,
+    http_connect_cancelled,
     http_get_attempts,
     http_put_attempts,
     http_other_attempts,
@@ -157,4 +162,61 @@ async fn sfs1291_partial_body_is_not_completion() {
     assert_eq!(stats.snapshot()["http_get_body_bytes"], 3);
     assert_eq!(stats.snapshot()["http_get_body_dropped"], 1);
     assert_eq!(stats.snapshot()["http_get_body_eof"], 0);
+}
+
+/// Observe only new connection futures. Pool checkout and the assignment
+/// of a connection to a request happen outside this layer.
+pub(crate) fn observe_connect<T, E>(
+    stats: Arc<Observations>,
+    connect: impl Future<Output = Result<T, E>>,
+) -> impl Future<Output = Result<T, E>> {
+    struct Attempt {
+        stats: Arc<Observations>,
+        started: Instant,
+        success: Option<bool>,
+    }
+    impl Drop for Attempt {
+        fn drop(&mut self) {
+            self.stats
+                .http_connect_ns
+                .fetch_add(elapsed(self.started), Relaxed);
+            match self.success {
+                Some(true) => &self.stats.http_connect_successes,
+                Some(false) => &self.stats.http_connect_errors,
+                None => &self.stats.http_connect_cancelled,
+            }
+            .fetch_add(1, Relaxed);
+        }
+    }
+    stats.http_connect_attempts.fetch_add(1, Relaxed);
+    let mut attempt = Attempt {
+        stats,
+        started: Instant::now(),
+        success: None,
+    };
+    async move {
+        let result = connect.await;
+        attempt.success = Some(result.is_ok());
+        drop(attempt);
+        result
+    }
+}
+
+#[tokio::test]
+async fn sfs1365_connector_failure_and_abandonment() {
+    let stats = Arc::new(Observations::default());
+    assert_eq!(stats.snapshot()["http_connect_attempts"], 0);
+    drop(observe_connect(
+        stats.clone(),
+        std::future::pending::<Result<(), ()>>(),
+    ));
+    assert_eq!(
+        observe_connect(stats.clone(), std::future::ready(Err::<(), _>(7))).await,
+        Err(7)
+    );
+    let observed = stats.snapshot();
+    assert_eq!(observed["http_connect_attempts"], 2);
+    assert_eq!(observed["http_connect_errors"], 1);
+    assert_eq!(observed["http_connect_cancelled"], 1);
+    assert_eq!(observed["http_connect_successes"], 0);
 }

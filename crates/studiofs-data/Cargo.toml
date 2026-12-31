@@ -15,6 +15,7 @@ workspace = true
 reqsign-aws-v4.workspace = true
 reqsign-core.workspace = true
 reqwest.workspace = true
+tower = { version = "0.5", features = ["util"] }
 rustls.workspace = true
 webpki-roots.workspace = true
 studiofs-meta.workspace = true
