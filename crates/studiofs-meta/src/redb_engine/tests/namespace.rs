@@ -104,6 +104,7 @@ fn test_lookup_and_readdir_fall_back_to_base_when_no_local_overlay() {
     let looked = engine.lookup(ROOT_INO, b"base-only.txt").unwrap();
     assert_eq!(looked.ino, 77);
 
+    check_listing(&engine, 1, 0);
     let entries = engine.readdir(ROOT_INO).unwrap();
     assert!(entries.iter().any(|entry| entry.name == b"base-only.txt"));
 }
@@ -529,7 +530,86 @@ thread_local! {
     pub(super) static VISIBILITY_SETTINGS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static VISIBILITY_TABLE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static OVERLAY_DENTRY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static LISTING_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static LISTING_POINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PARENT_OVERLAY_DENTRY_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn check_listing(engine: &RedbMetaEngine, decoded: usize, points: usize) {
+    let view = engine.path_snapshot().unwrap();
+    let expected = view
+        .ordered_children(ROOT_INO, b"", "artist")
+        .unwrap()
+        .filter_map(|row| {
+            let row = row.unwrap();
+            row.attr.map(|attr| (row.name, attr.ino, attr.kind))
+        })
+        .collect::<Vec<_>>();
+    drop(view);
+    let tuples = |entries: Vec<DirEntry>| {
+        entries
+            .into_iter()
+            .map(|entry| (entry.name, entry.ino, entry.kind))
+            .collect::<Vec<_>>()
+    };
+    for write in [false, true] {
+        LISTING_DECODES.set(0);
+        LISTING_POINTS.set(0);
+        let entries = if write {
+            let txn = engine.begin_write_txn().unwrap();
+            let entries = RedbMetaEngine::readdir_merged_in_write_txn(&txn, ROOT_INO).unwrap();
+            txn.abort().unwrap();
+            entries
+        } else {
+            engine.readdir(ROOT_INO).unwrap()
+        };
+        assert_eq!(tuples(entries), expected);
+        assert_eq!(
+            (LISTING_DECODES.get(), LISTING_POINTS.get()),
+            (decoded, points)
+        );
+    }
+}
+
+#[test]
+fn listing_work_for_mirrored_and_mixed_frames() {
+    let source = temp_engine();
+    for i in 0..64 {
+        let name = format!("frame.{i:04}.exr");
+        let file = source
+            .create_file(ROOT_INO, name.as_bytes(), 0, 0, 0o644)
+            .unwrap();
+        mark_empty_file_published(&source, file.ino);
+    }
+    let engine = temp_engine();
+    engine
+        .import_snapshot(&source.export_snapshot().unwrap())
+        .unwrap();
+    check_listing(&engine, 64, 64);
+
+    let first = engine.lookup(ROOT_INO, b"frame.0000.exr").unwrap();
+    engine.link(first.ino, ROOT_INO, b"alternate.exr").unwrap();
+    engine.unlink(ROOT_INO, b"frame.0001.exr").unwrap();
+    engine
+        .create_dir(ROOT_INO, b"renders", 0, 0, 0o755)
+        .unwrap();
+    check_listing(&engine, 66, 65);
+
+    for i in 2..50 {
+        let name = format!("frame.{i:04}.exr");
+        engine
+            .rename(
+                ROOT_INO,
+                name.as_bytes(),
+                ROOT_INO,
+                format!("take.{i:04}.exr").as_bytes(),
+            )
+            .unwrap();
+    }
+    engine
+        .rename(ROOT_INO, b"take.0002.exr", ROOT_INO, b"frame.0050.exr")
+        .unwrap();
+    check_listing(&engine, 114, 64);
 }
 
 #[test]
