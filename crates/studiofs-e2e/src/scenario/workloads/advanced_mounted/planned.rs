@@ -74,6 +74,9 @@ pub(in crate::scenario) fn write_planned_catchup_diagnostics(
 
 pub(in crate::scenario) fn planned_large_history_summary() -> LargeHistorySummary {
     LargeHistorySummary {
+        sampled_cold_applied_rows: None,
+        fixture_seed_ms: None,
+        cold_live_ms: None,
         mutation_count: LARGE_HISTORY_MUTATION_COUNT + 1,
         remote_visible_mutations: LARGE_HISTORY_MUTATION_COUNT + 1,
         initial_mutation_count: LARGE_HISTORY_INITIAL_MUTATION_COUNT,
@@ -171,54 +174,20 @@ pub(in crate::scenario) fn write_invalidation_dropout_diagnostics(
 }
 
 pub(in crate::scenario) fn planned_long_history_summary() -> LongHistorySummary {
-    let overwrite_target = format!(
-        "{}/{}",
-        AdvancedMountedKind::ColdObserverLongHistory.path_root(),
-        COLD_OBSERVER_OVERWRITE_TARGET
-    );
-    let final_payload = cold_observer_planned_payload("overwrite_v2", &overwrite_target);
-    LongHistorySummary {
-        bounded_operation_count: planned_advanced_mounted_operations(
-            AdvancedMountedKind::ColdObserverLongHistory,
-            Instant::now(),
-        )
-        .len(),
-        expected_present_paths: vec![
-            "cold-observer/renamed-final.txt".to_string(),
-            "cold-observer/overwrite-target.txt".to_string(),
-            "cold-observer/append-target.txt".to_string(),
-            "cold-observer/nested/child.txt".to_string(),
-        ],
-        expected_absent_paths: vec![
-            "cold-observer/delete-target.txt".to_string(),
-            "cold-observer/rename-source.txt".to_string(),
-        ],
-        final_checksum_sha256: bytes_sha256(&final_payload),
-    }
+    planned_history(AdvancedMountedKind::ColdObserverLongHistory)
 }
 
 pub(in crate::scenario) fn planned_stale_remount_long_history_summary() -> LongHistorySummary {
-    let root = AdvancedMountedKind::StaleRemountColdDiscoverCatchup.path_root();
-    let overwrite_target = format!("{root}/{COLD_OBSERVER_OVERWRITE_TARGET}");
-    let final_payload = cold_observer_planned_payload("overwrite_v2", &overwrite_target);
-    LongHistorySummary {
-        bounded_operation_count: planned_advanced_mounted_operations(
-            AdvancedMountedKind::StaleRemountColdDiscoverCatchup,
-            Instant::now(),
-        )
-        .len(),
-        expected_present_paths: vec![
-            format!("{root}/{COLD_OBSERVER_RENAME_DEST}"),
-            format!("{root}/{COLD_OBSERVER_OVERWRITE_TARGET}"),
-            format!("{root}/{COLD_OBSERVER_APPEND_TARGET}"),
-            format!("{root}/{COLD_OBSERVER_NESTED_FILE}"),
-        ],
-        expected_absent_paths: vec![
-            format!("{root}/{COLD_OBSERVER_DELETE_TARGET}"),
-            format!("{root}/{COLD_OBSERVER_RENAME_SOURCE}"),
-        ],
-        final_checksum_sha256: bytes_sha256(&final_payload),
-    }
+    planned_history(AdvancedMountedKind::StaleRemountColdDiscoverCatchup)
+}
+
+fn planned_history(kind: AdvancedMountedKind) -> LongHistorySummary {
+    expected_history(
+        kind.path_root(),
+        planned_advanced_mounted_operations(kind, Instant::now()).len(),
+        kind == AdvancedMountedKind::StaleRemountColdDiscoverCatchup,
+        cold_observer_planned_payload,
+    )
 }
 
 pub(in crate::scenario) fn cold_observer_planned_payload(

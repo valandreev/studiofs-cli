@@ -34,6 +34,7 @@ pub(in crate::scenario) fn finish_advanced_mounted(
         symlink_attributes,
         large_history,
     } = input;
+    let validation_started = Instant::now();
     let mounts = clients
         .iter()
         .map(|client| ClientMount::new(client.name.clone(), client.mount_point.clone()))
@@ -105,6 +106,13 @@ pub(in crate::scenario) fn finish_advanced_mounted(
         invalidation_dropout,
         symlink_attributes,
         large_history,
+        final_validation_ms: matches!(
+            kind,
+            AdvancedMountedKind::ColdObserverLongHistory
+                | AdvancedMountedKind::StaleRemountColdDiscoverCatchup
+                | AdvancedMountedKind::LargeHistoryColdBootstrap
+        )
+        .then(|| elapsed_millis_u64(validation_started)),
     };
     write_advanced_mounted_summary(context, kind, &summary)?;
     Ok(summary)
@@ -166,63 +174,117 @@ pub(in crate::scenario) fn expected_absent_paths_for(
     }
 }
 
+// Derive final bytes from write inputs only. Rename retains the source payload.
+pub(super) fn expected_history(
+    root: &str,
+    bounded_operation_count: usize,
+    stale: bool,
+    payload: impl Fn(&str, &str) -> Vec<u8>,
+) -> LongHistorySummary {
+    let path = |name: &str| format!("{root}/{name}");
+    let mut expected_files = std::collections::BTreeMap::new();
+    let mut expected_present_paths = Vec::new();
+    let mut add = |name: &str, label: &str, source: &str| {
+        let bytes = payload(label, &path(source));
+        expected_present_paths.push(path(name));
+        expected_files.insert(path(name), HistoryFile::from_bytes(&bytes));
+    };
+    add(
+        COLD_OBSERVER_RENAME_DEST,
+        "rename_source",
+        COLD_OBSERVER_RENAME_SOURCE,
+    );
+    add(
+        COLD_OBSERVER_OVERWRITE_TARGET,
+        "overwrite_v2",
+        COLD_OBSERVER_OVERWRITE_TARGET,
+    );
+    add(
+        COLD_OBSERVER_APPEND_TARGET,
+        "append",
+        COLD_OBSERVER_APPEND_TARGET,
+    );
+    add(
+        COLD_OBSERVER_NESTED_FILE,
+        "nested_child",
+        COLD_OBSERVER_NESTED_FILE,
+    );
+    if stale {
+        add("baseline.txt", "initial_baseline", "baseline.txt");
+    }
+    LongHistorySummary {
+        bounded_operation_count,
+        workload_ms: None,
+        initial_media: HistoryFile::from_bytes(&payload(
+            "overwrite_v1",
+            &path(COLD_OBSERVER_OVERWRITE_TARGET),
+        )),
+        expected_present_paths,
+        expected_absent_paths: vec![
+            path(COLD_OBSERVER_DELETE_TARGET),
+            path(COLD_OBSERVER_RENAME_SOURCE),
+        ],
+        final_checksum_sha256: expected_files[&path(COLD_OBSERVER_OVERWRITE_TARGET)]
+            .sha256
+            .clone(),
+        expected_files,
+        expected_directories: vec![root.to_owned(), path("nested")],
+    }
+}
+
 pub(in crate::scenario) fn validate_long_history_snapshots(
     snapshots: &[crate::mounted_tree::MountedTreeSnapshot],
     history: &LongHistorySummary,
 ) -> LongHistoryValidation {
+    use crate::mounted_tree::TreeEntryKind;
     let mut missing_present_paths = Vec::new();
     let mut unexpected_present_paths = Vec::new();
     let mut checksum_mismatches = Vec::new();
-    let checksum_path = long_history_checksum_path(history);
-
     for snapshot in snapshots {
-        let entries_by_path: std::collections::HashMap<_, _> = snapshot
-            .entries
-            .iter()
-            .map(|entry| (entry.path.as_str(), entry))
-            .collect();
-        for expected_path in &history.expected_present_paths {
-            let Some(entry) = entries_by_path.get(expected_path.as_str()) else {
-                missing_present_paths.push(format!("{}:{expected_path}", snapshot.client));
-                continue;
-            };
-            if checksum_path.as_deref() == Some(expected_path.as_str())
-                && entry.checksum_sha256.as_deref() != Some(history.final_checksum_sha256.as_str())
-            {
-                checksum_mismatches.push(format!(
-                    "{}:{expected_path}: expected {}, got {}",
-                    snapshot.client,
-                    history.final_checksum_sha256,
-                    entry.checksum_sha256.as_deref().unwrap_or("<missing>")
-                ));
+        let mut remaining = history
+            .expected_files
+            .keys()
+            .chain(&history.expected_directories)
+            .collect::<std::collections::BTreeSet<_>>();
+        for entry in &snapshot.entries {
+            let path = &entry.path;
+            if !remaining.remove(path) {
+                unexpected_present_paths.push(format!("{}:{path}", snapshot.client));
+            } else if let Some(expected) = history.expected_files.get(path) {
+                if entry.entry_type != TreeEntryKind::File
+                    || entry.size != Some(expected.size)
+                    || entry.checksum_sha256.as_ref() != Some(&expected.sha256)
+                {
+                    checksum_mismatches.push(format!(
+                        "{}:{path}: expected file {} {}, got {:?} {:?} {:?}",
+                        snapshot.client,
+                        expected.size,
+                        expected.sha256,
+                        entry.entry_type,
+                        entry.size,
+                        entry.checksum_sha256
+                    ));
+                }
+            } else if entry.entry_type != TreeEntryKind::Directory {
+                missing_present_paths.push(format!("{}:{path} (directory)", snapshot.client));
             }
         }
-        for absent_path in &history.expected_absent_paths {
-            if entries_by_path.contains_key(absent_path.as_str()) {
-                unexpected_present_paths.push(format!("{}:{absent_path}", snapshot.client));
-            }
-        }
+        missing_present_paths.extend(
+            remaining
+                .into_iter()
+                .map(|path| format!("{}:{path}", snapshot.client)),
+        );
     }
-
     LongHistoryValidation {
-        matched: missing_present_paths.is_empty()
+        matched: !snapshots.is_empty()
+            && !history.expected_files.is_empty()
+            && missing_present_paths.is_empty()
             && unexpected_present_paths.is_empty()
             && checksum_mismatches.is_empty(),
         missing_present_paths,
         unexpected_present_paths,
         checksum_mismatches,
     }
-}
-
-pub(in crate::scenario) fn long_history_checksum_path(
-    history: &LongHistorySummary,
-) -> Option<String> {
-    history
-        .expected_present_paths
-        .iter()
-        .find(|path| path.ends_with(COLD_OBSERVER_OVERWRITE_TARGET))
-        .cloned()
-        .or_else(|| history.expected_present_paths.first().cloned())
 }
 
 pub(in crate::scenario) fn planned_advanced_mounted_operations(
@@ -326,6 +388,11 @@ pub(in crate::scenario) fn planned_advanced_mounted_operations(
                 "client-c",
                 "initial_baseline",
                 "stale-remount-cold-discover/baseline.txt",
+            ),
+            (
+                "client-c",
+                "initial_media",
+                "stale-remount-cold-discover/overwrite-target.txt",
             ),
             ("client-c", "stale_client_unmount", "client-c"),
             (
@@ -496,4 +563,34 @@ pub(in crate::scenario) struct SparseRangeSpec {
 pub(in crate::scenario) struct SparseHoleSpec {
     pub(in crate::scenario) offset: u64,
     pub(in crate::scenario) len: usize,
+}
+
+#[test]
+fn sfs1344_identical_wrong_rename_is_not_correct() {
+    use crate::mounted_tree::{compare_snapshots, snapshot_client_tree};
+    let temp = studiofs_test_support::workspace_target_tempdir("history-");
+    let history = planned_long_history_summary();
+    for (path, label) in history.expected_present_paths.iter().zip([
+        "rename_source",
+        "overwrite_v2",
+        "append",
+        "nested_child",
+    ]) {
+        let file = temp.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let source = path.replace(COLD_OBSERVER_RENAME_DEST, COLD_OBSERVER_RENAME_SOURCE);
+        fs::write(file, cold_observer_planned_payload(label, &source)).unwrap();
+    }
+    let snapshots = || {
+        ["client-a", "client-d"].map(|client| snapshot_client_tree(client, temp.path()).unwrap())
+    };
+    assert!(validate_long_history_snapshots(&snapshots(), &history).matched);
+    fs::write(
+        temp.path().join(&history.expected_present_paths[0]),
+        b"wrong",
+    )
+    .unwrap();
+    let peers = snapshots();
+    assert!(compare_snapshots(&peers).converged);
+    assert!(!validate_long_history_snapshots(&peers, &history).matched);
 }

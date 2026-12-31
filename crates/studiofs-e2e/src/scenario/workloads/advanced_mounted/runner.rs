@@ -216,6 +216,7 @@ pub(in crate::scenario) fn write_advanced_mounted_plan_artifacts(
         .map(|name| (*name).to_string())
         .collect::<Vec<_>>();
     let summary = AdvancedMountedSummary {
+        final_validation_ms: None,
         scenario: kind.name().to_string(),
         bootstrap: None,
         clients: kind.client_names().len(),
@@ -512,6 +513,7 @@ pub(in crate::scenario) fn run_cold_observer_long_history_body(
         discovered_after_history: true,
     };
 
+    long_history.workload_ms = Some(elapsed_millis_u64(started));
     finish_advanced_mounted(
         context,
         AdvancedMountedKind::ColdObserverLongHistory,
@@ -581,7 +583,10 @@ pub(in crate::scenario) fn run_stale_remount_cold_discover_body(
         .find(|client| client.name == "client-c")
         .ok_or_else(|| ScenarioError::Io(io::Error::other("missing stale remount client-c")))?;
     let baseline_path = isolation.path("baseline.txt");
-    let baseline_payload = isolation.payload("initial_baseline", &baseline_path, "baseline");
+    let payload = history_payload(context.seed, &isolation);
+    let baseline_payload = payload("initial_baseline", &baseline_path);
+    let media_path = isolation.path(COLD_OBSERVER_OVERWRITE_TARGET);
+    let initial_media = payload("overwrite_v1", &media_path);
     operations.push(timed_cold_observer_helper_fs_op(
         context,
         started,
@@ -595,17 +600,33 @@ pub(in crate::scenario) fn run_stale_remount_cold_discover_body(
         Some(&baseline_payload),
         None,
     )?);
+    operations.push(timed_cold_observer_helper_fs_op(
+        context,
+        started,
+        2,
+        stale_client,
+        "initial_media",
+        "create-barrier-sync",
+        &media_path,
+        &media_path,
+        HOTSPOT_CHURN_OPERATION_TIMEOUT,
+        Some(&initial_media),
+        None,
+    )?);
     write_namespace_collision_operations(context, &operations)?;
     wait_for_mounted_initial_payloads_until(
         &initial_clients,
-        &[(&baseline_path, baseline_payload.as_slice())],
+        &[
+            (&baseline_path, baseline_payload.as_slice()),
+            (&media_path, &initial_media),
+        ],
         Instant::now() + ADVANCED_MOUNTED_CONVERGENCE_TIMEOUT,
         ADVANCED_MOUNTED_CONVERGENCE_POLL_INTERVAL,
         "stale remount initial baseline",
     )?;
     operations.push(required_op(
         started,
-        2,
+        3,
         stale_client,
         "stale_client_unmount",
         "client-c",
@@ -619,7 +640,7 @@ pub(in crate::scenario) fn run_stale_remount_cold_discover_body(
         .filter(|client| STALE_REMOUNT_WARM_WRITER_NAMES.contains(&client.name.as_str()))
         .cloned()
         .collect::<Vec<_>>();
-    let (mut warm_history, long_history) = run_stale_remount_warm_history(
+    let (mut warm_history, mut long_history) = run_stale_remount_warm_history(
         context,
         started,
         &warm_clients,
@@ -666,6 +687,7 @@ pub(in crate::scenario) fn run_stale_remount_cold_discover_body(
         .into_iter()
         .cloned()
         .collect::<Vec<_>>();
+    long_history.bounded_operation_count = operations.len();
     let catchup = CatchupSummary {
         warm_writers: STALE_REMOUNT_WARM_WRITER_NAMES
             .iter()
@@ -678,6 +700,7 @@ pub(in crate::scenario) fn run_stale_remount_cold_discover_body(
         final_validation_result: "mounted_tree_convergence".to_string(),
     };
     write_catchup_diagnostics(context, &catchup)?;
+    long_history.workload_ms = Some(elapsed_millis_u64(started));
     finish_advanced_mounted(
         context,
         AdvancedMountedKind::StaleRemountColdDiscoverCatchup,
@@ -1029,6 +1052,40 @@ fn append_large_history_record(
     Ok(())
 }
 
+// Status can skip pages and repeat ranges across restart. Only count completed
+// pages covered by the cold cursor. Withhold the sum for overlapping ranges.
+#[derive(Default)]
+struct AppliedPages(std::collections::BTreeMap<(u64, u64), u64>);
+
+impl AppliedPages {
+    fn observe(&mut self, sample: &LargeHistoryStatusSample) {
+        if let Some(page) = &sample.last_page
+            && let (Some(start), Some(end), Some(applied)) = (
+                page.first_batch_version,
+                page.last_batch_version,
+                sample.local_applied_version,
+            )
+            && start <= end
+            && end <= applied
+        {
+            self.0.insert((start, end), page.event_count);
+        }
+    }
+
+    fn sampled_rows(&self) -> Option<u64> {
+        let mut previous = None;
+        let mut rows = 0_u64;
+        for (&(start, end), count) in &self.0 {
+            if previous.is_some_and(|last| last >= start) {
+                return None;
+            }
+            previous = Some(end);
+            rows = rows.checked_add(*count)?;
+        }
+        previous.map(|_| rows)
+    }
+}
+
 fn update_large_history_page_totals(
     pages: &mut Vec<LargeHistoryPageSample>,
     seen_pages: &mut HashSet<(Option<u64>, Option<u64>)>,
@@ -1091,7 +1148,7 @@ pub(in crate::scenario) fn run_large_history_cold_bootstrap_body(
         &volume_name,
     );
     let started = Instant::now();
-    let _fixture =
+    let fixture =
         seed_large_history_fixture(config, &volume_name, &isolation.root, &context.scenario_dir)?;
     let catchup_overrides = large_history_catchup_overrides()?;
     // The warm client also replays the moving head; a default 64-batch page
@@ -1202,6 +1259,7 @@ pub(in crate::scenario) fn run_large_history_cold_bootstrap_body(
     )?);
 
     let cold_catchup_deadline = Instant::now() + LARGE_HISTORY_CONVERGENCE_TIMEOUT;
+    let mut applied_pages = AppliedPages::default();
     let mut applied_version_progression = Vec::new();
     let mut checkpoint_version = None;
     let mut checkpoint_payload_bytes = None;
@@ -1241,6 +1299,7 @@ pub(in crate::scenario) fn run_large_history_cold_bootstrap_body(
             if let Some(applied) = sample.local_applied_version {
                 applied_version_progression.push(applied);
             }
+            applied_pages.observe(&sample);
             update_large_history_page_totals(&mut pages, &mut seen_pages, &sample);
             saw_catching_up |= sample.lifecycle == "CatchingUp";
 
@@ -1263,6 +1322,7 @@ pub(in crate::scenario) fn run_large_history_cold_bootstrap_body(
                 if let Some(applied) = pre_restart_sample.local_applied_version {
                     applied_version_progression.push(applied);
                 }
+                applied_pages.observe(&pre_restart_sample);
                 update_large_history_page_totals(&mut pages, &mut seen_pages, &pre_restart_sample);
                 if pre_restart_sample.lifecycle != "CatchingUp" {
                     return Err(ScenarioError::Io(io::Error::other(format!(
@@ -1303,6 +1363,7 @@ pub(in crate::scenario) fn run_large_history_cold_bootstrap_body(
         .transpose();
     monitor_result?;
     replay_gate_result?;
+    let cold_live_ms = elapsed_millis_u64(started);
     let reached_live = true;
     let moving_head_mutation_count = LARGE_HISTORY_MOVING_HEAD_MUTATION_COUNT;
     let mutation_count = LARGE_HISTORY_INITIAL_MUTATION_COUNT + moving_head_mutation_count + 1;
@@ -1364,6 +1425,7 @@ pub(in crate::scenario) fn run_large_history_cold_bootstrap_body(
             if let Some(applied) = cold_status.local_applied_version {
                 applied_version_progression.push(applied);
             }
+            applied_pages.observe(&cold_status);
             update_large_history_page_totals(&mut pages, &mut seen_pages, &cold_status);
             moving_head_observed = large_history_remote_head_caught_up(
                 moving_head_baseline,
@@ -1387,6 +1449,9 @@ pub(in crate::scenario) fn run_large_history_cold_bootstrap_body(
 
     write_namespace_collision_operations(context, &operations)?;
     let large_history = LargeHistorySummary {
+        sampled_cold_applied_rows: applied_pages.sampled_rows(),
+        fixture_seed_ms: Some(fixture.elapsed_ms),
+        cold_live_ms: Some(cold_live_ms),
         mutation_count,
         // The post-writer marker barrier plus stable-head catch-up confirms the expected
         // workload is remotely visible; status does not expose an exact operation counter.
@@ -1449,6 +1514,24 @@ pub(in crate::scenario) fn run_large_history_cold_bootstrap_body(
     )
 }
 
+fn history_payload(seed: u64, isolation: &ScenarioIsolation) -> impl Fn(&str, &str) -> Vec<u8> {
+    move |label, path| match label {
+        "initial_baseline" => isolation.payload(label, path, "baseline"),
+        "overwrite_v1" | "overwrite_v2" => {
+            // Cross two snapshot buffers, then shrink through the old EOF.
+            let first = label == "overwrite_v1";
+            let mut state = seed ^ if first { 1 } else { 2 };
+            (0..if first { 131_073 } else { 131_071 })
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (state >> 56) as u8
+                })
+                .collect()
+        }
+        _ => isolation.payload(label, path, label),
+    }
+}
+
 pub(in crate::scenario) fn run_stale_remount_warm_history(
     context: &ScenarioContext,
     started: Instant,
@@ -1465,7 +1548,7 @@ pub(in crate::scenario) fn run_stale_remount_warm_history(
     let overwrite_target = isolation.path(COLD_OBSERVER_OVERWRITE_TARGET);
     let append_target = isolation.path(COLD_OBSERVER_APPEND_TARGET);
     let nested_file = isolation.path(COLD_OBSERVER_NESTED_FILE);
-    let payload = |label: &str, path: &str| isolation.payload(label, path, label);
+    let payload = history_payload(context.seed, isolation);
     let rename_payload = payload("rename_source", &rename_source);
     let append_payload_bytes = payload("append", &append_target);
     let nested_payload = payload("nested_child", &nested_file);
@@ -1578,17 +1661,7 @@ pub(in crate::scenario) fn run_stale_remount_warm_history(
     )?;
     Ok((
         operations,
-        LongHistorySummary {
-            bounded_operation_count,
-            expected_present_paths: vec![
-                rename_dest,
-                overwrite_target.clone(),
-                append_target,
-                nested_file,
-            ],
-            expected_absent_paths: vec![delete_target, rename_source],
-            final_checksum_sha256: bytes_sha256(&final_payload),
-        },
+        expected_history(&isolation.root, bounded_operation_count, true, payload),
     ))
 }
 
@@ -1607,7 +1680,7 @@ pub(in crate::scenario) fn run_cold_observer_warm_history(
     let append_target = isolation.path(COLD_OBSERVER_APPEND_TARGET);
     let nested_file = isolation.path(COLD_OBSERVER_NESTED_FILE);
 
-    let payload = |label: &str, path: &str| isolation.payload(label, path, label);
+    let payload = history_payload(context.seed, isolation);
     let nested_payload = payload("nested_child", &nested_file);
     for (order, (client_index, operation, path, log_path, action)) in (1..).zip([
         (0, "mkdir", nested_dir.clone(), nested_dir.clone(), None),
@@ -1740,17 +1813,7 @@ pub(in crate::scenario) fn run_cold_observer_warm_history(
     let bounded_operation_count = operations.len();
     Ok((
         operations,
-        LongHistorySummary {
-            bounded_operation_count,
-            expected_present_paths: vec![
-                rename_dest,
-                overwrite_target.clone(),
-                append_target,
-                nested_file,
-            ],
-            expected_absent_paths: vec![delete_target, rename_source],
-            final_checksum_sha256: bytes_sha256(&final_payload),
-        },
+        expected_history(&isolation.root, bounded_operation_count, false, payload),
     ))
 }
 
@@ -2386,6 +2449,44 @@ mod tests {
             .unwrap();
 
         assert_eq!(page.response_bytes, 1_946);
+    }
+
+    #[test]
+    fn sfs1344_seed_stabilizes_media_across_isolated_runs() {
+        let make = |seed, root: &str| {
+            let isolation = ScenarioIsolation {
+                root: root.into(),
+                payload_marker: root.into(),
+            };
+            expected_history(root, 12, true, history_payload(seed, &isolation))
+        };
+        let a = make(1344, "a");
+        let b = make(1344, "b");
+        assert_eq!(a.initial_media.size, 131_073);
+        assert_eq!(a.initial_media, b.initial_media);
+        assert_eq!(a.final_checksum_sha256, b.final_checksum_sha256);
+        assert_ne!(
+            a.final_checksum_sha256,
+            make(1345, "a").final_checksum_sha256
+        );
+    }
+
+    #[test]
+    fn sfs1344_inflight_page_is_not_applied_replay() {
+        let sample = parse_large_history_status(
+            "Lifecycle: CatchingUp\nLocal applied/target: 51/52\nCurrent page: 52..52 (1 batch, 1 event, 1 KiB, more=false, query=0.000ms, apply=0.000ms, total=0.000ms)\n",
+        ).unwrap();
+        let mut pages = AppliedPages::default();
+        pages.observe(&sample);
+        assert_eq!(pages.sampled_rows(), None);
+        let mut completed = sample;
+        completed.last_page = completed.current_page.take();
+        pages.observe(&completed);
+        assert_eq!(pages.sampled_rows(), None);
+        completed.local_applied_version = Some(52);
+        pages.observe(&completed);
+        pages.observe(&completed);
+        assert_eq!(pages.sampled_rows(), Some(1));
     }
 
     #[test]

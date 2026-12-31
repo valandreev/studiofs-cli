@@ -1042,7 +1042,7 @@ fn relative_path(root: &Path, path: &Path) -> Result<String, MountedTreeError> {
 }
 
 /// Computes a lower-case SHA-256 checksum for file contents.
-fn file_sha256(path: &Path) -> Result<String, MountedTreeError> {
+pub(crate) fn file_sha256(path: &Path) -> Result<String, MountedTreeError> {
     let mut file = File::open(path).map_err(|source| io_error(path, source))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; READ_BUFFER_BYTES];

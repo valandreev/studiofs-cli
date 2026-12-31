@@ -626,6 +626,7 @@ fn advanced_mounted_validate_rejects_failed_long_history_oracle() {
         .join(MOUNTED_STALE_REMOUNT_COLD_DISCOVER_CATCHUP_CONVERGENCE);
     std::fs::create_dir_all(&scenario_dir).unwrap();
     let summary = AdvancedMountedSummary {
+        final_validation_ms: None,
         scenario: MOUNTED_STALE_REMOUNT_COLD_DISCOVER_CATCHUP_CONVERGENCE.to_string(),
         bootstrap: None,
         clients: 4,
@@ -648,12 +649,7 @@ fn advanced_mounted_validate_rejects_failed_long_history_oracle() {
         lww_oracle: None,
         sparse_ranges: None,
         cold_observer: None,
-        long_history: Some(LongHistorySummary {
-            bounded_operation_count: 11,
-            expected_present_paths: vec!["missing.txt".to_string()],
-            expected_absent_paths: Vec::new(),
-            final_checksum_sha256: "bad-checksum".to_string(),
-        }),
+        long_history: Some(planned_stale_remount_long_history_summary()),
         long_history_validation: Some(LongHistoryValidation {
             matched: false,
             missing_present_paths: vec!["client-a:missing.txt".to_string()],
@@ -829,4 +825,55 @@ fn mounted_smoke_reports_unmount_error_when_body_also_fails() {
     ));
     assert!(message.contains("requires at least 3 clients"));
     assert!(message.contains("umount failed"));
+}
+
+#[test]
+fn sfs1344_warm_history_checks_media_eof_and_namespace() {
+    let temp = studiofs_test_support::workspace_target_tempdir("history-");
+    let mount = temp.path().join("mount");
+    fs::create_dir_all(&mount).unwrap();
+    let context = ScenarioContext {
+        run_id: "history".into(),
+        seed: 1344,
+        sandbox: temp.path().to_owned(),
+        scenario_dir: temp.path().join("scenario"),
+        client_controller_config: None,
+    };
+    fs::create_dir_all(&context.scenario_dir).unwrap();
+    let clients = STALE_REMOUNT_WARM_WRITER_NAMES
+        .iter()
+        .map(|name| client_spec_for(&context.sandbox, "projectfs", name, mount.clone()))
+        .collect::<Vec<_>>();
+    let isolation = test_isolation("history");
+    let baseline = isolation.path("baseline.txt");
+    fs::create_dir_all(mount.join(&isolation.root)).unwrap();
+    fs::write(
+        mount.join(&baseline),
+        isolation.payload("initial_baseline", &baseline, "baseline"),
+    )
+    .unwrap();
+    let media = mount.join(isolation.path(COLD_OBSERVER_OVERWRITE_TARGET));
+    fs::write(&media, vec![0; 131_073]).unwrap();
+    let (_, history) =
+        run_stale_remount_warm_history(&context, Instant::now(), &clients, &isolation, 3, &[])
+            .unwrap();
+    let check = || {
+        validate_long_history_snapshots(
+            &[crate::mounted_tree::snapshot_client_tree("client-c", &mount).unwrap()],
+            &history,
+        )
+        .matched
+    };
+    assert!(check());
+    let bytes = fs::read(&media).unwrap();
+    assert_eq!(bytes.len(), 131_071);
+    let mut wrong = bytes.clone();
+    *wrong.last_mut().unwrap() ^= 1;
+    fs::write(&media, &wrong).unwrap();
+    assert!(!check());
+    fs::write(&media, &bytes[..bytes.len() - 1]).unwrap();
+    assert!(!check());
+    fs::write(&media, &bytes).unwrap();
+    fs::write(mount.join("history/extra"), []).unwrap();
+    assert!(!check());
 }

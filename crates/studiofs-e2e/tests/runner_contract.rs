@@ -900,6 +900,9 @@ fn stale_remount_cold_discover_disabled_run_writes_reproducible_artifacts() {
         .path()
         .join("e2e-runs")
         .join("stale-remount-cold-discover-contract-run");
+    let validation = read_json(sandbox.join("artifacts/scenarios/mounted-stale-remount-cold-discover-catchup-convergence/validation.json"));
+    assert_eq!(validation["performance_evidence"]["execution"], "plan_only");
+    assert!(validation["performance_evidence"]["final_validation_ms"].is_null());
     let summary = read_json(sandbox.join(
         "artifacts/scenarios/mounted-stale-remount-cold-discover-catchup-convergence/stale-remount-cold-discover-summary.json",
     ));
@@ -919,7 +922,7 @@ fn stale_remount_cold_discover_disabled_run_writes_reproducible_artifacts() {
     assert_eq!(summary["catchup"]["cold_discover_client"], "client-d");
     assert_eq!(summary["catchup"]["stale_remount_after_history"], true);
     assert_eq!(summary["catchup"]["cold_discover_after_history"], true);
-    assert_eq!(summary["long_history"]["bounded_operation_count"], 11);
+    assert_eq!(summary["long_history"]["bounded_operation_count"], 12);
 
     let operations = fs::read_to_string(sandbox.join(
         "artifacts/scenarios/mounted-stale-remount-cold-discover-catchup-convergence/operations.ndjson",
@@ -927,6 +930,7 @@ fn stale_remount_cold_discover_disabled_run_writes_reproducible_artifacts() {
     .unwrap();
     for expected in [
         "initial_baseline",
+        "initial_media",
         "stale_client_unmount",
         "create",
         "delete",
@@ -982,6 +986,11 @@ fn cold_observer_long_history_disabled_run_writes_reproducible_artifacts() {
         .path()
         .join("e2e-runs")
         .join("cold-observer-contract-run");
+    let validation = read_json(sandbox.join(
+        "artifacts/scenarios/mounted-cold-observer-long-history-convergence/validation.json",
+    ));
+    assert_eq!(validation["performance_evidence"]["execution"], "plan_only");
+    assert!(validation["performance_evidence"]["final_validation_ms"].is_null());
     let summary = read_json(sandbox.join(
         "artifacts/scenarios/mounted-cold-observer-long-history-convergence/cold-observer-long-history-summary.json",
     ));
@@ -1054,6 +1063,11 @@ fn large_history_cold_bootstrap_disabled_run_writes_reproducible_artifacts() {
         .path()
         .join("e2e-runs")
         .join("large-history-cold-bootstrap-contract-run");
+    let validation = read_json(sandbox.join(
+        "artifacts/scenarios/mounted-large-history-cold-bootstrap-convergence/validation.json",
+    ));
+    assert_eq!(validation["performance_evidence"]["execution"], "plan_only");
+    assert!(validation["performance_evidence"]["final_validation_ms"].is_null());
     let summary = read_json(sandbox.join(
         "artifacts/scenarios/mounted-large-history-cold-bootstrap-convergence/large-history-cold-bootstrap-summary.json",
     ));

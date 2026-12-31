@@ -519,8 +519,53 @@ and `client-c`, proves an initial baseline through the mounted filesystem,
 unmounts `client-c` while preserving its local root/cache/metadata DB, lets
 `client-a` and `client-b` publish a bounded mixed namespace and payload history,
 then remounts `client-c` and discovers/mounts fresh `client-d` after that
-history exists. Pass/fail remains the public mounted-tree convergence result,
-including tombstone absence, final rename placement, and payload checksums.
+history exists. Both history scenarios require all four clients to match
+the exact file and directory set. The stale client also reads the first
+131,073-byte media generation before unmount. Warm clients reopen the
+131,071-byte replacement before catch-up. Final snapshots reopen every file
+and hash through EOF on warm, remounted and fresh clients as applicable.
+The independent manifest in `validation.json` under `long_history` records
+`initial_media`, `expected_directories` and `expected_files` with byte lengths
+and SHA-256 values derived from the inputs, including the pre-rename bytes.
+Compare both media digests across A/B runs. The same seed reproduces media
+bytes, while the other files carry run-specific isolation markers. Compare
+each run to its own manifest. Different manual suite seeds give different
+executions.
+
+For performance qualification, inspect the scenario status and skip kind in
+`report.json` first. Unsupported platform or backend means capability skipped.
+Contamination, timeout, missing artifacts or incomplete cleanup leave the run
+inconclusive. A failed check rules out accepting a speedup. A passed disabled
+run only validates orchestration. The history `performance_evidence` object in
+`validation.json` distinguishes plan-only, simulated, incomplete and native
+execution. Require native success and `full_content_checked` for a content
+comparison. Keep the release gate unchanged.
+
+Set `STUDIOFS_E2E_PERF_BUILDS` to the absolute path of a JSON object keyed by
+the lowercase SHA-256 of each executable (runner and product). Each value
+contains the full 40-digit source commit in `revision`, exact `rustc -Vv`
+output in `rustc` and the Cargo `profile`, including overrides. Supply these
+from the clean builds. The runner hashes the binaries and attaches matching
+declarations. Missing provenance or per-client binary overrides leave the
+comparison inconclusive. Keep the binaries immutable during the run.
+
+`workload_ms` ends before final convergence. `final_validation_ms` includes
+snapshot polling and manifest checks. Overall scenario time includes both.
+A separate throughput read in FirstChunk mode checks only the first
+min(request length, chunk size) bytes at the request offset. Its verified
+byte count does not establish EOF or coverage of later chunks.
+
+For large history, `large-history-fixture.json` separates checkpoint event
+payload size, serialized checkpoint size and generated replay rows and bytes.
+`fixture_seed_ms` covers seeding. Operation timestamps and `cold_live_ms`
+are offsets from the start of seeding. Inspect the cold applied cursor and
+restart index alongside `sampled_cold_applied_rows`. This sum covers distinct
+completed page ranges seen at or below the cold applied cursor, with null
+for absent or overlapping samples. Polling can miss pages. Legacy observed
+totals include warm and in-flight samples. Neither those totals nor the
+generated mutation count establish exact replay work. The large fixture
+checks namespace and a marker and remains inconclusive for full file content.
+
 `mounted-invalidation-dropout-fallback-convergence` appends after the
 stale-remount/cold-discover promotion scenario and writes
 `invalidation-dropout-summary.json`, `invalidation-fallback-diagnostics.json`,
