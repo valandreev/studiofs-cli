@@ -776,6 +776,12 @@ impl StudioVfs {
         );
         insert_foreground_read_protection(&mut snapshot, &self.foreground_read_protection_stats());
         self.state.metrics.io.export(&mut snapshot);
+        if let Some(metrics) = self.state.metrics.mac_reads.get() {
+            metrics.export(&mut snapshot);
+        }
+        if let Some(metrics) = self.state.metrics.win_reads.get() {
+            metrics.export(&mut snapshot);
+        }
         insert_counter(
             &mut snapshot.vfs_write,
             "writer_dirty_growth_bytes",

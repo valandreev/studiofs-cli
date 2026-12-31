@@ -203,3 +203,90 @@ fn sfs1291_packed_reversed_overlapping_ranges_and_limit() {
     }
     assert_eq!(stats.prefetch_unclassified_bytes.0.load(Relaxed), 2);
 }
+
+counters!(MacReads {
+    bridge {
+        macfuse_read_admitted, macfuse_read_unadmitted, macfuse_read_admission_ns,
+        macfuse_read_reply_calls, macfuse_read_reply_ns, macfuse_read_reply_errors,
+        macfuse_read_errno_replies, macfuse_read_reply_bytes, macfuse_read_full_ns
+    }
+});
+counters!(WinReads {
+    bridge {
+        winfsp_read_admitted, winfsp_read_rejected, winfsp_read_admission_ns,
+        winfsp_read_returns, winfsp_read_return_bytes, winfsp_read_return_errors,
+        winfsp_read_post_vfs_ns, winfsp_read_full_ns
+    }
+});
+
+impl StudioVfs {
+    /// Publish idle counters only once a macFUSE adapter exists.
+    pub fn enable_macfuse_read_metrics(&self) {
+        self.state.metrics.mac_reads.get_or_init(Default::default);
+    }
+
+    /// Observe queue entry through the byte permit decision, including dispatch.
+    pub fn record_macfuse_read_admission(&self, elapsed: Duration, admitted: bool) {
+        if let Some(m) = self.state.metrics.mac_reads.get() {
+            m.macfuse_read_admission_ns.time(elapsed);
+            if admitted {
+                m.macfuse_read_admitted.inc();
+            } else {
+                m.macfuse_read_unadmitted.inc();
+            }
+        }
+    }
+
+    /// None denotes an errno reply. Its delivery can independently succeed or fail.
+    pub fn record_macfuse_read_reply(
+        &self,
+        reply: Duration,
+        full: Duration,
+        data: Option<usize>,
+        failed: bool,
+    ) {
+        if let Some(m) = self.state.metrics.mac_reads.get() {
+            m.macfuse_read_reply_calls.inc();
+            m.macfuse_read_reply_ns.time(reply);
+            m.macfuse_read_full_ns.time(full);
+            if failed {
+                m.macfuse_read_reply_errors.inc();
+            }
+            match data {
+                None => m.macfuse_read_errno_replies.inc(),
+                Some(n) if !failed => m.macfuse_read_reply_bytes.add(n as u64),
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// Publish idle counters only once a WinFSP context exists.
+    pub fn enable_winfsp_read_metrics(&self) {
+        self.state.metrics.win_reads.get_or_init(Default::default);
+    }
+
+    /// Observe callback entry through the lifetime tracker's admission decision.
+    pub fn record_winfsp_read_admission(&self, elapsed: Duration, admitted: bool) {
+        if let Some(m) = self.state.metrics.win_reads.get() {
+            m.winfsp_read_admission_ns.time(elapsed);
+            if admitted {
+                m.winfsp_read_admitted.inc();
+            } else {
+                m.winfsp_read_rejected.inc();
+            }
+        }
+    }
+
+    /// Observe admitted futures at return. WinFSP owns subsequent kernel delivery.
+    pub fn record_winfsp_read_return(&self, post_vfs: Duration, full: Duration, data: Option<u32>) {
+        if let Some(m) = self.state.metrics.win_reads.get() {
+            m.winfsp_read_returns.inc();
+            m.winfsp_read_post_vfs_ns.time(post_vfs);
+            m.winfsp_read_full_ns.time(full);
+            match data {
+                Some(n) => m.winfsp_read_return_bytes.add(u64::from(n)),
+                None => m.winfsp_read_return_errors.inc(),
+            }
+        }
+    }
+}

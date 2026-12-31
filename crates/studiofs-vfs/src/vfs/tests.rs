@@ -32357,3 +32357,58 @@ fn rename_into_pending_deferred_dir_waits_for_parent_commit() {
 fn rename_noreplace_into_pending_deferred_dir_waits_for_parent_commit() {
     assert_rename_into_pending_deferred_dir_waits_for_parent_commit(false);
 }
+
+#[test]
+fn sfs1365_native_read_producer_presence() {
+    let tmp = runtime_stats_test_tempdir();
+    let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "native-read");
+    let bridge = || vfs.runtime_stats_snapshot().bridge.counters;
+    assert!(!bridge().contains_key("macfuse_read_reply_calls"));
+    assert!(!bridge().contains_key("winfsp_read_returns"));
+    vfs.enable_macfuse_read_metrics();
+    assert_eq!(
+        bridge().get("macfuse_read_reply_calls").map(|c| c.value),
+        Some(0)
+    );
+    assert!(!bridge().contains_key("winfsp_read_returns"));
+    vfs.enable_winfsp_read_metrics();
+    assert_eq!(bridge()["winfsp_read_returns"].value, 0);
+}
+
+#[test]
+fn sfs1365_read_events_keep_admission_reply_and_delivery_separate() {
+    let tmp = runtime_stats_test_tempdir();
+    let (_rt, vfs, _meta) = make_unstarted_test_vfs(&tmp, "read-delivery");
+    vfs.enable_macfuse_read_metrics();
+    vfs.enable_winfsp_read_metrics();
+    let tick = Duration::from_nanos(7);
+    for data in [Some(3), Some(0), None] {
+        vfs.record_macfuse_read_admission(tick, data.is_some());
+        vfs.record_macfuse_read_reply(tick, tick * 3, data, false);
+        vfs.record_winfsp_read_admission(tick, true);
+        vfs.record_winfsp_read_return(tick, tick * 3, data.map(|n| n as u32));
+    }
+    vfs.record_macfuse_read_reply(tick, tick * 3, Some(9), true);
+    vfs.record_winfsp_read_admission(tick, false);
+    vfs.enable_macfuse_read_metrics();
+    let m = vfs.runtime_stats_snapshot().bridge.counters;
+    for (key, value) in [
+        ("macfuse_read_admitted", 2),
+        ("macfuse_read_unadmitted", 1),
+        ("macfuse_read_admission_ns", 21),
+        ("macfuse_read_reply_calls", 4),
+        ("macfuse_read_reply_bytes", 3),
+        ("macfuse_read_errno_replies", 1),
+        ("macfuse_read_reply_errors", 1),
+        ("macfuse_read_full_ns", 84),
+        ("winfsp_read_admitted", 3),
+        ("winfsp_read_rejected", 1),
+        ("winfsp_read_returns", 3),
+        ("winfsp_read_return_bytes", 3),
+        ("winfsp_read_return_errors", 1),
+        ("winfsp_read_post_vfs_ns", 21),
+        ("winfsp_read_full_ns", 63),
+    ] {
+        assert_eq!(m[key].value, value, "{key}");
+    }
+}

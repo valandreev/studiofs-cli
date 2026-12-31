@@ -1536,6 +1536,7 @@ fn build_mounted_runtime_report(
     workload: &WorkloadPlan,
 ) -> MountedRuntimeReport {
     MountedRuntimeReport {
+        linux_host_block_device_io: None,
         mounted_path: mount_point.display().to_string(),
         cache_root: cache_path
             .map(|path| path.display().to_string())
@@ -3270,6 +3271,8 @@ pub(crate) async fn run_mounted_end_to_end(
         let cache_upload_dir_ref = &cache_upload_dir;
         let write_path_observability_path_ref = &write_path_observability_path;
         let runtime_stats_path_ref = &runtime_stats_path;
+        #[cfg(target_os = "linux")]
+        let devices_before = super::device_io::capture().await;
         let (measured_run, mounted_memory, mounted_portable_profile, mounted_writeback_timeline) =
             sample_mounted_profile_during(
                 mount_pid,
@@ -3813,6 +3816,18 @@ pub(crate) async fn run_mounted_end_to_end(
                 },
             )
             .await?;
+        #[cfg(target_os = "linux")]
+        let device_io = devices_before
+            .zip(super::device_io::capture().await)
+            .and_then(|(before, after)| super::device_io::delta(before, after))
+            .map(
+                |(read_bytes, written_bytes)| super::result::HostBlockDeviceIo {
+                    read_bytes,
+                    written_bytes,
+                },
+            );
+        #[cfg(not(target_os = "linux"))]
+        let device_io = None;
         let (measured, profile, local_first_read_comparison, measured_write_path_after_for_report) =
             *measured_run;
         let measured_write_path_after_write_for_report = measured.write_path_after_write.clone();
@@ -3848,12 +3863,10 @@ pub(crate) async fn run_mounted_end_to_end(
         } else {
             None
         };
-        let mounted_runtime = Some(build_mounted_runtime_report(
-            params,
-            mount_point,
-            cache_path,
-            &workload,
-        ));
+        let mounted_runtime = Some(MountedRuntimeReport {
+            linux_host_block_device_io: device_io,
+            ..build_mounted_runtime_report(params, mount_point, cache_path, &workload)
+        });
         let mounted_observability = build_mounted_observability_report(
             measured_write_path_after_for_report.as_ref(),
             mounted_memory.as_ref(),
@@ -5026,6 +5039,25 @@ mod tests {
     #[test]
     fn mounted_write_path_window_is_absent_when_both_snapshots_missing() {
         assert!(build_mounted_write_path_window(None, None).is_none());
+    }
+
+    #[test]
+    fn sfs1365_device_json_distinguishes_absence_and_idle() {
+        let mut report = build_mounted_runtime_report(
+            &benchmark_config_with_block_size(4096),
+            Path::new("/mnt/studiofs-benchmark"),
+            None,
+            &single_file_workload(),
+        );
+        let key = "linux_host_block_device_io";
+        assert!(serde_json::to_value(&report).unwrap().get(key).is_none());
+        report.linux_host_block_device_io = Some(super::super::result::HostBlockDeviceIo {
+            read_bytes: 0,
+            written_bytes: 512,
+        });
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(json[key]["read_bytes"], 0);
+        assert_eq!(json[key]["written_bytes"], 512);
     }
 
     #[test]
