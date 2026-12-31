@@ -865,16 +865,32 @@ fn unix_ms_now() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
+// Timestamps are truncated to milliseconds. Equality cannot prove publication after the boundary.
+fn fresh_at(generated: u64, started: u64, now: u64) -> bool {
+    generated > started
+        && generated <= now
+        && now - generated <= WRITE_PATH_SNAPSHOT_FRESH_TIMEOUT.as_millis() as u64
+}
+
+async fn read_snapshot_after(
+    path: &Path,
+    publisher_pid: u32,
+    started_ms: u64,
+) -> Result<Option<VfsWritePathObservabilitySnapshot>> {
+    Ok(read_write_path_observability_snapshot(path, publisher_pid)
+        .await?
+        .filter(|s| fresh_at(s.generated_unix_ms, started_ms, unix_ms_now())))
+}
+
 async fn read_fresh_write_path_observability_snapshot(
     metrics_path: &Path,
     expected_publisher_pid: u32,
-    min_generated_unix_ms: u64,
+    started_ms: u64,
 ) -> Result<Option<VfsWritePathObservabilitySnapshot>> {
     let deadline = Instant::now() + WRITE_PATH_SNAPSHOT_FRESH_TIMEOUT;
     loop {
         if let Some(snapshot) =
-            read_write_path_observability_snapshot(metrics_path, expected_publisher_pid).await?
-            && snapshot.generated_unix_ms >= min_generated_unix_ms
+            read_snapshot_after(metrics_path, expected_publisher_pid, started_ms).await?
         {
             return Ok(Some(snapshot));
         }
@@ -911,6 +927,28 @@ fn spawn_mounted_profile_sampler(
     MountedPortablePhaseControl,
     tokio::task::JoinHandle<MountedProfileAccumulator>,
 ) {
+    spawn_mounted_profile_sampler_with(
+        mount_pid,
+        metrics_path,
+        sample_mount_process,
+        |path, pid| async move { read_write_path_observability_snapshot(&path, pid).await },
+    )
+}
+
+fn spawn_mounted_profile_sampler_with<
+    F: Future<Output = Result<Option<VfsWritePathObservabilitySnapshot>>> + Send,
+>(
+    mount_pid: u32,
+    metrics_path: Option<&Path>,
+    mut sample: impl FnMut(&mut Option<System>, Pid) -> Option<MountedProcessTelemetrySample>
+    + Send
+    + 'static,
+    mut read_boundary: impl FnMut(std::path::PathBuf, u32) -> F + Send + 'static,
+) -> (
+    watch::Sender<bool>,
+    MountedPortablePhaseControl,
+    tokio::task::JoinHandle<MountedProfileAccumulator>,
+) {
     let pid = Pid::from_u32(mount_pid);
     let metrics_path = metrics_path.map(Path::to_path_buf);
     let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -926,7 +964,7 @@ fn spawn_mounted_profile_sampler(
         let mut wall_start = Instant::now();
         let mut runner_start = process_cpu_time();
         loop {
-            if let Some(process_sample) = sample_mount_process(&mut system, pid) {
+            if let Some(process_sample) = sample(&mut system, pid) {
                 accumulator.observe_process(&phase, &process_sample);
             }
             if let Some(metrics_path) = metrics_path.as_deref() {
@@ -958,9 +996,8 @@ fn spawn_mounted_profile_sampler(
                 }
                 Some(boundary) = phase_rx.recv() => {
                     // Acknowledge only after sampling both sides, even for sub-interval work.
-                    let sample = sample_mount_process(&mut system, pid);
-                    if let Some(sample) = &sample {
-                        accumulator.observe_process(&phase, sample);
+                    if let Some(closing) = sample(&mut system, pid) {
+                        accumulator.observe_process(&phase, &closing);
                     }
                     if let Some(acc) = accumulator.portable.phase(&phase) {
                         acc.work = boundary.completed.unwrap_or_default();
@@ -971,18 +1008,20 @@ fn spawn_mounted_profile_sampler(
                             .map(|cpu|cpu.as_secs_f64()*1000.);
                     }
                     if let Some(path) = metrics_path.as_deref()
-                        && let Ok(Some(snapshot)) = read_write_path_observability_snapshot(path, mount_pid).await
+                        && let Ok(Some(snapshot)) = read_boundary(path.to_owned(), mount_pid).await
                         && snapshot.generated_unix_ms >= started {
                         accumulator.observe_snapshot(&phase, &snapshot);
                     }
+                    // Metrics I/O may span unrelated mount work. Start the next phase
+                    // with a new sample next to its clocks, never the closing sample.
                     phase = boundary.next;
+                    let opening = if phase.is_empty() { None } else { sample(&mut system, pid) };
                     started = unix_ms_now();
                     wall_start = Instant::now();
                     runner_start = process_cpu_time();
                     accumulator.writeback_timeline.previous = None;
-                    if let Some(acc) = accumulator.portable.phase(&phase)
-                        && let Some(sample) = &sample {
-                        acc.process.observe(sample);
+                    if let Some(opening) = opening {
+                        accumulator.observe_process(&phase, &opening);
                     }
                     let _ = boundary.ready.send(());
                 }
@@ -990,7 +1029,7 @@ fn spawn_mounted_profile_sampler(
             }
         }
 
-        if let Some(process_sample) = sample_mount_process(&mut system, pid) {
+        if let Some(process_sample) = sample(&mut system, pid) {
             accumulator.observe_process(&phase, &process_sample);
         }
         if let Some(metrics_path) = metrics_path.as_deref()
@@ -1116,13 +1155,9 @@ async fn wait_for_pending_upload_target(
     let started_ms = unix_ms_now();
     loop {
         let pending_uploads = if let Some(path) = metrics_path {
-            let snapshot =
-                read_write_path_observability_snapshot(path, expected_publisher_pid).await?;
-            let Some(snapshot) = snapshot.filter(|s| {
-                (started_ms..=unix_ms_now()).contains(&s.generated_unix_ms)
-                    && unix_ms_now().saturating_sub(s.generated_unix_ms)
-                        <= WRITE_PATH_SNAPSHOT_FRESH_TIMEOUT.as_millis() as u64
-            }) else {
+            let Some(snapshot) =
+                read_snapshot_after(path, expected_publisher_pid, started_ms).await?
+            else {
                 if start.elapsed() >= timeout {
                     bail!("no fresh mount snapshot for upload {}", target.label());
                 }
@@ -3197,8 +3232,8 @@ pub(crate) async fn run_mounted_end_to_end(
                         phase = "e2e-write",
                         "cache benchmark phase start"
                     );
-                    let write_phase_started_unix_ms = unix_ms_now();
                     portable_profile.set_phase(PHASE_WRITE).await?;
+                    let write_phase_started_unix_ms = unix_ms_now();
                     let writes_wall_start = Instant::now();
                     let writes_cpu_start = process_cpu_time();
                     let (writes, writes_by_stream) = run_mounted_write_phase(
@@ -5700,5 +5735,89 @@ mod tests {
             fs::read(&path).await.unwrap(),
             [184, 43, 59, 229, 172, 129, 169, 76, 184, 43, 59]
         );
+    }
+
+    #[test]
+    fn sfs1293_review_timestamp_must_advance() {
+        assert!(!fresh_at(99, 100, 101));
+        assert!(!fresh_at(100, 100, 101));
+        assert!(fresh_at(101, 100, 101));
+        assert!(!fresh_at(102, 100, 101));
+    }
+
+    #[tokio::test]
+    async fn sfs1293_review_fresh_upload_snapshot_requires_same_publisher() {
+        let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
+        let path = temp.path().join("metrics");
+        for pending in [0, 1] {
+            let generated = unix_ms_now();
+            let snapshot = VfsWritePathObservabilitySnapshot {
+                publisher_pid: 42,
+                generated_unix_ms: generated,
+                pending_uploads: pending,
+                ..Default::default()
+            };
+            fs::write(&path, serde_json::to_vec(&snapshot).unwrap())
+                .await
+                .unwrap();
+            assert!(
+                read_snapshot_after(&path, 42, generated)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                read_snapshot_after(&path, 43, generated - 1)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let fresh = read_snapshot_after(&path, 42, generated - 1)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(fresh.pending_uploads, pending);
+        }
+    }
+
+    #[tokio::test]
+    async fn sfs1293_review_delayed_boundary_excludes_gap_from_short_phase() {
+        let temp = studiofs_test_support::workspace_target_tempdir("mounted-");
+        let counter = Arc::new(AtomicUsize::new(0));
+        let observed = counter.clone();
+        let (stop, control, handle) = spawn_mounted_profile_sampler_with(
+            42,
+            Some(&temp.path().join("metrics")),
+            move |_, _| {
+                let tick = observed.load(Ordering::SeqCst) as u64;
+                Some(MountedProcessTelemetrySample {
+                    cpu_time_ms: tick * 50,
+                    rss_bytes: 1000 - tick * 100,
+                    virtual_memory_bytes: 0,
+                    cpu_usage_percent: 0.,
+                    disk_read_bytes_total: 0,
+                    disk_write_bytes_total: 0,
+                })
+            },
+            move |_, _| {
+                let counter = counter.clone();
+                async move {
+                    tokio::task::yield_now().await;
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(None)
+                }
+            },
+        );
+        control.set_phase(PHASE_WRITE).await.unwrap();
+        control.set_phase(PHASE_FIRST_READ).await.unwrap();
+        control.set_phase("").await.unwrap();
+        stop.send(true).unwrap();
+        let report = handle.await.unwrap().portable.into_report().unwrap();
+        assert_eq!(report.phases.len(), 2);
+        assert_eq!(report.phases[0].phase, PHASE_WRITE);
+        assert_eq!(report.phases[1].phase, PHASE_FIRST_READ);
+        assert_eq!(report.phases[1].process.cpu_time_ms_delta, Some(0));
+        assert_eq!(report.phases[1].process.rss_bytes_peak, Some(800));
+        assert_eq!(report.process.cpu_time_ms_delta, Some(150));
     }
 }
