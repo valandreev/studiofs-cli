@@ -17,6 +17,20 @@ pub(super) fn storage_error(error: impl std::fmt::Display) -> MetaError {
 pub(super) struct ScratchIndex {
     inodes: HashSet<Ino>,
     parent_child_counts: HashMap<Ino, usize>,
+    folded: Arc<Mutex<Option<FoldedScratchNames>>>,
+}
+
+/// One parent per engine. An empty map records the first scan, so isolated
+/// misses between commits do not pay to fold and allocate the whole parent.
+#[derive(Debug, Default)]
+struct FoldedScratchNames {
+    parent: Ino,
+    generation: u64,
+    complete: bool,
+    capped: bool,
+    names: HashMap<Box<[u8]>, Ino>,
+    rows: usize,
+    bytes: usize,
 }
 
 impl ScratchIndex {
@@ -78,6 +92,9 @@ impl ScratchIndex {
     }
 }
 
+#[cfg(test)]
+thread_local! { static SCRATCH_LOOKUP_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 pub(super) fn find_scratch_dentry_in_table<T>(
     table: &T,
     parent: Ino,
@@ -91,6 +108,15 @@ where
         return Ok(Some((name.to_vec(), row.value())));
     }
 
+    scan_scratch_dentry(table, parent, name, |_, _| {})
+}
+
+fn scan_scratch_dentry(
+    table: &impl ReadableTable<&'static [u8], u64>,
+    parent: Ino,
+    name: &[u8],
+    mut visit: impl FnMut(&[u8], Ino),
+) -> MetaResult<Option<(Vec<u8>, Ino)>> {
     let prefix = dentry_prefix(parent);
     let range_end = prefix_successor(&prefix);
     let iter = match range_end.as_ref() {
@@ -101,11 +127,14 @@ where
 
     let mut target_lower = None;
     for row in iter {
+        #[cfg(test)]
+        SCRATCH_LOOKUP_ROWS.set(SCRATCH_LOOKUP_ROWS.get() + 1);
         let (key, value) = row.map_err(storage_error)?;
         let (decoded_parent, stored_name) = decode_dentry_key(key.value())?;
         if decoded_parent != parent {
             break;
         }
+        visit(stored_name, value.value());
         if RedbMetaEngine::names_equal_case_insensitive(stored_name, name, &mut target_lower) {
             return Ok(Some((stored_name.to_vec(), value.value())));
         }
@@ -377,9 +406,76 @@ impl RedbMetaEngine {
         if !self.scratch_index_parent_has_children(parent)? {
             return Ok(None);
         }
+        // The generation probe excludes writers through post-commit publication.
+        // Equal probes around snapshot acquisition bind the map to this read.
+        let before = self.local_commit_generation();
         let txn = self.begin_read_txn()?;
         let table = txn.open_table(SCRATCH_DENTRIES).map_err(storage_error)?;
-        Ok(find_scratch_dentry_in_table(&table, parent, name)?.map(|(_, ino)| ino))
+        let key = encode_dentry_key(parent, name);
+        if let Some(row) = table.get(key.as_slice()).map_err(storage_error)? {
+            return Ok(Some(row.value()));
+        }
+        let scan = || Ok(scan_scratch_dentry(&table, parent, name, |_, _| {})?.map(|(_, ino)| ino));
+        let Some(generation) = before.filter(|_| self.local_commit_generation() == before) else {
+            return scan();
+        };
+        // Keep the scratch index available to writers during the scan. A
+        // concurrent lookup can always use its own transaction without waiting.
+        let folded = match self.scratch_index.try_read() {
+            Ok(index) => Arc::clone(&index.folded),
+            Err(_) => return scan(),
+        };
+        let Ok(mut slot) = folded.try_lock() else {
+            return scan();
+        };
+        let Some(cache) = slot
+            .as_mut()
+            .filter(|c| c.parent == parent && c.generation == generation)
+        else {
+            *slot = Some(FoldedScratchNames {
+                parent,
+                generation,
+                ..Default::default()
+            });
+            drop(slot);
+            return scan();
+        };
+        if let Some(&ino) = cache.names.get(fold_dentry_name(name).as_ref()) {
+            return Ok(Some(ino));
+        }
+        if cache.complete {
+            return Ok(None);
+        }
+        if cache.capped {
+            drop(slot);
+            return scan();
+        }
+
+        // Collect only the prefix the original scan visits. The first row wins
+        // folded ties. Only exhaustion proves absence, never an early hit.
+        let mut skip = cache.rows;
+        let result = scan_scratch_dentry(&table, parent, name, |stored, ino| {
+            if skip > 0 {
+                skip -= 1;
+                return;
+            }
+            if cache.capped {
+                return;
+            }
+            let folded = fold_dentry_name(stored);
+            if cache.rows >= 16_384 || cache.bytes + folded.len() > 1024 * 1024 {
+                cache.capped = true;
+                return;
+            }
+            cache.rows += 1;
+            cache.bytes += folded.len();
+            cache
+                .names
+                .entry(folded.into_owned().into_boxed_slice())
+                .or_insert(ino);
+        })?;
+        cache.complete = result.is_none() && !cache.capped;
+        Ok(result.map(|(_, ino)| ino))
     }
 
     pub(super) fn scratch_parent_has_children(&self, parent: Ino) -> MetaResult<bool> {
@@ -4536,6 +4632,84 @@ mod tests {
         assert_eq!(displaced, vec![91]);
         let cache_roots = meta.get_local_cache_referenced_object_ids().unwrap();
         assert!(!cache_roots.contains(&91) && cache_roots.contains(&92));
+    }
+
+    #[test]
+    fn scratch_folded_lookup_reuses_only_the_same_parent_and_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let meta = RedbMetaEngine::open(temp.path().join("meta.redb")).unwrap();
+        meta.init_root(0, 0).unwrap();
+        let scene = meta
+            .create_file(ROOT_INO, b"scene.exr", 0, 0, 0o644)
+            .unwrap();
+        meta.create_scratch_entry(
+            ROOT_INO,
+            b"build",
+            &InodeAttr::new_dir(100, ROOT_INO, 0, 0, 0o755),
+        )
+        .unwrap();
+        for (parent, base) in [(100, 200), (ROOT_INO, 300)] {
+            for i in 0..32 {
+                let attr = InodeAttr::new_file(base + i, parent, 0, 0, 0o644);
+                meta.create_scratch_entry(parent, format!("café{i:02}.tmp").as_bytes(), &attr)
+                    .unwrap();
+            }
+        }
+        let lookup = |parent, name: &str, expected| {
+            SCRATCH_LOOKUP_ROWS.set(0);
+            assert_eq!(
+                meta.lookup_scratch_entry(parent, name.as_bytes()).unwrap(),
+                expected
+            );
+            SCRATCH_LOOKUP_ROWS.get()
+        };
+        for (parent, base, rows) in [(100, 200, 32), (ROOT_INO, 300, 33)] {
+            assert_eq!(lookup(parent, "café31.tmp", Some(base + 31)), 0);
+            assert_eq!(lookup(parent, "scene.exr", None), rows);
+            assert_eq!(lookup(parent, "absent.tmp", None), rows);
+            assert_eq!(lookup(parent, "CAFÉ31.TMP", Some(base + 31)), 0);
+            assert_eq!(lookup(parent, "other.tmp", None), 0);
+        }
+        {
+            let _writer = meta.write_txn_lock.lock().unwrap();
+            assert_eq!(lookup(ROOT_INO, "other.tmp", None), 33);
+        }
+        meta.rename_scratch_entry(
+            ROOT_INO,
+            "café31.tmp".as_bytes(),
+            ROOT_INO,
+            b"other.tmp",
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(lookup(ROOT_INO, "CAFÉ31.TMP", None), 33);
+        lookup(ROOT_INO, "OTHER.TMP", Some(331));
+        assert_eq!(lookup(100, "scene.tmp", None), 32);
+        assert_eq!(lookup(100, "CAFÉ00.TMP", Some(200)), 1);
+        assert_eq!(lookup(100, "CAFÉ00.TMP", Some(200)), 0);
+        assert_eq!(lookup(100, "scene.tmp", None), 32);
+        assert_eq!(lookup(100, "scene.tmp", None), 0);
+        let plan = ScratchDemotion {
+            source: scene.ino,
+            frozen: HashSet::from([scene.ino]),
+            files: HashMap::from([(scene.ino, (0, Vec::new()))]),
+            ..Default::default()
+        };
+        meta.demote_scratch_entry((ROOT_INO, b"scene.exr"), (100, b"scene.tmp"), &plan)
+            .unwrap();
+        lookup(100, "SCENE.TMP", Some(scene.ino));
+        lookup(100, "missing.tmp", None);
+        assert_eq!(lookup(100, "SCENE.TMP", Some(scene.ino)), 0);
+        meta.promote_scratch_entry(
+            (100, b"scene.tmp"),
+            (ROOT_INO, b"scene.exr"),
+            scene.ino,
+            &plan.frozen,
+            false,
+        )
+        .unwrap();
+        assert_eq!(lookup(100, "SCENE.TMP", None), 32);
     }
 
     #[test]
