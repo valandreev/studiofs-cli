@@ -57,6 +57,7 @@ pub(crate) fn run_operator_test(target: PathBuf, report: PathBuf) -> Result<()> 
         profile: true,
         full_file_reads: true,
         write_path_gate: false,
+        media_streams: false,
         run_id: run_id.clone(),
     };
 

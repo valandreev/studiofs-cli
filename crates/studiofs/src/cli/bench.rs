@@ -93,6 +93,8 @@ pub(crate) struct DevbenchArgs {
 pub(crate) enum DevbenchProfile {
     /// one-large-file Linux write-path evidence gate.
     WritePathGate,
+    /// One independent full-size file per thread, with a timed sync_all after flush.
+    MediaStreams,
 }
 
 impl DevbenchArgs {
@@ -167,6 +169,15 @@ fn build_bench_config(
     let block_size = parse_size_arg("block-size", &args.block_size)?;
     let big_file_size = parse_size_arg("big-file-size", &args.big_file_size)?;
     let (sizes, size_class_small_max) = match args.profile {
+        Some(DevbenchProfile::MediaStreams) => {
+            big_file_size
+                .checked_mul(args.threads as u64)
+                .context("media workload size overflow")?;
+            (
+                vec![big_file_size; args.threads],
+                DEFAULT_SMALL_CLASS_MAX_BYTES,
+            )
+        }
         Some(DevbenchProfile::WritePathGate) => {
             (vec![big_file_size], DEFAULT_SMALL_CLASS_MAX_BYTES)
         }
@@ -212,6 +223,7 @@ fn build_bench_config(
         l1_limit: DEFAULT_MEMORY_CACHE_SIZE,
         profile: false,
         full_file_reads: true,
+        media_streams: args.profile == Some(DevbenchProfile::MediaStreams),
         write_path_gate: args.profile == Some(DevbenchProfile::WritePathGate),
         run_id,
     })
@@ -240,6 +252,7 @@ fn build_public_bench_config(args: &BenchArgs, run_id: String) -> BenchmarkConfi
         profile: false,
         full_file_reads: false,
         write_path_gate: false,
+        media_streams: false,
         run_id,
     }
 }
@@ -871,5 +884,27 @@ mod tests {
         assert!(message.contains("save failed"));
         assert!(message.contains("printing benchmark summary also failed"));
         assert!(message.contains("stdout failed"));
+    }
+    #[test]
+    fn sfs1293_media_streams_have_independent_files() {
+        for threads in [1, 4, 8] {
+            let profile =
+                <DevbenchProfile as clap::ValueEnum>::from_str("media-streams", false).unwrap();
+            let args = DevbenchArgs {
+                mountpoint: PathBuf::from("fixture"),
+                profile: Some(profile),
+                block_size: "4MB".into(),
+                big_file_size: "8MB".into(),
+                small_file_size: "128KB".into(),
+                small_file_count: 0,
+                threads,
+                json_output: None,
+            };
+            let config = build_bench_config(&args, "studiofs devbench", "fixture".into()).unwrap();
+            let WorkloadSizeInput::ExplicitList(sizes) = config.sizes;
+            assert_eq!(sizes, vec![8 * 1024 * 1024; threads]);
+            assert_eq!(config.io_depth, threads);
+            assert!(config.sequential_streams && config.full_file_reads);
+        }
     }
 }

@@ -17,12 +17,14 @@ pub(crate) struct LatencySamples {
     total_ops: u64,
     total_bytes: u64,
     total_latency_ns: u128,
+    worst_ns: u64,
     sample_keep_every: u64,
 }
 
 impl LatencySamples {
     pub(crate) fn record(&mut self, elapsed: Duration, bytes: u64) {
         let ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        self.worst_ns = self.worst_ns.max(ns);
         self.total_latency_ns = self.total_latency_ns.saturating_add(ns as u128);
         self.total_ops = self.total_ops.saturating_add(1);
         self.total_bytes = self.total_bytes.saturating_add(bytes);
@@ -36,6 +38,22 @@ impl LatencySamples {
             self.samples_ns = self.samples_ns.iter().step_by(2).copied().collect();
             self.sample_keep_every = keep_every.saturating_mul(2);
         }
+    }
+
+    fn timing(&self) -> Option<super::result::PhaseTimingReport> {
+        if self.total_ops == 0 {
+            return None;
+        }
+        let report = self.to_report(0.);
+        Some(super::result::PhaseTimingReport {
+            operations: report.operations,
+            bytes: report.bytes,
+            total_ms: report.elapsed_ms,
+            p50_ms: report.p50_ms,
+            p95_ms: report.p95_ms,
+            p99_ms: report.p99_ms,
+            worst_ms: self.worst_ns as f64 / 1_000_000.,
+        })
     }
 
     fn total_duration_ms(&self) -> f64 {
@@ -169,6 +187,7 @@ impl AddAssign<&Self> for LatencySamples {
             self.samples_ns.extend_from_slice(&other.samples_ns);
         }
 
+        self.worst_ns = self.worst_ns.max(other.worst_ns);
         self.total_ops = self.total_ops.saturating_add(other.total_ops);
         self.total_bytes = self.total_bytes.saturating_add(other.total_bytes);
         self.total_latency_ns = self.total_latency_ns.saturating_add(other.total_latency_ns);
@@ -217,6 +236,11 @@ impl AddAssign<&Self> for SizeClassLatencySamples {
 #[derive(Default, Clone)]
 pub(crate) struct PhaseTelemetry {
     pub(crate) overall: LatencySamples,
+    pub(crate) application_io: LatencySamples,
+    pub(crate) generation: LatencySamples,
+    pub(crate) verification: LatencySamples,
+    pub(crate) flush: LatencySamples,
+    pub(crate) sync_all: LatencySamples,
     by_size: SizeClassLatencySamples,
     operation_logs: Vec<PhaseOperationLog>,
 }
@@ -233,6 +257,17 @@ pub(crate) struct PhaseOperationLog {
 }
 
 impl PhaseTelemetry {
+    pub(crate) fn work_report(&self) -> super::result::PhaseWorkReport {
+        super::result::PhaseWorkReport {
+            application_io: self.application_io.timing(),
+            generation: self.generation.timing(),
+            verification: self.verification.timing(),
+            flush: self.flush.timing(),
+            sync_all: self.sync_all.timing(),
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn record(&mut self, class: SizeClass, elapsed: Duration, bytes: u64) {
         self.overall.record(elapsed, bytes);
         self.by_size.get_mut(class).record(elapsed, bytes);
@@ -272,6 +307,11 @@ impl PhaseTelemetry {
 impl AddAssign<&Self> for PhaseTelemetry {
     fn add_assign(&mut self, other: &Self) {
         self.overall += &other.overall;
+        self.application_io += &other.application_io;
+        self.generation += &other.generation;
+        self.verification += &other.verification;
+        self.flush += &other.flush;
+        self.sync_all += &other.sync_all;
         self.by_size += &other.by_size;
         self.operation_logs
             .extend(other.operation_logs.iter().cloned());
@@ -350,6 +390,7 @@ mod tests {
             total_ops: MAX_LATENCY_SAMPLES as u64,
             total_bytes: 0,
             total_latency_ns: 0,
+            worst_ns: 0,
             sample_keep_every: 2,
         };
         let right = LatencySamples {
@@ -357,6 +398,7 @@ mod tests {
             total_ops: MAX_LATENCY_SAMPLES as u64,
             total_bytes: 0,
             total_latency_ns: 0,
+            worst_ns: 0,
             sample_keep_every: 2,
         };
         left += &right;
@@ -370,6 +412,7 @@ mod tests {
             total_ops: 4,
             total_bytes: 0,
             total_latency_ns: 0,
+            worst_ns: 0,
             sample_keep_every: 1,
         };
         let right = LatencySamples {
@@ -377,6 +420,7 @@ mod tests {
             total_ops: 8,
             total_bytes: 0,
             total_latency_ns: 0,
+            worst_ns: 0,
             sample_keep_every: 2,
         };
         left += &right;

@@ -473,14 +473,40 @@ pub(crate) struct MountedPortableProfileReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub(crate) struct PhaseTimingReport {
+    pub(crate) operations: u64,
+    pub(crate) bytes: u64,
+    pub(crate) total_ms: f64,
+    pub(crate) p50_ms: f64,
+    pub(crate) p95_ms: f64,
+    pub(crate) p99_ms: f64,
+    pub(crate) worst_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub(crate) struct PhaseWorkReport {
+    pub(crate) started_unix_ms: Option<u64>,
+    pub(crate) wall_ms: Option<f64>,
+    pub(crate) runner_cpu_ms: Option<f64>,
+    pub(crate) application_io: Option<PhaseTimingReport>,
+    pub(crate) generation: Option<PhaseTimingReport>,
+    pub(crate) verification: Option<PhaseTimingReport>,
+    pub(crate) flush: Option<PhaseTimingReport>,
+    pub(crate) sync_all: Option<PhaseTimingReport>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct MountedPortablePhaseProfileReport {
+    pub(crate) cpu_seconds_per_gib: Option<f64>,
+    #[serde(flatten)]
+    pub(crate) work: PhaseWorkReport,
     pub(crate) phase: String,
     pub(crate) process: MountedPortableProcessReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) allocator: Option<MountedPortableAllocatorReport>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub(crate) struct MountedPortableProcessReport {
     pub(crate) mount_pid: u32,
     pub(crate) sample_count: u64,

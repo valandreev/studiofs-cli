@@ -889,6 +889,8 @@ mod tests {
                 reallocation_count: 1,
             }),
             phases: vec![MountedPortablePhaseProfileReport {
+                cpu_seconds_per_gib: None,
+                work: Default::default(),
                 phase: "write".to_string(),
                 process: MountedPortableProcessReport {
                     mount_pid: 42,
