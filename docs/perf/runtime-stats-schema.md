@@ -423,7 +423,11 @@ counts attempts to send an errno, including interruption. Independently,
 `macfuse_read_reply_bytes` credits only successful data replies, including
 short replies at their actual length. A successful API return cannot prove
 application consumption. Fallback replies on task destruction are outside
-these explicit calls. The following macFUSE inode invalidation counters use the same optional
+these explicit calls. Reads of `.studiofs-runtime-stats` acquire the async
+read guard before the adapter excludes them from `macfuse_read_*`. Sampling
+can therefore delay invalidation even when ordinary read counters stay flat.
+
+The following macFUSE inode invalidation counters use the same optional
 schema-1 `bridge` map. A supporting adapter exports idle zeros. Missing keys
 on older producers or other platforms are unknown.
 
