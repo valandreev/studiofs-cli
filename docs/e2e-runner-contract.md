@@ -519,11 +519,15 @@ and `client-c`, proves an initial baseline through the mounted filesystem,
 unmounts `client-c` while preserving its local root/cache/metadata DB, lets
 `client-a` and `client-b` publish a bounded mixed namespace and payload history,
 then remounts `client-c` and discovers/mounts fresh `client-d` after that
-history exists. Both history scenarios require all four clients to match
-the exact file and directory set. The stale client also reads the first
-131,073-byte media generation before unmount. Warm clients reopen the
-131,071-byte replacement before catch-up. Final snapshots reopen every file
+history exists. Release-gate selection is unchanged. Both history scenarios
+now require all four clients to match the exact file and directory set.
+Stale-remount adds an initial 131,073-byte media write alongside the baseline.
+All three initial clients read that generation before client C unmounts.
+Warm clients reopen the 131,071-byte replacement before C remounts and D
+mounts for the first time. Final snapshots reopen every file
 and hash through EOF on warm, remounted and fresh clients as applicable.
+This checks small files around 128 KiB. SFS-1364 covers separate block and
+chunk boundary qualification.
 The independent manifest in `validation.json` under `long_history` records
 `initial_media`, `expected_directories` and `expected_files` with byte lengths
 and SHA-256 values derived from the inputs, including the pre-rename bytes.
@@ -539,18 +543,33 @@ inconclusive. A failed check rules out accepting a speedup. A passed disabled
 run only validates orchestration. The history `performance_evidence` object in
 `validation.json` distinguishes plan-only, simulated, incomplete and native
 execution. Require native success and `full_content_checked` for a content
-comparison. Keep the release gate unchanged.
+comparison.
 
 Set `STUDIOFS_E2E_PERF_BUILDS` to the absolute path of a JSON object keyed by
 the lowercase SHA-256 of each executable (runner and product). Each value
 contains the full 40-digit source commit in `revision`, exact `rustc -Vv`
 output in `rustc` and the Cargo `profile`, including overrides. Supply these
-from the clean builds. The runner hashes the binaries and attaches matching
-declarations. Missing provenance or per-client binary overrides leave the
-comparison inconclusive. Keep the binaries immutable during the run.
+from the clean builds. The runner confirms the executable byte digests and
+looks up matching build declarations. The revision, compiler and profile are
+operator declarations. A digest match cannot prove which source or build
+produced those bytes. Missing provenance or per-client binary overrides leave
+the comparison inconclusive. Keep the binaries immutable during the run.
+Executable hashing runs after both reported intervals and adds to overall
+scenario time.
 
-`workload_ms` ends before final convergence. `final_validation_ms` includes
-snapshot polling and manifest checks. Overall scenario time includes both.
+For cold-observer and stale-remount, `workload_ms` starts after initial
+bootstrap and covers the operations, intermediate readback checks, polling
+and observer startup. It ends after D mounts and, in stale-remount, after C
+has remounted, just before final convergence checks. Mount readiness can
+precede catch-up. Any remaining catch-up overlaps snapshot polling, file
+hashing and manifest checks in `final_validation_ms`. Neither interval
+isolates catch-up latency or establishes a speedup.
+
+For large history, `workload_ms` reuses `wall_duration_ms`. It starts before
+fixture seeding and includes warm and cold startup, restart, moving-head
+updates, marker visibility waits and stable-head polling. It stops before
+the final tree checks. Compare only like scenarios with the same operations.
+
 A separate throughput read in FirstChunk mode checks only the first
 min(request length, chunk size) bytes at the request offset. Its verified
 byte count does not establish EOF or coverage of later chunks.
