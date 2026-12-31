@@ -34,8 +34,10 @@ deletions and keeps no version history.
 [read-only external S3 storage attachments (BYOS)](docs/byos.md). External
 originals are not included in StudioFS snapshots or backup mirrors. BYOS-enabled
 volumes require 0.3.6+ clients; ordinary volumes keep rolling compatibility.
-The [roadmap](docs/roadmap.md#planned-releases) covers performance and resource
-efficiency work in 0.3.7.
+The workspace is now at 0.3.7. The [roadmap](docs/roadmap.md#version-037--performance--resource-efficiency)
+tracks its performance and resource-efficiency focus. Ordinary volumes retain
+rolling compatibility; BYOS remains limited to BYOS-enabled volumes and 0.3.6+
+clients.
 
 - **Mounted access to heavy media**
   Work directly with proxies, 4K, RAW footage, and other large assets from the
