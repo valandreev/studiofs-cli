@@ -379,7 +379,7 @@ Crash-style remounts do not run `studiofs umount` for the killed client. Linux
 mounted runs require `/dev/fuse`, `fusermount3`, and the system libfuse3
 runtime; missing mount prerequisites fail preflight explicitly. On macOS,
 readiness and stale-mount cleanup use the bounded `/sbin/mount` table probe;
-they must not `stat` a candidate FSKit mountpoint because a stale vnode can
+they must not `stat` a candidate mountpoint because a stale vnode can
 block that metadata call after worker termination. Other platforms keep the
 existing remount path unless a platform-specific stale-mount cleanup is added.
 

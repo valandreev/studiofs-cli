@@ -4005,7 +4005,7 @@ plain child stderr\n",
             PathBuf::from("/Volumes")
         };
         let mount_root = mount_root_base.join(format!(
-            "studiofs-fskit-{}",
+            "studiofs-mount-root-{}",
             temp.path().file_name().unwrap().to_string_lossy()
         ));
         let mount_point = mount_root.join("client-a/projectfs");

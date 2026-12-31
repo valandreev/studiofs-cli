@@ -50,8 +50,8 @@ Metadata-cache defaults and most runtime heuristics remain internal.
 
 On macOS, the legacy native macFUSE bridge is the default mount backend.
 `STUDIOFS_MOUNT_BACKEND=legacy` and `STUDIOFS_MOUNT_BACKEND=macfuse` select it
-explicitly. `STUDIOFS_MOUNT_BACKEND=fskit` opts into the experimental native
-FSKit path; it requires macOS 15.4+ and macFUSE 5.5+ (5.x).
+explicitly. `STUDIOFS_MOUNT_BACKEND=fskit` fails without fallback because FSKit
+is deferred. Unset the variable to use macFUSE.
 See [macOS Native Bridge Readiness](./perf/sfs-485-macos-native-bridge-readiness.md)
 for legacy validation commands and rollout notes.
 

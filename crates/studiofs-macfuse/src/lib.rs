@@ -4,8 +4,7 @@
 
 //! macOS native bridge boundary for StudioFS.
 //!
-//! The default mount path uses the low-level macFUSE session API. An explicit
-//! experimental FSKit path uses `MFMount.framework` and the same VFS adapter.
+//! The mount path uses the low-level macFUSE session API.
 
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -25,12 +24,7 @@ pub mod probe;
 /// Isolated low-level macFUSE session and reply boundary.
 pub mod low_level;
 
-/// Whether this bridge was built with MFMount.framework support.
-pub const FSKIT_AVAILABLE: bool = cfg!(studiofs_fskit);
-
 mod adapter;
-#[cfg(studiofs_fskit)]
-mod fskit;
 #[cfg(test)]
 mod test_support;
 
@@ -551,21 +545,6 @@ pub fn mount_with_request(request: MacFuseMountRequest) -> io::Result<()> {
     drop(session);
     drop(callback_state);
     result
-}
-
-/// Start serving the experimental native macFUSE FSKit bridge.
-#[cfg(studiofs_fskit)]
-pub fn mount_with_fskit_request(request: MacFuseMountRequest) -> io::Result<()> {
-    fskit::mount_with_request(request)
-}
-
-/// Report that the experimental native macFUSE FSKit bridge is unavailable.
-#[cfg(not(studiofs_fskit))]
-pub fn mount_with_fskit_request(_request: MacFuseMountRequest) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "macFUSE FSKit backend requires MFMount.framework; install macFUSE or set STUDIOFS_MFMOUNT_FRAMEWORK_DIR",
-    ))
 }
 
 fn studio_vfs_ops_for_read_only(read_only: bool) -> low_level::LowLevelOperations {
@@ -4044,12 +4023,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(studiofs_fskit, feature = "fskit-tests"))]
-    fn fskit_directory_handle_tracks_parent_inode() {
-        let fixture = studiofs_vfs::contract_harness::ContractVfsFixture::new(
-            "macfuse-fskit-directory-parent",
-        )
-        .expect("create VFS fixture");
+    fn adapter_directory_handle_tracks_parent_inode() {
+        let fixture =
+            studiofs_vfs::contract_harness::ContractVfsFixture::new("macfuse-directory-parent")
+                .expect("create VFS fixture");
         let root = studiofs_vfs::contract_harness::CONTRACT_ROOT_INO;
         let child = fixture
             .vfs()
@@ -4063,7 +4040,7 @@ mod tests {
         let file_handle = adapter.opendir(child.ino).expect("open child directory");
         let (parent_ino, _entries) = adapter
             .directory_read_entries(child.ino, file_handle, true)
-            .expect("read FSKit directory handle");
+            .expect("read directory handle");
 
         assert_eq!(parent_ino, root);
         adapter.releasedir(file_handle).expect("close directory");

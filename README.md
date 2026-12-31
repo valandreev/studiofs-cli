@@ -164,7 +164,7 @@ StudioFS workspace
   ├── studiofs-vfs          filesystem core
   ├── studiofs-bridge       shared platform-neutral bridge helpers
   ├── studiofs-linux-fuse   Linux libfuse3 low-level bridge
-  ├── studiofs-macfuse      macOS macFUSE bridge (legacy or opt-in FSKit)
+  ├── studiofs-macfuse      macOS low-level macFUSE bridge
   ├── studiofs-winfsp       Windows bridge
   ├── studiofs-e2e          real mounted E2E runner
   ├── studiofs-scenario     shared scenario model and simulation
@@ -185,7 +185,6 @@ Key points:
 - Local payload backend + upload queue
 - Chunk/slice writer buffers, local staging, and recovery of locally persisted state
 - Cross-platform mounts: WinFSP on Windows, libfuse3 on Linux, macFUSE on macOS
-  (legacy backend by default, opt-in FSKit backend)
 - Background upload, janitor, and metadata sync workers
 - Shared volume settings: trash retention (`trash-days`), logical byte quota
   (`quota`), and mutable S3 connection settings (`umeta`)
@@ -213,8 +212,7 @@ Install these components separately; StudioFS release archives must not bundle
 their drivers or shared libraries. In particular, macFUSE must be installed by
 the user, without an automatic download or installation by a StudioFS installer.
 See the [platform distribution policy](docs/legal/platform-distribution.md)
-before redistributing a build; release binaries exclude the experimental
-FSKit/MFMount backend.
+before redistributing a build.
 
 Then install StudioFS with one command, without Python or administrator rights:
 

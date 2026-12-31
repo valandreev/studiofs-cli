@@ -154,23 +154,11 @@ fn inspect() -> Finding {
     let executable = |path: &CStr| unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 };
     let selector = std::env::var("STUDIOFS_MOUNT_BACKEND").unwrap_or_default();
     match selector.trim().to_ascii_lowercase().as_str() {
-        "fskit" if !studiofs_macfuse::FSKIT_AVAILABLE => Finding::new(
-            Status::Fail,
-            "fskit_unavailable",
-            "This macOS build lacks MFMount support.",
-            "Select legacy macFUSE or use a build with FSKit support.",
-        ),
-        "fskit" if !executable(c"/Volumes") => Finding::new(
-            Status::Fail,
-            "fskit_mount_root",
-            "macOS FSKit cannot traverse /Volumes.",
-            "Check permissions on the required mount root.",
-        ),
         "fskit" => Finding::new(
-            Status::Unknown,
-            "fskit_permissions",
-            "macOS FSKit is linked. Extension approval cannot be confirmed.",
-            "Verify macFUSE extension approval and access to the mount directory in macOS settings.",
+            Status::Fail,
+            "backend_unsupported",
+            "FSKit is deferred.",
+            "Unset STUDIOFS_MOUNT_BACKEND or set STUDIOFS_MOUNT_BACKEND=macfuse.",
         ),
         "" | "legacy" | "macfuse" => {
             if !executable(c"/Library/Filesystems/macfuse.fs/Contents/Resources/mount_macfuse") {
@@ -203,7 +191,7 @@ fn inspect() -> Finding {
             Status::Fail,
             "backend_unsupported",
             "Unsupported macOS mount backend.",
-            "Select macfuse or fskit with STUDIOFS_MOUNT_BACKEND.",
+            "Set STUDIOFS_MOUNT_BACKEND=macfuse.",
         ),
     }
 }
