@@ -25,6 +25,18 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def fresh_valkey_init(*, checkpoint: int, head: int, floor: int) -> dict[str, int]:
+    """Check completed default Valkey init for v0.3.0 and v0.3.6 before any client writes."""
+    observed = {"checkpoint": checkpoint, "head": head, "floor": floor}
+    # Default init seeds checkpoint zero, then publishes the zstd policy as event one.
+    require(
+        all(type(value) is int for value in observed.values())
+        and (checkpoint, head, floor) == (0, 1, 0),
+        f"unexpected fresh Valkey state, checkpoint={checkpoint} head={head} floor={floor}",
+    )
+    return observed
+
+
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()

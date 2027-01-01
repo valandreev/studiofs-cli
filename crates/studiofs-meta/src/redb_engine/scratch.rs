@@ -4637,7 +4637,10 @@ mod tests {
     #[test]
     fn scratch_folded_lookup_reuses_only_the_same_parent_and_commit() {
         let temp = tempfile::tempdir().unwrap();
-        let meta = RedbMetaEngine::open(temp.path().join("meta.redb")).unwrap();
+        let mut meta = RedbMetaEngine::open(temp.path().join("meta.redb")).unwrap();
+        // Join the periodic worker before setup so only the explicit writer below
+        // can block the generation probe. This engine uses redb's immediate default.
+        drop(meta.relaxed_durability.take());
         meta.init_root(0, 0).unwrap();
         let scene = meta
             .create_file(ROOT_INO, b"scene.exr", 0, 0, 0o644)
