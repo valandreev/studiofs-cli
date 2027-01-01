@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::thread;
 
 thread_local! {
+    pub(super) static DESCENDANT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Parent-scoped case-insensitive dentry scans after an exact-key miss.
     pub(super) static CASE_FALLBACK_DENTRY_SCANS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
@@ -32,6 +33,50 @@ fn invalidate_local_storage_page_stats(engine: &RedbMetaEngine) {
         .local_storage_page_stats
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = None;
+}
+
+#[test]
+fn serving_directory_rename_derives_descendants_once() {
+    let engine = temp_engine();
+    let top = engine.create_dir(ROOT_INO, b"old", 0, 0, 0o755).unwrap();
+    let child = engine.create_file(top.ino, b"child", 0, 0, 0o644).unwrap();
+    let end = engine.get_counter(NEXT_EVENT_SEQ).unwrap();
+    engine
+        .apply_replica_events_to_base(&engine.read_events_range(1, end).unwrap())
+        .unwrap();
+    let rename = MetaEvent::RenameEntry {
+        parent: ROOT_INO,
+        name: b"old".to_vec(),
+        new_parent: ROOT_INO,
+        new_name: b"new".to_vec(),
+        entry: DirEntryValue {
+            ino: top.ino,
+            kind: FileType::Directory,
+        },
+        displaced_set_attr: Box::new(None),
+        displaced_remove_attr_ino: None,
+        moved_dir_attr: Box::new(None),
+        old_parent_attr: Box::new(None),
+        new_parent_attr: Box::new(None),
+    };
+    engine
+        .apply_replica_events_to_base(std::slice::from_ref(&rename))
+        .unwrap();
+    engine.take_invalidation_batches();
+    DESCENDANT_WALKS.set(0);
+    engine.apply_replica_serving_state(&[rename]).unwrap();
+    assert_eq!(DESCENDANT_WALKS.get(), 1);
+    assert!(
+        engine
+            .take_invalidation_batches()
+            .iter()
+            .any(|batch| batch.intents.contains(&InvalidationIntent::Entry {
+                parent: top.ino,
+                name: b"child".to_vec(),
+                ancestors: Some(vec![b"old".to_vec()]),
+                ino: Some(child.ino),
+            }))
+    );
 }
 
 #[test]
