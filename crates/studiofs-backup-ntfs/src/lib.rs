@@ -181,7 +181,7 @@ fn exact(f: &File, name: &[u16]) -> io::Result<bool> {
             size_of_val(buf.as_slice()) as u32,
         ))?;
         let n = buf[0] as usize;
-        if n % 2 != 0 || n > (buf.len() - 1) * 4 {
+        if !n.is_multiple_of(2) || n > (buf.len() - 1) * 4 {
             return Err(refused());
         }
         let path = std::slice::from_raw_parts(buf[1..].as_ptr().cast::<u16>(), n / 2);
@@ -353,7 +353,9 @@ pub fn empty(dir: &File) -> io::Result<bool> {
                 }
                 let p = rest.as_ptr().cast::<FILE_ID_BOTH_DIR_INFO>();
                 let bytes = (*p).FileNameLength as usize;
-                if bytes > len - offset_of!(FILE_ID_BOTH_DIR_INFO, FileName) || bytes % 2 != 0 {
+                if bytes > len - offset_of!(FILE_ID_BOTH_DIR_INFO, FileName)
+                    || !bytes.is_multiple_of(2)
+                {
                     return Err(refused());
                 }
                 let name =
@@ -365,7 +367,7 @@ pub fn empty(dir: &File) -> io::Result<bool> {
                 if next == 0 {
                     break;
                 }
-                if next % 8 != 0 || next >= len {
+                if !next.is_multiple_of(8) || next >= len {
                     return Err(refused());
                 }
                 rest = &rest[next / 8..];
