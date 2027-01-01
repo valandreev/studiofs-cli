@@ -6,7 +6,13 @@ use studiofs_meta::schema::MetadataBackend;
 use studiofs_vfs::RuntimeStatsSnapshot;
 pub(crate) mod records;
 mod transport;
-pub(crate) use transport::is_snapshot;
+
+#[cfg(all(test, unix))]
+thread_local! {
+    // Current-thread aggregate tests count directory passes and locked JSON reads.
+    pub(crate) static DISCOVERY_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+pub(crate) use transport::{DiscoveryCycle, is_snapshot};
 #[cfg(test)]
 use transport::{exchange, frame};
 
@@ -175,15 +181,23 @@ impl LocalEvidenceReader {
     }
 
     pub(crate) async fn health_with_gauges(&mut self) -> Option<(SyncHealth, HealthGauges)> {
-        self.read_health(None).await
+        self.read_health(None, None).await
     }
 
-    pub(crate) async fn tray_health(&mut self, pid: u32) -> Option<(SyncHealth, HealthGauges)> {
-        self.read_health(Some(pid)).await
+    pub(crate) async fn tray_health(
+        &mut self,
+        pid: u32,
+        cycle: &DiscoveryCycle,
+    ) -> Option<(SyncHealth, HealthGauges)> {
+        self.read_health(Some(pid), Some(cycle)).await
     }
 
-    async fn read_health(&mut self, tray_pid: Option<u32>) -> Option<(SyncHealth, HealthGauges)> {
-        let (d, value) = self.request_for(None, tray_pid).await?;
+    async fn read_health(
+        &mut self,
+        tray_pid: Option<u32>,
+        cycle: Option<&DiscoveryCycle>,
+    ) -> Option<(SyncHealth, HealthGauges)> {
+        let (d, value) = self.request_for(None, tray_pid, cycle).await?;
         let gauges = HealthGauges::read(&d, &value, self.backend);
         let health = self.observe(&d, value, now_unix_millis()).health;
         if health.source != Source::Live
@@ -201,9 +215,9 @@ impl LocalEvidenceReader {
 
     /// The bounded summary, or plain Health from a mount that predates it.
     /// Both attempts share one deadline.
-    pub(crate) async fn live_sample(&mut self) -> Option<LiveSample> {
+    pub(crate) async fn live_sample(&mut self, cycle: &DiscoveryCycle) -> Option<LiveSample> {
         tokio::time::timeout(DEADLINE, async {
-            let (session, value, events) = match self.summary(EVENT_LIMIT).await {
+            let (session, value, events) = match self.summary(EVENT_LIMIT, Some(cycle)).await {
                 Some((d, value, events, _)) => {
                     let events = events.into_iter().map(|event| event.value).collect();
                     (d, value, Some(events))
@@ -259,7 +273,7 @@ impl LocalEvidenceReader {
 
     #[cfg(all(test, unix))]
     pub(crate) async fn details(&mut self, limit: usize) -> Option<Details> {
-        let (d, snapshot, events, now) = self.summary(limit).await?;
+        let (d, snapshot, events, now) = self.summary(limit, None).await?;
         let observation = self.observe(&d, snapshot, now);
         if observation.health.validity == Validity::Missing {
             return None;
@@ -273,6 +287,7 @@ impl LocalEvidenceReader {
     async fn summary(
         &self,
         limit: usize,
+        cycle: Option<&DiscoveryCycle>,
     ) -> Option<(
         LocalDiagnosticsDiscovery,
         Value,
@@ -280,7 +295,7 @@ impl LocalEvidenceReader {
         u64,
     )> {
         let limit = limit.min(EVENT_LIMIT);
-        let (d, mut reply) = self.request(Some(limit)).await?;
+        let (d, mut reply) = self.request_for(Some(limit), None, cycle).await?;
         let now = now_unix_millis();
         let snapshot = reply.get_mut("snapshot")?.take();
         if snapshot.get("schema_version")?.as_u64()?
