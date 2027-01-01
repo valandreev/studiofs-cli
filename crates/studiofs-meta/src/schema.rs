@@ -1241,6 +1241,7 @@ pub struct RegularFileChunkState {
 
 #[cfg(test)]
 thread_local! {
+    static COVERAGE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static FRAGMENTATION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1273,6 +1274,29 @@ impl RegularFileChunkState {
     pub fn fragmentation_metrics(&self) -> ChunkFragmentationCounters {
         #[cfg(test)]
         FRAGMENTATION_CALLS.set(FRAGMENTATION_CALLS.get() + 1);
+
+        // Slice IDs need not follow offsets. Only skip precedence resolution
+        // when the ranges themselves prove that no slice can shadow another.
+        let mut previous_end = 0;
+        let mut counters = ChunkFragmentationCounters::default();
+        for slice in self.slices.values() {
+            if slice.range.start < previous_end
+                || slice.range.is_empty()
+                || slice.range.end > DEFAULT_CHUNK_SIZE
+            {
+                return self.fragmentation_by_precedence();
+            }
+            previous_end = slice.range.end;
+            if slice.payload.is_some() {
+                counters.live_slices = counters.live_slices.saturating_add(1);
+            } else {
+                counters.tombstone_slices = counters.tombstone_slices.saturating_add(1);
+            }
+        }
+        counters
+    }
+
+    fn fragmentation_by_precedence(&self) -> ChunkFragmentationCounters {
         let mut slices: Vec<&SliceRecord> = self.slices.values().collect();
         slices.sort_unstable_by(|left, right| {
             right
@@ -1285,6 +1309,8 @@ impl RegularFileChunkState {
         let mut counters = ChunkFragmentationCounters::default();
 
         for slice in slices {
+            #[cfg(test)]
+            COVERAGE_CHECKS.set(COVERAGE_CHECKS.get() + covered.len());
             let shadowed_bytes = covered
                 .iter()
                 .filter_map(|range| range.intersection(slice.range))
@@ -2424,6 +2450,42 @@ mod tests {
             }
         );
         assert_eq!(spans[4].source, ResolvedSliceSource::Base);
+    }
+
+    #[test]
+    fn fragmentation_skips_coverage_only_for_ordered_disjoint_ranges() {
+        let blocks = |stride: u32| {
+            (0..8)
+                .map(|i| (i * stride, i * stride + 4096))
+                .collect::<Vec<_>>()
+        };
+        for (ranges, checks, overlaps, bytes) in [
+            (blocks(4096), 0, 0, 0),
+            (blocks(65536), 0, 0, 0),
+            // Two islands shadow the oldest payload. The shadowed part of
+            // the tombstone counts as an overlap but adds no fragmented bytes.
+            (vec![(0, 24), (4, 10), (16, 22), (6, 12)], 5, 2, 14),
+            (vec![(16, 24), (0, 8), (8, 16)], 2, 0, 0),
+            (vec![(0, 8), (8, 16), (16, 24), (20, 28)], 3, 1, 4),
+        ] {
+            let mut chunk = RegularFileChunkState::default();
+            for (i, (start, end)) in ranges.into_iter().enumerate() {
+                let id = SliceId(i as u64 + 1);
+                let order = SliceOrder(1);
+                let range = SliceRange::new(start, end).unwrap();
+                chunk.insert_slice(if i == 1 {
+                    SliceRecord::tombstone(id, order, range)
+                } else {
+                    SliceRecord::new(id, order, range, PayloadRef::new_partial(id.0, range.len()))
+                });
+            }
+            let expected = chunk.fragmentation_by_precedence();
+            assert_eq!(expected.overlapping_slices, overlaps);
+            assert_eq!(expected.fragmented_bytes, bytes);
+            COVERAGE_CHECKS.set(0);
+            assert_eq!(chunk.fragmentation_metrics(), expected);
+            assert_eq!(COVERAGE_CHECKS.get(), checks);
+        }
     }
 
     #[test]
