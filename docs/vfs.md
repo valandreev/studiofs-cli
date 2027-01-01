@@ -81,7 +81,7 @@ inode toward root; no match defaults to `rw`.
 | `block_size` | 4 MiB | Logical object/block size for cloud transfer |
 | `max_concurrent_uploads` | 4 | Upload worker concurrency |
 | `readahead_width` | 64 | Base prefetch depth |
-| `max_dirty_bytes` | 300 MiB | Writer/cache dirty-byte limit before backpressure |
+| `max_dirty_bytes` | 800 MiB | Logical writer dirty-byte budget used for [write admission](configuration.md#public-mountruntime-knobs) |
 | `upload_stats_interval_secs` | 1 | Upload control-loop tick interval |
 | `upload_fg_read_latency_target_ms` | 35 | Foreground-read P90 target for upload throttling |
 | `upload_fg_read_latency_window_ms` | 1500 | Foreground-read speedometer sliding window |
