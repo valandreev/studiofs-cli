@@ -266,7 +266,11 @@ where
                     result.map_err(|source| UploadError::Exhausted { attempts: attempts_made, source })?;
                 }
             }
-            let permit = self.aimd.acquire().await;
+            let permit = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Err(UploadError::Cancelled),
+                permit = self.aimd.acquire() => permit,
+            };
             let req_start = Instant::now();
             let put_result = run_with_timeout_or_cancel(
                 cancel_token,
@@ -646,6 +650,96 @@ mod tests {
                 .load(Ordering::Relaxed)
                 > scheduler.metrics.bytes_uploaded.load(Ordering::Relaxed)
         );
+    }
+
+    #[derive(Default)]
+    struct AdmissionStore {
+        budgets: AtomicU64,
+        puts: AtomicU64,
+    }
+
+    impl UploadObjectStore for AdmissionStore {
+        type Prepared = Bytes;
+
+        async fn prepare_upload(&self, _key: &str, payload: Bytes) -> Result<Bytes, DataError> {
+            Ok(payload)
+        }
+
+        async fn acquire_upload_budget(&self, _prepared: &Bytes) -> Result<(), DataError> {
+            self.budgets.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        async fn put_by_key(
+            &self,
+            _key: &str,
+            data: Bytes,
+        ) -> Result<RemoteObjectWriteStats, DataError> {
+            self.puts.fetch_add(1, Ordering::Relaxed);
+            let len = data.len() as u64;
+            Ok(RemoteObjectWriteStats {
+                plaintext_bytes: len,
+                logical_bytes: len,
+                encrypted_bytes: len,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_while_waiting_for_aimd() {
+        use std::task::Poll;
+
+        let store = Arc::new(AdmissionStore::default());
+        let scheduler = UploadScheduler::new(
+            Arc::clone(&store),
+            AimdConfig {
+                initial_window: 1.0,
+                min_window: 1.0,
+                max_window: 1.0,
+                ..AimdConfig::upload_default()
+            },
+            &upload_test_config(),
+        );
+        let held = scheduler.aimd.try_acquire().expect("only slot");
+        let token = CancellationToken::new();
+        let data = Bytes::from_static(b"batch");
+        let mut waiting = std::pin::pin!(scheduler.put_prepared("first", data.clone(), &token));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert_eq!(store.budgets.load(Ordering::Relaxed), 1);
+        assert_eq!(store.puts.load(Ordering::Relaxed), 0);
+
+        token.cancel();
+        let outcome = futures::poll!(&mut waiting);
+        assert!(
+            matches!(outcome, Poll::Ready(Err(UploadError::Cancelled))),
+            "cancelled waiter while slot is held: {outcome:?}"
+        );
+        assert_eq!(store.budgets.load(Ordering::Relaxed), 1);
+        assert_eq!(store.puts.load(Ordering::Relaxed), 0);
+        assert_eq!(scheduler.in_flight(), 1);
+        assert_eq!(scheduler.window(), 1.0);
+        assert_eq!(scheduler.aimd.total_successes(), 0);
+        assert_eq!(scheduler.aimd.total_failures(), 0);
+        let metrics = &scheduler.metrics;
+        assert_eq!(metrics.attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.uploads_ok.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.uploads_err.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.retries.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.exhausted.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.timeout_err.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.bytes_uploaded.load(Ordering::Relaxed), 0);
+
+        drop(held);
+        scheduler
+            .put_prepared("next", data, &CancellationToken::new())
+            .await
+            .expect("ordinary admission after cancellation");
+        assert_eq!(store.budgets.load(Ordering::Relaxed), 2);
+        assert_eq!(store.puts.load(Ordering::Relaxed), 1);
+        assert_eq!(scheduler.in_flight(), 0);
+        assert_eq!(scheduler.aimd.total_successes(), 1);
+        assert_eq!(metrics.attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.uploads_ok.load(Ordering::Relaxed), 1);
     }
 
     #[derive(Default)]
