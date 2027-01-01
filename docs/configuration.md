@@ -1030,11 +1030,19 @@ prefetch reserve is capped to at most half of the current fetch AIMD window so
 the default foreground reserve cannot collapse cold sequential prefetch to only
 one or two active S3 GETs during ramp-up.
 
-The writeback dirty-buffer default is `300MB` (`max_dirty_bytes`), matching the
-reference implementation’s default read/write buffer size. StudioFS derives the soft throttle window
-and hard safety threshold from that single dirty budget. Upload backlog bytes are
-reported separately and do not by themselves stall ordinary writes while local
-cache headroom remains available.
+The writer dirty-byte budget (`max_dirty_bytes`) defaults to **800 MiB**,
+independently of `--read-buffer`. At mount time the VFS divides the cache size
+by 128 and clamps the result between a floor and a cache-tier cap. The floor
+and all current caps are 800 MiB, so changing `--cache-size` alone leaves this
+budget unchanged. An explicit VFS configuration value overrides the derived
+budget. Validation raises a configured zero to one byte.
+
+The admission controller records soft pressure estimates for diagnostics.
+For opportunistic writes it waits for local drain when writer-stack dirty bytes
+exceed twice the larger of the dirty budget and one block (1,600 MiB with the
+defaults). This threshold measures logical bytes. Backing allocations and
+process memory can exceed it. Upload backlog alone does not stall ordinary
+writes while local cache headroom remains available.
 
 `STUDIOFS_WRITER_PAGE_SIZE_BYTES` is an expert-only mount/runtime override for
 the mounted writer stack's internal page geometry. Leave it unset to preserve
