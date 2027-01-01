@@ -503,6 +503,12 @@ impl VfsBootstrap {
                 })
             })
             .flatten();
+        let state = Arc::new(VfsState::new(
+            resources.cached_store.clone(),
+            block_size,
+            &config,
+            plan.upload_cache_io_foreground_cost_base,
+        ));
         let snapshot_worker = if read_only_mount {
             None
         } else {
@@ -510,6 +516,7 @@ impl VfsBootstrap {
                 meta.as_ref(),
                 resources.data_write.clone(),
                 snapshot_materializer_root(&cache_dir),
+                state.metrics.io.clone(),
             )
         };
         let snapshot_cleanup_worker = if read_only_mount {
@@ -541,17 +548,12 @@ impl VfsBootstrap {
             snapshot_cleanup_worker,
             snapshot_policy_evaluator,
             local_payload_backend: resources.local_payload_backend,
-            cached_store: resources.cached_store.clone(),
+            cached_store: resources.cached_store,
             block_size,
             data_prefix: plan.data_prefix,
             acl_principal: plan.acl_principal,
             effective_acl_cache_capacity: plan.effective_acl_cache_capacity,
-            state: Arc::new(VfsState::new(
-                resources.cached_store,
-                block_size,
-                &config,
-                plan.upload_cache_io_foreground_cost_base,
-            )),
+            state,
             upload_scheduler: resources.upload_scheduler,
             upload_delay: plan.upload_delay,
             upload_requeue_base: plan.upload_requeue_base,
@@ -693,13 +695,17 @@ fn build_snapshot_worker(
     meta: &dyn VfsMeta,
     data_store: Arc<DataStore>,
     materializer_root: PathBuf,
+    io: Arc<io_observation::IoCounters>,
 ) -> Option<Arc<SnapshotWorker>> {
     let jobs = meta.snapshot_job_store()?;
     let sources = meta.snapshot_source_reader()?;
     let format_info = meta.get_format_info().ok()?;
     let volume = snapshot_volume_context(format_info)?;
-    let payloads: Arc<dyn SnapshotPayloadReader> =
-        Arc::new(DataStoreSnapshotPayloadReader::new(data_store.clone(), volume.clone()).ok()?);
+    let payloads: Arc<dyn SnapshotPayloadReader> = Arc::new(
+        DataStoreSnapshotPayloadReader::new(data_store.clone(), volume.clone())
+            .ok()?
+            .with_mounted_io(io),
+    );
     let artifacts: Arc<dyn SnapshotArtifactStore> =
         Arc::new(DataStoreSnapshotArtifactStore::new(data_store, volume.clone()).ok()?);
     let worker_id = SnapshotWorkerId::new(format!(

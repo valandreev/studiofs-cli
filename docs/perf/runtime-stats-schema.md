@@ -360,6 +360,17 @@ retain their meanings.
   or authenticated range output, including repetitions. Fetch retry backoff
   and the OpenDAL concurrent-limit queue have no separate timer. Neither
   delay belongs to HTTP dispatch timing.
+- In `object_io`, `snapshot_payload_get_calls` counts full fragment reads that
+  the mounted snapshot worker successfully authenticates and decrypts with
+  SFEC. `snapshot_payload_get_bytes` sums the accepted ciphertext body lengths.
+  Partial, failed or cancelled reads do not count. Later STFS decode or proof
+  checks can fail without reversing either counter. Ranges sharing an object
+  in one batch share the read. Repeated successful reads count again.
+  These counters exclude artifact and metadata transfers and work done by a
+  separate CLI worker. They measure neither HTTP attempts nor total wire
+  traffic. Never add them to overlapping write-pool HTTP totals.
+  A missing key means unknown. A present zero means no successful reads were
+  observed and does not establish that a worker exists.
 - In `object_io`, `read_pool_` and `write_pool_` identify client pools.
   `http_get_attempts`, `http_put_attempts` and `http_other_attempts` count
   transport dispatches. Redirects internal to the client are opaque.

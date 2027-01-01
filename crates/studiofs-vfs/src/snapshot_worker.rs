@@ -357,6 +357,7 @@ impl SnapshotArtifactStore for DataStoreSnapshotArtifactStore {
 /// before returning the exact referenced range.
 pub struct DataStoreSnapshotPayloadReader {
     data_store: Arc<DataStore>,
+    mounted_io: Option<Arc<crate::vfs::io_observation::IoCounters>>,
 }
 
 impl DataStoreSnapshotPayloadReader {
@@ -368,7 +369,18 @@ impl DataStoreSnapshotPayloadReader {
         if data_store.volume_uuid() != volume.volume_uuid {
             return Err(SnapshotArtifactKeyError::InvalidVolume);
         }
-        Ok(Self { data_store })
+        Ok(Self {
+            data_store,
+            mounted_io: None,
+        })
+    }
+
+    pub(crate) fn with_mounted_io(
+        mut self,
+        io: Arc<crate::vfs::io_observation::IoCounters>,
+    ) -> Self {
+        self.mounted_io = Some(io);
+        self
     }
 
     async fn read_object(&self, object_id: u64) -> Result<Vec<u8>, SnapshotPortError> {
@@ -377,7 +389,7 @@ impl DataStoreSnapshotPayloadReader {
         let mut lengths = vec![0_usize; CLOUD_FRAGMENT_COUNT];
         let fragments = stream::iter(keys.into_iter().enumerate().map(
             |(fragment_index, key)| async move {
-                let (object, _) = self
+                let (object, stats) = self
                     .data_store
                     .get_payload_by_key_with_stats(&key)
                     .await
@@ -387,6 +399,11 @@ impl DataStoreSnapshotPayloadReader {
                             error,
                         )
                     })?;
+                // Count a completed fragment GET once, before decode and range fan-out.
+                if let Some(io) = &self.mounted_io {
+                    io.snapshot_payload_get_calls.inc();
+                    io.snapshot_payload_get_bytes.add(stats.encrypted_bytes);
+                }
                 let fragment = self
                     .data_store
                     .decode_payload_with_checksum(object)
@@ -3265,22 +3282,45 @@ mod tests {
                 1,
             )
             .expect("seal v3 object");
+        let encrypted_len = sealed.len() as u64;
         raw.write(&key, sealed).await.expect("write sealed v3");
 
         let offset = 131_000u32;
         let length = 256u32;
         let expected_slice = &plaintext[offset as usize..(offset + length) as usize];
+        let range = PayloadRef {
+            object_id: 78,
+            offset,
+            length,
+            flags: studiofs_meta::schema::BlockFlags::empty(),
+        };
         let payload = reader
-            .stat_and_read(&PayloadRef {
-                object_id: 78,
-                offset,
-                length,
-                flags: studiofs_meta::schema::BlockFlags::empty(),
-            })
+            .stat_and_read(&range)
             .await
             .expect("read v3 snapshot payload");
         assert_eq!(payload.bytes, expected_slice);
         assert_eq!(payload.sha256, digest(expected_slice));
+
+        // One mounted batch shares a full fragment across two distinct proof ranges.
+        let io = Arc::new(crate::vfs::io_observation::IoCounters::default());
+        let mounted = reader.with_mounted_io(io.clone());
+        let batch = mounted
+            .stat_and_read_batch(&[range, PayloadRef { length: 4, ..range }])
+            .await
+            .expect("read mounted batch");
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].bytes, payload.bytes);
+        assert_eq!(batch[0].sha256, payload.sha256);
+        assert_eq!(batch[1].bytes, &expected_slice[..4]);
+        assert_eq!(batch[1].sha256, digest(&expected_slice[..4]));
+        let mut stats = crate::vfs::RuntimeStatsSnapshot::default();
+        io.export(&mut stats);
+        let counters = &stats.object_io.counters;
+        assert_eq!(
+            counters.get("snapshot_payload_get_bytes").map(|c| c.value),
+            Some(encrypted_len)
+        );
+        assert_eq!(counters["snapshot_payload_get_calls"].value, 1);
     }
 
     #[tokio::test]
