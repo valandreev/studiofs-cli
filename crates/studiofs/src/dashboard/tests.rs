@@ -406,14 +406,25 @@ struct Mount {
 
 #[cfg(unix)]
 fn mount(root: &Path, name: &str, point: &str, status: MountRecordStatus) -> Mount {
+    mount_with_uuid(root, name, point, status, UUID)
+}
+
+#[cfg(unix)]
+fn mount_with_uuid(
+    root: &Path,
+    name: &str,
+    point: &str,
+    status: MountRecordStatus,
+    uuid: &str,
+) -> Mount {
     let lock = record(root, name, point, status);
     let mounts = root.join("mounts");
     let mut discovery = sample_discovery(5);
     discovery.volume = name.into();
-    discovery.volume_uuid = UUID.into();
+    discovery.volume_uuid = uuid.into();
     discovery.mount_point = point.into();
     discovery.pid = std::process::id();
-    let cache = root.join("meta").join(name).join("cache").join(UUID);
+    let cache = root.join("meta").join(name).join("cache").join(uuid);
     fs::create_dir_all(&cache).unwrap();
     discovery.cache_path = cache.to_str().unwrap().into();
     discovery.auth_token = "ipc-secret".into();
@@ -745,4 +756,57 @@ async fn tier_presentation_local_ipc() {
     assert!(v["tier"]["unknown_bytes"].is_null());
     assert!(volume(&body, "idle")["tier"].is_null());
     assert!(!body.to_string().contains("must-never-leak"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn aggregate_discovery_work() {
+    use crate::diagnostics::collector::{DISCOVERY_WORK, LocalEvidenceReader};
+    let root = tempfile::tempdir().unwrap();
+    let a = mount(root.path(), "alpha", "one", MountRecordStatus::Live);
+    let b = mount_with_uuid(
+        root.path(),
+        "beta",
+        "two",
+        MountRecordStatus::Live,
+        "6f0c0f0e-5c0e-4a53-9d53-2f6d3c0f9a12",
+    );
+    let (stop_a, done_a) = tokio::sync::oneshot::channel();
+    let (stop_b, done_b) = tokio::sync::oneshot::channel();
+    let poll = async {
+        let mut left = LocalEvidenceReader::new(root.path(), "alpha", "", None);
+        let mut right = LocalEvidenceReader::new(root.path(), "beta", "", None);
+        let pid = std::process::id();
+        DISCOVERY_WORK.set((0, 0));
+        let mut work = Vec::new();
+        for _ in 0..2 {
+            let cycle = crate::diagnostics::collector::DiscoveryCycle::default();
+            let (a, b) = tokio::join!(
+                left.tray_health(pid, &cycle),
+                right.tray_health(pid, &cycle)
+            );
+            assert!(a.is_some() && b.is_some());
+            work.push(DISCOVERY_WORK.take());
+        }
+        let report = status::Collector::new(root.path().into())
+            .collect()
+            .await
+            .unwrap();
+        let body = serde_json::to_value(report).unwrap();
+        for name in ["alpha", "beta"] {
+            assert_eq!(volume(&body, name)["sync"]["backend"], "postgres");
+        }
+        work.push(DISCOVERY_WORK.take());
+        stop_a.send(()).unwrap();
+        stop_b.send(()).unwrap();
+        work
+    };
+    let (a, b, work) = tokio::join!(
+        serve(&a, false, health(), done_a),
+        serve(&b, false, health(), done_b),
+        poll
+    );
+    assert_eq!((a, b), (3, 3));
+    // Independent scans cost (6,12), (4,8), (4,8) respectively.
+    assert_eq!(work, [(5, 10), (3, 6), (3, 6)]);
 }

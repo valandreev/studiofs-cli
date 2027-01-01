@@ -16,7 +16,7 @@ mod supported {
     use super::overview::{self, MountStatus, TrayActivity, TrayPulseMode, combined_mode};
     use super::service::{ActiveMount, NO_DESKTOP, Ownership, active_mounts};
     use crate::diagnostics::{
-        collector::{HealthGauges, LocalEvidenceReader},
+        collector::{DiscoveryCycle, HealthGauges, LocalEvidenceReader},
         model::{self, Action, Inbound, Outbound, SyncHealth, Validity},
     };
     use anyhow::Context as _;
@@ -967,9 +967,12 @@ mod supported {
             // deadline and the others stay fresh.
             let read = crate::runtime_bridge::block_on(async {
                 let mut reads = tokio::task::JoinSet::new();
+                let cycle = Arc::new(DiscoveryCycle::default());
                 for (mount, mut reader) in readers {
+                    let cycle = cycle.clone();
                     reads.spawn(async move {
-                        let activity = read_activity(&mut reader.reader, reader.process_id).await;
+                        let activity =
+                            read_activity(&mut reader.reader, reader.process_id, &cycle).await;
                         (mount, reader, activity)
                     });
                 }
@@ -1055,8 +1058,9 @@ mod supported {
     async fn read_activity(
         reader: &mut LocalEvidenceReader,
         process_id: u32,
+        cycle: &DiscoveryCycle,
     ) -> Option<TrayActivity> {
-        let (health, gauges) = reader.tray_health(process_id).await?;
+        let (health, gauges) = reader.tray_health(process_id, cycle).await?;
         (gauges.pid == process_id).then(|| activity_status(&health, &gauges))
     }
 
@@ -1235,7 +1239,9 @@ mod supported {
             process_id: u32,
         ) -> Option<TrayActivity> {
             crate::runtime_bridge::block_on(async {
-                Ok::<_, std::io::Error>(read_activity(reader, process_id).await)
+                Ok::<_, std::io::Error>(
+                    read_activity(reader, process_id, &DiscoveryCycle::default()).await,
+                )
             })
             .unwrap()
         }
@@ -1895,6 +1901,29 @@ mod supported {
             assert!(app.observe_mounts(idle, Instant::now()).unwrap());
             assert!(!app.observe_mounts(Vec::new(), Instant::now()).unwrap());
             assert!(Ownership::acquire(root.path()).unwrap().is_some());
+        }
+
+        #[test]
+        fn aggregate_discovery_refreshes_after_unmount_and_restart() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let root = studiofs_test_support::workspace_target_tempdir("tray-");
+            let mut monitor = MountMonitor::new(root.path());
+            for _ in 0..2 {
+                let (lock, host) = crate::diagnostics::serve_live_mount(
+                    runtime.handle(),
+                    root.path(),
+                    current_snapshot(),
+                    MountRecordStatus::Mounted,
+                    None,
+                );
+                for _ in 0..2 {
+                    assert_eq!(monitor.poll(), demo(TrayActivity::new(TrayPulseMode::Idle)));
+                }
+                runtime.block_on(host.stop());
+                lock.unlock().unwrap();
+                assert!(monitor.poll().is_empty());
+                assert!(monitor.readers.is_empty());
+            }
         }
 
         /// One mount answers, one is starting, one has a record of a dead process.

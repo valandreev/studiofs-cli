@@ -1,4 +1,6 @@
 use super::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 impl LocalEvidenceReader {
@@ -6,13 +8,14 @@ impl LocalEvidenceReader {
         &self,
         limit: Option<usize>,
     ) -> Option<(LocalDiagnosticsDiscovery, Value)> {
-        self.request_for(limit, None).await
+        self.request_for(limit, None, None).await
     }
 
     pub(super) async fn request_for(
         &self,
         limit: Option<usize>,
         tray_pid: Option<u32>,
+        cycle: Option<&DiscoveryCycle>,
     ) -> Option<(LocalDiagnosticsDiscovery, Value)> {
         if self.volume.is_empty() || (self.uuid.is_empty() && tray_pid.is_none()) {
             return None;
@@ -21,14 +24,17 @@ impl LocalEvidenceReader {
         tokio::time::timeout_at(end, async {
             // As in status_sample, check UUID conflicts before opening the
             // endpoint, even on the first poll without a pinned identity.
-            let discovered;
-            let uuid = if self.uuid.is_empty() {
-                discovered = self.select_record(None, tray_pid).await?.0.volume_uuid;
-                &discovered
-            } else {
-                &self.uuid
+            let uuid = (!self.uuid.is_empty()).then_some(self.uuid.as_str());
+            let (candidate, fatal) = match cycle {
+                Some(cycle) => cycle.initial(self, uuid, tray_pid).await?,
+                None => self.select_record(uuid, tray_pid).await?,
             };
-            let (d, fatal) = self.select_record(Some(uuid), tray_pid).await?;
+            let (d, fatal) = if uuid.is_none() {
+                self.select_record(Some(&candidate.volume_uuid), tray_pid)
+                    .await?
+            } else {
+                (candidate, fatal)
+            };
             let stream = connect(&d).await?;
             let reply = exchange(stream, &d, limit, DEADLINE).await?;
             let (confirmed, still_fatal) =
@@ -96,11 +102,36 @@ impl LocalEvidenceReader {
         uuid: Option<&str>,
         tray_pid: Option<u32>,
     ) -> Option<(LocalDiagnosticsDiscovery, bool)> {
-        let mut entries = tokio::fs::read_dir(&self.mounts).await.ok()?;
         let mut selected = None;
+        self.scan(|path, raw, volume, owner_uuid| {
+            if volume != self.volume {
+                return uuid.is_none_or(|id| owner_uuid != Some(id)).then_some(());
+            }
+            if selected.is_some() {
+                return None;
+            }
+            let record = utils::MountRecordInfo::deserialize(raw).ok()?;
+            selected =
+                Some(self.validate_record(path, record, uuid, tray_pid, now_unix_millis())?);
+            Some(())
+        })
+        .await?;
+        selected
+    }
+
+    async fn scan(
+        &self,
+        mut visit: impl FnMut(PathBuf, &Value, &str, Option<&str>) -> Option<()>,
+    ) -> Option<()> {
+        #[cfg(all(test, unix))]
+        {
+            let (passes, reads) = DISCOVERY_WORK.get();
+            DISCOVERY_WORK.set((passes + 1, reads));
+        }
+        let mut entries = tokio::fs::read_dir(&self.mounts).await.ok()?;
         for _ in 0..ENTRY_LIMIT {
             let Some(entry) = entries.next_entry().await.ok()? else {
-                return selected;
+                return Some(());
             };
             let path = entry.path();
             if path.extension().is_none_or(|ext| ext != "json") {
@@ -127,6 +158,11 @@ impl LocalEvidenceReader {
                 Err(fs::TryLockError::WouldBlock) => {}
                 Err(fs::TryLockError::Error(_)) => return None,
             }
+            #[cfg(all(test, unix))]
+            {
+                let (passes, reads) = DISCOVERY_WORK.get();
+                DISCOVERY_WORK.set((passes, reads + 1));
+            }
             let mut bytes = Vec::new();
             match tokio::fs::File::open(&path).await {
                 Ok(file) => file,
@@ -148,75 +184,158 @@ impl LocalEvidenceReader {
             if volume.is_empty() {
                 return None;
             }
-            if volume != self.volume {
-                let discovery = &raw["diagnostics"];
-                if !discovery.is_null()
-                    && (discovery["volume"].as_str()? != volume
-                        || discovery["volume_uuid"].as_str()?.trim().is_empty()
-                        || discovery["volume_uuid"].as_str() == uuid)
-                {
+            // Every reader requires consistent nonempty diagnostics identity,
+            // even for foreign volumes. Only the owner needs the typed record.
+            let discovery = &raw["diagnostics"];
+            let owner_uuid = if discovery.is_null() {
+                None
+            } else {
+                let id = discovery["volume_uuid"].as_str()?;
+                if discovery["volume"].as_str()? != volume || id.trim().is_empty() {
                     return None;
                 }
-                continue;
-            }
-            let r: utils::MountRecordInfo = serde_json::from_value(raw).ok()?;
-            if r.volume != self.volume
-                || path
-                    != utils::mount_record_path_in_mounts_dir(&self.mounts, &r.mount_point, "json")
-                || lock
-                    != utils::mount_record_path_in_mounts_dir(&self.mounts, &r.mount_point, "lock")
-            {
-                return None;
-            }
-            let d = r.diagnostics?;
-            let endpoint = endpoint_for(
-                &self.mounts,
-                &utils::sanitize_mount_point(&r.mount_point),
-                r.pid,
-            );
-            // Attached mounts persist Failed during fatal metadata sync. Only
-            // their own tray can corroborate this state with authenticated Health.
-            let fatal = tray_pid == Some(r.pid)
-                && r.status == utils::MountRecordStatus::Failed
-                && r.sync_lifecycle.as_deref() == Some("fatal");
-            if selected.is_some()
-                || tray_pid.is_some_and(|pid| pid != r.pid)
-                || !(fatal
-                    || matches!(
-                        r.status,
-                        utils::MountRecordStatus::Mounted
-                            | utils::MountRecordStatus::Live
-                            | utils::MountRecordStatus::Degraded
-                    ))
-                || d.pid == 0
-                || d.pid != r.pid
-                || d.volume != self.volume
-                || d.volume_uuid.trim().is_empty()
-                || uuid.is_some_and(|id| d.volume_uuid != id)
-                || d.mount_point.is_empty()
-                || d.mount_point != r.mount_point
-                || d.cache_path.is_empty()
-                || r.cache_path.is_some_and(|path| path != d.cache_path)
-                || d.endpoint != endpoint
-                || d.protocol_version != DIAGNOSTICS_DISCOVERY_VERSION
-                || d.session_id.is_empty()
-                || d.auth_token.is_empty()
-                || d.started_unix_ms == 0
-                || d.started_unix_ms > now_unix_millis()
-            {
-                return None;
-            }
-            selected = Some((d, fatal));
+                Some(id)
+            };
+            visit(path, &raw, volume, owner_uuid)?;
         }
-        entries
-            .next_entry()
-            .await
-            .ok()?
-            .is_none()
-            .then_some(selected)
-            .flatten()
+        entries.next_entry().await.ok()?.is_none().then_some(())
+    }
+
+    fn validate_record(
+        &self,
+        path: PathBuf,
+        r: utils::MountRecordInfo,
+        uuid: Option<&str>,
+        tray_pid: Option<u32>,
+        observed: u64,
+    ) -> Option<(LocalDiagnosticsDiscovery, bool)> {
+        let lock = path.with_extension("lock");
+        if r.volume != self.volume
+            || path != utils::mount_record_path_in_mounts_dir(&self.mounts, &r.mount_point, "json")
+            || lock != utils::mount_record_path_in_mounts_dir(&self.mounts, &r.mount_point, "lock")
+        {
+            return None;
+        }
+        let d = r.diagnostics?;
+        let endpoint = endpoint_for(
+            &self.mounts,
+            &utils::sanitize_mount_point(&r.mount_point),
+            r.pid,
+        );
+        // Attached mounts persist Failed during fatal metadata sync. Only
+        // their own tray can corroborate this state with authenticated Health.
+        let fatal = tray_pid == Some(r.pid)
+            && r.status == utils::MountRecordStatus::Failed
+            && r.sync_lifecycle.as_deref() == Some("fatal");
+        if tray_pid.is_some_and(|pid| pid != r.pid)
+            || !(fatal
+                || matches!(
+                    r.status,
+                    utils::MountRecordStatus::Mounted
+                        | utils::MountRecordStatus::Live
+                        | utils::MountRecordStatus::Degraded
+                ))
+            || d.pid == 0
+            || d.pid != r.pid
+            || d.volume != self.volume
+            || d.volume_uuid.trim().is_empty()
+            || uuid.is_some_and(|id| d.volume_uuid != id)
+            || d.mount_point.is_empty()
+            || d.mount_point != r.mount_point
+            || d.cache_path.is_empty()
+            || r.cache_path.is_some_and(|path| path != d.cache_path)
+            || d.endpoint != endpoint
+            || d.protocol_version != DIAGNOSTICS_DISCOVERY_VERSION
+            || d.session_id.is_empty()
+            || d.auth_token.is_empty()
+            || d.started_unix_ms == 0
+            || d.started_unix_ms > observed
+        {
+            return None;
+        }
+        Some((d, fatal))
     }
 }
+
+/// One aggregate poll. Only requests already underway when enumeration
+/// starts can share it. Queued readers, retries and confirmations scan afresh.
+#[derive(Default)]
+pub(crate) struct DiscoveryCycle {
+    started: AtomicBool,
+    snapshot: tokio::sync::OnceCell<Option<DiscoverySnapshot>>,
+}
+
+#[derive(Default)]
+struct DiscoverySnapshot {
+    mounts: PathBuf,
+    records: HashMap<String, Option<(PathBuf, utils::MountRecordInfo, u64)>>,
+    conflicts: HashSet<String>,
+}
+
+impl DiscoveryCycle {
+    async fn initial(
+        &self,
+        reader: &LocalEvidenceReader,
+        uuid: Option<&str>,
+        pid: Option<u32>,
+    ) -> Option<(LocalDiagnosticsDiscovery, bool)> {
+        if self.started.load(Ordering::Acquire) {
+            return reader.select_record(uuid, pid).await;
+        }
+        let snapshot = self
+            .snapshot
+            .get_or_init(|| async {
+                // Give sibling tasks a chance to join without waiting for any peer.
+                tokio::task::yield_now().await;
+                self.started.store(true, Ordering::Release);
+                DiscoverySnapshot::read(reader).await
+            })
+            .await
+            .as_ref()?;
+        if snapshot.mounts != reader.mounts {
+            return reader.select_record(uuid, pid).await;
+        }
+        if uuid.is_some_and(|id| snapshot.conflicts.contains(id)) {
+            return None;
+        }
+        let (path, record, observed) = snapshot.records.get(&reader.volume)?.as_ref()?;
+        reader.validate_record(path.clone(), record.clone(), uuid, pid, *observed)
+    }
+}
+
+impl DiscoverySnapshot {
+    async fn read(reader: &LocalEvidenceReader) -> Option<Self> {
+        let mut snapshot = Self {
+            mounts: reader.mounts.clone(),
+            ..Self::default()
+        };
+        let mut seen = HashSet::new();
+        reader
+            .scan(|path, raw, volume, uuid| {
+                if let Some(id) = uuid
+                    && !seen.insert(id.to_owned())
+                {
+                    snapshot.conflicts.insert(id.to_owned());
+                }
+                // Keep invalid or duplicate owners local to their own volume.
+                snapshot
+                    .records
+                    .entry(volume.to_owned())
+                    .and_modify(|entry| *entry = None)
+                    .or_insert_with(|| {
+                        Some((
+                            path,
+                            utils::MountRecordInfo::deserialize(raw).ok()?,
+                            now_unix_millis(),
+                        ))
+                    });
+                Some(())
+            })
+            .await?;
+        Some(snapshot)
+    }
+}
+
 pub(crate) fn is_snapshot(value: &Value) -> bool {
     if !value["snapshot_id"].is_null() {
         return true;

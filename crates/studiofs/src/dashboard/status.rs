@@ -4,7 +4,7 @@ use crate::{
     cli::utils::MountRecordStatus,
     diagnostics::{
         EventHeader,
-        collector::{LiveSample, LocalEvidenceReader},
+        collector::{DiscoveryCycle, LiveSample, LocalEvidenceReader},
         model::{Action, SyncHealth, Validity},
         now_unix_millis,
     },
@@ -327,6 +327,7 @@ impl Collector {
         let permits = Arc::new(Semaphore::new(LIVE_CONCURRENCY));
         let mut volumes = Vec::with_capacity(inventory.volumes.len());
         let mut live = JoinSet::new();
+        let cycle = Arc::new(DiscoveryCycle::default());
         for (name, presence) in inventory.volumes {
             let volume = match presence {
                 Presence::Absent => Volume::new(name, State::Disconnected, None),
@@ -352,11 +353,12 @@ impl Collector {
                     Some(status) => {
                         let root = self.root.clone();
                         let permits = permits.clone();
+                        let cycle = cycle.clone();
                         let probes = self.space.clone();
                         live.spawn(async move {
                             let sample = tokio::time::timeout_at(end, async {
                                 let _permit = permits.acquire().await.ok()?;
-                                sample(&root, &name, owner.uuid.as_deref()?, probes).await
+                                sample(&root, &name, owner.uuid.as_deref()?, probes, &cycle).await
                             })
                             .await
                             .ok()
@@ -395,9 +397,10 @@ async fn sample(
     name: &str,
     uuid: &str,
     probes: Arc<Semaphore>,
+    cycle: &DiscoveryCycle,
 ) -> Option<(LiveSample, Option<Space>)> {
     let sample = LocalEvidenceReader::new(root, name, uuid, None)
-        .live_sample()
+        .live_sample(cycle)
         .await?;
     let space = space(root, name, uuid, &sample.gauges.cache_path, probes).await;
     Some((sample, space))

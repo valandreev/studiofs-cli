@@ -476,17 +476,22 @@ impl RedbMetaEngine {
         checkpoint: &crate::snapshot::ServingCheckpoint,
         preserved_inodes: &HashSet<Ino>,
     ) -> MetaResult<()> {
-        let snapshot = self.redb_snapshot_from_serving_checkpoint(checkpoint)?;
-        self.import_snapshot_with_mode_and_preserved_inodes(
-            &snapshot,
-            SnapshotImportMode::RemotePreserveLocalState,
-            Some(preserved_inodes),
-        )
+        let mode = SnapshotImportMode::RemotePreserveLocalState;
+        let snapshot = self.checkpoint_snapshot_for_import(checkpoint, mode)?;
+        self.import_snapshot_with_mode_and_preserved_inodes(&snapshot, mode, Some(preserved_inodes))
     }
 
     pub(crate) fn redb_snapshot_from_serving_checkpoint(
         &self,
         checkpoint: &crate::snapshot::ServingCheckpoint,
+    ) -> MetaResult<RedbSnapshot> {
+        self.checkpoint_snapshot_for_import(checkpoint, SnapshotImportMode::RemoteReplace)
+    }
+
+    fn checkpoint_snapshot_for_import(
+        &self,
+        checkpoint: &crate::snapshot::ServingCheckpoint,
+        mode: SnapshotImportMode,
     ) -> MetaResult<RedbSnapshot> {
         let mut snapshot = self.export_snapshot()?;
         if let Some((_, bytes)) = snapshot.settings.iter().find(|(key, _)| key == "format") {
@@ -530,7 +535,14 @@ impl RedbMetaEngine {
 
         snapshot.inodes = checkpoint.inodes.clone();
         snapshot.dentries = checkpoint.dentries.clone();
-        snapshot.regular_file_overlay = checkpoint.regular_file_base.clone();
+        // Preserve-local-state import never installs the incoming overlay.
+        if mode == SnapshotImportMode::RemotePreserveLocalState {
+            snapshot.regular_file_overlay = Vec::new();
+        } else {
+            snapshot.regular_file_overlay = checkpoint.regular_file_base.clone();
+            #[cfg(test)]
+            Self::record_remote_overlay_copies(snapshot.regular_file_overlay.len());
+        }
         snapshot.regular_file_base = checkpoint.regular_file_base.clone();
         snapshot.counters = vec![
             (counters::NEXT_INODE.to_string(), next_inode),
