@@ -73,6 +73,10 @@ fn live_health_omits_inode_details_while_explicit_runtime_retains_them() {
             let wire = serde_json::to_value(&health).unwrap();
             assert_eq!(wire["upload"]["pending_upload_bytes_complete"], false);
             assert_eq!(wire["write_path"]["upload"], wire["upload"]);
+            assert_eq!(
+                wire["write_path"]["foreground_reads"],
+                wire["foreground_reads"]
+            );
             serde_json::from_value::<VfsWritePathObservabilitySnapshot>(wire["write_path"].clone())
                 .unwrap();
             assert_eq!(wire["write_path"]["fuse_async_write_available"], false);
@@ -125,7 +129,26 @@ fn live_health_omits_inode_details_while_explicit_runtime_retains_them() {
     let runtime = source.runtime_snapshot();
     assert_eq!(runtime.scratch_status.as_ref().unwrap().entry_count, 128);
     assert_eq!(vfs.diagnostics_scan_counts().0, 1);
-    assert!(vfs.diagnostics_scan_counts().1 >= 128);
+    assert_eq!(vfs.diagnostics_scan_counts().1, 128);
+    assert_eq!(runtime.upload.pending_upload_bytes_complete, Some(false));
+    assert_eq!(
+        runtime.upload.pending_upload_bytes,
+        runtime.write_path.upload.pending_upload_bytes
+    );
+    let scratch = runtime.scratch_status.as_ref().unwrap();
+    let promotion = runtime.scratch_auto_promote.as_ref().unwrap();
+    assert_eq!(
+        scratch.over_limit_directories,
+        promotion.over_limit_directories
+    );
+    assert_eq!(runtime.write_path.publisher_pid, std::process::id());
+    assert_eq!(runtime.zeroio.drilldown.len(), 32);
+    assert_eq!(runtime.zeroio.drilldown_truncated, 96);
+    assert!(runtime.zeroio.drilldown.windows(2).all(|pair| {
+        pair[0].oldest_pending_upload_age_ms > pair[1].oldest_pending_upload_age_ms
+            || (pair[0].oldest_pending_upload_age_ms == pair[1].oldest_pending_upload_age_ms
+                && pair[0].ino < pair[1].ino)
+    }));
     assert_eq!(bridge_scans.load(Ordering::Relaxed), 1);
     assert_eq!(
         queue_scans(),
@@ -139,7 +162,16 @@ fn live_health_omits_inode_details_while_explicit_runtime_retains_them() {
             .iter()
             .any(|entry| entry.ino == file.ino)
     );
-    assert!(runtime.zeroio.unpublished_files > 0);
+    assert_eq!(runtime.zeroio.unpublished_files, 128);
+    vfs.cached_store()
+        .submit_upload_with_payload(file.ino, 1, None, 20000, 1, 17);
+    let fresh = source.health_snapshot();
+    assert_eq!(fresh.upload.pending_uploads, 129);
+    assert_eq!(fresh.upload.pending_upload_bytes, 17);
+    assert_eq!(fresh.upload.pending_upload_bytes_complete, Some(false));
+    assert_eq!(fresh.write_path.upload.pending_upload_bytes, 17);
+    assert_eq!(queue_scans(), snapshots_before + 1);
+    assert_eq!(vfs.diagnostics_scan_counts(), (1, 128));
 }
 
 #[test]

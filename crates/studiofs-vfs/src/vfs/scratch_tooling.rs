@@ -5,7 +5,7 @@ use super::file_session::FileSessionOperation;
 use super::metrics::{
     ScratchCleanOutcome, ScratchConflictSummary, ScratchListEntry, ScratchOrphanSummary,
     ScratchPromoteOverLimitEntry, ScratchPromotePathOutcome, ScratchRestoreOutcome,
-    ScratchRuleFileWarning, VfsScratchStatusSnapshot,
+    ScratchRuleFileWarning, VfsScratchAutoPromoteSnapshot, VfsScratchStatusSnapshot,
 };
 use super::scratch_auto_promote::{
     ScratchPromoteRevisit, ScratchPromoteSubtreeWalk, collect_scratch_promote_subtree,
@@ -646,14 +646,29 @@ impl StudioVfs {
     /// Returns a comprehensive scratch-layer status snapshot using live rules
     /// and live auto-promote over-limit state.
     pub fn scratch_status_snapshot(&self) -> VfsResult<VfsScratchStatusSnapshot> {
+        self.scratch_diagnostics().1
+    }
+
+    /// Keep the promotion observation available even when the status walk fails.
+    pub fn scratch_diagnostics(
+        &self,
+    ) -> (
+        VfsScratchAutoPromoteSnapshot,
+        VfsResult<VfsScratchStatusSnapshot>,
+    ) {
         self.state
             .metrics
             .scratch_status_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let meta = self.sync_meta();
         let rules = self.ignore_rules.current_rules();
-        let over_limit = self.scratch_auto_promote_snapshot().over_limit_directories;
-        inspect_scratch_status_with_rules(meta.as_ref(), rules.as_ref(), over_limit)
+        let promotion = self.scratch_auto_promote_snapshot();
+        let status = inspect_scratch_status_with_rules(
+            meta.as_ref(),
+            rules.as_ref(),
+            promotion.over_limit_directories.clone(),
+        );
+        (promotion, status)
     }
 
     /// List scratch entries on a live mount, annotating entries with open handles.

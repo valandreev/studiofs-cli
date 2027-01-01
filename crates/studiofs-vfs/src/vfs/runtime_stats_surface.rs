@@ -78,8 +78,8 @@ impl StudioVfs {
     pub fn runtime_stats_snapshot(&self) -> RuntimeStatsSnapshot {
         let generated_unix_ms = now_unix_millis();
         let ingress = self.ingress_stats();
-        let upload = self.upload_stats();
         let write_path = self.write_path_observability_snapshot();
+        let upload = &write_path.upload;
         let cache = self.cache_state_snapshot();
         let overlay_batch = self.overlay_batch_observability();
 
@@ -774,7 +774,7 @@ impl StudioVfs {
             "count",
             upload.upload_ingress_coalesced,
         );
-        insert_foreground_read_protection(&mut snapshot, &self.foreground_read_protection_stats());
+        insert_foreground_read_protection(&mut snapshot, &write_path.foreground_reads);
         self.state.metrics.io.export(&mut snapshot);
         if let Some(metrics) = self.state.metrics.mac_reads.get() {
             metrics.export(&mut snapshot);

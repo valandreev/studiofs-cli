@@ -1293,6 +1293,17 @@ impl LocalPayloadBackendRuntime {
         }
     }
 
+    fn diagnostic_stats(&self, entry: CacheIndexEntry) -> LocalPayloadObjectStats {
+        LocalPayloadObjectStats {
+            payload_len: entry.payload_len,
+            lifecycle: entry.lifecycle,
+            origin: entry.origin,
+            upload_state: entry.upload_state,
+            last_access_unix_millis: entry.last_access_unix_millis,
+            evictable: entry.evictable && !self.is_runtime_pinned(entry.object_id),
+        }
+    }
+
     fn is_runtime_pinned(&self, object_id: u64) -> bool {
         self.runtime_pinned.lock().contains(object_id)
     }
@@ -2217,14 +2228,35 @@ impl LocalPayloadBackend for LocalPayloadBackendRuntime {
         Ok(self
             .index
             .get_entry(object_id)?
-            .map(|entry| LocalPayloadObjectStats {
-                payload_len: entry.payload_len,
-                lifecycle: entry.lifecycle,
-                origin: entry.origin,
-                upload_state: entry.upload_state,
-                last_access_unix_millis: entry.last_access_unix_millis,
-                evictable: entry.evictable && !self.is_runtime_pinned(object_id),
-            }))
+            .map(|entry| self.diagnostic_stats(entry)))
+    }
+
+    fn object_stats_batch(&self, ids: &[u64]) -> Vec<Option<LocalPayloadObjectStats>> {
+        match self.index.get_entries(ids) {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|entry| entry.map(|row| self.diagnostic_stats(row)))
+                .collect(),
+            // Preserve individual misses and warnings when a batch cannot be read.
+            Err(_) => ids.iter().map(|&id| self.object_stats(id)).collect(),
+        }
+    }
+
+    fn visit_object_stats(
+        &self,
+        visit: &mut dyn FnMut(u64, LocalPayloadObjectStats),
+    ) -> Result<(), LocalPayloadBackendError> {
+        let mut after = None;
+        loop {
+            let page = self.index.scrub_page(after, 256)?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            after = Some(last.object_id);
+            for entry in page {
+                visit(entry.object_id, self.diagnostic_stats(entry));
+            }
+        }
     }
 
     fn object_ids(&self) -> Vec<u64> {
@@ -3607,6 +3639,31 @@ mod tests {
             backend.try_object_stats(10).unwrap().unwrap().payload_len,
             13
         );
+        let ids = [11, 10, 11];
+        let expected = ids.map(|id| backend.object_stats(id));
+        let reads = || {
+            backend
+                .index
+                .lookup_read_transactions
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = reads();
+        assert_eq!(backend.object_stats_batch(&ids), expected);
+        assert_eq!(reads() - before, 1);
+        let mut rows = Vec::new();
+        backend
+            .visit_object_stats(&mut |id, stats| rows.push((id, stats)))
+            .unwrap();
+        assert_eq!(
+            rows,
+            [(10, expected[1].unwrap()), (11, expected[0].unwrap())]
+        );
+        backend.pin(11);
+        assert_eq!(
+            backend.object_stats_batch(&[11]),
+            [backend.object_stats(11)]
+        );
+        backend.unpin(11);
         let pending = backend.object_stats(10).unwrap();
         assert_eq!(pending.origin, LocalPayloadOrigin::Local);
         assert_eq!(pending.upload_state, LocalPayloadUploadState::Pending);
