@@ -2575,6 +2575,82 @@ fn failed_semantic_generation_falls_back_to_reset_after_bounded_retries() {
 }
 
 #[test]
+fn semantic_writer_retry_keeps_original_batch_and_order() {
+    use studiofs_meta::coherence::{InvalidationBatch, InvalidationIntent};
+
+    #[derive(Default)]
+    struct Deliveries(parking_lot::Mutex<Vec<(InvalidationBatch, bool)>>);
+
+    impl KernelInvalidator for Deliveries {
+        fn invalidate_batch(
+            &self,
+            batch: &InvalidationBatch,
+            complete: bool,
+        ) -> crate::coherence::InvalidationAcceptance {
+            self.0.lock().push((batch.clone(), complete));
+            crate::coherence::InvalidationAcceptance::Queued
+        }
+
+        fn inval_inode(&self, _ino: Ino) {}
+    }
+
+    let tmp = studiofs_test_support::workspace_target_tempdir("semantic-");
+    let (rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "semantic-original");
+    let _guard = rt.enter();
+    rt.block_on(async {
+        let ino = vfs.create(ROOT_INO, b"current", 0, 0, 0o644).unwrap().ino;
+        let fh = vfs.open_file(ino, OpenFlags::RDWR, false).unwrap();
+        let _ = meta.take_invalidation_batches();
+        let deliveries = Arc::new(Deliveries::default());
+        vfs.set_kernel_invalidator(deliveries.clone());
+        let entry = |name: &[u8]| InvalidationIntent::Entry {
+            parent: ROOT_INO,
+            name: name.to_vec(),
+            ancestors: Some(vec![]),
+            ino: Some(ino),
+        };
+        let batch = InvalidationBatch {
+            generation: 7,
+            intents: vec![
+                entry(b"previous"),
+                InvalidationIntent::Content { ino },
+                InvalidationIntent::Directory { ino: ROOT_INO },
+                InvalidationIntent::Attributes { ino },
+                entry(b"current"),
+            ],
+        };
+        let original = batch.intents.as_ptr();
+        let expected = batch.clone();
+        let mut partial = expected.clone();
+        partial.intents.remove(3);
+        partial.intents.remove(1);
+        vfs.coherence_pending_invalidations
+            .lock()
+            .push_back(PendingCoherenceInvalidation {
+                batch,
+                attempts: 1,
+                deferred: false,
+            });
+
+        assert_eq!(vfs.drain_semantic_invalidations(), Some(false));
+        assert!(vfs.deferred_coherence_retry_blocked());
+        {
+            let pending = vfs.coherence_pending_invalidations.lock();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].batch, expected);
+            assert_eq!(pending[0].attempts, 1);
+            assert!(pending[0].deferred);
+            assert_eq!(pending[0].batch.intents.as_ptr(), original);
+        }
+        vfs.release_fh(fh).await.unwrap();
+        assert!(!vfs.deferred_coherence_retry_blocked());
+        assert_eq!(vfs.drain_semantic_invalidations(), Some(true));
+        assert_eq!(*deliveries.0.lock(), [(partial, false), (expected, true)]);
+        assert!(vfs.coherence_pending_invalidations.lock().is_empty());
+    });
+}
+
+#[test]
 fn semantic_writer_deferral_does_not_consume_retry_attempts() {
     use studiofs_meta::coherence::{InvalidationBatch, InvalidationIntent};
 
