@@ -58,6 +58,7 @@ macro_rules! counters {
     }
 }
 counters!(IoCounters {
+    object_io { snapshot_payload_get_calls, snapshot_payload_get_bytes }
     vfs_read {
         demand_calls, demand_requested_bytes, demand_returned_bytes, demand_errors,
         demand_zero, demand_short, demand_ns, window_hit_bytes, window_extra_bytes,
