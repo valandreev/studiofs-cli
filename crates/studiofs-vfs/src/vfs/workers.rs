@@ -1014,29 +1014,36 @@ impl StudioVfs {
         self.kernel_invalidator.read().clone()
     }
 
+    #[cfg(test)]
+    pub(super) fn apply_semantic_invalidation_batch(
+        &self,
+        batch: studiofs_meta::coherence::InvalidationBatch,
+    ) -> (InvalidationAcceptance, bool) {
+        self.apply_semantic_invalidations(&batch)
+    }
+
     /// Retire the local cached view before handing committed scopes to the bridge.
     /// Content remains subject to the same active-writer protection as legacy
     /// invalidation; the commit generation is not a new open-handle version.
-    pub(super) fn apply_semantic_invalidation_batch(
+    fn apply_semantic_invalidations(
         &self,
-        mut batch: studiofs_meta::coherence::InvalidationBatch,
+        batch: &studiofs_meta::coherence::InvalidationBatch,
     ) -> (InvalidationAcceptance, bool) {
-        use studiofs_meta::coherence::InvalidationIntent;
+        use studiofs_meta::coherence::{InvalidationBatch, InvalidationIntent};
 
         self.ignore_rules
-            .note_invalidation(self.meta.sync_view().as_ref(), &batch);
+            .note_invalidation(self.meta.sync_view().as_ref(), batch);
         self.note_scratch_replay_merges();
-        let original_inodes = Self::semantic_batch_inodes(&batch);
         let intent_summary = tracing::enabled!(tracing::Level::DEBUG)
-            .then(|| Self::semantic_intent_summary(&batch))
+            .then(|| Self::semantic_intent_summary(batch))
             .unwrap_or_default();
-        let mut deferred = false;
+        let mut filtered: Option<InvalidationBatch> = None;
         let mut deferred_inodes = Vec::new();
         let mut attr_inodes = HashSet::new();
         let mut full_content_inodes = HashSet::new();
         let mut namespace_parents = HashSet::new();
         let mut reset = false;
-        batch.intents.retain(|intent| {
+        for (index, intent) in batch.intents.iter().enumerate() {
             match intent {
                 InvalidationIntent::Attributes { ino } | InvalidationIntent::Content { ino } => {
                     attr_inodes.insert(*ino);
@@ -1045,9 +1052,18 @@ impl StudioVfs {
                         full_content_inodes.insert(*ino);
                     }
                     if self.should_skip_kernel_invalidation_for_active_open(*ino, full) {
-                        deferred = true;
+                        // Keep the original intact for retry. Only a partial delivery
+                        // needs its own batch, including the already accepted prefix.
+                        filtered.get_or_insert_with(|| {
+                            let mut intents = Vec::with_capacity(batch.intents.len() - 1);
+                            intents.extend_from_slice(&batch.intents[..index]);
+                            InvalidationBatch {
+                                generation: batch.generation,
+                                intents,
+                            }
+                        });
                         deferred_inodes.push(*ino);
-                        return false;
+                        continue;
                     }
                 }
                 InvalidationIntent::Entry { parent, name, .. } => {
@@ -1063,8 +1079,12 @@ impl StudioVfs {
                     reset = true;
                 }
             }
-            true
-        });
+            if let Some(delivery) = &mut filtered {
+                delivery.intents.push(intent.clone());
+            }
+        }
+        let deferred = filtered.is_some();
+        let delivery = filtered.as_ref().unwrap_or(batch);
         if reset {
             self.note_coherence_reset_started(batch.generation);
             if let Some(store) = self.sync_meta().retained_store() {
@@ -1098,8 +1118,8 @@ impl StudioVfs {
         let has_invalidator = invalidator.is_some();
         let acceptance = match invalidator {
             None => InvalidationAcceptance::Unsupported,
-            Some(_invalidator) if batch.intents.is_empty() => InvalidationAcceptance::Failed,
-            Some(invalidator) => invalidator.invalidate_batch(&batch, generation_complete),
+            Some(_invalidator) if delivery.intents.is_empty() => InvalidationAcceptance::Failed,
+            Some(invalidator) => invalidator.invalidate_batch(delivery, generation_complete),
         };
         // Adapters also protect open writers and report that deferral as Failed.
         // It clears when the writer closes; it is not a delivery failure, so it
@@ -1107,7 +1127,7 @@ impl StudioVfs {
         if acceptance == InvalidationAcceptance::Failed
             && generation_complete
             && !reset
-            && self.semantic_batch_has_active_writer(&original_inodes)
+            && self.semantic_batch_has_active_writer(&Self::semantic_batch_inodes(batch))
         {
             generation_complete = false;
         }
@@ -1157,17 +1177,16 @@ impl StudioVfs {
         );
         for (batch, attempts) in batches {
             scope.observe(&batch);
-            let retry = batch.clone();
-            let (acceptance, generation_complete) = self.apply_semantic_invalidation_batch(batch);
+            let (acceptance, generation_complete) = self.apply_semantic_invalidations(&batch);
             outcome = Some(
                 outcome.unwrap_or(true)
                     && acceptance == InvalidationAcceptance::Queued
                     && generation_complete,
             );
             if !generation_complete {
-                self.retain_failed_coherence_invalidation(retry, attempts, true);
+                self.retain_failed_coherence_invalidation(batch, attempts, true);
             } else if acceptance == InvalidationAcceptance::Failed {
-                self.retain_failed_coherence_invalidation(retry, attempts.saturating_add(1), false);
+                self.retain_failed_coherence_invalidation(batch, attempts.saturating_add(1), false);
             }
         }
         outcome
