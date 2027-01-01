@@ -14,7 +14,7 @@ use super::scratch_auto_promote::{
 };
 use super::{StudioVfs, VfsError, VfsResult};
 use crate::scratch_rules::{ScratchClass, ScratchRules};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 use std::time::{SystemTime, UNIX_EPOCH};
 use studiofs_meta::schema::ROOT_INO;
 use studiofs_meta::{
@@ -99,22 +99,21 @@ fn walk_all_scratch_entries<M: MetaEngineCore + MetaNamespace + ?Sized>(
     let mut visited = HashSet::new();
 
     for (parent, name, attr) in roots {
-        let parent_path = if let Some(cached) = parent_paths.get(&parent) {
-            cached.clone()
-        } else {
-            let resolved = super::ignore_rules::resolve_tracked_directory_path_with(
-                meta,
-                parent,
-                true,
-                |_| None,
-            )?;
-            parent_paths.insert(parent, resolved.clone());
-            resolved
+        let parent_path = match parent_paths.entry(parent) {
+            btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            btree_map::Entry::Vacant(entry) => {
+                entry.insert(super::ignore_rules::resolve_tracked_directory_path_with(
+                    meta,
+                    parent,
+                    true,
+                    |_| None,
+                )?)
+            }
         };
-        let Some(parent_path) = parent_path else {
+        let Some(parent_path) = parent_path.as_deref() else {
             continue;
         };
-        let rel_path = join_relative_path(&parent_path, &name);
+        let rel_path = join_relative_path(parent_path, &name);
         let mut stack = vec![WalkedScratchEntry {
             parent,
             name,
@@ -127,14 +126,11 @@ fn walk_all_scratch_entries<M: MetaEngineCore + MetaNamespace + ?Sized>(
                 continue;
             }
             let current_ino = current.attr.ino;
-            let current_is_dir = current.attr.kind == FileType::Directory;
-            let current_rel = current.rel_path.clone();
-            entries.push(current);
-            if current_is_dir {
+            if current.attr.kind == FileType::Directory {
                 let mut children = meta.readdir_scratch(current_ino)?;
                 children.sort_by(|a, b| b.0.cmp(&a.0));
                 for (child_name, child_attr) in children {
-                    let child_rel = join_relative_path(&current_rel, &child_name);
+                    let child_rel = join_relative_path(&current.rel_path, &child_name);
                     stack.push(WalkedScratchEntry {
                         parent: current_ino,
                         name: child_name,
@@ -144,6 +140,7 @@ fn walk_all_scratch_entries<M: MetaEngineCore + MetaNamespace + ?Sized>(
                     });
                 }
             }
+            entries.push(current);
         }
     }
     Ok(entries)
@@ -859,6 +856,44 @@ mod tests {
     use super::*;
     use crate::vfs::file_session::OpenFlags;
     use studiofs_meta::{MetaFsOps, MetaNamespace, RedbMetaEngine};
+
+    #[test]
+    fn scratch_walk_preserves_nested_paths_and_sibling_order() {
+        let temp = studiofs_test_support::workspace_target_tempdir("scratch-walk-");
+        let meta = RedbMetaEngine::open(temp.path().join("meta.db")).unwrap();
+        meta.init_root(0, 0).unwrap();
+        let parent = meta
+            .create_dir(ROOT_INO, b"shots", 0, 0, 0o755)
+            .unwrap()
+            .ino;
+        let dir = InodeAttr::new_dir(100, parent, 0, 0, 0o755);
+        meta.create_scratch_entry(parent, b"cache", &dir).unwrap();
+        for (ino, parent, name) in [
+            (101, dir.ino, b"z.tmp"),
+            (102, dir.ino, b"a.tmp"),
+            (103, parent, b"x.tmp"),
+        ] {
+            let attr = InodeAttr::new_file(ino, parent, 0, 0, 0o644);
+            meta.create_scratch_entry(parent, name, &attr).unwrap();
+        }
+
+        let walked = walk_all_scratch_entries(&meta).unwrap();
+        assert_eq!(walked[1].parent, dir.ino);
+        assert_eq!(walked[1].name, b"a.tmp");
+        let paths: Vec<_> = walked
+            .iter()
+            .map(|item| (item.attr.ino, item.rel_path.as_slice(), item.tracked_parent))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                (100, b"shots/cache".as_slice(), true),
+                (102, b"shots/cache/a.tmp", false),
+                (101, b"shots/cache/z.tmp", false),
+                (103, b"shots/x.tmp", true),
+            ]
+        );
+    }
 
     #[test]
     fn offline_status_list_clean_promote_and_restore_work_end_to_end() {
