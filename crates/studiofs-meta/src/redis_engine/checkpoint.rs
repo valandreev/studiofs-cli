@@ -947,6 +947,14 @@ async fn download_pinned(
     .await
 }
 
+fn into_checkpoint_chunk(reply: Value) -> Option<Vec<u8>> {
+    match reply {
+        Value::BulkString(bytes) => Some(bytes),
+        Value::SimpleString(text) => Some(text.into_bytes()),
+        _ => None,
+    }
+}
+
 /// Downloads every chunk of one published generation, verifying each chunk's
 /// length. `Ok(None)` when a chunk is missing. The caller must hold a reader pin
 /// or a source pin that keeps the generation from being reaped.
@@ -975,8 +983,8 @@ pub(super) async fn download_generation(
         if matches!(reply, Value::Nil) {
             return Ok(None);
         }
-        let chunk =
-            bytes_of(&reply).ok_or_else(|| malformed(OP_READ, "chunk is not a bulk string"))?;
+        let chunk = into_checkpoint_chunk(reply)
+            .ok_or_else(|| malformed(OP_READ, "chunk is not a bulk string"))?;
         let expected = if index + 1 == chunks as u64 {
             len - (chunks - 1) * CHECKPOINT_CHUNK_BYTES
         } else {
@@ -2040,6 +2048,40 @@ mod tests {
             .await
             .expect_err("partial commit is not success");
         assert!(matches!(error, SharedMetadataError::RepairRequired { .. }));
+        assert_eq!(transport.remaining(), 0);
+    }
+
+    #[test]
+    fn checkpoint_owned_chunk_reuses_reply_storage() {
+        for reply in [
+            Value::BulkString(b"part".to_vec()),
+            Value::SimpleString("part".to_owned()),
+        ] {
+            let ptr = match &reply {
+                Value::BulkString(bytes) => bytes.as_ptr(),
+                Value::SimpleString(text) => text.as_ptr(),
+                _ => unreachable!(),
+            };
+            let bytes = into_checkpoint_chunk(reply).unwrap();
+            assert_eq!(bytes, b"part");
+            assert_eq!(bytes.as_ptr(), ptr);
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_owned_chunk_assembles_exact_mixed_parts() {
+        let first: Vec<u8> = (0..CHUNK).map(|i| (i % 251) as u8).collect();
+        let mut expected = first.clone();
+        expected.extend_from_slice(b"tail");
+        let transport = ScriptedTransport::new(vec![
+            step_query("GET", Value::BulkString(first)),
+            step_query("GET", Value::SimpleString("tail".to_owned())),
+        ]);
+        let bytes = download_generation(&transport, &keys(), 2, 2, expected.len() as u64, &ctx())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, expected);
         assert_eq!(transport.remaining(), 0);
     }
 
