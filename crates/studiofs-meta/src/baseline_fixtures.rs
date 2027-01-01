@@ -595,6 +595,72 @@ fn baseline_serving_checkpoint_decodes_format_4() {
 }
 
 #[test]
+fn serving_checkpoint_skips_remote_overlay_copies() {
+    let expected = read_fixture(&fixture_dir().join("serving-checkpoint.bin"));
+    let (_dir, path) = copy_to_temp(&fixture_dir().join("local-clean.redb"));
+    let engine = RedbMetaEngine::open(&path).unwrap();
+    RedbMetaEngine::take_remote_overlay_copies();
+    let remote = engine.export_remote_snapshot().unwrap();
+    assert_eq!(remote.regular_file_base.len(), 1);
+    assert_eq!(remote.regular_file_overlay, remote.regular_file_base);
+    assert_eq!(RedbMetaEngine::take_remote_overlay_copies(), 1);
+    let reference = ServingCheckpoint {
+        inodes: remote.inodes,
+        dentries: remote.dentries,
+        regular_file_base: remote.regular_file_base,
+        symlinks: remote.symlinks,
+        xattrs: remote.xattrs,
+        acl_rules: remote.acl_rules,
+        directory_aliases: remote.directory_aliases,
+        volume_settings: fixture_volume_settings(),
+    };
+    assert_eq!(postcard::to_stdvec(&reference).unwrap(), expected);
+
+    let snapshot = engine.begin_serving_checkpoint_snapshot().unwrap();
+    assert_eq!(
+        snapshot.export_serving_checkpoint_bytes().unwrap(),
+        expected
+    );
+    assert_eq!(
+        snapshot
+            .export_serving_checkpoint_bytes_with_check(&|| Ok(()))
+            .unwrap(),
+        expected
+    );
+    assert_eq!(RedbMetaEngine::take_remote_overlay_copies(), 0);
+}
+
+#[test]
+fn preserving_import_skips_remote_overlay_copies() {
+    let checkpoint =
+        ServingCheckpoint::decode(&read_fixture(&fixture_dir().join("serving-checkpoint.bin")))
+            .unwrap();
+    let dirty = fixture_dir().join("local-dirty.redb");
+    let (_reference_dir, reference_path) = copy_to_temp(&dirty);
+    let (_local_dir, local_path) = copy_to_temp(&dirty);
+    let reference = RedbMetaEngine::open(&reference_path).unwrap();
+    let local = RedbMetaEngine::open(&local_path).unwrap();
+
+    RedbMetaEngine::take_remote_overlay_copies();
+    let full = reference
+        .redb_snapshot_from_serving_checkpoint(&checkpoint)
+        .unwrap();
+    assert_eq!(full.regular_file_overlay, checkpoint.regular_file_base);
+    assert_eq!(RedbMetaEngine::take_remote_overlay_copies(), 1);
+    reference
+        .import_remote_snapshot_preserving_local_state(&full)
+        .unwrap();
+    local
+        .import_serving_checkpoint_preserving_local_state(&checkpoint, &Default::default())
+        .unwrap();
+    assert_eq!(
+        local.export_snapshot().unwrap(),
+        reference.export_snapshot().unwrap()
+    );
+    assert_eq!(RedbMetaEngine::take_remote_overlay_copies(), 0);
+}
+
+#[test]
 fn baseline_serving_checkpoint_reencodes_byte_for_byte() {
     let bytes = read_fixture(&fixture_dir().join("serving-checkpoint.bin"));
     let encoding = crate::CheckpointEncoding {

@@ -1,6 +1,12 @@
 use super::*;
 use crate::shared_metadata::replication::local_state::LocalEventRange;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteProjection {
+    FullSnapshot,
+    ServingCheckpoint,
+}
+
 pub(crate) struct PendingLocalNamespaceState {
     pub(crate) bindings: HashMap<Vec<u8>, Option<DirEntryValue>>,
     pub(crate) removed_inodes: HashSet<Ino>,
@@ -8,6 +14,7 @@ pub(crate) struct PendingLocalNamespaceState {
 
 #[cfg(test)]
 thread_local! {
+    static REMOTE_OVERLAY_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REPLICA_INVALIDATION_DERIVATIONS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
@@ -793,6 +800,16 @@ impl RedbMetaEngine {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn record_remote_overlay_copies(rows: usize) {
+        REMOTE_OVERLAY_COPIES.set(REMOTE_OVERLAY_COPIES.get() + rows);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_remote_overlay_copies() -> usize {
+        REMOTE_OVERLAY_COPIES.replace(0)
+    }
+
     /// Export a snapshot projected to the remote-visible published namespace.
     pub fn export_remote_snapshot(&self) -> MetaResult<RedbSnapshot> {
         let txn = self.begin_read_txn()?;
@@ -800,11 +817,12 @@ impl RedbMetaEngine {
     }
 
     fn export_remote_snapshot_from_read_txn(txn: &ReadTransaction) -> MetaResult<RedbSnapshot> {
-        Self::export_remote_snapshot_from_read_txn_with_check(txn, &|| Ok(()))
+        Self::project_remote_snapshot(txn, RemoteProjection::FullSnapshot, &|| Ok(()))
     }
 
-    fn export_remote_snapshot_from_read_txn_with_check(
+    fn project_remote_snapshot(
         txn: &ReadTransaction,
+        projection: RemoteProjection,
         check: &impl Fn() -> MetaResult<()>,
     ) -> MetaResult<RedbSnapshot> {
         check()?;
@@ -898,12 +916,19 @@ impl RedbMetaEngine {
             committed_used_space = committed_used_space.saturating_add(*len);
         }
 
-        let mut regular_file_overlay = Vec::with_capacity(snapshot.regular_file_base.len());
+        // Only full snapshots consume the base mirror. Keep the same cancellation
+        // points for checkpoint exports even when no rows need copying.
+        let mut regular_file_overlay = (projection == RemoteProjection::FullSnapshot)
+            .then(|| Vec::with_capacity(snapshot.regular_file_base.len()));
         for (ino, bytes) in &snapshot.regular_file_base {
             check()?;
-            regular_file_overlay.push((*ino, bytes.clone()));
+            if let Some(overlay) = &mut regular_file_overlay {
+                overlay.push((*ino, bytes.clone()));
+                #[cfg(test)]
+                Self::record_remote_overlay_copies(1);
+            }
         }
-        snapshot.regular_file_overlay = regular_file_overlay;
+        snapshot.regular_file_overlay = regular_file_overlay.unwrap_or_default();
         snapshot.event_log.clear();
         let mut counters = Vec::with_capacity(snapshot.counters.len());
         for (name, value) in snapshot.counters.drain(..) {
@@ -941,7 +966,8 @@ impl RedbMetaEngine {
         check: &impl Fn() -> MetaResult<()>,
     ) -> MetaResult<crate::snapshot::ServingCheckpoint> {
         check()?;
-        let snapshot = Self::export_remote_snapshot_from_read_txn_with_check(txn, check)?;
+        let snapshot =
+            Self::project_remote_snapshot(txn, RemoteProjection::ServingCheckpoint, check)?;
         // Validate any persisted header before producing checkpoint format 3.
         // Unformatted engines are used by local contract fixtures only.
         if snapshot.settings.iter().any(|(key, _)| key == "format") {
