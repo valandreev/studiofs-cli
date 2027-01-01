@@ -1655,3 +1655,72 @@ fn linux_trash_container_attr_only_setattr_stays_local() {
         );
     }
 }
+
+#[test]
+fn retained_browse_preserves_duplicate_names_and_child_identity() {
+    use super::super::NativeTrashProfile;
+    let tmp = studiofs_test_support::workspace_target_tempdir("retained-browse-");
+    let (_rt, vfs, meta) = make_unstarted_test_vfs(&tmp, "retained-browse");
+    meta.compare_and_set_trash_days(0, 7).unwrap().unwrap();
+    let store = vfs
+        .ensure_root_directory(PRIVATE_STORE_NAME, 0o700)
+        .unwrap();
+    let mut receipts = Vec::new();
+    for index in 0..8 {
+        let name = if index == 1 { "clips.2" } else { "clips" };
+        let dir = vfs.mkdir(ROOT_INO, name.as_bytes(), 0, 0, 0o755).unwrap();
+        if index == 0 {
+            for frame in 0..64 {
+                vfs.create(dir.ino, format!("{frame:04}.exr").as_bytes(), 0, 0, 0o644)
+                    .unwrap();
+            }
+        }
+        let receipt = meta.next_inode().unwrap();
+        meta.retain_namespace_entry(ROOT_INO, name.as_bytes(), store, receipt)
+            .unwrap();
+        receipts.push(receipt);
+    }
+    vfs.set_native_trash_profile(NativeTrashProfile::Linux { uid: 1000 });
+    let root = vfs.lookup(ROOT_INO, b".Trash-1000").unwrap();
+    let files = vfs.lookup(root.ino, b"files").unwrap();
+    let info = vfs.lookup(root.ino, b"info").unwrap();
+    let listing = vfs.readdir(files.ino).unwrap();
+    let warm = vfs.readdir_with_attrs(files.ino).unwrap();
+    let sidecars = vfs.readdir(info.ino).unwrap();
+    assert_eq!(listing.len(), receipts.len());
+    assert_eq!(warm.len(), listing.len());
+    assert_eq!(sidecars.len(), listing.len());
+    let mut expected_sidecars: Vec<_> = listing
+        .iter()
+        .map(|entry| {
+            let mut name = entry.name.clone();
+            name.extend_from_slice(b".trashinfo");
+            name
+        })
+        .collect();
+    expected_sidecars.sort();
+    for (i, receipt) in receipts.into_iter().enumerate() {
+        let expected = if i == 0 {
+            "clips".to_owned()
+        } else {
+            format!("clips.{}", i + 1)
+        };
+        assert_eq!(listing[i].name, expected.as_bytes());
+        assert_eq!(warm[i].entry.ino, listing[i].ino);
+        assert_eq!(sidecars[i].name, expected_sidecars[i]);
+        assert_eq!(
+            vfs.trash_view_receipt_for(files.ino, expected.as_bytes())
+                .unwrap(),
+            Some(receipt)
+        );
+    }
+    let dir = listing[0].ino;
+    let children = vfs.readdir(dir).unwrap();
+    let again = vfs.readdir_with_attrs(dir).unwrap();
+    assert_eq!(children.len(), 64);
+    assert_eq!(again.len(), children.len());
+    for (child, repeated) in children.iter().zip(again) {
+        assert_eq!(child.name, repeated.entry.name);
+        assert_eq!(child.ino, repeated.entry.ino);
+    }
+}
