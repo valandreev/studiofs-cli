@@ -448,10 +448,43 @@ impl DataStoreSnapshotPayloadReader {
         Ok(assembled)
     }
 
+    fn payload_ranges(
+        object: &mut Vec<u8>,
+        payloads: &[PayloadRef],
+    ) -> Result<Vec<SnapshotPayloadBytes>, SnapshotPortError> {
+        // The sole range can take the assembly buffer without retaining spare capacity.
+        if let [payload] = payloads
+            && payload.offset == 0
+            && usize::try_from(payload.length) == Ok(object.len())
+            && object.capacity() == object.len()
+        {
+            let sha256 = digest(Self::checked_payload_range(object, payload)?);
+            return Ok(vec![SnapshotPayloadBytes {
+                sha256,
+                bytes: std::mem::take(object),
+            }]);
+        }
+        payloads
+            .iter()
+            .map(|payload| Self::payload_range(object, payload))
+            .collect()
+    }
+
     fn payload_range(
         object: &[u8],
         payload: &PayloadRef,
     ) -> Result<SnapshotPayloadBytes, SnapshotPortError> {
+        let bytes = Self::checked_payload_range(object, payload)?;
+        Ok(SnapshotPayloadBytes {
+            sha256: digest(bytes),
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    fn checked_payload_range<'a>(
+        object: &'a [u8],
+        payload: &PayloadRef,
+    ) -> Result<&'a [u8], SnapshotPortError> {
         let start = usize::try_from(payload.offset).map_err(|_| {
             SnapshotPortError::permanent("payload_range", "snapshot payload range is invalid")
         })?;
@@ -467,11 +500,7 @@ impl DataStoreSnapshotPayloadReader {
                 "snapshot payload range exceeds object",
             ));
         }
-        let bytes = &object[start..end];
-        Ok(SnapshotPayloadBytes {
-            sha256: digest(bytes),
-            bytes: bytes.to_vec(),
-        })
+        Ok(&object[start..end])
     }
 }
 
@@ -503,11 +532,8 @@ impl SnapshotPayloadReader for DataStoreSnapshotPayloadReader {
                     "payload batch spans multiple objects",
                 ));
             }
-            let object = self.read_object(first.object_id).await?;
-            payloads
-                .iter()
-                .map(|payload| Self::payload_range(&object, payload))
-                .collect()
+            let mut object = self.read_object(first.object_id).await?;
+            Self::payload_ranges(&mut object, payloads)
         })
     }
 }
@@ -2051,6 +2077,61 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     const VOLUME_UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+    #[test]
+    fn snapshot_batch_owned_capacity() {
+        let size = CLOUD_FRAGMENT_SIZE;
+        let full = PayloadRef::new_full(77, size as u32);
+        let part = PayloadRef {
+            offset: (size / 4) as u32,
+            length: (size / 2) as u32,
+            ..full
+        };
+        let short = PayloadRef::new_partial(77, (size / 2) as u32);
+        let mut reused = false;
+        for (case, len, ranges) in [
+            ("partial", size, vec![part]),
+            ("multiple", size, vec![full, part]),
+            ("spare", size / 2, vec![short]),
+            ("full", size, vec![full]),
+        ] {
+            let mut source = vec![0u8; size];
+            source.truncate(len);
+            for (i, byte) in source.iter_mut().enumerate() {
+                *byte = (i ^ (i >> 13)) as u8;
+            }
+            let original = source.as_ptr();
+            let capacity = source.capacity();
+            let result = DataStoreSnapshotPayloadReader::payload_ranges(&mut source, &ranges)
+                .expect("ordinary payload ranges");
+            assert_eq!(result.len(), ranges.len());
+            let output: usize = result.iter().map(|item| item.bytes.capacity()).sum();
+            let moved = result[0].bytes.as_ptr() == original;
+            eprintln!(
+                "{case}: input={capacity} remaining={} output={output} live={} reused={moved}",
+                source.capacity(),
+                source.capacity() + output
+            );
+            if case == "full" {
+                reused = moved && source.capacity() == 0;
+            } else {
+                assert_eq!(source.as_ptr(), original);
+                assert_eq!(source.capacity(), capacity);
+            }
+            for (item, range) in result.into_iter().zip(ranges) {
+                let start = range.offset as usize;
+                let expected: Vec<u8> = (start..start + range.length as usize)
+                    .map(|i| (i ^ (i >> 13)) as u8)
+                    .collect();
+                assert_eq!(item.bytes.capacity(), expected.len());
+                assert!(item.bytes == expected);
+                assert_eq!(item.sha256, digest(&expected));
+                SnapshotWorker::verify_payload_bytes(range, item)
+                    .expect("independent verification");
+            }
+        }
+        assert!(reused, "full singleton must reuse assembled storage");
+    }
 
     #[test]
     fn rustcrypto_snapshot_artifact_checksum() {
