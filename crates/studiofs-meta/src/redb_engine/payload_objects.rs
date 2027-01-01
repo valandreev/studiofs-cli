@@ -558,7 +558,7 @@ impl MetaPayloadObjects for RedbMetaEngine {
                     &txn,
                     &crate::events::MetaEvent::SetRegularFileOverlaySlices {
                         ino,
-                        chunk_slices: changed_chunk_slices.clone(),
+                        chunk_slices: changed_chunk_slices,
                     },
                 )?;
             }

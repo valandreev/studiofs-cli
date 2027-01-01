@@ -1039,11 +1039,41 @@ fn mark_overlay_objects_uploaded_batches_matching_objects() {
         .flush_regular_file_overlay_slices_with_attr(ino, &[(ChunkId(0), slices)], Some(&attr))
         .unwrap();
 
+    let key = encode_regular_file_chunk_key(ino, ChunkId(0));
+    let (seq, mut expected) = {
+        let txn = engine.begin_read_txn().unwrap();
+        let counters = txn.open_table(COUNTERS_TABLE).unwrap();
+        let overlay = txn.open_table(REGULAR_FILE_OVERLAY_TABLE).unwrap();
+        let row = overlay.get(key.as_slice()).unwrap().unwrap();
+        (
+            counters.get(NEXT_EVENT_SEQ).unwrap().unwrap().value(),
+            decode::<RegularFileChunkState>(row.value()).unwrap(),
+        )
+    };
+    for slice in expected.slices.values_mut() {
+        slice.payload_state = PayloadRefState::Uploaded;
+    }
+    let expected_event = crate::events::encode_event(&MetaEvent::SetRegularFileOverlaySlices {
+        ino,
+        chunk_slices: vec![(ChunkId(0), expected.slices.values().cloned().collect())],
+    })
+    .unwrap();
+
     let marked = engine
         .mark_regular_file_overlay_objects_uploaded_if_match(ino, 7, &[700_001, 700_999, 700_002])
         .unwrap();
 
     assert_eq!(marked, vec![700_001, 700_002]);
+    {
+        let txn = engine.begin_read_txn().unwrap();
+        let events = txn.open_table(EVENT_LOG_TABLE).unwrap();
+        let overlay = txn.open_table(REGULAR_FILE_OVERLAY_TABLE).unwrap();
+        let event = events.get(seq).unwrap().unwrap();
+        let row = overlay.get(key.as_slice()).unwrap().unwrap();
+        assert_eq!(event.value(), expected_event);
+        assert!(events.get(seq + 1).unwrap().is_none());
+        assert_eq!(row.value(), encode(&expected).unwrap());
+    }
     assert!(
         engine
             .publish_regular_file_overlay_to_base_if_matches(ino, 7)
