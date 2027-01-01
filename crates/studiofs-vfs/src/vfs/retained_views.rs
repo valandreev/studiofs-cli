@@ -424,12 +424,17 @@ impl StudioVfs {
     /// Synchronizes stable deterministic POSIX trash view names for all visible
     /// receipts under the active client's ACL rules.
     // shortcut: trash lookups scan visible receipts; cache by generation if large bins require it.
-    fn sync_posix_trash_view_names(&self) -> VfsResult<HashMap<Ino, Vec<u8>>> {
+    // Select only the needed result under the map lock. Callers must not
+    // reenter the VFS from the selector.
+    fn with_posix_trash_view_names<T>(
+        &self,
+        select: impl FnOnce(&HashMap<Ino, Vec<u8>>) -> T,
+    ) -> VfsResult<T> {
         let receipts = self.visible_trash_receipts()?;
         let meta = self.sync_meta();
         let Some(store) = meta.retained_store() else {
             self.state.metrics.posix_trash_view_names.lock().clear();
-            return Ok(HashMap::new());
+            return Ok(select(&HashMap::new()));
         };
         let mut visible_entries = Vec::with_capacity(receipts.len());
         for receipt in receipts {
@@ -442,6 +447,11 @@ impl StudioVfs {
         let visible_set: HashSet<Ino> = visible_entries.iter().map(|(r, _, _)| *r).collect();
         let mut map = self.state.metrics.posix_trash_view_names.lock();
         map.retain(|receipt, _| visible_set.contains(receipt));
+        // After retain, equal cardinality means every visible receipt
+        // already has its stable name. No collision set is needed.
+        if map.len() == visible_set.len() {
+            return Ok(select(&map));
+        }
         let mut used_names: HashSet<Vec<u8>> = map.values().cloned().collect();
         let name_limit = super::MAX_NAME_BYTES
             - if matches!(
@@ -475,18 +485,22 @@ impl StudioVfs {
             used_names.insert(assigned.clone());
             map.insert(receipt, assigned);
         }
-        Ok(map.clone())
+        Ok(select(&map))
+    }
+
+    fn sync_posix_trash_view_names(&self) -> VfsResult<HashMap<Ino, Vec<u8>>> {
+        self.with_posix_trash_view_names(HashMap::clone)
     }
 
     pub(super) fn posix_view_name_for_receipt(&self, receipt: Ino) -> VfsResult<Option<Vec<u8>>> {
-        Ok(self.sync_posix_trash_view_names()?.remove(&receipt))
+        self.with_posix_trash_view_names(|map| map.get(&receipt).cloned())
     }
 
     fn posix_receipt_for_view_name(&self, name: &[u8]) -> VfsResult<Option<Ino>> {
-        let map = self.sync_posix_trash_view_names()?;
-        Ok(map
-            .into_iter()
-            .find_map(|(receipt, view_name)| (view_name == name).then_some(receipt)))
+        self.with_posix_trash_view_names(|map| {
+            map.iter()
+                .find_map(|(&receipt, view_name)| (view_name == name).then_some(receipt))
+        })
     }
 
     fn linux_receipt_for_sidecar_name(&self, name: &[u8]) -> VfsResult<Option<Ino>> {

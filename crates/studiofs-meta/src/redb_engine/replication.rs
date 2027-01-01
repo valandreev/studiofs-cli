@@ -512,6 +512,8 @@ impl RedbMetaEngine {
         }
         #[cfg(test)]
         record_replica_invalidation_derivation();
+        #[cfg(test)]
+        super::tests::DESCENDANT_WALKS.set(super::tests::DESCENDANT_WALKS.get() + 1);
         let mut pending = vec![(ino, Self::invalidation_ancestors(txn, ino)?, 0usize)];
         let mut visited = HashSet::new();
         let mut remaining = crate::coherence::MAX_INVALIDATION_INTENTS;
@@ -2241,7 +2243,10 @@ impl RedbMetaEngine {
                     old_parent_attr,
                     new_parent_attr,
                 } => {
-                    Self::reconcile_serving_rename_from_base_in_txn(
+                    // invalidate_replica_event already journaled the descendants,
+                    // both bindings and the moved inode from this same pre-write view.
+                    // Keep the separate base pass for historical paths.
+                    Self::reconcile_serving_rename_from_base_in_write_txn(
                         txn,
                         *parent,
                         name,

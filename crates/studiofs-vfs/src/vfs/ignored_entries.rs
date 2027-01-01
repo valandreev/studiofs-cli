@@ -638,7 +638,12 @@ impl StudioVfs {
     ) -> InodeAttr {
         let profile = self.native_trash_profile();
         let mut registry = self.state.metrics.ignored_entries.lock();
-        prune_detached_entries(&mut registry);
+        // Each name points to a distinct registered inode. Detached entries
+        // lose their name, so equal counts rule them out under this lock.
+        // Unnamed open handles conservatively take the normal sweep too.
+        if registry.by_name.len() != registry.by_ino.len() {
+            prune_detached_entries(&mut registry);
+        }
         let key = (parent, name.to_vec());
         let ino = if let Some(&existing_ino) = registry.by_name.get(&key) {
             existing_ino
