@@ -1661,11 +1661,13 @@ impl LocalPayloadBackendRuntime {
             } else {
                 LocalPayloadLifecycleState::Dirty
             };
+            // Reuse the generated relative path's buffer for the index key.
             let payload_key = self
                 .layout
                 .payload_object_relative_path(entry.object_id)
-                .to_string_lossy()
-                .into_owned()
+                .into_os_string()
+                .into_string()
+                .unwrap_or_else(|path| path.to_string_lossy().into_owned())
                 .into_bytes();
             updates.push(CacheIndexUpsert {
                 object_id: entry.object_id,
@@ -4598,6 +4600,20 @@ mod tests {
             data: Bytes::from_static(&[1; 12]),
             evictable: false,
         })
+    }
+
+    #[test]
+    fn writer_batch_preserves_index_keys() {
+        let temp = studiofs_test_support::workspace_target_tempdir("test-");
+        let backend = small_budget_backend(temp.path());
+        let ids = backend.put_writer_batch(&writer_pair(41)).unwrap();
+        assert_eq!(ids, [41, 42]);
+        for id in ids {
+            let row = backend.index.get_entry(id).unwrap().unwrap();
+            let path = backend.layout.payload_object_relative_path(id);
+            assert_eq!(row.payload_key, path.to_string_lossy().as_bytes());
+            assert_eq!(row.payload_len, 12);
+        }
     }
 
     fn overlap_budget_writers(first_is_single: bool) {
