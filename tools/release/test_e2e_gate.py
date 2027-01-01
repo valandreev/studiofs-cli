@@ -475,6 +475,24 @@ class QualificationTests(unittest.TestCase):
             self.assertEqual(env["TMPDIR"], str(options.tmp))
             self.assertNotIn("COMPOSE_PROJECT_NAME", env)
 
+    def test_fresh_valkey_init_records_observed_versions(self):
+        import qa_fixture as f
+
+        self.assertEqual(
+            f.fresh_valkey_init(checkpoint=0, head=1, floor=0),
+            {"checkpoint": 0, "head": 1, "floor": 0},
+        )
+
+    def test_fresh_valkey_init_reports_unexpected_versions(self):
+        import qa_fixture as f
+
+        unexpected = ((0, 0, 0), (1, 1, 0), (0, 2, 0), (0, -1, 0), (0, 1, 1), (0, True, 0))
+        for checkpoint, head, floor in unexpected:
+            with self.subTest(checkpoint=checkpoint, head=head, floor=floor):
+                message = f"checkpoint={checkpoint} head={head} floor={floor}"
+                with self.assertRaisesRegex(ValueError, message):
+                    f.fresh_valkey_init(checkpoint=checkpoint, head=head, floor=floor)
+
     def test_linux_socket_budget_uses_owned_temp_not_cargo_target(self):
         import qa_fixture as f
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(f, "probe"), \
