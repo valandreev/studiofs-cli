@@ -117,7 +117,9 @@ async fn bounded_feedback_reaches_band_and_reserves_selective_recall() {
         for key in &keys[selected..end] {
             adapter.select(key, true).await.unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(60), async {
+        // On a shared RustFS fixture the scanner took 80 s to transition five
+        // tagged keys after tier_live. Allow for further bucket growth on reruns.
+        tokio::time::timeout(Duration::from_secs(120), async {
             for key in &keys[selected..end] {
                 while adapter.observe(key).await.unwrap().placement != Placement::Transitioned {
                     tokio::time::sleep(Duration::from_millis(250)).await;
