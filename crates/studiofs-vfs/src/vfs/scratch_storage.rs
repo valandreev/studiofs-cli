@@ -438,13 +438,120 @@ mod tests {
         runtime
             .block_on(vfs.write_scratch(0, ino, 0, b"preview"))
             .unwrap();
+        // Model a write accepted at a known time, independent of clock resolution.
+        {
+            let mut dirty = vfs.state.namespace.dirty_attrs.lock();
+            let attr = dirty.get_mut(&ino).unwrap();
+            attr.mtime = 1_000_000_000;
+            attr.ctime = attr.mtime;
+        }
         let accepted = vfs.getattr(ino).unwrap();
         assert_eq!(accepted.size, 7);
         runtime.block_on(vfs.fsync(ino, false)).unwrap();
         let committed = meta.get_scratch_attr(ino).unwrap();
         assert_eq!(committed.size, accepted.size);
         assert_eq!(committed.mtime, accepted.mtime);
+        assert_eq!(committed.ctime, accepted.ctime);
         assert_eq!(vfs.getattr(ino).unwrap().mtime, accepted.mtime);
+
+        runtime
+            .block_on(vfs.write_scratch(0, ino, 0, DATA))
+            .unwrap();
+        let changed = vfs
+            .setattr(
+                ino,
+                studiofs_meta::SetattrArgs {
+                    mtime: studiofs_meta::schema::TimeSpec::Set(3_000_000_000),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        runtime.block_on(vfs.fsync(ino, false)).unwrap();
+        let stored = meta.get_scratch_attr(ino).unwrap();
+        assert_eq!(stored.mtime, 3_000_000_000);
+        assert_eq!(stored.ctime, changed.ctime);
+    }
+
+    #[test]
+    fn scratch_attr_only_fsync_does_not_create_tracked_inode() {
+        let temp = studiofs_test_support::workspace_target_tempdir("scratch-attr-only-");
+        let (rt, vfs, meta) = super::super::tests::make_unstarted_test_vfs(&temp, VOLUME);
+        let ino = vfs
+            .store_scratch_entry(NAME, InodeAttr::new_file(0, ROOT_INO, 0, 0, 0o644))
+            .unwrap()
+            .ino;
+        rt.block_on(vfs.write_scratch(0, ino, 0, &[])).unwrap();
+        let events = meta.read_events_range(0, u64::MAX).unwrap().len();
+        rt.block_on(vfs.fsync(ino, false)).unwrap();
+        assert!(
+            meta.get_attr(ino).is_err(),
+            "scratch attr leaked into tracked metadata"
+        );
+        assert_eq!(meta.read_events_range(0, u64::MAX).unwrap().len(), events);
+    }
+
+    #[test]
+    fn scratch_setattr_during_materialization_survives_overlay_commit() {
+        let temp = studiofs_test_support::workspace_target_tempdir("scratch-setattr-");
+        let (rt, vfs, meta) = super::super::tests::make_unstarted_test_vfs_at(
+            temp.path(),
+            VOLUME,
+            VfsConfig {
+                disable_background_slab_flush: true,
+                ..VfsConfig::default()
+            },
+            None,
+        );
+        let ino = vfs
+            .store_scratch_entry(NAME, InodeAttr::new_file(0, ROOT_INO, 0, 0, 0o644))
+            .unwrap()
+            .ino;
+        rt.block_on(async {
+            vfs.write_scratch(0, ino, 0, DATA).await.unwrap();
+            vfs.materialize_writer_stack_for_inode(ino).await.unwrap();
+            let gate = Arc::new(super::super::local_dirty::OverlayBatchTestGate::new());
+            vfs.state
+                .local_dirty
+                .overlay_batch
+                .pause_next_batch_for_test(gate.clone());
+            let worker = Arc::clone(&vfs);
+            let task = tokio::spawn(async move {
+                let _permit = worker
+                    .state
+                    .file_session
+                    .enter_op(ino, FileSessionOperation::Materialize)
+                    .await;
+                worker
+                    .flush_local_dirty_state_background(ino, LocalSyncPolicy::Opportunistic)
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
+                .await
+                .unwrap();
+            let changed = vfs
+                .setattr(
+                    ino,
+                    studiofs_meta::SetattrArgs {
+                        mtime: studiofs_meta::schema::TimeSpec::Set(2_000_000_000),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(meta.get_scratch_attr(ino).unwrap().mtime, 2_000_000_000);
+            gate.release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let stored = meta.get_scratch_attr(ino).unwrap();
+            assert_eq!(stored.size, DATA.len() as u64);
+            assert_eq!(stored.mtime, 2_000_000_000);
+            assert_eq!(stored.ctime, changed.ctime);
+            vfs.fsync(ino, false).await.unwrap();
+            assert!(meta.get_attr(ino).is_err());
+            assert!(vfs.peek_dirty_attr(ino).is_none());
+        });
     }
 
     #[test]

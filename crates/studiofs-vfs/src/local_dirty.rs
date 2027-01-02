@@ -1700,16 +1700,12 @@ impl<'a> LocalDirtyFlushSession<'a> {
         Ok(outcome.persisted_blocks)
     }
 
-    async fn flush(
-        &self,
-        local_sync_policy: LocalSyncPolicy,
-        count_foreground_barrier: bool,
-    ) -> VfsResult<()> {
+    async fn flush(&self, local_sync_policy: LocalSyncPolicy, foreground: bool) -> VfsResult<()> {
         // Keep a VFS-owned activity lease across the dirty-state -> persisted
         // metadata/upload handoff. Diagnostics must not observe the source
         // slice removed before its downstream owner becomes visible.
         let _sync_safety_activity = self.vfs.state.sync_safety_activity.begin();
-        if count_foreground_barrier {
+        if foreground {
             self.vfs
                 .state
                 .metrics
@@ -1719,50 +1715,61 @@ impl<'a> LocalDirtyFlushSession<'a> {
         if self.vfs.is_scratch_inode(self.ino)? {
             self.vfs
                 .enforce_access_for_local_drain(self.ino, AccessLevel::ReadWrite)?;
-            let dirty_attr = self
-                .vfs
-                .state
-                .namespace
-                .dirty_attrs
-                .lock()
-                .get(&self.ino)
-                .cloned();
-            let pending_slices = self
-                .vfs
-                .snapshot_pending_persisted_local_dirty_slices(self.ino);
+            let ino = self.ino;
+            let pending_slices = self.vfs.snapshot_pending_persisted_local_dirty_slices(ino);
             if !pending_slices.is_empty() {
-                let drain = LocalDirtyDrainCore {
-                    commit_meta: ScratchOverlayCommitter {
-                        vfs: self.vfs,
-                        mtime: dirty_attr.as_ref().map(|attr| attr.mtime),
-                    },
-                    uploads: ScratchUploadSubmitter,
-                    local_payloads: self.drain.local_payloads,
-                    object_ids: self.drain.object_ids,
-                    observer: self.drain.observer,
-                    block_size: self.drain.block_size,
-                    put_concurrency: self.drain.put_concurrency,
-                };
-                drain
-                    .execute_drain(
-                        self.ino,
-                        Vec::new(),
-                        pending_slices.clone(),
-                        0,
-                        None,
-                        PayloadPersistConfig {
-                            put_concurrency: drain.put_concurrency,
-                            local_sync_policy,
-                        },
-                    )
-                    .await?;
-                self.vfs
-                    .commit_pending_local_dirty_slices(self.ino, &pending_slices);
-                if let Some(attr) = dirty_attr.as_ref() {
-                    self.vfs
-                        .clear_matching_dirty_attr_if_committed(self.ino, attr);
+                let chunks =
+                    self.drain
+                        .build_overlay_slice_records(ino, &[], pending_slices.clone())?;
+                #[cfg(test)]
+                {
+                    let gate = self
+                        .vfs
+                        .state
+                        .local_dirty
+                        .overlay_batch
+                        .before_apply_for_test
+                        .lock()
+                        .take();
+                    if let Some(gate) = gate {
+                        gate.started.notify_one();
+                        tokio::time::timeout(Duration::from_secs(10), gate.release.notified())
+                            .await
+                            .unwrap();
+                    }
                 }
-                self.vfs.invalidate_attr_read_cache([self.ino]);
+                // Foreground barriers already own the inode gate. Materialize owns
+                // only the materialization gate, so exclude Write (including setattr)
+                // from the timestamp snapshot through the local metadata commit.
+                let permit = if foreground {
+                    None
+                } else {
+                    Some(
+                        self.vfs
+                            .state
+                            .file_session
+                            .enter_op(ino, FileSessionOperation::Read)
+                            .await,
+                    )
+                };
+                let dirty_attr = self.vfs.peek_dirty_attr(ino);
+                let times = dirty_attr.as_ref().map(|attr| (attr.mtime, attr.ctime));
+                let retired = run_meta(self.vfs.meta.clone(), move |engine: Arc<dyn VfsMeta>| {
+                    engine.commit_scratch_overlay_with_times(ino, &chunks, times)
+                })
+                .await?;
+                self.vfs
+                    .commit_pending_local_dirty_slices(ino, &pending_slices);
+                if let Some(attr) = dirty_attr.as_ref() {
+                    self.vfs.clear_matching_dirty_attr_if_committed(ino, attr);
+                }
+                self.vfs.invalidate_attr_read_cache([ino]);
+                drop(permit);
+                if !retired.is_empty()
+                    && let Err(error) = self.vfs.payload_store_remove_batch_async(&retired).await
+                {
+                    warn!(ino, %error, "failed to remove displaced scratch payloads");
+                }
             }
             return Ok(());
         }

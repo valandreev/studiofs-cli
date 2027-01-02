@@ -1323,7 +1323,10 @@ impl StudioVfs {
             && matches!(
                 dirty_attr_persist_policy,
                 DirtyAttrPersistPolicy::PersistIfPresent
-            );
+            )
+            // Scratch attributes belong to the local scratch overlay, never
+            // the tracked inode path (including fsync and deferred release).
+            && !self.is_scratch_inode(ino)?;
         let residual_local_dirty_state =
             residual_pending_local_payloads || (dirty_attr_present && !persist_dirty_attr_inline);
         let had_local_dirty_state = materialized_writer_stack_bytes > 0
@@ -1615,18 +1618,7 @@ impl StudioVfs {
                     ino,
                     self.local_sync_policy_for_barrier(ino),
                     sticky_error_policy,
-                    if matches!(
-                        dirty_attr_persist_policy,
-                        DirtyAttrPersistPolicy::PersistIfPresent
-                    ) && self.is_scratch_inode(ino)?
-                    {
-                        // Scratch attrs live outside the tracked inode table.
-                        // Drain local payload state but leave attr persistence to
-                        // the scratch-aware operation that owns that metadata.
-                        DirtyAttrPersistPolicy::Ignore
-                    } else {
-                        dirty_attr_persist_policy
-                    },
+                    dirty_attr_persist_policy,
                 )
                 .await?;
             Ok(ExplicitFlushOutcome {

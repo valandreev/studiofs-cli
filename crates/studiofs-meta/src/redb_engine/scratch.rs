@@ -636,7 +636,7 @@ impl RedbMetaEngine {
         &self,
         ino: Ino,
         chunks: &[(ChunkId, Vec<SliceRecord>)],
-        mtime: Option<i64>,
+        times: Option<(i64, i64)>,
     ) -> MetaResult<Vec<u64>> {
         let _mutation_guard = self
             .scratch_mutation_lock
@@ -700,8 +700,12 @@ impl RedbMetaEngine {
                     }
                 }
             }
-            attr.touch_ctime();
-            attr.mtime = mtime.unwrap_or(attr.ctime);
+            if let Some((mtime, ctime)) = times {
+                attr.mtime = mtime;
+                attr.ctime = ctime;
+            } else {
+                attr.touch_mtime();
+            }
             inodes.insert(
                 ino,
                 postcard::to_allocvec(&attr)

@@ -53,14 +53,14 @@ impl MetaEngineCore for PgMetaEngine {
         self.local.truncate_scratch(ino, new_size, attr)
     }
 
-    fn commit_scratch_overlay_with_mtime(
+    fn commit_scratch_overlay_with_times(
         &self,
         ino: Ino,
         chunks: &[(crate::schema::ChunkId, Vec<crate::schema::SliceRecord>)],
-        mtime: Option<i64>,
+        times: Option<(i64, i64)>,
     ) -> MetaResult<Vec<u64>> {
         self.local
-            .commit_scratch_overlay_with_mtime(ino, chunks, mtime)
+            .commit_scratch_overlay_with_times(ino, chunks, times)
     }
 
     fn get_scratch_overlay(

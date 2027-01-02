@@ -1749,13 +1749,13 @@ impl MetaEngineCore for RedbMetaEngine {
         self.truncate_scratch_file(ino, new_size, attr)
     }
 
-    fn commit_scratch_overlay_with_mtime(
+    fn commit_scratch_overlay_with_times(
         &self,
         ino: Ino,
         chunks: &[(crate::schema::ChunkId, Vec<crate::schema::SliceRecord>)],
-        mtime: Option<i64>,
+        times: Option<(i64, i64)>,
     ) -> MetaResult<Vec<u64>> {
-        self.replace_scratch_overlay(ino, chunks, mtime)
+        self.replace_scratch_overlay(ino, chunks, times)
     }
 
     fn get_scratch_overlay(
