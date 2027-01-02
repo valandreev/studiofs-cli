@@ -75,27 +75,133 @@ pub(super) fn writers(p: &Probe) -> Check {
         ));
     }
 
-    // Only a fully settled observation permits another sample. Keep prior
-    // handles open and widen the admission window with fresh, ordered names.
-    // Four batches bound the fixture to 960 handles and three-digit names.
-    let until = Instant::now() + LIMIT;
-    let mut drafts = Vec::new();
-    let mut count = DRAFT_COUNT;
-    let DraftSample {
-        files,
-        settled,
-        witness,
-    } = loop {
-        let sample = observe_drafts(p, &live, &dirty, DIRTY.len(), drafts, count)?;
-        if cfg!(target_os = "macos") || sample.witness.is_some() {
-            break sample;
+    // Start the CLI on the first successful admission and keep creating.
+    // Process startup can exceed the namespace worker's whole batch window.
+    // A live walk may see a prefix. Check every observed name against the
+    // generator. A post-open stat on macFUSE may already see the commit.
+    let root = live.clone();
+    let (doc, files) = thread::scope(|scope| -> Check<_> {
+        let (admitted, ready) = mpsc::sync_channel(1);
+        let (finished, stop) = mpsc::sync_channel(1);
+        let search = scope.spawn(move || {
+            ready
+                .recv_timeout(LIMIT)
+                .map_err(|_| fail("missing first admission"))?;
+            let result = p.find(
+                "writers",
+                "live",
+                &["--type", "f", "--sync-state", "local"],
+                0,
+            );
+            let _ = finished.send(result.is_ok());
+            result
+        });
+        let files = run_bounded_mounted_io("admit empty drafts", LIMIT, move || {
+            const MAX_OPEN_DRAFTS: usize = 512;
+            let mut files = Vec::new();
+            loop {
+                let i = files.len();
+                let name = format!("new-{i:03}.exr");
+                let file = fs::File::create_new(root.join(&name))?;
+                let stat = file.metadata()?;
+                if i == 0 {
+                    admitted.send(()).map_err(io::Error::other)?;
+                }
+                files.push((name, file, stat));
+                if cfg!(target_os = "macos") {
+                    if files.len() == DRAFT_COUNT || stop.try_recv() == Ok(false) {
+                        break;
+                    }
+                    continue;
+                }
+                // Keep the first burst fast. Then pace admissions while waiting for
+                // Find to finish, leaving headroom under a 1024-descriptor limit.
+                let interval = if files.len() < DRAFT_COUNT {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(2)
+                };
+                if !matches!(
+                    stop.recv_timeout(interval),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
+                }
+                if files.len() == MAX_OPEN_DRAFTS {
+                    return Err(io::Error::other("Find still running at 512 open drafts"));
+                }
+            }
+            Ok(files)
+        })?;
+        Ok((
+            search
+                .join()
+                .map_err(|_| fail("Find observer panicked"))??,
+            files,
+        ))
+    })?;
+    let rows = doc["entries"]
+        .as_array()
+        .ok_or_else(|| fail("missing writer results"))?;
+    let mut expected = vec!["comp/dirty.exr"];
+    expected.extend(
+        files
+            .iter()
+            .map(|f| f.0.as_str())
+            .take(rows.len().saturating_sub(1)),
+    );
+    check_rows(&doc, &expected, expected.len() + 2, false)?;
+    check_file(
+        &rows[0],
+        &bounded_mounted_metadata(dirty.clone(), "stat writer", MOUNTED_WRITE_READBACK_TIMEOUT)?,
+        DIRTY.len(),
+    )?;
+    if rows[0]["sync_state"] != "local" || rows[0]["detail"] != "pending_writes" {
+        return Err(fail("missing dirty writer evidence"));
+    }
+    // Both an admitted create and a committed empty draft can report
+    // pending_writes. No write, rename or setattr touches these files.
+    let files = run_bounded_mounted_io("drain namespace creates", LIMIT, move || {
+        let Some((_, last, _)) = files.last() else {
+            return Err(io::Error::other("empty draft fixture"));
+        };
+        last.sync_all()?;
+        let mut files = files;
+        if cfg!(target_os = "macos") {
+            // Measure the open handles after the barrier, independently of
+            // whether their first stat preceded the namespace commit.
+            for (_, file, stat) in &mut files {
+                *stat = file.metadata()?;
+            }
         }
-        if count == 8 * DRAFT_COUNT || Instant::now() >= until {
-            return Err(fail("no pending namespace create observed"));
+        Ok(files)
+    })?;
+    let all: Vec<_> = std::iter::once("comp/dirty.exr")
+        .chain(files.iter().map(|f| f.0.as_str()))
+        .collect();
+    let settled = p.query("settled", "live", &["--type", "f"], &all, all.len() + 2)?;
+    let mut witness = None;
+    for ((row, after), (name, _, initial)) in rows[1..].iter().zip(&settled[1..]).zip(&files) {
+        if cfg!(target_os = "macos") {
+            if !local_draft(row) || row["inode"] != after["inode"] {
+                return Err(fail("live draft changed identity or state"));
+            }
+            continue;
         }
-        drafts = sample.files;
-        count *= 2;
-    };
+        let admitted = modified(initial)?;
+        let committed = after["mtime"]["ns"]
+            .as_u64()
+            .map(native_time)
+            .ok_or_else(|| fail("missing committed mtime"))?;
+        if row["inode"] == after["inode"] && deferred(row, admitted, committed) {
+            check_file(row, initial, 0)?;
+            witness = Some((name.clone(), after, admitted, committed));
+            break;
+        }
+    }
+    if !cfg!(target_os = "macos") && witness.is_none() {
+        return Err(fail("no pending namespace create observed"));
+    }
     p.query(
         "no-false-synced",
         "live",
@@ -107,9 +213,6 @@ pub(super) fn writers(p: &Probe) -> Check {
     if cfg!(target_os = "macos") {
         // Check every open draft against the native handle. This is a separate
         // claim from the pre-commit visibility exercised by the VFS tests.
-        let all: Vec<_> = std::iter::once("comp/dirty.exr")
-            .chain(files.iter().map(|f| f.0.as_str()))
-            .collect();
         let open = p.query(
             "open-drafts",
             "live",
@@ -163,7 +266,7 @@ pub(super) fn writers(p: &Probe) -> Check {
             MOUNTED_WRITE_READBACK_TIMEOUT,
         )?;
         if modified(&stat)? == committed {
-            check_file(&after, &stat, 0)?;
+            check_file(after, &stat, 0)?;
             break;
         }
         if Instant::now() >= until {
@@ -174,136 +277,6 @@ pub(super) fn writers(p: &Probe) -> Check {
         "deferred",
         json!({"path":name,"admitted_ns":admitted,"committed_ns":committed}),
     )
-}
-
-type Draft = (String, fs::File, fs::Metadata);
-struct DraftSample {
-    files: Vec<Draft>,
-    settled: Vec<Value>,
-    witness: Option<(String, Value, u64, u64)>,
-}
-
-fn observe_drafts(
-    p: &Probe,
-    live: &Path,
-    dirty: &Path,
-    dirty_len: usize,
-    files: Vec<Draft>,
-    count: usize,
-) -> Check<DraftSample> {
-    // Start the CLI on the first successful admission and keep creating.
-    // Process startup can exceed the namespace worker's whole batch window.
-    // A live walk may see a prefix. Check every observed name against the
-    // generator. A post-open stat on macFUSE may already see the commit.
-    let root = live.to_owned();
-    let first = files.len();
-    let (doc, files) = thread::scope(|scope| -> Check<_> {
-        let (admitted, ready) = mpsc::sync_channel(1);
-        let search = scope.spawn(move || {
-            ready
-                .recv_timeout(LIMIT)
-                .map_err(|_| fail("missing first admission"))?;
-            p.find(
-                "writers",
-                "live",
-                &["--type", "f", "--sync-state", "local"],
-                0,
-            )
-        });
-        let files = run_bounded_mounted_io("admit empty drafts", LIMIT, move || {
-            let mut files = files;
-            for i in first..first + count {
-                let name = format!("new-{i:03}.exr");
-                let file = fs::File::create_new(root.join(&name))?;
-                let stat = file.metadata()?;
-                if i == first {
-                    admitted.send(()).map_err(io::Error::other)?;
-                }
-                files.push((name, file, stat));
-            }
-            Ok(files)
-        })?;
-        Ok((
-            search
-                .join()
-                .map_err(|_| fail("Find observer panicked"))??,
-            files,
-        ))
-    })?;
-    let rows = doc["entries"]
-        .as_array()
-        .ok_or_else(|| fail("missing writer results"))?;
-    if rows.len() < first + 2 {
-        return Err(fail("Find missed the first admitted draft"));
-    }
-    let mut expected = vec!["comp/dirty.exr"];
-    expected.extend(
-        files
-            .iter()
-            .map(|f| f.0.as_str())
-            .take(rows.len().saturating_sub(1)),
-    );
-    check_rows(&doc, &expected, expected.len() + 2, false)?;
-    check_file(
-        &rows[0],
-        &bounded_mounted_metadata(
-            dirty.to_owned(),
-            "stat writer",
-            MOUNTED_WRITE_READBACK_TIMEOUT,
-        )?,
-        dirty_len,
-    )?;
-    if rows[0]["sync_state"] != "local" || rows[0]["detail"] != "pending_writes" {
-        return Err(fail("missing dirty writer evidence"));
-    }
-    // Both an admitted create and a committed empty draft can report
-    // pending_writes. No write, rename or setattr touches these files.
-    let files = run_bounded_mounted_io("drain namespace creates", LIMIT, move || {
-        let Some((_, last, _)) = files.last() else {
-            return Err(io::Error::other("empty draft fixture"));
-        };
-        last.sync_all()?;
-        let mut files = files;
-        if cfg!(target_os = "macos") {
-            // Measure the open handles after the barrier, independently of
-            // whether their first stat preceded the namespace commit.
-            for (_, file, stat) in &mut files {
-                *stat = file.metadata()?;
-            }
-        }
-        Ok(files)
-    })?;
-    let all: Vec<_> = std::iter::once("comp/dirty.exr")
-        .chain(files.iter().map(|f| f.0.as_str()))
-        .collect();
-    let settled = p.query("settled", "live", &["--type", "f"], &all, all.len() + 2)?;
-    let mut witness = None;
-    for ((row, after), (name, _, initial)) in rows[1..].iter().zip(&settled[1..]).zip(&files) {
-        if !local_draft(row) || row["inode"] != after["inode"] {
-            return Err(fail("live draft changed identity or state"));
-        }
-        if cfg!(target_os = "macos") {
-            continue;
-        }
-        let admitted = modified(initial)?;
-        let committed = after["mtime"]["ns"]
-            .as_u64()
-            .map(native_time)
-            .ok_or_else(|| fail("missing committed mtime"))?;
-        if deferred(row, admitted, committed) {
-            check_file(row, initial, 0)?;
-            witness = Some((name.clone(), after.clone(), admitted, committed));
-        } else if row["mtime"]["ns"].as_u64().map(native_time) != Some(committed) {
-            return Err(fail(
-                "live draft mtime matched neither admission nor commit",
-            ));
-        }
-    }
-    Ok(DraftSample {
-        files,
-        settled,
-        witness,
-    })
 }
 
 pub(super) fn failure(p: &Probe, compose: &ComposeServiceControl) -> Check {

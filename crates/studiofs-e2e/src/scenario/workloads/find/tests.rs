@@ -115,29 +115,3 @@ fn windows_link_evidence_must_explain_empty_symlink_results() {
     record(Some(50), Some(2));
     assert!(!validate(&empty));
 }
-
-#[test]
-fn only_complete_live_samples_can_precede_the_required_draft_evidence() {
-    let mut next = PHASES.iter().position(|&phase| phase == "writers").unwrap();
-    assert!(accept_phase(&mut next, "writers"));
-    assert!(!accept_phase(&mut next, "writers"));
-    assert!(!accept_phase(&mut next, "no-false-synced"));
-    assert!(accept_phase(&mut next, "settled"));
-    assert_eq!(
-        accept_phase(&mut next, "writers"),
-        !cfg!(target_os = "macos")
-    );
-    if !cfg!(target_os = "macos") {
-        assert!(accept_phase(&mut next, "settled"));
-    }
-    assert!(accept_phase(&mut next, "no-false-synced"));
-    assert!(!accept_phase(&mut next, "busy"));
-    assert!(accept_phase(
-        &mut next,
-        if cfg!(target_os = "macos") {
-            "open-drafts"
-        } else {
-            "deferred"
-        }
-    ));
-}
