@@ -702,9 +702,8 @@ impl RedbMetaEngine {
             }
             if let Some((mtime, ctime)) = times {
                 attr.mtime = mtime;
-                attr.ctime = ctime;
-            } else {
-                attr.touch_mtime();
+                // A rename may have advanced ctime since the write.
+                attr.ctime = attr.ctime.max(ctime);
             }
             inodes.insert(
                 ino,

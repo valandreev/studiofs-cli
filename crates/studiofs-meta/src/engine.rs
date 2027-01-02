@@ -1868,11 +1868,12 @@ pub trait MetaEngineCore: Send + Sync + MetaInodes {
         ino: Ino,
         chunks: &[(crate::schema::ChunkId, Vec<crate::schema::SliceRecord>)],
     ) -> MetaResult<Vec<u64>> {
-        self.commit_scratch_overlay_with_times(ino, chunks, None)
+        let now = InodeAttr::now_nanos();
+        self.commit_scratch_overlay_with_times(ino, chunks, Some((now, now)))
     }
 
     /// Commit scratch slices and their accepted (mtime, ctime) in the same transaction.
-    /// Without writer timestamps, use the transaction time.
+    /// A partial drain passes None to preserve the stored timestamps.
     fn commit_scratch_overlay_with_times(
         &self,
         ino: Ino,

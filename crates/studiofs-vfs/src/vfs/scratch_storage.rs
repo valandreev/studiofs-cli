@@ -432,7 +432,13 @@ mod tests {
             None,
         );
         let ino = vfs
-            .store_scratch_entry(b"._preview", InodeAttr::new_file(0, ROOT_INO, 0, 0, 0o644))
+            .store_scratch_entry(
+                b"._preview",
+                InodeAttr {
+                    ctime: 0,
+                    ..InodeAttr::new_file(0, ROOT_INO, 0, 0, 0o644)
+                },
+            )
             .unwrap()
             .ino;
         runtime
@@ -490,11 +496,16 @@ mod tests {
         assert_eq!(meta.read_events_range(0, u64::MAX).unwrap().len(), events);
     }
 
-    #[test]
-    fn scratch_setattr_during_materialization_survives_overlay_commit() {
-        let temp = studiofs_test_support::workspace_target_tempdir("scratch-setattr-");
+    fn scratch_commit_fixture(
+        path: &Path,
+    ) -> (
+        Arc<tokio::runtime::Runtime>,
+        Arc<StudioVfs>,
+        Arc<studiofs_meta::RedbMetaEngine>,
+        Ino,
+    ) {
         let (rt, vfs, meta) = super::super::tests::make_unstarted_test_vfs_at(
-            temp.path(),
+            path,
             VOLUME,
             VfsConfig {
                 disable_background_slab_flush: true,
@@ -506,28 +517,120 @@ mod tests {
             .store_scratch_entry(NAME, InodeAttr::new_file(0, ROOT_INO, 0, 0, 0o644))
             .unwrap()
             .ino;
+        (rt, vfs, meta, ino)
+    }
+
+    async fn pause_scratch_commit(
+        vfs: &Arc<StudioVfs>,
+        ino: Ino,
+    ) -> impl std::future::Future<Output = ()> + use<> {
+        vfs.materialize_writer_stack_for_inode(ino).await.unwrap();
+        let gate = Arc::new(super::super::local_dirty::OverlayBatchTestGate::new());
+        vfs.state
+            .local_dirty
+            .overlay_batch
+            .pause_next_batch_for_test(gate.clone());
+        let worker = Arc::clone(vfs);
+        let task = tokio::spawn(async move {
+            let _permit = worker
+                .state
+                .file_session
+                .enter_op(ino, FileSessionOperation::Materialize)
+                .await;
+            worker
+                .flush_local_dirty_state_background(ino, LocalSyncPolicy::Opportunistic)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
+            .await
+            .unwrap();
+        async move {
+            gate.release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn scratch_append_during_materialization_keeps_live_state() {
+        check_scratch_write_during_commit(10, b"0123456789abcdefghij");
+    }
+
+    #[test]
+    fn scratch_overwrite_during_materialization_keeps_live_state() {
+        check_scratch_write_during_commit(0, b"abcdefghij");
+    }
+
+    fn check_scratch_write_during_commit(offset: u64, expected: &[u8]) {
+        let temp = studiofs_test_support::workspace_target_tempdir("scratch-concurrent-write-");
+        let (rt, vfs, meta, ino) = scratch_commit_fixture(temp.path());
         rt.block_on(async {
-            vfs.write_scratch(0, ino, 0, DATA).await.unwrap();
-            vfs.materialize_writer_stack_for_inode(ino).await.unwrap();
-            let gate = Arc::new(super::super::local_dirty::OverlayBatchTestGate::new());
-            vfs.state
-                .local_dirty
-                .overlay_batch
-                .pause_next_batch_for_test(gate.clone());
-            let worker = Arc::clone(&vfs);
-            let task = tokio::spawn(async move {
-                let _permit = worker
-                    .state
-                    .file_session
-                    .enter_op(ino, FileSessionOperation::Materialize)
-                    .await;
-                worker
-                    .flush_local_dirty_state_background(ino, LocalSyncPolicy::Opportunistic)
-                    .await
-            });
-            tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
+            vfs.write_scratch(0, ino, 0, b"0123456789").await.unwrap();
+            let resume = pause_scratch_commit(&vfs, ino).await;
+            vfs.write_scratch(0, ino, offset, b"abcdefghij")
                 .await
                 .unwrap();
+            // Make the second write distinguishable even on coarse clocks.
+            vfs.state
+                .namespace
+                .dirty_attrs
+                .lock()
+                .get_mut(&ino)
+                .unwrap()
+                .mtime = 2_000_000_000;
+            resume.await;
+            let partial = meta.get_scratch_attr(ino).unwrap();
+            assert_eq!(partial.size, 10);
+            assert_ne!(partial.mtime, 2_000_000_000);
+            for flushed in [false, true] {
+                if flushed {
+                    vfs.fsync(ino, false).await.unwrap();
+                }
+                let live = vfs.getattr(ino).unwrap();
+                assert_eq!(live.size, expected.len() as u64);
+                assert_eq!(
+                    vfs.read_scratch_block(ino, 0).await.unwrap().unwrap(),
+                    expected
+                );
+                assert_eq!(live.mtime, 2_000_000_000);
+            }
+            let stored = meta.get_scratch_attr(ino).unwrap();
+            assert_eq!(stored.size, expected.len() as u64);
+            assert_eq!(stored.mtime, 2_000_000_000);
+        });
+    }
+
+    #[test]
+    fn scratch_rename_ctime_survives_materialization() {
+        let temp = studiofs_test_support::workspace_target_tempdir("scratch-rename-time-");
+        let (rt, vfs, meta, ino) = scratch_commit_fixture(temp.path());
+        rt.block_on(async {
+            vfs.write_scratch(0, ino, 0, DATA).await.unwrap();
+            vfs.state
+                .namespace
+                .dirty_attrs
+                .lock()
+                .get_mut(&ino)
+                .unwrap()
+                .ctime = 1_000_000_000;
+            meta.rename_scratch_entry(ROOT_INO, NAME, ROOT_INO, b"renamed.tmp", false, false)
+                .unwrap();
+            let renamed = meta.get_scratch_attr(ino).unwrap();
+            vfs.fsync(ino, false).await.unwrap();
+            assert_eq!(meta.get_scratch_attr(ino).unwrap().ctime, renamed.ctime);
+        });
+    }
+
+    #[test]
+    fn scratch_setattr_during_materialization_survives_overlay_commit() {
+        let temp = studiofs_test_support::workspace_target_tempdir("scratch-setattr-");
+        let (rt, vfs, meta, ino) = scratch_commit_fixture(temp.path());
+        rt.block_on(async {
+            vfs.write_scratch(0, ino, 0, DATA).await.unwrap();
+            let resume = pause_scratch_commit(&vfs, ino).await;
             let changed = vfs
                 .setattr(
                     ino,
@@ -538,12 +641,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(meta.get_scratch_attr(ino).unwrap().mtime, 2_000_000_000);
-            gate.release.notify_one();
-            tokio::time::timeout(Duration::from_secs(5), task)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            resume.await;
             let stored = meta.get_scratch_attr(ino).unwrap();
             assert_eq!(stored.size, DATA.len() as u64);
             assert_eq!(stored.mtime, 2_000_000_000);

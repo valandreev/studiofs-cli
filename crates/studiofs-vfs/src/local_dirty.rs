@@ -1752,7 +1752,23 @@ impl<'a> LocalDirtyFlushSession<'a> {
                             .await,
                     )
                 };
-                let dirty_attr = self.vfs.peek_dirty_attr(ino);
+                // A write can land after the slice snapshot, even without growing
+                // the file. Only the drain covering all live writes owns their
+                // timestamps and may retire the dirty attributes.
+                let complete = !self.vfs.state.writer_stack.has_dirty_writers(ino)
+                    && self
+                        .vfs
+                        .state
+                        .local_dirty
+                        .pending_chunk_slices
+                        .lock()
+                        .get(&ino)
+                        == Some(&pending_slices);
+                let dirty_attr = if complete {
+                    self.vfs.peek_dirty_attr(ino)
+                } else {
+                    None
+                };
                 let times = dirty_attr.as_ref().map(|attr| (attr.mtime, attr.ctime));
                 let retired = run_meta(self.vfs.meta.clone(), move |engine: Arc<dyn VfsMeta>| {
                     engine.commit_scratch_overlay_with_times(ino, &chunks, times)
