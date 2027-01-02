@@ -281,10 +281,14 @@ fn observe_drafts(p: &Probe, attempt: usize, deadline: Instant) -> Check<bool> {
         if deferred(row, admitted, committed) {
             check_file(row, initial, 0)?;
             witness.get_or_insert((name.clone(), after, admitted, committed));
-        } else if committed < admitted
-            || row["mtime"]["ns"].as_u64().map(native_time) != Some(committed)
-        {
-            return Err(fail("draft mtime matches neither admission nor commit"));
+        } else {
+            let seen = row["mtime"]["ns"].as_u64().map(native_time);
+            // The first stat can run after the commit. Find may then still show
+            // the earlier admission time, which is valid but cannot be proven.
+            let late_stat = admitted == committed && seen.is_some_and(|ns| ns < committed);
+            if committed < admitted || (seen != Some(committed) && !late_stat) {
+                return Err(fail("draft mtime matches neither admission nor commit"));
+            }
         }
     }
     p.query(
