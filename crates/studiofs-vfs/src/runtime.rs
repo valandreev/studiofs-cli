@@ -324,6 +324,7 @@ impl<M: ?Sized + MetaEngineCore> MetaEngineCore for RuntimeMetaHandle<M> {
     forward_method!(fn set_scratch_attr(&self, attr: &InodeAttr) -> MetaResult<()>);
     forward_method!(fn truncate_scratch(&self, ino: Ino, new_size: u64, attr: &InodeAttr) -> MetaResult<Vec<u64>>);
     forward_method!(fn commit_scratch_overlay(&self, ino: Ino, chunks: &[(studiofs_meta::schema::ChunkId, Vec<studiofs_meta::schema::SliceRecord>)]) -> MetaResult<Vec<u64>>);
+    forward_method!(fn commit_scratch_overlay_with_mtime(&self, ino: Ino, chunks: &[(studiofs_meta::schema::ChunkId, Vec<studiofs_meta::schema::SliceRecord>)], mtime: Option<i64>) -> MetaResult<Vec<u64>>);
     forward_method!(fn get_scratch_overlay(&self, ino: Ino, chunk: studiofs_meta::schema::ChunkId) -> MetaResult<Option<studiofs_meta::schema::RegularFileChunkState>>);
     forward_method!(fn lookup_scratch_slices(&self, ino: Ino, offset: u64, length: u64) -> MetaResult<Vec<studiofs_meta::ResolvedSliceSpan>>);
     forward_method!(fn get_scratch_symlink_target(&self, ino: Ino) -> MetaResult<Vec<u8>>);

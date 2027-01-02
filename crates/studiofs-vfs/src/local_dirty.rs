@@ -1732,7 +1732,10 @@ impl<'a> LocalDirtyFlushSession<'a> {
                 .snapshot_pending_persisted_local_dirty_slices(self.ino);
             if !pending_slices.is_empty() {
                 let drain = LocalDirtyDrainCore {
-                    commit_meta: ScratchOverlayCommitter { vfs: self.vfs },
+                    commit_meta: ScratchOverlayCommitter {
+                        vfs: self.vfs,
+                        mtime: dirty_attr.as_ref().map(|attr| attr.mtime),
+                    },
                     uploads: ScratchUploadSubmitter,
                     local_payloads: self.drain.local_payloads,
                     object_ids: self.drain.object_ids,

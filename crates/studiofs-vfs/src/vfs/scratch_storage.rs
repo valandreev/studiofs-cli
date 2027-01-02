@@ -420,6 +420,34 @@ mod tests {
     }
 
     #[test]
+    fn scratch_fsync_preserves_accepted_write_mtime() {
+        let temp = studiofs_test_support::workspace_target_tempdir("scratch-mtime-");
+        let (runtime, vfs, meta) = super::super::tests::make_unstarted_test_vfs_at(
+            temp.path(),
+            VOLUME,
+            VfsConfig {
+                disable_background_slab_flush: true,
+                ..VfsConfig::default()
+            },
+            None,
+        );
+        let ino = vfs
+            .store_scratch_entry(b"._preview", InodeAttr::new_file(0, ROOT_INO, 0, 0, 0o644))
+            .unwrap()
+            .ino;
+        runtime
+            .block_on(vfs.write_scratch(0, ino, 0, b"preview"))
+            .unwrap();
+        let accepted = vfs.getattr(ino).unwrap();
+        assert_eq!(accepted.size, 7);
+        runtime.block_on(vfs.fsync(ino, false)).unwrap();
+        let committed = meta.get_scratch_attr(ino).unwrap();
+        assert_eq!(committed.size, accepted.size);
+        assert_eq!(committed.mtime, accepted.mtime);
+        assert_eq!(vfs.getattr(ino).unwrap().mtime, accepted.mtime);
+    }
+
+    #[test]
     fn scratch_overwrite_releases_the_displaced_payload() {
         let temp = studiofs_test_support::workspace_target_tempdir("scratch-overwrite-");
         let (runtime, vfs, meta) = super::super::tests::make_unstarted_test_vfs(&temp, VOLUME);

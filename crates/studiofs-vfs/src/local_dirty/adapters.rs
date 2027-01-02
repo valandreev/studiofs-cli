@@ -10,6 +10,7 @@ pub(super) struct VfsLocalPayloadWriter<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct ScratchOverlayCommitter<'a> {
     pub(super) vfs: &'a StudioVfs,
+    pub(super) mtime: Option<i64>,
 }
 
 pub(super) struct ScratchUploadSubmitter;
@@ -35,8 +36,9 @@ impl OverlayCommitPort for ScratchOverlayCommitter<'_> {
         _attr: Option<InodeAttr>,
         _wait_for_completion: bool,
     ) -> VfsResult<Option<InodeAttr>> {
+        let mtime = self.mtime;
         let retired = run_meta(self.vfs.meta.clone(), move |engine: Arc<dyn VfsMeta>| {
-            engine.commit_scratch_overlay(ino, &chunk_slices)
+            engine.commit_scratch_overlay_with_mtime(ino, &chunk_slices, mtime)
         })
         .await?;
         if !retired.is_empty()

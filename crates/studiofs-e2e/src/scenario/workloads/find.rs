@@ -315,15 +315,21 @@ fn modified(stat: &fs::Metadata) -> Check<u64> {
 }
 
 fn check_file(row: &Value, stat: &fs::Metadata, len: usize) -> Check {
+    let stat_mtime = modified(stat)?;
     if !stat.is_file()
         || stat.len() != len as u64
         || row["type"] != "f"
         || row["size"] != len
-        || row["mtime"]["ns"].as_u64().map(native_time) != Some(modified(stat)?)
+        || row["mtime"]["ns"].as_u64().map(native_time) != Some(stat_mtime)
     {
         return Err(fail(format!(
-            "Find attributes differ from stat for {}",
-            row["rel_path"]
+            "Find attributes differ from stat for {} (expected size {len}): Find type={} size={} mtime_ns={}, stat type={:?} size={} mtime_ns={stat_mtime}",
+            row["rel_path"],
+            row["type"],
+            row["size"],
+            row["mtime"]["ns"],
+            stat.file_type(),
+            stat.len()
         )));
     }
     #[cfg(unix)]
