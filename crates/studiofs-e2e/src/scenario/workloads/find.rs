@@ -107,7 +107,7 @@ impl Scenario for MountedFind {
 
     fn validate(&self, ctx: &ScenarioContext) -> Check<Vec<String>> {
         let log = fs::read_to_string(ctx.scenario_dir.join(EVIDENCE))?;
-        let mut expected = PHASES.iter();
+        let mut next = 0;
         for line in log.lines() {
             let event: Value = serde_json::from_str(line)?;
             let phase = event["phase"]
@@ -151,11 +151,11 @@ impl Scenario for MountedFind {
                 "unmounted" => data["exit"] == 3,
                 _ => data["exit"] == 0 && result["stats"]["truncated"] == false,
             };
-            if expected.next().copied() != Some(phase) || !valid {
+            if !valid || !accept_phase(&mut next, phase) {
                 return Err(fail(format!("bad or unordered Find evidence at {phase}")));
             }
         }
-        if let Some(missing) = expected.next() {
+        if let Some(missing) = PHASES.get(next) {
             return Err(fail(format!("missing Find evidence at {missing}")));
         }
         Ok(vec![
@@ -172,6 +172,21 @@ impl Scenario for MountedFind {
         // run_with_controller owns the mount even if a probe fails.
         Ok(())
     }
+}
+
+// Each additional live observation must be followed by its own barrier snapshot.
+fn accept_phase(next: &mut usize, phase: &str) -> bool {
+    if !cfg!(target_os = "macos")
+        && phase == "writers"
+        && PHASES.get(*next) == Some(&"no-false-synced")
+    {
+        *next -= 2;
+    }
+    if PHASES.get(*next) != Some(&phase) {
+        return false;
+    }
+    *next += 1;
+    true
 }
 
 fn fail(message: impl Into<String>) -> ScenarioError {
