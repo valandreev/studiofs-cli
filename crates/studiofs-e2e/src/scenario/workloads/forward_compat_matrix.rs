@@ -2109,6 +2109,12 @@ fn run_baseline_successor_pair(
                 )?;
                 assert_shared_state_unchanged(config, &before_migrate, "refused migration")?;
                 controller.remount(CLIENT_BASELINE)?;
+                // Mount readiness does not wait for the background lease registration.
+                wait_for_matrix_state(
+                    "active session of the remounted baseline",
+                    Duration::from_secs(30),
+                    |_| Ok(!active_baseline_sessions(config)?.is_empty()),
+                )?;
                 seed_compatible_xattr_policy(config)?;
                 record_op(
                     ops,
