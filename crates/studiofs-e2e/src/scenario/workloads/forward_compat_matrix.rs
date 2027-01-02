@@ -2085,6 +2085,10 @@ fn run_baseline_successor_pair(
 
                 // An optional event already fences baseline readers. Verify the
                 // refusal before simulating a previously migrated volume.
+                // Even a synced baseline can prune checkpointed batches on its
+                // next poll. Wait for its process to exit before either sample.
+                wait_for_sync_safe(&controller, CLIENT_BASELINE)?;
+                controller.unmount(CLIENT_BASELINE)?;
                 let before_migrate = observe_shared_state(config)?;
                 let refusal = controller.run_cli_allow_failure(
                     CLIENT_SUCCESSOR,
@@ -2104,6 +2108,7 @@ fn run_baseline_successor_pair(
                     &["migration would exclude a supported reader or writer"],
                 )?;
                 assert_shared_state_unchanged(config, &before_migrate, "refused migration")?;
+                controller.remount(CLIENT_BASELINE)?;
                 seed_compatible_xattr_policy(config)?;
                 record_op(
                     ops,
@@ -3342,6 +3347,8 @@ fn wait_for_v024_fence(
 struct SharedState {
     version: i64,
     event_count: i64,
+    // PostgreSQL gives even a same-value UPDATE a new tuple version.
+    event_versions: Vec<String>,
     format: i16,
     policy_epoch: Option<i64>,
     publication_epoch: i64,
@@ -3357,7 +3364,9 @@ fn observe_shared_state(config: &ClientControllerConfig) -> Result<SharedState, 
             let row = client
                 .query_one(
                     "SELECT m.version, (SELECT count(*) FROM event_log WHERE vol = m.vol),
-                    m.metadata_format_version, p.policy_epoch, m.publication_epoch
+                    m.metadata_format_version, p.policy_epoch, m.publication_epoch,
+                    ARRAY(SELECT ROW(e.seq_id, e.xmin, e.ctid)::text FROM event_log e
+                          WHERE e.vol = m.vol ORDER BY e.seq_id)
              FROM metadata_state m JOIN volumes v ON v.vol = m.vol
              LEFT JOIN volume_protocol p ON p.vol = m.vol WHERE v.name = $1",
                     &[&volume_name],
@@ -3371,6 +3380,7 @@ fn observe_shared_state(config: &ClientControllerConfig) -> Result<SharedState, 
                 format: row.try_get(2).map_err(&decode)?,
                 policy_epoch: row.try_get(3).map_err(&decode)?,
                 publication_epoch: row.try_get(4).map_err(&decode)?,
+                event_versions: row.try_get(5).map_err(&decode)?,
             })
         },
     )
