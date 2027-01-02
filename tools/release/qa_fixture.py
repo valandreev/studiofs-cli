@@ -10,12 +10,12 @@ import shutil
 import socket
 import subprocess
 import sys
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = ROOT / "target"
 BACKEND = runpy.run_path(str(ROOT / "tools/local-backend.py"))
 PORTS = tuple(BACKEND[k] for k in ("PG_PORT", "VALKEY_PORT", "VALKEY_TLS_PORT", "S3_PORT", "S3_TLS_PORT"))
-PIN = "1.95.0"
 MANUAL = ("Operator must qualify disposable volumes and tier rule, loopback credentials, "
           "mount permissions, official IPC digest, storage budget and exclusive local checkout.")
 
@@ -35,6 +35,16 @@ def fresh_valkey_init(*, checkpoint: int, head: int, floor: int) -> dict[str, in
         f"unexpected fresh Valkey state, checkpoint={checkpoint} head={head} floor={floor}",
     )
     return observed
+
+
+def check_rust(rust, cargo, minimum):
+    """Accept any stable host toolchain at or above the workspace rust-version."""
+    versions = [re.match(name + r" (\d+)\.(\d+)\.(\d+) ", text)
+                for name, text in (("rustc", rust), ("cargo", cargo))]
+    require(all(versions), "select a stable Rust toolchain")
+    found, cargo_version = (tuple(map(int, match.groups())) for match in versions)
+    require(found == cargo_version, "select rustc and cargo from the same toolchain")
+    require(found >= tuple(map(int, minimum.split("."))), "select Rust " + minimum + " or newer")
 
 
 def digest(path):
@@ -158,7 +168,8 @@ def preflight(args, existing=None):
     info = source()
     rust = probe("rustc", "-Vv")
     cargo = probe("cargo", "-V")
-    require(rust.startswith("rustc " + PIN + " ") and cargo.startswith("cargo " + PIN + " "), "select CI Rust " + PIN)
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    check_rust(rust, cargo, workspace["package"]["rust-version"])
     tools = [rust, cargo, probe("cargo", "fmt", "--version"), probe("cargo", "clippy", "--version")]
     for path in (TARGET.resolve() if TARGET.exists() else ROOT, ROOT, tmp.parent):
         require(shutil.disk_usage(path).free >= args.min_gb * 10**9, f"insufficient free space on {path}")
