@@ -1046,10 +1046,12 @@ fn contract(source: &str, scenario: Scenario) {
                 };
                 assert!(rt.block_on(worker.cycle()).is_err());
                 let stop = CancellationToken::new();
-                let settle = |worker: &Worker<'_>| {
+                const TRANSITION_WAIT: Duration = Duration::from_secs(90);
+                let settle_with_budget = |worker: &Worker<'_>, budget: Duration| {
                     use studiofs_vfs::vfs::tier::dispatch::DispatchError;
                     rt.block_on(async {
-                        tokio::time::timeout(Duration::from_secs(90), async {
+                        let started = std::time::Instant::now();
+                        tokio::time::timeout(budget, async {
                             loop {
                                 match worker.run_batch(&stop).await {
                                     Err(DispatchError::BatchPending) => {
@@ -1061,9 +1063,11 @@ fn contract(source: &str, scenario: Scenario) {
                                                 || !state.receipts().is_empty()
                                         );
                                         eprintln!(
-                                            "{source} resuming {:?} on cut {}",
-                                            state.pending().map(|p| p.operation),
-                                            state.cut()
+                                            "{source} resuming {:?} on cut {} after {:?}, receipts={}",
+                                            state.pending().map(|p| (p.operation, p.object)),
+                                            state.cut(),
+                                            started.elapsed(),
+                                            state.receipts().len()
                                         );
                                         worker.port.validate(&state, worker.token).unwrap();
                                     }
@@ -1075,7 +1079,10 @@ fn contract(source: &str, scenario: Scenario) {
                         .unwrap()
                     })
                 };
-                let final_estimate = settle(&second);
+                // The worker settles oid before selecting oid + 2, so each
+                // transition can require a separate RustFS scanner pass.
+                let final_estimate = settle_with_budget(&second, 2 * TRANSITION_WAIT);
+                let settle = |worker: &Worker<'_>| settle_with_budget(worker, TRANSITION_WAIT);
                 eprintln!("{source} size={size} initial={initial:?} settled={final_estimate:?}");
                 assert_eq!(
                     (
