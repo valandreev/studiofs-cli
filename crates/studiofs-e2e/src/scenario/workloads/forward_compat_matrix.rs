@@ -605,12 +605,35 @@ fn parse_local_applied_version(status: &str) -> Option<u64> {
 }
 
 fn observe_local_applied_version(
-    controller: &MultiClientController<SystemClientProcessExecutor>,
+    controller: &mut MultiClientController<SystemClientProcessExecutor>,
     client: &str,
+    deadline: Instant,
 ) -> Result<Option<u64>, ScenarioError> {
-    Ok(parse_local_applied_version(
-        &controller.status(client)?.stdout,
-    ))
+    if let Some(code) = controller.mount_process_exit(client)? {
+        return Err(io::Error::other(format!(
+            "{client} mount exited with status {code} while observing replay"
+        ))
+        .into());
+    }
+    replay_cursor(
+        client,
+        controller.status_with_timeout(client, remaining_observation_time(deadline)),
+    )
+}
+
+fn replay_cursor(
+    client: &str,
+    status: Result<ClientCommandOutput, ClientControllerError>,
+) -> Result<Option<u64>, ScenarioError> {
+    match status {
+        Ok(output) => Ok(parse_local_applied_version(&output.stdout)),
+        // Linux can report an active mount before status accepts its diagnostics record.
+        Err(error) if super::advanced_mounted::mounted_status_unavailable(&error, client) => {
+            Ok(None)
+        }
+        // Keep other status failures out of the matrix's generic readiness retries.
+        Err(error) => Err(io::Error::other(error).into()),
+    }
 }
 
 /// Force-kills the baseline while its warm restart replay is pending behind
@@ -651,8 +674,8 @@ fn exercise_replay_kill(
             wait_for_matrix_state(
                 "baseline replay pending behind the event-log lock",
                 CONVERGENCE_TIMEOUT,
-                |_| {
-                    pending = observe_local_applied_version(controller, CLIENT_BASELINE)?
+                |deadline| {
+                    pending = observe_local_applied_version(controller, CLIENT_BASELINE, deadline)?
                         .filter(|applied| *applied < target);
                     Ok(pending.is_some())
                 },
@@ -669,8 +692,9 @@ fn exercise_replay_kill(
     wait_for_matrix_state(
         "baseline replay cursor reaches the published head after restart",
         CONVERGENCE_TIMEOUT,
-        |_| {
-            recovered_applied = observe_local_applied_version(controller, CLIENT_BASELINE)?;
+        |deadline| {
+            recovered_applied =
+                observe_local_applied_version(controller, CLIENT_BASELINE, deadline)?;
             Ok(recovered_applied.is_some_and(|applied| applied >= target))
         },
     )?;
@@ -4094,6 +4118,26 @@ mod tests {
             epoch_regression(epochs(Some(1), Some(1)), epochs(None, Some(1)))
                 .is_some_and(|detail| detail.contains("disappeared"))
         );
+    }
+
+    #[test]
+    fn replay_status_gap_waits_only_for_the_expected_client() {
+        use super::super::advanced_mounted::busy_status;
+
+        let mut unrelated = busy_status();
+        if let ClientControllerError::CommandFailed { stderr, .. } = &mut unrelated {
+            *stderr = "Error: no live diagnostics session found for a".into();
+        }
+        let failure = replay_cursor("a", Err(unrelated)).unwrap_err();
+        assert!(!is_transient_observation_error(&failure));
+        assert!(replay_cursor("b", Err(busy_status())).is_err());
+        assert_eq!(replay_cursor("a", Err(busy_status())).unwrap(), None);
+        let sample = ClientCommandOutput {
+            status: 0,
+            stdout: "Local applied/target: 21/25".into(),
+            stderr: String::new(),
+        };
+        assert_eq!(replay_cursor("a", Ok(sample)).unwrap(), Some(21));
     }
 
     #[test]

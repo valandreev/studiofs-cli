@@ -944,7 +944,10 @@ fn update_checkpoint_performance(
 
 // A busy local database alone is insufficient. Only the CLI's explicit missing
 // diagnostics response represents a gap in mounted lifecycle observations.
-fn large_history_status_unavailable(error: &ClientControllerError, expected_client: &str) -> bool {
+pub(in crate::scenario::workloads) fn mounted_status_unavailable(
+    error: &ClientControllerError,
+    expected_client: &str,
+) -> bool {
     let ClientControllerError::CommandFailed {
         client,
         action,
@@ -1006,7 +1009,7 @@ fn observe_large_history_status(
                 append_large_history_status(path, client, &sample)?;
                 return Ok(sample);
             }
-            Err(error) if large_history_status_unavailable(&error, client) => {
+            Err(error) if mounted_status_unavailable(&error, client) => {
                 append_large_history_record(
                     path,
                     json!({"client": client, "gap": "diagnostics_unavailable", "exit_status": 1}),
@@ -2171,26 +2174,27 @@ pub(in crate::scenario) fn write_mounted_initial_file_sync_only(
 }
 
 #[cfg(test)]
+pub(in crate::scenario::workloads) fn busy_status() -> ClientControllerError {
+    ClientControllerError::CommandFailed {
+        client: "a".into(),
+        action: "status".into(),
+        status: 1,
+        stdout: concat!(
+            "Local durability: unknown (accepted writes: unknown)\n",
+            "Shared publication (unknown): unknown\n",
+            "Next: metadata busy and diagnostics unavailable, keep the cache and check the mount\n",
+            "Sample: missing, age unknown, missing\n",
+            "Staging: unknown, upload: unknown, S3 completion: unknown, metadata publication: unknown\n",
+            "Metadata service: unknown, this mount's catch-up: unknown\n",
+            "Observed activity does not confirm individual writes or delivery to peers.\n",
+        ).into(),
+        stderr: "Error: local redb database is already open; unmount the volume or close the process using this cache\n".into(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn busy_status() -> ClientControllerError {
-        ClientControllerError::CommandFailed {
-            client: "a".into(),
-            action: "status".into(),
-            status: 1,
-            stdout: concat!(
-                "Local durability: unknown (accepted writes: unknown)\n",
-                "Shared publication (unknown): unknown\n",
-                "Next: metadata busy and diagnostics unavailable, keep the cache and check the mount\n",
-                "Sample: missing, age unknown, missing\n",
-                "Staging: unknown, upload: unknown, S3 completion: unknown, metadata publication: unknown\n",
-                "Metadata service: unknown, this mount's catch-up: unknown\n",
-                "Observed activity does not confirm individual writes or delivery to peers.\n",
-            ).into(),
-            stderr: "Error: local redb database is already open; unmount the volume or close the process using this cache\n".into(),
-        }
-    }
 
     fn status_output(stdout: &str) -> crate::client::ClientCommandOutput {
         crate::client::ClientCommandOutput {
