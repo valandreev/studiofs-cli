@@ -2,6 +2,47 @@
 use super::*;
 
 pub(super) const DRAFT_COUNT: usize = 64;
+const MAX_OPEN_DRAFTS: usize = 512;
+// A timed wait immediately after 64 creates can outlast a whole namespace
+// batch on Windows. Keep admitting at full speed through typical CLI startup.
+const INITIAL_BURST: usize = 128;
+// Allow about 3.1 s of paced admissions after the initial burst, keeping
+// the interval below the namespace worker's 10 ms batch linger.
+const ADMISSION_INTERVAL: Duration = Duration::from_millis(8);
+
+fn stop_mac_drafts(stop: &mpsc::Receiver<bool>, succeeded: &mut bool) -> bool {
+    // A successful observer can exit before macOS has all 64 open drafts.
+    match stop.try_recv() {
+        Ok(ok) => {
+            *succeeded = ok;
+            !ok
+        }
+        Err(mpsc::TryRecvError::Disconnected) => !*succeeded,
+        Err(mpsc::TryRecvError::Empty) => false,
+    }
+}
+
+#[test]
+fn draft_pacing_covers_multi_second_startup() {
+    let window = ADMISSION_INTERVAL * (MAX_OPEN_DRAFTS - INITIAL_BURST) as u32;
+    assert!(window >= Duration::from_secs(3));
+    assert!(ADMISSION_INTERVAL < Duration::from_millis(10));
+}
+
+#[test]
+fn mac_drafts_stop_on_disconnect_unless_find_succeeded() {
+    for outcome in [None, Some(false), Some(true)] {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut succeeded = false;
+        assert!(!stop_mac_drafts(&rx, &mut succeeded));
+        if let Some(ok) = outcome {
+            tx.send(ok).unwrap();
+        }
+        drop(tx);
+        assert_eq!(stop_mac_drafts(&rx, &mut succeeded), outcome != Some(true));
+        assert_eq!(stop_mac_drafts(&rx, &mut succeeded), outcome != Some(true));
+    }
+}
 
 pub(super) fn local_draft(row: &Value) -> bool {
     row["type"] == "f"
@@ -97,7 +138,7 @@ pub(super) fn writers(p: &Probe) -> Check {
             result
         });
         let files = run_bounded_mounted_io("admit empty drafts", LIMIT, move || {
-            const MAX_OPEN_DRAFTS: usize = 512;
+            let mut succeeded = false;
             let mut files = Vec::new();
             loop {
                 let i = files.len();
@@ -109,17 +150,17 @@ pub(super) fn writers(p: &Probe) -> Check {
                 }
                 files.push((name, file, stat));
                 if cfg!(target_os = "macos") {
-                    if files.len() == DRAFT_COUNT || stop.try_recv() == Ok(false) {
+                    if files.len() == DRAFT_COUNT || stop_mac_drafts(&stop, &mut succeeded) {
                         break;
                     }
                     continue;
                 }
                 // Keep the first burst fast. Then pace admissions while waiting for
                 // Find to finish, leaving headroom under a 1024-descriptor limit.
-                let interval = if files.len() < DRAFT_COUNT {
+                let interval = if files.len() < INITIAL_BURST {
                     Duration::ZERO
                 } else {
-                    Duration::from_millis(2)
+                    ADMISSION_INTERVAL
                 };
                 if !matches!(
                     stop.recv_timeout(interval),
