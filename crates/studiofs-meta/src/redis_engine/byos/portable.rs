@@ -20,6 +20,8 @@ async fn portable_round_trip() {
     let schema = format!("fixture_{}", uuid::Uuid::new_v4().simple());
     client.batch_execute(&format!("CREATE SCHEMA {schema}; SET search_path TO {schema};
 CREATE TABLE volumes(vol bigint primary key,uuid text);
+CREATE TABLE snapshot_catalog(vol bigint);
+CREATE TABLE snapshot_source_checkpoints(vol bigint);
 INSERT INTO volumes VALUES (1,'01010101-0101-0101-0101-010101010101');
 CREATE TABLE metadata_state(vol bigint primary key,version bigint,metadata_format_version smallint,write_requirement smallint,publication_epoch bigint);
 INSERT INTO metadata_state VALUES (1,4,7,1,1);

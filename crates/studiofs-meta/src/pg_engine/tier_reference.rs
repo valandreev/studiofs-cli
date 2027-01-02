@@ -261,12 +261,14 @@ fn published_edges(
             Ok(edges)
         };
     }
-    let page = engine.run_async(async move {
-        adapter
-            .read_event_page(&request, &ctx)
-            .await
-            .map_err(SharedMetadataError::into_meta_error)
-    })?;
+    let page = engine
+        .run_async(async move {
+            adapter
+                .read_event_page(&request, &ctx)
+                .await
+                .map_err(SharedMetadataError::into_meta_error)
+        })
+        .map_err(tail_read_error)?;
     if page.oversized || page.response_bytes > request.max_response_bytes {
         return Err(TierError::Stale);
     }
@@ -288,4 +290,34 @@ fn published_edges(
         return Err(TierError::Stale);
     }
     Ok(edges)
+}
+
+fn tail_read_error(error: crate::MetaError) -> TierError {
+    // The scan can predate the replay floor even when the mount is current.
+    // Restart inventory when the missing tail can no longer be verified.
+    match error {
+        crate::MetaError::RebootstrapRequired { .. } => TierError::Stale,
+        other => TierError::Metadata(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MetaError;
+
+    #[test]
+    fn pruned_tier_tail_invalidates_scan_without_masking_storage_errors() {
+        let pruned = MetaError::RebootstrapRequired {
+            local_version: 44,
+            retained_floor: 45,
+            checkpoint_version: 45,
+            target_version: 45,
+        };
+        assert!(matches!(tail_read_error(pruned), TierError::Stale));
+        assert!(matches!(
+            tail_read_error(MetaError::Storage("read failed".into())),
+            TierError::Metadata(MetaError::Storage(_))
+        ));
+    }
 }
