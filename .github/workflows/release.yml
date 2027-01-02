@@ -39,7 +39,7 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
       - name: Check license policy
         run: |
           cargo install cargo-deny --version 0.20.2 --locked
@@ -60,7 +60,7 @@ jobs:
           version=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['workspace']['package']['version'])")
           name="studiofs-v$version-dependency-source"
           mkdir -p "target/$name" target/dependency-source
-          cargo +1.95.0 vendor --locked --versioned-dirs "target/$name/vendor" > "target/$name/cargo-vendor-config.toml"
+          cargo +1.100.1 vendor --locked --versioned-dirs "target/$name/vendor" > "target/$name/cargo-vendor-config.toml"
           cp Cargo.lock "target/$name/"
           tar -C target -czf "target/dependency-source/$name.tar.gz" "$name"
           (cd target/dependency-source && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
@@ -112,7 +112,7 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -284,7 +284,7 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-${{ matrix.arch }}-unknown-linux-gnu-fuse*

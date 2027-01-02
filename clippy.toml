@@ -1,4 +1,4 @@
-msrv = "1.95"
+msrv = "1.100"
 
 # tempfile's Windows persist/keep pass raw paths to Win32 and fail past MAX_PATH
 # (260 chars); rename the closed `TempPath` with `std::fs::rename` instead.

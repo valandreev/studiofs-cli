@@ -350,7 +350,7 @@ the comparison methodology and known limits.
 
 ## Development
 
-Build (Rust 1.95 or newer; see the platform dependencies in
+Build (Rust 1.100 or newer; see the platform dependencies in
 [development setup](docs/development.md)):
 
 ```bash

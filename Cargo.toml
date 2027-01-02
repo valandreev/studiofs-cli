@@ -19,7 +19,7 @@ resolver = "3"
 [workspace.package]
 version = "0.3.7"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 license = "GPL-3.0-only"
 # Read by tools/release/package.py for packaged documentation links.
 repository = "https://github.com/valandreev/studiofs-cli"

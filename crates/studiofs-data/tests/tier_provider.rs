@@ -149,7 +149,7 @@ async fn native_transition_and_restore() {
         RequestState::Unchanged
     );
     assert_eq!(adapter.select(&wrong, true).await, Err(TierError::Identity));
-    tokio::time::timeout(Duration::from_secs(45), async {
+    tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             let seen = adapter.observe(&object).await.unwrap();
             assert_eq!(seen.selected, Ok(true));

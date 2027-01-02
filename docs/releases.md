@@ -253,8 +253,9 @@ the [user guide](user-guide/en/README.md) for configuration and mounting.
 
 ## Reproduce a binary
 
-Use the exact tag or `source_commit` from `BUILD-INFO.json`. Install Rust
-1.95.0 and the native build tools: Visual Studio C++ tools on Windows, Xcode
+Use the exact tag or `source_commit` from `BUILD-INFO.json`. Install the
+Rust version recorded there as `rustc_version` (1.95.0 up to 0.3.6, 1.100.1 from
+0.3.7) and the native build tools: Visual Studio C++ tools on Windows, Xcode
 command-line tools on macOS, or a C compiler, make and pkg-config on Linux.
 Use Rocky 9 with `fuse3-devel` (CRB) for the shared ABI 3 release or
 Ubuntu 26.04 with `libfuse3-dev` for ABI 4. Pass `--fuse-abi 3` or
@@ -267,12 +268,13 @@ sudo apt-get install pkg-config libfuse3-dev
 
 macOS builders need the headers from the separately installed macFUSE package.
 On a native machine matching the chosen download, replace `<target>` with the
-table's Rust target triple (not the download suffix):
+table's Rust target triple (not the download suffix) and `<rust-version>` with the
+version above:
 
 ```bash
-rustup toolchain install 1.95.0 --profile minimal
-rustup target add --toolchain 1.95.0 <target>
-cargo +1.95.0 build -p studiofs --release --locked --target <target>
+rustup toolchain install <rust-version> --profile minimal
+rustup target add --toolchain <rust-version> <target>
+cargo +<rust-version> build -p studiofs --release --locked --target <target>
 ```
 
 The output is `target/<target>/release/studiofs` (`studiofs.exe` on Windows).
