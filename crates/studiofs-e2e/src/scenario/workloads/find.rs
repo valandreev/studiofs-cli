@@ -178,6 +178,7 @@ fn fail(message: impl Into<String>) -> ScenarioError {
     io::Error::other(message.into()).into()
 }
 
+#[derive(Clone)]
 struct Probe {
     cli: ClientCommand,
     volume: String,
