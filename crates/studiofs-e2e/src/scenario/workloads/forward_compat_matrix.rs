@@ -2108,12 +2108,18 @@ fn run_baseline_successor_pair(
                     &["migration would exclude a supported reader or writer"],
                 )?;
                 assert_shared_state_unchanged(config, &before_migrate, "refused migration")?;
+                // A force-killed baseline can leave a lease that expires during this cell.
+                let stale_sessions = active_baseline_sessions(config)?;
                 controller.remount(CLIENT_BASELINE)?;
                 // Mount readiness does not wait for the background lease registration.
                 wait_for_matrix_state(
                     "active session of the remounted baseline",
                     Duration::from_secs(30),
-                    |_| Ok(!active_baseline_sessions(config)?.is_empty()),
+                    |_| {
+                        Ok(active_baseline_sessions(config)?
+                            .iter()
+                            .any(|id| !stale_sessions.contains(id)))
+                    },
                 )?;
                 seed_compatible_xattr_policy(config)?;
                 record_op(
