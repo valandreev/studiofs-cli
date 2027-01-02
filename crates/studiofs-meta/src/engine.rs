@@ -1868,7 +1868,19 @@ pub trait MetaEngineCore: Send + Sync + MetaInodes {
         ino: Ino,
         chunks: &[(crate::schema::ChunkId, Vec<crate::schema::SliceRecord>)],
     ) -> MetaResult<Vec<u64>> {
-        let _ = (ino, chunks);
+        let now = InodeAttr::now_nanos();
+        self.commit_scratch_overlay_with_times(ino, chunks, Some((now, now)))
+    }
+
+    /// Commit scratch slices and their accepted (mtime, ctime) in the same transaction.
+    /// A partial drain passes None to preserve the stored timestamps.
+    fn commit_scratch_overlay_with_times(
+        &self,
+        ino: Ino,
+        chunks: &[(crate::schema::ChunkId, Vec<crate::schema::SliceRecord>)],
+        times: Option<(i64, i64)>,
+    ) -> MetaResult<Vec<u64>> {
+        let _ = (ino, chunks, times);
         Err(MetaError::Storage("scratch storage is unsupported".into()))
     }
 

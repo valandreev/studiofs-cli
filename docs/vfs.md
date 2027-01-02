@@ -175,6 +175,10 @@ handle for the same inode.
 - Active regular-file transitions are owned by a per-inode file-session gate in
   VFS core.
 - `read` uses a shared session lock.
+- Background scratch commits take the `Materialize` permit first, then a shared
+  `Read` permit while checking the writer state and committing local metadata.
+  A same-inode write or setattr can wait for that commit. The shared permit is
+  released before displaced payloads are removed.
 - `write`, `flush`, `fsync`, and `release` use an exclusive session lock.
 - Background stages (`local persist`, `upload`, `finalize`) publish explicit
   per-inode transition events through the same file-session state.
